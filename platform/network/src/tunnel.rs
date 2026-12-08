@@ -32,7 +32,8 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::digest::{sha256_hash, Sha256};
+pub use crate::digest::hmac_sha256;
+use crate::digest::Sha256;
 use crate::tls::{constant_time_eq, from_hex, os_random, to_hex};
 use crate::SocketStream;
 
@@ -180,23 +181,6 @@ impl Psk {
     fn proof(&self, key_id: &[u8; 8], nonce: &[u8; 32], server_fp: &[u8; 32]) -> [u8; 32] {
         hmac_sha256(&self.0, &[PROOF_LABEL, key_id, nonce, server_fp].concat())
     }
-}
-
-pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    let mut block = [0u8; 64];
-    if key.len() > 64 {
-        block[..32].copy_from_slice(&sha256_hash(key));
-    } else {
-        block[..key.len()].copy_from_slice(key);
-    }
-    let mut inner = Sha256::new();
-    inner.update(&block.map(|b| b ^ 0x36));
-    inner.update(message);
-    let inner = inner.finalise();
-    let mut outer = Sha256::new();
-    outer.update(&block.map(|b| b ^ 0x5c));
-    outer.update(&inner);
-    outer.finalise()
 }
 
 /// `MAKEPAD_TUNNEL_DIR`, else `~/.makepad/tunnel` (`%USERPROFILE%` on Windows).

@@ -27,7 +27,6 @@ use std::{
     collections::{HashMap, VecDeque},
     panic::Location,
     sync::OnceLock,
-    time::Instant,
 };
 
 /// `MAKEPAD_FRAME_TRACE=1` at start: the report goes to stderr.
@@ -82,7 +81,7 @@ struct Beat {
 const BEATS: usize = 256;
 
 struct Trace {
-    window_start: Instant,
+    window_start: f64,
     beats: u32,
     lists: u32,
     items: u64,
@@ -114,7 +113,7 @@ fn with(f: impl FnOnce(&mut Trace)) {
     TRACE.with(|t| {
         let mut t = t.borrow_mut();
         let t = t.get_or_insert_with(|| Trace {
-            window_start: Instant::now(),
+            window_start: crate::monotonic_seconds(),
             beats: 0,
             lists: 0,
             items: 0,
@@ -230,9 +229,10 @@ pub fn recorded(items: usize) {
 }
 
 fn flush_if_due(t: &mut Trace) {
-    let el = t.window_start.elapsed().as_secs_f64();
+    let now = crate::monotonic_seconds();
+    let el = (now - t.window_start).max(0.0);
     if el < 1.0 { return; }
-    t.window_start = Instant::now();
+    t.window_start = now;
     let beats = std::mem::take(&mut t.beats);
     let lists = std::mem::take(&mut t.lists);
     let items = std::mem::take(&mut t.items);

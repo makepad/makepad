@@ -210,9 +210,9 @@ pub(super) fn coro_trace() -> bool {
 
 /// Single definitions of a body's address vregs: a slot's address and slot + constant, by vreg
 /// (slot, offset).
-pub(super) fn slot_addrs(f: &Func) -> std::collections::HashMap<u32, (u32, i32)> {
-    let mut slot_of: std::collections::HashMap<u32, (u32, i32)> = std::collections::HashMap::new();
-    let mut consts: std::collections::HashMap<u32, i64> = std::collections::HashMap::new();
+pub(super) fn slot_addrs(f: &Func) -> HashMap<u32, (u32, i32)> {
+    let mut slot_of: HashMap<u32, (u32, i32)> = HashMap::default();
+    let mut consts: HashMap<u32, i64> = HashMap::default();
     for b in &f.blocks {
         for i in &b.insts {
             let (d, a, off) = match i {
@@ -245,7 +245,7 @@ pub(super) fn slot_addrs(f: &Func) -> std::collections::HashMap<u32, (u32, i32)>
 /// Lays the body's saved slots and values out in the coroutine's state area: its (size, align), the
 /// state's shape (M5), and the coroutines whose layout so far gave a saved slot its size
 /// (`partial`: Lcx::partial_slots).
-pub(super) fn coroutine_transform(f: &mut Func, c: &Coro, ptr_bytes: u32, tys: &(std::collections::HashMap<u32, Vec<TyId>>, std::collections::HashMap<u32, TyId>), partial: &HashMap<u32, Vec<TyId>>) -> Result<(u32, u32, u64, Vec<TyId>), String> {
+pub(super) fn coroutine_transform(f: &mut Func, c: &Coro, ptr_bytes: u32, tys: &(HashMap<u32, Vec<TyId>>, HashMap<u32, TyId>), partial: &HashMap<u32, Vec<TyId>>) -> Result<(u32, u32, u64, Vec<TyId>), String> {
     use relax_backend::regalloc::{term_uses, uses_defs};
     // RELAX_TRACE=coro: the transform's sizes and phase times (coro-transform line)
     let tr = coro_transform_trace();

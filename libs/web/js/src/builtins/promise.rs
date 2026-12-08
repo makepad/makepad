@@ -1,0 +1,697 @@
+//! Promise capabilities, reactions, and the realm's FIFO job queue.
+use super::{arg, constructor, getter, methods};
+use crate::atom::Atom;
+use crate::error::{ErrorKind, JsException, JsResult};
+use crate::gc::GcTracer;
+use crate::object::{ObjectKind, PropFlags, SlotValue};
+use crate::value::{JsValue, ObjId};
+use crate::vm::{JsContext, Vm};
+use std::cell::Cell;
+use std::rc::Rc;
+
+#[derive(Clone, Copy)]
+struct Capability {
+    promise: ObjId,
+    resolve: ObjId,
+    reject: ObjId,
+}
+#[derive(Clone, Copy)]
+struct Reaction {
+    yes: Option<ObjId>,
+    no: Option<ObjId>,
+    next: Capability,
+}
+#[derive(Default)]
+pub struct PromiseData {
+    result: Option<Result<JsValue, JsValue>>,
+    reactions: Vec<Reaction>,
+    /// `[[PromiseIsHandled]]`: a reaction was ever attached.
+    handled: bool,
+    /// Its rejection went to the host as unhandled.
+    reported_unhandled: bool,
+}
+impl PromiseData {
+    pub(crate) fn trace(&self, t: &mut GcTracer) {
+        if let Some(Ok(v) | Err(v)) = self.result {
+            t.mark_value(v);
+        }
+        for r in &self.reactions {
+            for o in [r.yes, r.no].into_iter().flatten() {
+                t.mark_obj(o);
+            }
+            for o in [r.next.promise, r.next.resolve, r.next.reject] {
+                t.mark_obj(o);
+            }
+        }
+    }
+    pub(crate) fn reaction_bytes(&self) -> usize {
+        self.reactions.len() * std::mem::size_of::<Reaction>()
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PromiseElemMode {
+    AllFulfill,
+    AllSettledFulfill,
+    AllSettledReject,
+    AnyReject,
+}
+
+pub(crate) struct Microtask {
+    func: ObjId,
+    this_val: JsValue,
+    args: Vec<JsValue>,
+    resolve: Option<ObjId>,
+    reject: Option<ObjId>,
+}
+impl Microtask {
+    pub(crate) fn trace(&self, t: &mut GcTracer) {
+        t.mark_value(self.this_val);
+        t.mark_obj(self.func);
+        for o in [self.resolve, self.reject].into_iter().flatten() {
+            t.mark_obj(o)
+        }
+        for v in &self.args {
+            t.mark_value(*v);
+        }
+    }
+    pub(crate) fn bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + 8 * self.args.len()
+    }
+    /// The `this` of a plain call of `func`.
+    pub(crate) fn receiver_of(&self, func: ObjId) -> Option<JsValue> {
+        (self.func == func).then_some(self.this_val)
+    }
+}
+impl Vm {
+    pub(crate) fn pending_promise(&mut self, proto: ObjId) -> ObjId {
+        self.alloc_object(Some(proto), ObjectKind::Promise(Default::default()))
+    }
+    pub(crate) fn helper(&mut self, kind: ObjectKind, length: i32) -> ObjId {
+        let o = self.alloc_object(Some(self.realm.function_proto), kind);
+        let empty = self.new_string("");
+        let obj = self.heap.obj_mut(o);
+        obj.shape = self.realm.fn_shape;
+        obj.slots = vec![SlotValue::Data(JsValue::from_i32(length)), SlotValue::Data(empty)];
+        o
+    }
+    pub(crate) fn resolving_functions(&mut self, promise: ObjId) -> (ObjId, ObjId) {
+        let resolved = Rc::new(Cell::new(false));
+        (
+            self.helper(ObjectKind::PromiseResolver { promise, is_reject: false, resolved: resolved.clone() }, 1),
+            self.helper(ObjectKind::PromiseResolver { promise, is_reject: true, resolved }, 1),
+        )
+    }
+    fn enqueue(
+        &mut self,
+        func: ObjId,
+        this_val: JsValue,
+        args: Vec<JsValue>,
+        resolve: Option<ObjId>,
+        reject: Option<ObjId>,
+    ) {
+        let job = Microtask { func, this_val, args, resolve, reject };
+        self.heap.note_alloc(job.bytes());
+        self.microtasks.push_back(job);
+    }
+    pub(crate) fn enqueue_call(&mut self, func: ObjId, this_val: JsValue, args: Vec<JsValue>) {
+        self.enqueue(func, this_val, args, None, None)
+    }
+}
+
+/// Rejections queued for the host between two `take_promise_rejections`.
+/// Past this a flood of them is not recorded, so a script cannot grow the
+/// lists without bound.
+const MAX_PENDING_REJECTIONS: usize = 1024;
+
+fn push_rejection(list: &mut Vec<(ObjId, JsValue)>, o: ObjId, v: JsValue) {
+    if list.len() < MAX_PENDING_REJECTIONS {
+        list.push((o, v));
+    }
+}
+
+impl Vm {
+    /// HostPromiseRejectionTracker: drains the rejections no handler saw
+    /// (marking them reported) and those handled after their report.
+    pub(crate) fn take_promise_rejections(&mut self) -> (Vec<(ObjId, JsValue)>, Vec<(ObjId, JsValue)>) {
+        let mut unhandled = std::mem::take(&mut self.unhandled_rejections);
+        unhandled.retain(|&(o, _)| {
+            let ObjectKind::Promise(d) = &mut self.heap.obj_mut(o).kind else { return false };
+            if d.handled {
+                return false;
+            }
+            d.reported_unhandled = true;
+            true
+        });
+        (unhandled, std::mem::take(&mut self.handled_rejections))
+    }
+    fn react(&mut self, r: Reaction, result: Result<JsValue, JsValue>) {
+        let (handler, next, v) = match result {
+            Ok(v) => (r.yes, r.next.resolve, v),
+            Err(v) => (r.no, r.next.reject, v),
+        };
+        if let Some(f) = handler {
+            self.enqueue(f, JsValue::UNDEFINED, vec![v], Some(r.next.resolve), Some(r.next.reject));
+        } else {
+            self.enqueue_call(next, JsValue::UNDEFINED, vec![v]);
+        }
+    }
+    pub(crate) fn settle(&mut self, o: ObjId, result: Result<JsValue, JsValue>) {
+        let ObjectKind::Promise(d) = &mut self.heap.obj_mut(o).kind else { unreachable!() };
+        if d.result.is_some() {
+            return;
+        }
+        d.result = Some(result);
+        if let Err(v) = result {
+            if !d.handled {
+                push_rejection(&mut self.unhandled_rejections, o, v);
+            }
+        }
+        for r in std::mem::take(&mut d.reactions) {
+            self.react(r, result);
+        }
+    }
+    fn observe(&mut self, o: ObjId, r: Reaction) {
+        let ObjectKind::Promise(d) = &mut self.heap.obj_mut(o).kind else { unreachable!() };
+        let first = !std::mem::replace(&mut d.handled, true);
+        if let (true, Some(Err(v))) = (first, d.result) {
+            if std::mem::take(&mut d.reported_unhandled) {
+                push_rejection(&mut self.handled_rejections, o, v);
+            } else {
+                self.unhandled_rejections.retain(|&(p, _)| p != o);
+            }
+        }
+        if let Some(result) = d.result {
+            self.react(r, result)
+        } else {
+            d.reactions.push(r);
+            self.heap.note_alloc(std::mem::size_of::<Reaction>());
+        }
+    }
+}
+impl JsContext<'_> {
+    pub(crate) fn drain_jobs(&mut self) -> JsResult<usize> {
+        self.drain_jobs_bounded(usize::MAX, |_, e| Err(JsException::Thrown(e)))
+    }
+
+    pub(crate) fn drain_jobs_bounded(
+        &mut self,
+        max_jobs: usize,
+        mut on_throw: impl FnMut(&mut JsContext<'_>, JsValue) -> JsResult<()>,
+    ) -> JsResult<usize> {
+        let mut count = 0;
+        while !self.vm.microtasks.is_empty() {
+            if count >= max_jobs {
+                return Err(JsException::BudgetExceeded);
+            }
+            self.vm.tick()?;
+            self.safepoint()?;
+            let job = self.vm.microtasks.pop_front().unwrap();
+            self.vm.kept_alive.clear();
+            let mark = self.root_mark();
+            for o in [job.resolve, job.reject].into_iter().flatten() {
+                self.root(JsValue::from_obj(o));
+            }
+            let result = self.call(JsValue::from_obj(job.func), job.this_val, &job.args);
+            let result = match result {
+                Ok(v) => {
+                    if let Some(f) = job.resolve {
+                        self.call(JsValue::from_obj(f), JsValue::UNDEFINED, &[v])
+                    } else {
+                        Ok(v)
+                    }
+                }
+                Err(JsException::Thrown(e)) if job.reject.is_some() => {
+                    self.call(JsValue::from_obj(job.reject.unwrap()), JsValue::UNDEFINED, &[e])
+                }
+                other => other,
+            };
+            let step = match result {
+                Ok(_) => Ok(()),
+                Err(JsException::Thrown(e)) => {
+                    self.root(e);
+                    on_throw(self, e)
+                }
+                Err(JsException::BudgetExceeded) => Err(JsException::BudgetExceeded),
+            };
+            self.root_reset(mark);
+            step?;
+            count += 1;
+        }
+        Ok(count)
+    }
+    pub(crate) fn resolve_promise(&mut self, o: ObjId, v: JsValue) -> JsResult<()> {
+        if v.as_obj() == Some(o) {
+            let err = self.vm.new_error(ErrorKind::TypeError, "Promise cannot resolve to itself");
+            self.vm.settle(o, Err(JsValue::from_obj(err)));
+            return Ok(());
+        }
+        if v.is_object() {
+            match self.get_v(v, Atom::THEN) {
+                Ok(m) if self.vm.is_callable(m) => {
+                    let (yes, no) = self.vm.resolving_functions(o);
+                    self.vm.enqueue(
+                        m.as_obj().unwrap(),
+                        v,
+                        vec![JsValue::from_obj(yes), JsValue::from_obj(no)],
+                        None,
+                        Some(no),
+                    );
+                    return Ok(());
+                }
+                Err(JsException::Thrown(e)) => {
+                    self.vm.settle(o, Err(e));
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+                _ => {}
+            }
+        }
+        self.vm.settle(o, Ok(v));
+        Ok(())
+    }
+}
+fn callable(cx: &mut JsContext, v: JsValue) -> JsResult<ObjId> {
+    if cx.vm.is_callable(v) {
+        Ok(v.as_obj().unwrap())
+    } else {
+        Err(cx.vm.type_error("Expected a callable function"))
+    }
+}
+fn own(vm: &mut Vm, o: ObjId, key: Atom) -> JsValue {
+    match vm.get_own(o, key) {
+        Some((SlotValue::Data(v), _)) => v,
+        _ => JsValue::UNDEFINED,
+    }
+}
+fn save(vm: &mut Vm, o: ObjId, k: Atom, v: JsValue) {
+    vm.define_value(o, k, v, PropFlags::DEFAULT);
+}
+fn capture(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    let s = t.as_obj().unwrap();
+    if !own(cx.vm, s, Atom::RESOLVE).is_undefined() || !own(cx.vm, s, Atom::REJECT).is_undefined() {
+        return Err(cx.vm.type_error("Promise executor called twice"));
+    }
+    save(cx.vm, s, Atom::RESOLVE, arg(a, 0));
+    save(cx.vm, s, Atom::REJECT, arg(a, 1));
+    Ok(JsValue::UNDEFINED)
+}
+fn capability(cx: &mut JsContext, c: JsValue) -> JsResult<Capability> {
+    let cap = if c.as_obj() == Some(cx.vm.realm.promise_ctor) {
+        let promise = cx.vm.pending_promise(cx.vm.realm.promise_proto);
+        let (resolve, reject) = cx.vm.resolving_functions(promise);
+        Capability { promise, resolve, reject }
+    } else {
+        if !cx.is_constructor(c) {
+            return Err(cx.vm.type_error("Expected a promise constructor"));
+        }
+        let state = cx.vm.alloc_object(None, ObjectKind::Ordinary);
+        cx.root(JsValue::from_obj(state));
+        let executor = cx.vm.alloc_object(
+            Some(cx.vm.realm.function_proto),
+            ObjectKind::BoundFn {
+                target: cx.vm.realm.capability_executor,
+                bound_this: JsValue::from_obj(state),
+                bound_args: vec![],
+            },
+        );
+        // A GetCapabilitiesExecutor function: `length` 2 and an empty `name`.
+        let flags = PropFlags(PropFlags::CONFIGURABLE);
+        cx.vm.define_value(executor, Atom::LENGTH, JsValue::from_i32(2), flags);
+        let name = cx.vm.new_string("");
+        cx.vm.define_value(executor, Atom::NAME, name, flags);
+        let p = cx.construct(c, &[JsValue::from_obj(executor)], c)?;
+        let yes = own(cx.vm, state, Atom::RESOLVE);
+        let no = own(cx.vm, state, Atom::REJECT);
+        Capability { promise: p.as_obj().unwrap(), resolve: callable(cx, yes)?, reject: callable(cx, no)? }
+    };
+    for o in [cap.promise, cap.resolve, cap.reject] {
+        cx.root(JsValue::from_obj(o));
+    }
+    Ok(cap)
+}
+fn species(cx: &mut JsContext, t: JsValue) -> JsResult<ObjId> {
+    let d = cx.vm.realm.promise_ctor;
+    let c = cx.get_v(t, Atom::CONSTRUCTOR)?;
+    if c.is_undefined() {
+        return Ok(d);
+    }
+    if !c.is_object() {
+        return Err(cx.vm.type_error("Invalid promise constructor"));
+    }
+    let s = cx.get_v(c, Atom::SYM_SPECIES)?;
+    if s.is_nullish() {
+        Ok(d)
+    } else if cx.is_constructor(s) {
+        cx.root(s);
+        Ok(s.as_obj().unwrap())
+    } else {
+        Err(cx.vm.type_error("Invalid promise species"))
+    }
+}
+fn promise(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    let nt = cx.vm.native_new_target;
+    if nt.is_undefined() {
+        return Err(cx.vm.type_error("Promise requires new"));
+    }
+    let f = callable(cx, arg(a, 0))?;
+    let proto = cx.prototype_for_new(nt, cx.vm.realm.promise_proto)?;
+    let p = cx.vm.pending_promise(proto);
+    cx.root(JsValue::from_obj(p));
+    let (yes, no) = cx.vm.resolving_functions(p);
+    cx.root(JsValue::from_obj(no));
+    match cx.call(JsValue::from_obj(f), JsValue::UNDEFINED, &[JsValue::from_obj(yes), JsValue::from_obj(no)]) {
+        Err(JsException::Thrown(e)) => {
+            cx.call(JsValue::from_obj(no), JsValue::UNDEFINED, &[e])?;
+        }
+        r => {
+            r?;
+        }
+    }
+    Ok(JsValue::from_obj(p))
+}
+fn then(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    let Some(o) = t.as_obj().filter(|o| matches!(cx.vm.heap.obj(*o).kind, ObjectKind::Promise(_))) else {
+        return Err(cx.vm.type_error("Expected a promise"));
+    };
+    let ctor = species(cx, t)?;
+    let next = capability(cx, JsValue::from_obj(ctor))?;
+    let handler = |v: JsValue| v.as_obj().filter(|_| cx.vm.is_callable(v));
+    let reaction = Reaction { yes: handler(arg(a, 0)), no: handler(arg(a, 1)), next };
+    cx.vm.observe(o, reaction);
+    Ok(JsValue::from_obj(next.promise))
+}
+fn then_method(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    let method = cx.get_v(t, Atom::THEN)?;
+    cx.call(method, t, a)
+}
+fn catch(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    then_method(cx, t, &[JsValue::UNDEFINED, arg(a, 0)])
+}
+fn finally(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    if !t.is_object() {
+        return Err(cx.vm.type_error("Expected an object"));
+    }
+    let ctor = species(cx, t)?;
+    let f = arg(a, 0);
+    let mut handlers = [f; 2];
+    if let Some(on_finally) = f.as_obj().filter(|_| cx.vm.is_callable(f)) {
+        for (i, h) in handlers.iter_mut().enumerate() {
+            *h = JsValue::from_obj(
+                cx.vm.helper(ObjectKind::PromiseFinallyThunk { on_finally, ctor, is_reject: i == 1 }, 1),
+            );
+            cx.root(*h);
+        }
+    }
+    then_method(cx, t, &handlers)
+}
+fn resolve(cx: &mut JsContext, c: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    if !c.is_object() {
+        return Err(cx.vm.type_error("Expected an object"));
+    }
+    let v = arg(a, 0);
+    if v.as_obj().is_some_and(|o| matches!(cx.vm.heap.obj(o).kind, ObjectKind::Promise(_)))
+        && cx.get_v(v, Atom::CONSTRUCTOR)? == c
+    {
+        return Ok(v);
+    }
+    let cap = capability(cx, c)?;
+    cx.call(JsValue::from_obj(cap.resolve), JsValue::UNDEFINED, &[v])?;
+    Ok(JsValue::from_obj(cap.promise))
+}
+fn reject(cx: &mut JsContext, c: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    let cap = capability(cx, c)?;
+    cx.call(JsValue::from_obj(cap.reject), JsValue::UNDEFINED, &[arg(a, 0)])?;
+    Ok(JsValue::from_obj(cap.promise))
+}
+/// `Promise.try(f, ...args)`: a throw rejects, a value resolves.
+fn promise_try(cx: &mut JsContext, c: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    if !c.is_object() {
+        return Err(cx.vm.type_error("Expected an object"));
+    }
+    let cap = capability(cx, c)?;
+    let (settle, v) = match cx.call(arg(a, 0), JsValue::UNDEFINED, a.get(1..).unwrap_or_default()) {
+        Ok(v) => (cap.resolve, v),
+        Err(JsException::Thrown(e)) => (cap.reject, e),
+        Err(e) => return Err(e),
+    };
+    cx.root(v);
+    cx.call(JsValue::from_obj(settle), JsValue::UNDEFINED, &[v])?;
+    Ok(JsValue::from_obj(cap.promise))
+}
+fn with_resolvers(cx: &mut JsContext, c: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
+    let cap = capability(cx, c)?;
+    let o = cx.vm.new_object();
+    let key = cx.vm.atoms.intern("promise");
+    for (key, f) in [(key, cap.promise), (Atom::RESOLVE, cap.resolve), (Atom::REJECT, cap.reject)] {
+        save(cx.vm, o, key, JsValue::from_obj(f));
+    }
+    Ok(JsValue::from_obj(o))
+}
+fn finish(cx: &mut JsContext, state: ObjId, any: bool) -> JsResult<()> {
+    let n = own(cx.vm, state, Atom::SIZE).as_number().unwrap() - 1.;
+    save(cx.vm, state, Atom::SIZE, JsValue::number(n));
+    if n != 0. {
+        return Ok(());
+    }
+    let mut list = own(cx.vm, state, Atom::VALUE);
+    // A keyed combinator hands out a prototype-less object of its keys.
+    if let (Some(keys), Some(values)) = (own(cx.vm, state, Atom::OWN_KEYS).as_obj(), list.as_obj()) {
+        let result = cx.vm.alloc_object(None, ObjectKind::Ordinary);
+        list = cx.root(JsValue::from_obj(result));
+        for (i, key) in cx.vm.dense_elements(keys).cloned().unwrap_or_default().into_iter().enumerate() {
+            let index = cx.index_key(i);
+            let key = cx.to_property_key(key)?;
+            let value = own(cx.vm, values, index);
+            save(cx.vm, result, key, value);
+        }
+    }
+    let (f, v) = if any {
+        let e = cx.vm.new_error(ErrorKind::AggregateError, "All promises were rejected");
+        cx.vm.define_value(e, Atom::ERRORS, list, PropFlags::HIDDEN);
+        (own(cx.vm, state, Atom::REJECT), JsValue::from_obj(e))
+    } else {
+        (own(cx.vm, state, Atom::RESOLVE), list)
+    };
+    cx.call(f, JsValue::UNDEFINED, &[v])?;
+    Ok(())
+}
+const ALL: u8 = 0;
+const SETTLED: u8 = 1;
+const ANY: u8 = 2;
+const RACE: u8 = 3;
+/// The constructor's `resolve` and a combinator's shared state: the list
+/// of results and the count of elements that are still open, plus one.
+fn combinator(cx: &mut JsContext, c: JsValue, cap: Capability) -> JsResult<(JsValue, ObjId, ObjId)> {
+    let resolve = cx.get_v(c, Atom::RESOLVE)?;
+    callable(cx, resolve)?;
+    cx.root(resolve);
+    let state = cx.vm.alloc_object(None, ObjectKind::Ordinary);
+    cx.root(JsValue::from_obj(state));
+    let list = cx.vm.new_array(vec![]);
+    save(cx.vm, state, Atom::VALUE, JsValue::from_obj(list));
+    save(cx.vm, state, Atom::SIZE, JsValue::from_i32(1));
+    for (k, f) in [(Atom::RESOLVE, cap.resolve), (Atom::REJECT, cap.reject)] {
+        save(cx.vm, state, k, JsValue::from_obj(f));
+    }
+    Ok((resolve, state, list))
+}
+/// Hooks the promise `p` of element `index` up to a combinator.
+fn element<const MODE: u8>(cx: &mut JsContext, cap: Capability, state: ObjId, index: usize, p: JsValue) -> JsResult<()> {
+    let (mut yes, mut no) = (cap.resolve, cap.reject);
+    if MODE != RACE {
+        let called = Rc::new(Cell::new(false));
+        let n = own(cx.vm, state, Atom::SIZE).as_number().unwrap() + 1.;
+        save(cx.vm, state, Atom::SIZE, JsValue::number(n));
+        let mut handler =
+            |mode| cx.vm.helper(ObjectKind::PromiseAllElement { state, index, mode, called: called.clone() }, 1);
+        if MODE == ALL {
+            yes = handler(PromiseElemMode::AllFulfill)
+        }
+        if MODE == SETTLED {
+            yes = handler(PromiseElemMode::AllSettledFulfill);
+            no = handler(PromiseElemMode::AllSettledReject)
+        }
+        if MODE == ANY {
+            no = handler(PromiseElemMode::AnyReject)
+        }
+        cx.root(JsValue::from_obj(yes));
+        cx.root(JsValue::from_obj(no));
+    }
+    then_method(cx, p, &[JsValue::from_obj(yes), JsValue::from_obj(no)])?;
+    Ok(())
+}
+/// Rejects the combinator's promise with what `run` threw.
+fn settle_run(cx: &mut JsContext, cap: Capability, run: JsResult<()>) -> JsResult<JsValue> {
+    match run {
+        Err(JsException::Thrown(e)) => {
+            cx.call(JsValue::from_obj(cap.reject), JsValue::UNDEFINED, &[e])?;
+        }
+        r => r?,
+    }
+    Ok(JsValue::from_obj(cap.promise))
+}
+fn combine<const MODE: u8>(cx: &mut JsContext, c: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    let cap = capability(cx, c)?;
+    let run = (|| {
+        let (resolve, state, list) = combinator(cx, c, cap)?;
+        let items = arg(a, 0);
+        let method = cx.get_v(items, Atom::SYM_ITERATOR)?;
+        super::iterator::consume(cx, items, method, |cx, v, index| {
+            if MODE != RACE {
+                cx.vm.push_literal_item(list, JsValue::UNDEFINED)?;
+            }
+            let p = cx.call(resolve, c, &[v])?;
+            cx.root(p);
+            element::<MODE>(cx, cap, state, index, p)
+        })?;
+        if MODE != RACE {
+            finish(cx, state, MODE == ANY)?
+        }
+        Ok(())
+    })();
+    settle_run(cx, cap, run)
+}
+/// `Promise.allKeyed` and `Promise.allSettledKeyed`: the combinators over
+/// the enumerable own properties of an object, string and symbol keys
+/// alike; the result has the same keys and no prototype.
+fn combine_keyed<const MODE: u8>(cx: &mut JsContext, c: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    let cap = capability(cx, c)?;
+    let run = (|| {
+        let (resolve, state, list) = combinator(cx, c, cap)?;
+        let source = arg(a, 0);
+        let Some(from) = source.as_obj() else {
+            return Err(cx.vm.type_error("Expected an object of promises"));
+        };
+        let names = cx.vm.new_array(vec![]);
+        save(cx.vm, state, Atom::OWN_KEYS, JsValue::from_obj(names));
+        let keys = cx.mop_own_keys(from)?;
+        cx.root_atoms(&keys);
+        let mut index = 0;
+        for k in keys {
+            cx.vm.tick()?;
+            if !cx.mop_get_own_prop(from, k)?.is_some_and(|d| d.enumerable == Some(true)) {
+                continue;
+            }
+            let v = cx.get_prop(from, k, source)?;
+            let mark = cx.root_mark();
+            cx.root(v);
+            let p = cx.call(resolve, c, &[v])?;
+            cx.root(p);
+            let name = cx.vm.atom_to_value(k);
+            cx.vm.push_literal_item(names, name)?;
+            cx.vm.push_literal_item(list, JsValue::UNDEFINED)?;
+            element::<MODE>(cx, cap, state, index, p)?;
+            index += 1;
+            cx.root_reset(mark);
+        }
+        finish(cx, state, false)
+    })();
+    settle_run(cx, cap, run)
+}
+pub(crate) fn invoke_internal(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    let v = arg(a, 0);
+    match &cx.vm.heap.obj(t.as_obj().unwrap()).kind {
+        ObjectKind::PromiseResolver { promise, is_reject, resolved } => {
+            if resolved.replace(true) {
+                return Ok(JsValue::UNDEFINED);
+            }
+            let p = *promise;
+            if *is_reject {
+                cx.vm.settle(p, Err(v))
+            } else {
+                cx.resolve_promise(p, v)?
+            }
+        }
+        ObjectKind::PromiseValueThunk { value, is_throw } => {
+            return if *is_throw { Err(JsException::Thrown(*value)) } else { Ok(*value) }
+        }
+        ObjectKind::PromiseFinallyThunk { on_finally, ctor, is_reject } => {
+            let (f, c, throws) = (*on_finally, *ctor, *is_reject);
+            let result = cx.call(JsValue::from_obj(f), JsValue::UNDEFINED, &[])?;
+            cx.root(result);
+            let p = resolve(cx, JsValue::from_obj(c), &[result])?;
+            cx.root(p);
+            let thunk = cx.vm.helper(ObjectKind::PromiseValueThunk { value: v, is_throw: throws }, 0);
+            cx.root(JsValue::from_obj(thunk));
+            return then_method(cx, p, &[JsValue::from_obj(thunk)]);
+        }
+        ObjectKind::PromiseAllElement { state, index, mode, called } => {
+            if called.replace(true) {
+                return Ok(JsValue::UNDEFINED);
+            }
+            let (s, i, m) = (*state, *index, *mode);
+            let list = own(cx.vm, s, Atom::VALUE).as_obj().unwrap();
+            let value = if matches!(m, PromiseElemMode::AllSettledFulfill | PromiseElemMode::AllSettledReject) {
+                let ok = m == PromiseElemMode::AllSettledFulfill;
+                let record = cx.vm.new_object();
+                let k = cx.vm.atoms.intern("status");
+                let status = cx.vm.new_string(if ok { "fulfilled" } else { "rejected" });
+                save(cx.vm, record, k, status);
+                let k = if ok { Atom::VALUE } else { cx.vm.atoms.intern("reason") };
+                save(cx.vm, record, k, v);
+                JsValue::from_obj(record)
+            } else {
+                v
+            };
+            let key = cx.index_key(i);
+            save(cx.vm, list, key, value);
+            finish(cx, s, m == PromiseElemMode::AnyReject)?;
+        }
+        _ => unreachable!(),
+    }
+    Ok(JsValue::UNDEFINED)
+}
+pub(super) fn install(vm: &mut Vm) {
+    let proto = vm.new_object();
+    vm.realm.promise_proto = proto;
+    let ctor = constructor(vm, "Promise", 1, promise, proto);
+    vm.realm.promise_ctor = ctor;
+    vm.realm.capability_executor = vm.new_native_fn("", 2, capture, false);
+    getter(vm, ctor, Atom::SYM_SPECIES, "get [Symbol.species]", |_, t, _| Ok(t));
+    let tag = vm.new_string("Promise");
+    vm.define_value(proto, Atom::SYM_TO_STRING_TAG, tag, PropFlags(PropFlags::CONFIGURABLE));
+    methods(vm, proto, &[("then", 2, then), ("catch", 1, catch), ("finally", 1, finally)]);
+    methods(
+        vm,
+        ctor,
+        &[
+            ("resolve", 1, resolve),
+            ("reject", 1, reject),
+            ("all", 1, combine::<ALL>),
+            ("allSettled", 1, combine::<SETTLED>),
+            ("allKeyed", 1, combine_keyed::<ALL>),
+            ("allSettledKeyed", 1, combine_keyed::<SETTLED>),
+            ("any", 1, combine::<ANY>),
+            ("race", 1, combine::<RACE>),
+            ("withResolvers", 0, with_resolvers),
+            ("try", 1, promise_try),
+        ],
+    );
+    methods(
+        vm,
+        vm.global,
+        &[("queueMicrotask", 1, |cx, _, a| {
+            let f = callable(cx, arg(a, 0))?;
+            cx.vm.enqueue_call(f, JsValue::UNDEFINED, vec![]);
+            Ok(JsValue::UNDEFINED)
+        })],
+    );
+}
+
+impl JsContext<'_> {
+    pub(crate) fn promise_for_await(&mut self,v:JsValue)->JsResult<ObjId> {
+        let c=JsValue::from_obj(self.vm.realm.promise_ctor);
+        Ok(resolve(self,c,&[v])?.as_obj().unwrap())
+    }
+
+    pub(crate) fn await_handlers(&mut self,p:ObjId,yes:ObjId,no:Option<ObjId>)->JsValue {
+        let promise=self.vm.pending_promise(self.vm.realm.promise_proto);
+        // Internal: nothing can attach to it, so a throwing handler is not
+        // an unhandled rejection of its own.
+        if let ObjectKind::Promise(d)=&mut self.vm.heap.obj_mut(promise).kind { d.handled=true; }
+        let (resolve,reject)=self.vm.resolving_functions(promise);
+        self.vm.observe(p,Reaction{yes:Some(yes),no,next:Capability{promise,resolve,reject}});
+        JsValue::from_obj(promise)
+    }
+}

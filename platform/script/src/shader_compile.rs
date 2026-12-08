@@ -25,6 +25,52 @@ pub trait ShaderIrFn {
     fn build(&self, ir: &mut makepad_shader::shader_ir::IrModule, f: &mut makepad_shader::shader_ir::IrFunction) -> Result<(), String>;
 }
 
+/// Builds a HAL pipeline payload for a dialect the tree's own backends do not cover
+/// (`Cx::register_draw_dialect`): `output` is the compiled shader (the shader crate's output, as
+/// `NvDrawBinary::compile` takes it), `ir` a copy of its module the compiler may extend with its
+/// own entries, `types` the types its ios name. An `Err` is the compiler's own text; the shader
+/// then has no pipeline.
+pub type DrawDialectCompiler = fn(
+    output: &makepad_shader::shader_output::ShaderOutput,
+    ir: &mut makepad_shader::shader_ir::IrModule,
+    types: &dyn makepad_shader::shader_types::ShaderTypes,
+) -> Result<Vec<u8>, String>;
+
+#[relax_api(loader = "native host registers draw dialect compilers; JIT code calls CompiledShader::build_dialect by slot id")]
+static DRAW_DIALECT_COMPILERS: std::sync::Mutex<Vec<DrawDialectCompiler>> = std::sync::Mutex::new(Vec::new());
+
+#[relax_api(loader = "native host registers process-wide dialect -> compiler slot mappings; JIT code queries them by dialect id")]
+static GLOBAL_DRAW_DIALECTS: std::sync::Mutex<Vec<(u32, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// Registers `compiler` on the owning side and returns its opaque non-zero slot token so
+/// [`CompiledShader::build_dialect`] can invoke it across the Relax boundary with plain data.
+#[relax_api(loader = "native host registers draw dialect compilers; JIT code calls CompiledShader::build_dialect by slot id")]
+pub fn register_draw_dialect_slot(compiler: DrawDialectCompiler) -> u64 {
+    let mut table = DRAW_DIALECT_COMPILERS.lock().unwrap_or_else(|e| e.into_inner());
+    table.push(compiler);
+    table.len() as u64
+}
+
+/// Registers `compiler` for `dialect` process-wide so every `Cx` opened against that HAL dialect
+/// compiles draw shaders with `compiler` (unless overridden per `Cx`).
+#[relax_api(loader = "native host registers process-wide draw dialect compilers; JIT code resolves them via global_draw_dialect_slot")]
+pub fn register_global_draw_dialect(dialect: u32, compiler: DrawDialectCompiler) -> u64 {
+    let slot = register_draw_dialect_slot(compiler);
+    let mut map = GLOBAL_DRAW_DIALECTS.lock().unwrap_or_else(|e| e.into_inner());
+    match map.iter_mut().find(|(d, _)| *d == dialect) {
+        Some(entry) => entry.1 = slot,
+        None => map.push((dialect, slot)),
+    }
+    slot
+}
+
+/// Returns the process-wide compiler slot registered for `dialect`, or `0` if none.
+#[relax_api(run)]
+pub fn global_draw_dialect_slot(dialect: u32) -> u64 {
+    let map = GLOBAL_DRAW_DIALECTS.lock().unwrap_or_else(|e| e.into_inner());
+    map.iter().find(|(d, _)| *d == dialect).map_or(0, |(_, slot)| *slot)
+}
+
 /// Platform policy; all compiler work executes on the owning side.
 #[relax_api(plain, run)]
 #[repr(C)]
@@ -86,6 +132,8 @@ pub struct CompiledShader {
     spirv: Option<makepad_shader::shader_ir_draw::IrDrawSpirvResult>,
     pick_spirv: Option<makepad_shader::shader_ir_draw::IrDrawSpirvResult>,
     rust: Option<makepad_shader::shader_ir_rust::RustShaderSource>,
+    dialect_code: Option<Vec<u8>>,
+    dialect_error: String,
     bindings: UniformBufferBindings,
     varying_total_slots: usize,
 }
@@ -112,6 +160,9 @@ pub struct CompiledShaderView<'a> {
     /// GLSL backend: the two stages ("" for other backends).
     pub glsl_vertex: &'a str,
     pub glsl_fragment: &'a str,
+    pub dialect_code: &'a [u8],
+    pub has_dialect_code: bool,
+    pub dialect_error: &'a str,
 }
 
 #[inline]
@@ -211,6 +262,8 @@ pub fn compile_shader(
         spirv,
         pick_spirv,
         rust,
+        dialect_code: None,
+        dialect_error: String::new(),
         bindings,
         varying_total_slots: 0,
     };
@@ -273,6 +326,32 @@ impl CompiledShader {
         }
     }
 
+    /// Runs the dialect compiler registered at `slot` on a copy of this shader's IR, storing the
+    /// payload in `dialect_code` or the error message in `dialect_error`. Crosses Relax with plain
+    /// arguments only (like `build_spirv`).
+    #[relax_api(run)]
+    pub fn build_dialect(&mut self, vm: &ScriptVm, slot: u64) {
+        self.dialect_code = None;
+        self.dialect_error.clear();
+        if self.state.has_errors() {
+            self.dialect_error = self.diagnostics.clone();
+            return;
+        }
+        let compiler = {
+            let table = DRAW_DIALECT_COMPILERS.lock().unwrap_or_else(|e| e.into_inner());
+            slot.checked_sub(1).and_then(|i| table.get(i as usize).copied())
+        };
+        let Some(compiler) = compiler else {
+            self.dialect_error = format!("unregistered draw dialect slot {slot}");
+            return;
+        };
+        let mut ir = self.state.ir.clone();
+        match compiler(&self.state.compiled, &mut ir, vm) {
+            Ok(bytes) => self.dialect_code = Some(bytes),
+            Err(err) => self.dialect_error = err,
+        }
+    }
+
     /// The finished compile as plain data, in one call: the code, diagnostics and table
     /// constants a platform needs (the accessors below read it; under Relax they are compiled on
     /// the caller's side, so this is the only crossing).
@@ -296,6 +375,9 @@ impl CompiledShader {
             varying_total_slots: self.varying_total_slots,
             glsl_vertex: self.glsl.as_ref().map_or("", |g| g.vertex()),
             glsl_fragment: self.glsl.as_ref().map_or("", |g| g.fragment()),
+            dialect_code: self.dialect_code.as_deref().unwrap_or(&[]),
+            has_dialect_code: self.dialect_code.is_some(),
+            dialect_error: &self.dialect_error,
         }
     }
     #[inline(always)]
@@ -335,6 +417,15 @@ impl CompiledShader {
     #[inline(always)]
     pub fn rust(&self) -> Option<&makepad_shader::shader_ir_rust::RustShaderSource> {
         self.view().rust
+    }
+    #[inline(always)]
+    pub fn dialect_code(&self) -> Option<&[u8]> {
+        let v = self.view();
+        v.has_dialect_code.then_some(v.dialect_code)
+    }
+    #[inline(always)]
+    pub fn dialect_error(&self) -> &str {
+        self.view().dialect_error
     }
     pub(crate) fn io(&self) -> &[ShaderIo] {
         self.state.io()

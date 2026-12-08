@@ -1,0 +1,19 @@
+[package]
+name = "makepad-web-wpt"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust WPT-compatible CSS conformance runner (reftests, check-layout, testharness) for the MakepadOS Web Browser"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+makepad-web-types = { path = "../types" }
+makepad-web-net = { path = "../net" }
+makepad-web-dom = { path = "../dom" }
+makepad-web-css = { path = "../css" }
+makepad-web-layout = { path = "../layout" }
+makepad-web-paint = { path = "../paint" }
+makepad-web-runtime = { path = "../runtime" }
+
+[[bin]]
+name = "wpt-css"
+path = "src/bin/wpt_css.rs"

@@ -244,7 +244,7 @@ impl KernelProgram {
             let _ = write!(h, "\u{0}{}\u{0}{}", m.path, m.source);
         }
         // the vector code's lanes are part of what a compile makes (native_vec::with_lanes)
-        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        #[cfg(all(feature = "native-jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
         let _ = write!(h, "\u{0}x{:?}", crate::native_vec::install_lanes());
         h.0
     }
@@ -471,14 +471,16 @@ fn kernel_tokens(vm: &ScriptVm, f: &ScriptFnTokens, base: usize) -> Result<(Vec<
             St::CloseRound => push(&mut out, Tk::Punct(")"), start, end, t.newline),
             St::OpenSquare => push(&mut out, Tk::Punct("["), start, end, t.newline),
             St::CloseSquare => push(&mut out, Tk::Punct("]"), start, end, t.newline),
-            St::U40(v) => push(&mut out, Tk::Num(v as f64, true), start, end, t.newline),
+            St::U40(v) | St::AbstractU64(v) => push(&mut out, Tk::Num(v as f64, true), start, end, t.newline),
             St::F64(v) => push(&mut out, Tk::Num(v, false), start, end, t.newline),
             St::Color(c) => push(&mut out, Tk::Color(c), start, end, t.newline),
             St::String(v) => {
                 let s = vm.heap().string_with(v, |_, s| s.to_string()).unwrap_or_default();
                 push(&mut out, Tk::Str(s), start, end, t.newline)
             }
-            St::F32(_) | St::U32(_) | St::I32(_) | St::F16(_) => return Err(at("a typed number literal: kernels read plain numbers".into())),
+            St::F32(_) | St::U32(_) | St::I32(_) | St::F16(_) | St::U8(_) | St::I8(_) | St::U16(_) | St::I16(_)
+            | St::U64(_) | St::I64(_) | St::NegMinInt(_) => return Err(at("a typed number literal: kernels read plain numbers".into())),
+            St::InvalidNumber(kind) => return Err(at(kind.message().into())),
             St::RustValue(_) => return Err(at("a value injected from Rust: kernels read document values".into())),
             St::StringUnfinished | St::End | St::StreamEnd => return Err(at("unclosed or overlong string".into())),
         }

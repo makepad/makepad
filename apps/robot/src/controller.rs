@@ -1,8 +1,11 @@
 //! Wire formats: UFACTORY's "Data Description of TCP port" and private Modbus/TCP manual.
 //! https://docs.supportarticle.ufactory.cc/support_articles/developer/firmware/data-description-of-tcp-port.html
+//! https://docs.api.ufactory.cc/private_modbus_tcp/p08-system-state-11-20.html
+//! https://docs.api.ufactory.cc/private_modbus_tcp/p09-basic-motion-21-30.html
 //! https://docs.api.ufactory.cc/private_modbus_tcp/p12-other-robotic-arm-function-51-100.html
 //! https://github.com/xArm-Developer/xArm-Python-SDK/blob/master/xarm/core/config/x_config.py
-//! Only the explicit speed-limit and stop actions open the command port.
+//! Connecting opens only read-only report ports (30000 and 30002). Port 502 opens only on
+//! explicit operator actions.
 
 use crate::recording::{FrameSample, MAX_SAMPLE_GAP_US};
 use crate::workspace::valid_pose;
@@ -17,11 +20,26 @@ use std::{
 const ACTUAL_PORT: u16 = 30000;
 const RICH_PORT: u16 = 30002;
 const COMMAND_PORT: u16 = 502;
-const RICH_AGE: Duration = Duration::from_millis(700); // rich reports run at 5 Hz
 const ACTUAL_AGE: Duration = Duration::from_millis(200); // actual measurements run at 200–250 Hz
-const SOCKET_TIMEOUT: Duration = Duration::from_secs(1);
+const RICH_AGE: Duration = Duration::from_millis(700); // rich reports run at 5 Hz
+const SOCKET_TIMEOUT: Duration = Duration::from_secs(3);
+const STREAM_GAP_IDLE: Duration = Duration::from_secs(3);
 const SLOW_TCP: f32 = 10.0;
 const SLOW_JOINT: f32 = 2.0_f32 * std::f32::consts::PI / 180.0;
+
+pub const MIN_JOINT_SPEED_RAD_S: f64 = 1.0 * std::f64::consts::PI / 180.0;
+pub const MAX_JOINT_SPEED_RAD_S: f64 = 180.0 * std::f64::consts::PI / 180.0;
+pub const DEFAULT_JOINT_ACCEL_RAD_S2: f64 = 1.0;
+pub const MAX_JOINT_ACCEL_RAD_S2: f64 = 10.0;
+const MOVE_SETTLE: Duration = Duration::from_millis(250);
+const ORIGIN_TOLERANCE_RAD: f64 = 0.005;
+const MIN_MOVE_DELTA_RAD: f64 = 1e-4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlMode {
+    Position = 0,
+    Manual = 2,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SlowLimits {
@@ -37,10 +55,23 @@ pub struct Sample {
     pub tcp_offset: [f64; 6],
     pub mode: u8,
     pub state: u8,
+    pub rich_state: u8,
     pub error: u8,
     pub warning: u8,
     pub slow: Option<SlowLimits>,
+    pub busy: bool,
     pub notice: String,
+}
+
+impl Sample {
+    pub fn move_ready(&self) -> bool {
+        !self.busy
+            && self.error == 0
+            && self.warning == 0
+            && self.mode == 0
+            && matches!(self.state, 0 | 2)
+            && matches!(self.rich_state, 0 | 2)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -119,6 +150,8 @@ struct Feed {
     rich: Option<(Instant, Metadata)>,
     closed: bool,
     pending: Option<Action>,
+    in_flight: Option<Action>,
+    last_move_sent: Option<Instant>,
     fault: Option<String>,
     notice: String,
 }
@@ -135,6 +168,22 @@ impl Feed {
 
     fn active(&self) -> bool {
         !self.closed && self.fault.is_none()
+    }
+
+    fn fresh_reports(&self) -> Result<(Measured, Metadata), &'static str> {
+        if !self.active() {
+            return Err("Controller is disconnected");
+        }
+        let (Some((at, actual)), Some((rt, rich))) = (self.actual, self.rich) else {
+            return Err("Waiting for live UF850 reports");
+        };
+        let now = self.now();
+        if now.saturating_duration_since(at) > ACTUAL_AGE
+            || now.saturating_duration_since(rt) > RICH_AGE
+        {
+            return Err("Controller telemetry is stale");
+        }
+        Ok((actual, rich))
     }
 
     fn finish_capture(&mut self, reason: &str) {
@@ -226,17 +275,35 @@ impl Feed {
             tcp_offset: rich.tcp_offset,
             mode: actual.mode,
             state: actual.state,
+            rich_state: rich.state,
             error: rich.error,
             warning: rich.warning,
             slow: rich.slow,
+            busy: self.pending.is_some() || self.in_flight.is_some(),
             notice: self.notice.clone(),
         })
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Debug)]
 enum Action {
     LowerLimits,
+    EnablePosition,
+    EnableManual,
+    Disable,
+    MoveJoint {
+        origin: [f64; 6],
+        target: [f64; 6],
+        speed_rad_s: f64,
+        accel_rad_s2: f64,
+    },
+    MoveJointPath {
+        origin: [f64; 6],
+        waypoints: Vec<[f64; 6]>,
+        speed_rad_s: f64,
+        accel_rad_s2: f64,
+        auto_enable: bool,
+    },
     Stop,
 }
 
@@ -334,10 +401,21 @@ impl Controller {
             let feed = feed.clone();
             spawner.spawn_worker(ThreadOptions::default(), move || {
                 while actions.recv().is_ok() {
-                    let Some(action) = feed.lock().unwrap().pending.take() else { continue };
+                    let action = {
+                        let mut guard = feed.lock().unwrap();
+                        let Some(action) = guard.pending.take() else { continue };
+                        guard.in_flight = Some(action.clone());
+                        action
+                    };
                     // Bind every action to this particular link; never retry after a lost response.
-                    let notice = command(ip, &feed, action).unwrap_or_else(|e| format!("Unconfirmed: {e}"));
-                    feed.lock().unwrap().notice = notice;
+                    let is_move = matches!(action, Action::MoveJoint { .. } | Action::MoveJointPath { .. });
+                    let outcome = command(ip, &feed, &action);
+                    let mut guard = feed.lock().unwrap();
+                    if outcome.is_ok() && is_move {
+                        guard.last_move_sent = Some(guard.now());
+                    }
+                    guard.in_flight = None;
+                    guard.notice = outcome.unwrap_or_else(|e| format!("Unconfirmed: {e}"));
                 }
             }).map_err(|e| format!("Could not start control worker: {e:?}"))?.detach();
             Ok(())
@@ -350,11 +428,11 @@ impl Controller {
     fn queue(&self, action: Action) -> Result<(), String> {
         let (feed, send) = self.session.as_ref().ok_or("Connect to the UF850 first")?;
         let mut guard = feed.lock().unwrap();
-        eligible(&guard, action)?;
-        if guard.pending.is_some() && matches!(action, Action::LowerLimits) {
+        eligible(&guard, &action, false)?;
+        if !matches!(action, Action::Stop) && (guard.in_flight.is_some() || guard.pending.is_some()) {
             return Err("Another controller action is pending".into());
         }
-        // A stop replaces a pending speed change and interrupts a change between requests.
+        // A stop replaces a pending command and interrupts a multi-step sequence between requests.
         guard.pending = Some(action);
         match send.try_send(()) {
             Ok(()) | Err(mpsc::TrySendError::Full(())) => Ok(()),
@@ -369,28 +447,246 @@ impl Controller {
         self.queue(Action::LowerLimits)
     }
 
+    pub fn enable_position(&self) -> Result<(), String> {
+        self.queue(Action::EnablePosition)
+    }
+
+    pub fn enable_manual(&self) -> Result<(), String> {
+        self.queue(Action::EnableManual)
+    }
+
+    pub fn disable_servos(&self) -> Result<(), String> {
+        self.queue(Action::Disable)
+    }
+
+    pub fn move_joint(
+        &self,
+        origin: [f64; 6],
+        target: [f64; 6],
+        speed_rad_s: f64,
+        accel_rad_s2: f64,
+    ) -> Result<(), String> {
+        self.queue(Action::MoveJoint { origin, target, speed_rad_s, accel_rad_s2 })
+    }
+
+    pub fn move_joint_path(
+        &self,
+        origin: [f64; 6],
+        waypoints: Vec<[f64; 6]>,
+        speed_rad_s: f64,
+        accel_rad_s2: f64,
+        auto_enable: bool,
+    ) -> Result<(), String> {
+        self.queue(Action::MoveJointPath {
+            origin,
+            waypoints,
+            speed_rad_s,
+            accel_rad_s2,
+            auto_enable,
+        })
+    }
+
     /// Requests UFACTORY stop state 4 over Ethernet. The physical E-stop is independent.
     pub fn request_stop(&self) -> Result<(), String> {
         self.queue(Action::Stop)
     }
 }
 
-fn eligible(feed: &Feed, action: Action) -> Result<(), String> {
-    let Link::Live(sample) = feed.link() else {
-        return Err("Waiting for live, matching UF850 reports".into());
-    };
-    if matches!(action, Action::LowerLimits) {
-        if matches!(feed.pending, Some(Action::Stop)) {
-            return Err("Speed change superseded by stop request".into());
-        }
-        if sample.error != 0 || sample.warning != 0 {
-            return Err("Inspect controller alarms before changing its limits".into());
-        }
-        if !matches!(sample.state, 2 | 4) {
-            return Err("Wait for the controller to be idle or stopped before applying limits".into());
-        }
+fn validate_move_params(
+    joints: [f64; 6],
+    origin: [f64; 6],
+    target: [f64; 6],
+    speed_rad_s: f64,
+    accel_rad_s2: f64,
+) -> Result<(), String> {
+    if !speed_rad_s.is_finite()
+        || !(MIN_JOINT_SPEED_RAD_S..=MAX_JOINT_SPEED_RAD_S).contains(&speed_rad_s)
+    {
+        return Err("Joint speed must be between 1°/s and 180°/s".into());
+    }
+    if !accel_rad_s2.is_finite() || accel_rad_s2 <= 0.0 || accel_rad_s2 > MAX_JOINT_ACCEL_RAD_S2 {
+        return Err("Joint acceleration must be > 0 and <= 10.0 rad/s²".into());
+    }
+    if !crate::workspace::valid_measured_pose(origin) || !valid_pose(target) {
+        return Err("Target joint angle outside UF850 limits".into());
+    }
+    let wire_target = target.map(|v| (v as f32) as f64);
+    if !valid_pose(wire_target) {
+        return Err("Quantized target joint angle outside UF850 limits".into());
+    }
+    if joints
+        .iter()
+        .zip(origin.iter())
+        .any(|(&live, &orig)| (live - orig).abs() > ORIGIN_TOLERANCE_RAD)
+    {
+        return Err("Arm moved since path check; re-stage the move".into());
+    }
+    if joints
+        .iter()
+        .zip(target.iter())
+        .all(|(&live, &tgt)| (live - tgt).abs() < MIN_MOVE_DELTA_RAD)
+    {
+        return Err("Arm is already at the requested joint pose".into());
     }
     Ok(())
+}
+
+fn eligible(feed: &Feed, action: &Action, in_flight_step: bool) -> Result<(), String> {
+    let stop_pending = matches!(feed.pending, Some(Action::Stop));
+    match action {
+        Action::Stop => {
+            if !feed.active() {
+                return Err("Controller is disconnected".into());
+            }
+            if feed.rich.is_none() {
+                return Err("Waiting for verified UF850 controller metadata".into());
+            }
+            Ok(())
+        }
+        Action::Disable => {
+            if stop_pending {
+                return Err("Disable superseded by stop request".into());
+            }
+            if in_flight_step {
+                if !feed.active() || feed.rich.is_none() {
+                    return Err("Controller link lost during disable".into());
+                }
+            } else {
+                feed.fresh_reports().map_err(str::to_owned)?;
+            }
+            Ok(())
+        }
+        Action::EnablePosition | Action::EnableManual => {
+            if stop_pending {
+                return Err("Enable superseded by stop request".into());
+            }
+            if in_flight_step {
+                feed.fresh_reports().map_err(str::to_owned)?;
+                return Ok(());
+            }
+            let Link::Live(sample) = feed.link() else {
+                return Err("Waiting for live, matching UF850 reports".into());
+            };
+            if sample.state == 1 {
+                return Err("Stop the arm before changing power or mode".into());
+            }
+            if feed.capture.is_some() {
+                return Err("Stop hand-guiding recording before changing mode".into());
+            }
+            Ok(())
+        }
+        Action::LowerLimits => {
+            if stop_pending {
+                return Err("Speed change superseded by stop request".into());
+            }
+            let Link::Live(sample) = feed.link() else {
+                return Err("Waiting for live, matching UF850 reports".into());
+            };
+            if sample.error != 0 || sample.warning != 0 {
+                return Err("Inspect controller alarms before changing its limits".into());
+            }
+            if !matches!(sample.state, 2 | 4) {
+                return Err("Wait for the controller to be idle or stopped before applying limits".into());
+            }
+            Ok(())
+        }
+        Action::MoveJoint { origin, target, speed_rad_s, accel_rad_s2 } => {
+            if stop_pending {
+                return Err("Move superseded by stop request".into());
+            }
+            let Link::Live(sample) = feed.link() else {
+                return Err("Waiting for live, matching UF850 reports".into());
+            };
+            if sample.error != 0 || sample.warning != 0 {
+                return Err("Clear controller error or warning before moving".into());
+            }
+            if sample.mode != 0 {
+                return Err("Enable Position Mode (mode 0) before moving".into());
+            }
+            if !matches!(sample.state, 0 | 2) || !matches!(sample.rich_state, 0 | 2) {
+                return Err("Wait for the arm to be enabled and idle before moving".into());
+            }
+            let now = feed.now();
+            if feed
+                .last_move_sent
+                .is_some_and(|t| now.saturating_duration_since(t) < MOVE_SETTLE)
+            {
+                return Err("Wait briefly after the previous move command".into());
+            }
+            validate_move_params(sample.joints, *origin, *target, *speed_rad_s, *accel_rad_s2)
+        }
+        Action::MoveJointPath { origin, waypoints, speed_rad_s, accel_rad_s2, auto_enable } => {
+            if stop_pending {
+                return Err("Path superseded by stop request".into());
+            }
+            let Link::Live(sample) = feed.link() else {
+                return Err("Waiting for live, matching UF850 reports".into());
+            };
+            if in_flight_step {
+                if sample.error != 0 || sample.warning != 0 {
+                    return Err("Controller reported error or warning during path".into());
+                }
+                if sample.mode != 0 || !matches!(sample.state, 0 | 1 | 2) {
+                    return Err("Arm stopped during path execution".into());
+                }
+                return Ok(());
+            }
+            if *auto_enable {
+                if sample.state == 1 {
+                    return Err("Wait for the arm to stop before starting a new drawing".into());
+                }
+                if feed.capture.is_some() {
+                    return Err("Stop hand-guiding recording before drawing".into());
+                }
+            } else {
+                if sample.error != 0 || sample.warning != 0 {
+                    return Err("Clear controller error or warning before moving".into());
+                }
+                if sample.mode != 0 {
+                    return Err("Enable Position Mode (mode 0) before moving".into());
+                }
+                if !matches!(sample.state, 0 | 2) || !matches!(sample.rich_state, 0 | 2) {
+                    return Err("Wait for the arm to be enabled and idle before moving".into());
+                }
+            }
+            if waypoints.is_empty() {
+                return Err("Path has no waypoints".into());
+            }
+            let now = feed.now();
+            if feed
+                .last_move_sent
+                .is_some_and(|t| now.saturating_duration_since(t) < MOVE_SETTLE)
+            {
+                return Err("Wait briefly after the previous move command".into());
+            }
+            if !speed_rad_s.is_finite()
+                || !(MIN_JOINT_SPEED_RAD_S..=MAX_JOINT_SPEED_RAD_S).contains(speed_rad_s)
+            {
+                return Err("Joint speed must be between 1°/s and 180°/s".into());
+            }
+            if !accel_rad_s2.is_finite() || *accel_rad_s2 <= 0.0 || *accel_rad_s2 > MAX_JOINT_ACCEL_RAD_S2 {
+                return Err("Joint acceleration must be > 0 and <= 10.0 rad/s²".into());
+            }
+            if !crate::workspace::valid_measured_pose(*origin) {
+                return Err("Origin joint angle outside UF850 limits".into());
+            }
+            if sample
+                .joints
+                .iter()
+                .zip(origin.iter())
+                .any(|(&live, &orig)| (live - orig).abs() > ORIGIN_TOLERANCE_RAD)
+            {
+                return Err("Arm moved since path check; re-stage the move".into());
+            }
+            for &wp in waypoints {
+                let wire_wp = wp.map(|v| (v as f32) as f64);
+                if !valid_pose(wp) || !valid_pose(wire_wp) {
+                    return Err("Path waypoint outside UF850 joint limits".into());
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -489,11 +785,18 @@ fn receive_reports(stream: &mut impl Read, port: u16, feed: &Mutex<Feed>) -> io:
     let mut buf = Vec::new();
     let mut previous_timestamp = None;
     let mut clock: Option<(u64, Instant)> = None;
-    let max_gap = if port == ACTUAL_PORT { ACTUAL_AGE } else { RICH_AGE };
     let mut last_arrival: Option<Instant> = None;
     while feed.lock().unwrap().active() {
         read_frame(stream, &mut buf)?;
-        let now = feed.lock().unwrap().now();
+        let (now, capturing) = {
+            let guard = feed.lock().unwrap();
+            (guard.now(), guard.capture.is_some())
+        };
+        let max_gap = if capturing {
+            if port == ACTUAL_PORT { ACTUAL_AGE } else { RICH_AGE }
+        } else {
+            STREAM_GAP_IDLE
+        };
         if last_arrival.is_some_and(|last| now.duration_since(last) > max_gap) {
             return Err(invalid("Report gap; reconnect to acquire a fresh session"));
         }
@@ -508,10 +811,13 @@ fn receive_reports(stream: &mut impl Read, port: u16, feed: &Mutex<Feed>) -> io:
             let elapsed = Duration::from_micros(actual.time_us - start_us);
             let local = now.duration_since(start);
             if local.saturating_sub(elapsed) > ACTUAL_AGE {
-                return Err(invalid("Measured position stream fell behind"));
-            }
-            // Re-anchor when the robot clock runs ahead or connection latency improves.
-            if elapsed > local {
+                if capturing {
+                    return Err(invalid("Measured position stream fell behind"));
+                }
+                // Re-anchor quietly outside recordings so normal crystal clock drift never drops live sessions.
+                clock = Some((actual.time_us, now));
+            } else if elapsed > local {
+                // Re-anchor when the robot clock runs ahead or connection latency improves.
                 clock = Some((actual.time_us, now));
             }
             let append = feed.lock().unwrap().on_measurement(now, actual);
@@ -531,30 +837,100 @@ fn receive_reports(stream: &mut impl Read, port: u16, feed: &Mutex<Feed>) -> io:
 }
 
 // Command allowlist. No generic register or user-configurable payload goes through the UI.
+#[derive(Clone, Copy, Debug)]
 enum Request {
     ReadLimits,
     TcpLimit,
     JointLimit,
     EnableReduced,
+    CleanErr,
+    CleanWar,
+    MotionEn(bool),
+    SetMode(ControlMode),
+    SetStateReady,
     Stop,
+    MoveJoint {
+        target: [f64; 6],
+        speed_rad_s: f64,
+        accel_rad_s2: f64,
+    },
 }
 
 impl Request {
     fn wire(&self) -> (u8, Vec<u8>) {
-        match self {
+        match *self {
             Self::ReadLimits => (53, vec![]),
             Self::TcpLimit => (47, SLOW_TCP.to_le_bytes().to_vec()),
             Self::JointLimit => (48, SLOW_JOINT.to_le_bytes().to_vec()),
             Self::EnableReduced => (50, vec![1]),
+            Self::CleanErr => (16, vec![]),
+            Self::CleanWar => (17, vec![]),
+            Self::MotionEn(enable) => (11, vec![8, u8::from(enable)]),
+            Self::SetMode(mode) => (19, vec![mode as u8, 0]),
+            Self::SetStateReady => (12, vec![0]),
             Self::Stop => (12, vec![4]),
+            Self::MoveJoint { target, speed_rad_s, accel_rad_s2 } => {
+                let mut payload = Vec::with_capacity(40);
+                for q in target {
+                    payload.extend_from_slice(&(q as f32).to_le_bytes());
+                }
+                payload.extend_from_slice(&0.0_f32.to_le_bytes());
+                payload.extend_from_slice(&(speed_rad_s as f32).to_le_bytes());
+                payload.extend_from_slice(&(accel_rad_s2 as f32).to_le_bytes());
+                payload.extend_from_slice(&0.0_f32.to_le_bytes());
+                (23, payload)
+            }
+        }
+    }
+
+    fn valid_len(&self, len: u16) -> bool {
+        match self {
+            Self::ReadLimits => len == 81,
+            Self::MoveJoint { .. } => len == 4 || len == 2,
+            _ => len == 2,
+        }
+    }
+
+    fn reject_mask(&self) -> u8 {
+        match self {
+            Self::CleanErr | Self::CleanWar | Self::MotionEn(false) | Self::Stop => 0x08,
+            Self::MoveJoint { .. } => 0x78,
+            Self::ReadLimits
+            | Self::TcpLimit
+            | Self::JointLimit
+            | Self::EnableReduced
+            | Self::MotionEn(true)
+            | Self::SetMode(_)
+            | Self::SetStateReady => 0x68,
         }
     }
 }
 
-fn exchange(stream: &mut (impl Read + Write), id: u16, request: Request) -> io::Result<Vec<u8>> {
-    let reading = matches!(request, Request::ReadLimits);
+fn describe_state_bits(bits: u8) -> String {
+    let mut parts = Vec::new();
+    if bits & 0x40 != 0 {
+        parts.push("error");
+    }
+    if bits & 0x20 != 0 {
+        parts.push("warning");
+    }
+    if bits & 0x10 != 0 {
+        parts.push("not ready");
+    }
+    if bits & 0x08 != 0 {
+        parts.push("invalid");
+    }
+    if parts.is_empty() {
+        format!("0x{bits:02x}")
+    } else {
+        parts.join("/")
+    }
+}
+
+fn exchange(stream: &mut (impl Read + Write), id: u16, request: Request) -> io::Result<(u8, Vec<u8>)> {
     let (reg, value) = request.wire();
-    let mut bytes = Vec::from(id.to_be_bytes());
+    let mut bytes = Vec::with_capacity(7 + value.len());
+    bytes.extend_from_slice(&id.to_be_bytes());
     bytes.extend_from_slice(&2u16.to_be_bytes());
     bytes.extend_from_slice(&(1 + value.len() as u16).to_be_bytes());
     bytes.push(reg);
@@ -563,16 +939,20 @@ fn exchange(stream: &mut (impl Read + Write), id: u16, request: Request) -> io::
     let mut header = [0; 8];
     stream.read_exact(&mut header)?;
     let len = u16::from_be_bytes([header[4], header[5]]);
-    // Bit 0x10 means "not ready to move" (e.g. STOP state), which the SDK accepts
-    // for these non-motion registers. An invalid command, alarm or warning is unconfirmed.
-    if header[..4] != bytes[..4] || header[6] != reg || header[7] & 0x68 != 0
-        || (reading && len != 81) || (!reading && len != 2)
-    {
-        return Err(invalid("Unexpected or rejected controller response; inspect UFACTORY Studio"));
+    let state_bits = header[7];
+    if header[..4] != bytes[..4] || header[6] != reg || len < 2 || !request.valid_len(len) {
+        return Err(invalid("Unexpected controller response frame"));
+    }
+    let bad = state_bits & request.reject_mask();
+    if bad != 0 {
+        return Err(invalid(format!(
+            "Controller rejected reg {reg} ({})",
+            describe_state_bits(bad)
+        )));
     }
     let mut data = vec![0; (len - 2) as usize];
     stream.read_exact(&mut data)?;
-    Ok(data)
+    Ok((state_bits, data))
 }
 
 struct Settings {
@@ -597,50 +977,215 @@ impl Settings {
     }
 }
 
-fn submit_action(action: Action, mut send: impl FnMut(Request) -> io::Result<Vec<u8>>) -> io::Result<String> {
-    if matches!(action, Action::Stop) {
-        send(Request::Stop)?;
-        return Ok("Controller acknowledged stop request".into());
-    }
-    let before = Settings::parse(send(Request::ReadLimits)?)?;
-    if before.tcp > SLOW_TCP {
-        send(Request::TcpLimit)?;
-    }
-    if before.joint > SLOW_JOINT {
-        send(Request::JointLimit)?;
-    }
-    // Verify stored limits before turning them on. If a controller only supplies partial
-    // settings or clamps a value above our cap, leave activation to the operator in Studio.
-    if before.tcp > SLOW_TCP || before.joint > SLOW_JOINT {
-        let staged = Settings::parse(send(Request::ReadLimits)?)?;
-        if staged.tcp > before.tcp.min(SLOW_TCP) || staged.joint > before.joint.min(SLOW_JOINT)
-            || !before.same_boundaries(&staged)
-        {
-            return Err(invalid("Controller did not stage both requested caps; inspect settings in Studio"));
+fn submit_action(
+    action: &Action,
+    mut send: impl FnMut(Request) -> io::Result<(u8, Vec<u8>)>,
+) -> io::Result<String> {
+    match action {
+        Action::Stop => {
+            let (bits, _) = send(Request::Stop)?;
+            let suffix = if bits & 0x60 != 0 {
+                " (alarm/warning active)"
+            } else {
+                ""
+            };
+            Ok(format!("Controller acknowledged stop request{suffix}"))
+        }
+        Action::Disable => {
+            send(Request::Stop)?;
+            send(Request::MotionEn(false))?;
+            Ok("Servos disabled".into())
+        }
+        Action::EnablePosition => {
+            send(Request::CleanErr)?;
+            send(Request::CleanWar)?;
+            send(Request::MotionEn(true))?;
+            send(Request::SetMode(ControlMode::Position))?;
+            send(Request::SetStateReady)?;
+            Ok("Position mode enabled (ready to move)".into())
+        }
+        Action::EnableManual => {
+            send(Request::CleanErr)?;
+            send(Request::CleanWar)?;
+            send(Request::MotionEn(true))?;
+            send(Request::SetMode(ControlMode::Manual))?;
+            send(Request::SetStateReady)?;
+            Ok("Manual hand-guiding mode enabled".into())
+        }
+        Action::MoveJoint { target, speed_rad_s, accel_rad_s2, .. } => {
+            send(Request::MoveJoint {
+                target: *target,
+                speed_rad_s: *speed_rad_s,
+                accel_rad_s2: *accel_rad_s2,
+            })?;
+            Ok(format!(
+                "Joint move accepted at {:.0}°/s",
+                speed_rad_s.to_degrees()
+            ))
+        }
+        Action::MoveJointPath { waypoints, speed_rad_s, accel_rad_s2, .. } => {
+            for &wp in waypoints {
+                send(Request::MoveJoint {
+                    target: wp,
+                    speed_rad_s: *speed_rad_s,
+                    accel_rad_s2: *accel_rad_s2,
+                })?;
+            }
+            Ok(format!(
+                "Drawing path complete ({} waypoints at {:.0}°/s)",
+                waypoints.len(),
+                speed_rad_s.to_degrees()
+            ))
+        }
+        Action::LowerLimits => {
+            let before = Settings::parse(send(Request::ReadLimits)?.1)?;
+            if before.tcp > SLOW_TCP {
+                send(Request::TcpLimit)?;
+            }
+            if before.joint > SLOW_JOINT {
+                send(Request::JointLimit)?;
+            }
+            // Verify stored limits before turning them on. If a controller only supplies partial
+            // settings or clamps a value above our cap, leave activation to the operator in Studio.
+            if before.tcp > SLOW_TCP || before.joint > SLOW_JOINT {
+                let staged = Settings::parse(send(Request::ReadLimits)?.1)?;
+                if staged.tcp > before.tcp.min(SLOW_TCP)
+                    || staged.joint > before.joint.min(SLOW_JOINT)
+                    || !before.same_boundaries(&staged)
+                {
+                    return Err(invalid("Controller did not stage both requested caps"));
+                }
+            }
+            // Reassert ON even if already active after setting a cap, as required by UFACTORY.
+            if !before.enabled || before.tcp > SLOW_TCP || before.joint > SLOW_JOINT {
+                send(Request::EnableReduced)?;
+            }
+            let after = Settings::parse(send(Request::ReadLimits)?.1)?;
+            if !after.enabled
+                || after.tcp > before.tcp.min(SLOW_TCP)
+                || after.joint > before.joint.min(SLOW_JOINT)
+                || !before.same_boundaries(&after)
+            {
+                return Err(invalid("Limit readback differs from requested slow caps"));
+            }
+            Ok(format!(
+                "Controller verified {:.1} mm/s and {:.2}°/s",
+                after.tcp,
+                after.joint.to_degrees()
+            ))
         }
     }
-    // Reassert ON even if already active after setting a cap, as required by UFACTORY.
-    if !before.enabled || before.tcp > SLOW_TCP || before.joint > SLOW_JOINT {
-        send(Request::EnableReduced)?;
-    }
-    let after = Settings::parse(send(Request::ReadLimits)?)?;
-    if !after.enabled || after.tcp > before.tcp.min(SLOW_TCP) || after.joint > before.joint.min(SLOW_JOINT)
-        || !before.same_boundaries(&after)
-    {
-        return Err(invalid("Limit readback differs; check speeds and boundaries in Studio"));
-    }
-    Ok(format!("Controller verified {:.1} mm/s and {:.2}°/s", after.tcp, after.joint.to_degrees()))
 }
 
-fn command(ip: IpAddr, feed: &Mutex<Feed>, action: Action) -> Result<String, String> {
-    eligible(&feed.lock().unwrap(), action)?;
+fn command(ip: IpAddr, feed: &Mutex<Feed>, action: &Action) -> Result<String, String> {
+    eligible(&feed.lock().unwrap(), action, false)?;
     let mut stream = socket(ip, COMMAND_PORT).map_err(|e| e.to_string())?;
-    let mut counter = 0;
+    let mut counter: u16 = 0;
+    if let Action::MoveJointPath { waypoints, speed_rad_s, accel_rad_s2, auto_enable, .. } = action {
+        if *auto_enable {
+            let needs_enable = {
+                let guard = feed.lock().unwrap();
+                match guard.link() {
+                    Link::Live(s) => !(s.error == 0 && s.warning == 0 && s.mode == 0 && matches!(s.state, 0 | 2) && matches!(s.rich_state, 0 | 2)),
+                    _ => true,
+                }
+            };
+            if needs_enable {
+                feed.lock().unwrap().notice = "Switching to Position mode…".into();
+                for req in [
+                    Request::CleanErr,
+                    Request::CleanWar,
+                    Request::MotionEn(true),
+                    Request::SetMode(ControlMode::Position),
+                    Request::SetStateReady,
+                ] {
+                    if matches!(feed.lock().unwrap().pending, Some(Action::Stop)) {
+                        return Err("Drawing superseded by stop request".into());
+                    }
+                    counter = counter.wrapping_add(1).max(1);
+                    exchange(&mut stream, counter, req).map_err(|e| e.to_string())?;
+                }
+                let enable_wait = Instant::now();
+                loop {
+                    {
+                        let guard = feed.lock().unwrap();
+                        if matches!(guard.pending, Some(Action::Stop)) {
+                            return Err("Drawing superseded by stop request".into());
+                        }
+                        if let Link::Live(s) = guard.link() {
+                            if s.error == 0 && s.warning == 0 && s.mode == 0 && matches!(s.state, 0 | 2) && matches!(s.rich_state, 0 | 2) {
+                                break;
+                            }
+                        }
+                    }
+                    if enable_wait.elapsed() > Duration::from_secs(3) {
+                        return Err("Controller did not enter Position mode (check E-stop)".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+        const LOOKAHEAD: usize = 3;
+        let total = waypoints.len();
+        for (idx, &wp) in waypoints.iter().enumerate() {
+            if idx >= LOOKAHEAD {
+                let anchor = waypoints[idx - LOOKAHEAD];
+                let wait_start = Instant::now();
+                loop {
+                    {
+                        let guard = feed.lock().unwrap();
+                        eligible(&guard, action, true)?;
+                        if let Link::Live(sample) = guard.link() {
+                            let max_err = sample
+                                .joints
+                                .iter()
+                                .zip(anchor.iter())
+                                .map(|(&a, &b)| (a - b).abs())
+                                .fold(0.0_f64, f64::max);
+                            if max_err < 0.08 || sample.state == 2 {
+                                break;
+                            }
+                        }
+                    }
+                    if wait_start.elapsed() > Duration::from_secs(30) {
+                        return Err("Timed out waiting for waypoint progress".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            {
+                let mut guard = feed.lock().unwrap();
+                eligible(&guard, action, idx > 0)?;
+                guard.notice = format!(
+                    "Drawing {}/{} at {:.0}°/s…",
+                    idx + 1,
+                    total,
+                    speed_rad_s.to_degrees()
+                );
+            }
+            counter = counter.wrapping_add(1).max(1);
+            exchange(
+                &mut stream,
+                counter,
+                Request::MoveJoint {
+                    target: wp,
+                    speed_rad_s: *speed_rad_s,
+                    accel_rad_s2: *accel_rad_s2,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        return Ok(format!(
+            "Drawing sent ({total} waypoints at {:.0}°/s)",
+            speed_rad_s.to_degrees()
+        ));
+    }
     submit_action(action, |request| {
-        eligible(&feed.lock().unwrap(), action).map_err(invalid)?;
-        counter += 1;
+        eligible(&feed.lock().unwrap(), action, counter > 0).map_err(invalid)?;
+        counter = counter.wrapping_add(1).max(1);
         exchange(&mut stream, counter, request)
-    }).map_err(|e| e.to_string())
+    })
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -675,7 +1220,7 @@ mod tests {
         assert_eq!(sample.tcp_mm[0], 120.0);
         feed.actual.as_mut().unwrap().0 -= Duration::from_secs(1);
         assert!(matches!(feed.link(), Link::Fault(_)));
-        assert!(eligible(&feed, Action::LowerLimits).is_err());
+        assert!(eligible(&feed, &Action::LowerLimits, false).is_err());
         rt[116..120].copy_from_slice(&f32::NAN.to_le_bytes());
         assert!(measured(&rt).is_err());
         rich[145] = 9;
@@ -711,7 +1256,7 @@ mod tests {
         assert!(app.apply_slow_limits().is_err());
         assert!(app.request_stop().is_ok());
         app.disconnect();
-        assert!(eligible(&feed.lock().unwrap(), Action::Stop).is_err());
+        assert!(eligible(&feed.lock().unwrap(), &Action::Stop, false).is_err());
         assert!(matches!(app.status(), Link::Disconnected));
     }
 
@@ -884,17 +1429,17 @@ mod tests {
         settings[17..21].copy_from_slice(&joint.to_le_bytes());
         settings[77] = 1;
         let mut registers = Vec::new();
-        let result = submit_action(Action::LowerLimits, |request| {
+        let result = submit_action(&Action::LowerLimits, |request| {
             let (register, data) = request.wire();
             registers.push(register);
             match register {
-                53 => return Ok(settings.clone()),
+                53 => return Ok((0x10, settings.clone())),
                 47 if apply => settings[13..17].copy_from_slice(&data),
                 48 if apply => settings[17..21].copy_from_slice(&data),
                 50 => settings[0] = data[0],
                 _ => (),
             }
-            Ok(Vec::new())
+            Ok((0x10, Vec::new()))
         });
         (result, registers, settings)
     }
@@ -917,28 +1462,278 @@ mod tests {
         assert_eq!(registers, [53]);
     }
 
+    struct Wire {
+        rx: io::Cursor<Vec<u8>>,
+        tx: Vec<u8>,
+    }
+    impl Read for Wire {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            self.rx.read(out)
+        }
+    }
+    impl Write for Wire {
+        fn write(&mut self, src: &[u8]) -> io::Result<usize> {
+            self.tx.write(src)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn stop_request_and_response_are_bound_to_the_same_transaction() {
-        struct Wire {
-            rx: io::Cursor<Vec<u8>>,
-            tx: Vec<u8>,
-        }
-        impl Read for Wire {
-            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> { self.rx.read(out) }
-        }
-        impl Write for Wire {
-            fn write(&mut self, src: &[u8]) -> io::Result<usize> { self.tx.write(src) }
-            fn flush(&mut self) -> io::Result<()> { Ok(()) }
-        }
         let ack = vec![0, 1, 0, 2, 0, 2, 12, 0x10];
         let mut wire = Wire { rx: io::Cursor::new(ack.clone()), tx: Vec::new() };
-        assert!(exchange(&mut wire, 1, Request::Stop).unwrap().is_empty());
+        assert!(exchange(&mut wire, 1, Request::Stop).unwrap().1.is_empty());
         assert_eq!(wire.tx, [0, 1, 0, 2, 0, 2, 12, 4]);
-        for (field, value) in [(1, 2), (3, 0), (5, 4), (6, 13), (7, 0x40)] {
+        for (field, value) in [(1, 2), (3, 0), (5, 4), (6, 13), (7, 0x08)] {
             let mut bad = ack.clone();
             bad[field] = value;
             wire.rx = io::Cursor::new(bad);
             assert!(exchange(&mut wire, 1, Request::Stop).is_err());
         }
+    }
+
+    #[test]
+    fn wire_encodings_match_ufactory_private_modbus_spec() {
+        let send_frame = |req: Request, rx: Vec<u8>| -> Vec<u8> {
+            let mut wire = Wire { rx: io::Cursor::new(rx), tx: Vec::new() };
+            exchange(&mut wire, 1, req).unwrap();
+            wire.tx
+        };
+        assert_eq!(send_frame(Request::CleanErr, vec![0, 1, 0, 2, 0, 2, 16, 0x10]), [0, 1, 0, 2, 0, 1, 16]);
+        assert_eq!(send_frame(Request::CleanWar, vec![0, 1, 0, 2, 0, 2, 17, 0x10]), [0, 1, 0, 2, 0, 1, 17]);
+        assert_eq!(send_frame(Request::MotionEn(true), vec![0, 1, 0, 2, 0, 2, 11, 0x10]), [0, 1, 0, 2, 0, 3, 11, 8, 1]);
+        assert_eq!(send_frame(Request::MotionEn(false), vec![0, 1, 0, 2, 0, 2, 11, 0x10]), [0, 1, 0, 2, 0, 3, 11, 8, 0]);
+        assert_eq!(send_frame(Request::SetMode(ControlMode::Position), vec![0, 1, 0, 2, 0, 2, 19, 0x10]), [0, 1, 0, 2, 0, 3, 19, 0, 0]);
+        assert_eq!(send_frame(Request::SetMode(ControlMode::Manual), vec![0, 1, 0, 2, 0, 2, 19, 0x10]), [0, 1, 0, 2, 0, 3, 19, 2, 0]);
+        assert_eq!(send_frame(Request::SetStateReady, vec![0, 1, 0, 2, 0, 2, 12, 0x00]), [0, 1, 0, 2, 0, 2, 12, 0]);
+        assert_eq!(send_frame(Request::Stop, vec![0, 1, 0, 2, 0, 2, 12, 0x10]), [0, 1, 0, 2, 0, 2, 12, 4]);
+
+        let target = [0.5, -0.25, -1.0, 0.1, 0.2, -0.3];
+        let speed = 10.0_f64.to_radians();
+        let accel = 1.0_f64;
+        let frame = send_frame(
+            Request::MoveJoint { target, speed_rad_s: speed, accel_rad_s2: accel },
+            vec![0, 1, 0, 2, 0, 4, 23, 0x00, 0, 1],
+        );
+        assert_eq!(frame.len(), 47);
+        assert_eq!(&frame[..7], [0, 1, 0, 2, 0, 41, 23]);
+        let floats: Vec<f32> = frame[7..].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(floats.len(), 10);
+        for i in 0..6 {
+            assert_eq!(floats[i], target[i] as f32);
+        }
+        assert_eq!(floats[6], 0.0);
+        assert_eq!(floats[7], speed as f32);
+        assert_eq!(floats[8], accel as f32);
+        assert_eq!(floats[9], 0.0);
+    }
+
+    #[test]
+    fn exchange_validates_state_bits_and_lengths_per_request() {
+        let move_req = Request::MoveJoint {
+            target: [0.1, 0.0, -0.5, 0.0, 0.0, 0.0],
+            speed_rad_s: 0.2,
+            accel_rad_s2: 1.0,
+        };
+        let mut wire = Wire { rx: io::Cursor::new(vec![0, 1, 0, 2, 0, 4, 23, 0x00, 0, 1]), tx: Vec::new() };
+        assert_eq!(exchange(&mut wire, 1, move_req).unwrap().1, [0, 1]);
+        wire.rx = io::Cursor::new(vec![0, 1, 0, 2, 0, 2, 23, 0x00]);
+        assert!(exchange(&mut wire, 1, move_req).unwrap().1.is_empty());
+        wire.rx = io::Cursor::new(vec![0, 1, 0, 2, 0, 3, 23, 0x00, 0]);
+        assert!(exchange(&mut wire, 1, move_req).is_err());
+        for bad in [0x40, 0x20, 0x10, 0x08] {
+            wire.rx = io::Cursor::new(vec![0, 1, 0, 2, 0, 4, 23, bad, 0, 1]);
+            assert!(exchange(&mut wire, 1, move_req).is_err());
+        }
+        for (req, reg) in [
+            (Request::Stop, 12),
+            (Request::CleanErr, 16),
+            (Request::CleanWar, 17),
+            (Request::MotionEn(false), 11),
+        ] {
+            for ok in [0x40, 0x20, 0x10, 0x00] {
+                wire.rx = io::Cursor::new(vec![0, 1, 0, 2, 0, 2, reg, ok]);
+                assert!(exchange(&mut wire, 1, req).is_ok());
+            }
+            wire.rx = io::Cursor::new(vec![0, 1, 0, 2, 0, 2, reg, 0x08]);
+            assert!(exchange(&mut wire, 1, req).is_err());
+        }
+        for (req, reg) in [
+            (Request::MotionEn(true), 11),
+            (Request::SetMode(ControlMode::Position), 19),
+            (Request::SetStateReady, 12),
+        ] {
+            wire.rx = io::Cursor::new(vec![0, 1, 0, 2, 0, 2, reg, 0x10]);
+            assert!(exchange(&mut wire, 1, req).is_ok());
+            for bad in [0x40, 0x20, 0x08] {
+                wire.rx = io::Cursor::new(vec![0, 1, 0, 2, 0, 2, reg, bad]);
+                assert!(exchange(&mut wire, 1, req).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn enable_manual_and_disable_sequences_issue_exact_register_order() {
+        let run = |action: Action, fail_reg: Option<u8>| -> (io::Result<String>, Vec<(u8, Vec<u8>)>) {
+            let mut log = Vec::new();
+            let res = submit_action(&action, |req| {
+                let (reg, data) = req.wire();
+                log.push((reg, data));
+                if fail_reg == Some(reg) {
+                    return Err(invalid("hardware alarm"));
+                }
+                Ok((0x00, Vec::new()))
+            });
+            (res, log)
+        };
+        let (res, log) = run(Action::EnablePosition, None);
+        assert!(res.is_ok());
+        assert_eq!(log, vec![
+            (16, vec![]), (17, vec![]), (11, vec![8, 1]), (19, vec![0, 0]), (12, vec![0]),
+        ]);
+        let (res, log) = run(Action::EnableManual, None);
+        assert!(res.is_ok());
+        assert_eq!(log, vec![
+            (16, vec![]), (17, vec![]), (11, vec![8, 1]), (19, vec![2, 0]), (12, vec![0]),
+        ]);
+        let (res, log) = run(Action::Disable, None);
+        assert!(res.is_ok());
+        assert_eq!(log, vec![(12, vec![4]), (11, vec![8, 0])]);
+        let (res, log) = run(Action::EnablePosition, Some(11));
+        assert!(res.is_err());
+        assert_eq!(log, vec![(16, vec![]), (17, vec![]), (11, vec![8, 1])]);
+    }
+
+    fn position_ready_feed(at: Instant) -> Feed {
+        let mut rt = vec![0; 784];
+        rt[12] = 0x02; // mode 0 (Position), state 2 (Idle)
+        let mut rich = rich_frame();
+        rich[4] = 0x02;
+        Feed {
+            clock: Some(at),
+            actual: Some((at, measured(&rt).unwrap())),
+            rich: Some((at, metadata(&rich).unwrap())),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn move_joint_rejects_unsafe_state_limits_speed_drift_and_rapid_stacking() {
+        let at = Instant::now();
+        let origin = [0.0; 6];
+        let target = [0.05, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let ok_move = Action::MoveJoint { origin, target, speed_rad_s: 0.2, accel_rad_s2: 1.0 };
+
+        let mut feed = position_ready_feed(at);
+        assert!(eligible(&feed, &ok_move, false).is_ok());
+
+        feed.rich.as_mut().unwrap().1.error = 1;
+        assert!(eligible(&feed, &ok_move, false).is_err());
+        feed.rich.as_mut().unwrap().1.error = 0;
+
+        feed.rich.as_mut().unwrap().1.warning = 1;
+        assert!(eligible(&feed, &ok_move, false).is_err());
+        feed.rich.as_mut().unwrap().1.warning = 0;
+
+        feed.actual.as_mut().unwrap().1.mode = 2;
+        feed.rich.as_mut().unwrap().1.mode = 2;
+        assert!(eligible(&feed, &ok_move, false).is_err());
+        feed.actual.as_mut().unwrap().1.mode = 0;
+        feed.rich.as_mut().unwrap().1.mode = 0;
+
+        for bad_state in [1, 3, 4, 5] {
+            feed.actual.as_mut().unwrap().1.state = bad_state;
+            assert!(eligible(&feed, &ok_move, false).is_err());
+        }
+        feed.actual.as_mut().unwrap().1.state = 2;
+        feed.rich.as_mut().unwrap().1.state = 4;
+        assert!(eligible(&feed, &ok_move, false).is_err());
+        feed.rich.as_mut().unwrap().1.state = 2;
+
+        // Invalid targets / speeds / accels / drift
+        for bad in [
+            Action::MoveJoint { origin, target: [f64::NAN, 0., 0., 0., 0., 0.], speed_rad_s: 0.2, accel_rad_s2: 1.0 },
+            Action::MoveJoint { origin, target: [0., 0., 1.0, 0., 0., 0.], speed_rad_s: 0.2, accel_rad_s2: 1.0 },
+            Action::MoveJoint { origin, target, speed_rad_s: 185.0_f64.to_radians(), accel_rad_s2: 1.0 },
+            Action::MoveJoint { origin, target, speed_rad_s: 0.0, accel_rad_s2: 1.0 },
+            Action::MoveJoint { origin, target, speed_rad_s: 0.2, accel_rad_s2: 10.5 },
+            Action::MoveJoint { origin: [0.01, 0., 0., 0., 0., 0.], target, speed_rad_s: 0.2, accel_rad_s2: 1.0 },
+            Action::MoveJoint { origin, target: origin, speed_rad_s: 0.2, accel_rad_s2: 1.0 },
+        ] {
+            assert!(eligible(&feed, &bad, false).is_err());
+        }
+
+        // MOVE_SETTLE cooldown
+        feed.last_move_sent = Some(at);
+        assert!(eligible(&feed, &ok_move, false).is_err());
+        feed.clock = Some(at + Duration::from_millis(251));
+        feed.actual.as_mut().unwrap().0 = feed.clock.unwrap();
+        feed.rich.as_mut().unwrap().0 = feed.clock.unwrap();
+        assert!(eligible(&feed, &ok_move, false).is_ok());
+    }
+
+    #[test]
+    fn stop_preempts_in_flight_enable_and_works_during_mode_transition() {
+        let at = Instant::now();
+        let mut feed = position_ready_feed(at);
+        // Simulate mode transition lag: actual switched to mode 0 while rich still says mode 2
+        feed.rich.as_mut().unwrap().1.mode = 2;
+        assert!(matches!(feed.link(), Link::Connecting));
+        assert!(eligible(&feed, &Action::EnablePosition, true).is_ok());
+        assert!(eligible(&feed, &Action::Stop, false).is_ok());
+        assert!(eligible(&feed, &Action::MoveJoint {
+            origin: [0.0; 6],
+            target: [0.05, 0., 0., 0., 0., 0.],
+            speed_rad_s: 0.2,
+            accel_rad_s2: 1.0,
+        }, false).is_err());
+
+        // Restore matching mode and verify Stop preempts in-flight EnablePosition and pending MoveJoint
+        feed.rich.as_mut().unwrap().1.mode = 0;
+        let shared = Arc::new(Mutex::new(feed));
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let ctrl = Controller { session: Some((shared.clone(), tx)), detached: None };
+        shared.lock().unwrap().in_flight = Some(Action::EnablePosition);
+        assert!(ctrl.move_joint([0.0; 6], [0.05, 0., 0., 0., 0., 0.], 0.2, 1.0).is_err());
+        ctrl.request_stop().unwrap();
+        assert!(matches!(shared.lock().unwrap().pending, Some(Action::Stop)));
+        assert!(eligible(&shared.lock().unwrap(), &Action::EnablePosition, true).is_err());
+    }
+
+    #[test]
+    fn move_joint_path_allows_in_flight_moving_state_and_aborts_on_stop() {
+        let at = Instant::now();
+        let mut feed = position_ready_feed(at);
+        let path = Action::MoveJointPath {
+            origin: [0.0; 6],
+            waypoints: vec![[0.05, 0., 0., 0., 0., 0.], [0.10, 0., 0., 0., 0., 0.]],
+            speed_rad_s: 0.5,
+            accel_rad_s2: 2.0,
+            auto_enable: false,
+        };
+        assert!(eligible(&feed, &path, false).is_ok());
+        // With auto_enable = true, starting straight from Manual mode (mode 2) is allowed
+        let path_auto = Action::MoveJointPath {
+            origin: [0.0; 6],
+            waypoints: vec![[0.05, 0., 0., 0., 0., 0.]],
+            speed_rad_s: 0.5,
+            accel_rad_s2: 2.0,
+            auto_enable: true,
+        };
+        feed.actual.as_mut().unwrap().1.mode = 2;
+        feed.rich.as_mut().unwrap().1.mode = 2;
+        assert!(eligible(&feed, &path, false).is_err());
+        assert!(eligible(&feed, &path_auto, false).is_ok());
+        feed.actual.as_mut().unwrap().1.mode = 0;
+        feed.rich.as_mut().unwrap().1.mode = 0;
+        // While moving (state 1), initial start is refused but in-flight next waypoint is allowed
+        feed.actual.as_mut().unwrap().1.state = 1;
+        assert!(eligible(&feed, &path, false).is_err());
+        assert!(eligible(&feed, &path, true).is_ok());
+        // Stop immediately aborts in-flight streaming
+        feed.pending = Some(Action::Stop);
+        assert!(eligible(&feed, &path, true).is_err());
     }
 }

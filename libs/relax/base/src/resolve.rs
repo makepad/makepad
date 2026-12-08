@@ -53,6 +53,7 @@
 //! (a cc/cmake build-dependency), unknown command-line flags.
 
 use crate::toml::{parse_toml, Toml, TomlTable};
+use crate::unit_cache as inputs;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// One dependency entry of a manifest (a key may have several: normal + build + per platform).
@@ -422,13 +423,14 @@ pub struct Resolver {
 }
 
 fn read_toml(path: &str) -> Result<TomlTable, String> {
-    let text = crate::vfs::read_to_string(path).map_err(|e| format!("{}: {}", path, e))?;
+    let text = inputs::read_to_string(path).map_err(|e| format!("{}: {}", path, e))?;
     parse_toml(&text).map(|d| d.root).map_err(|e| e.in_file(path))
 }
 
 impl Workspace {
     fn load(root: &str) -> Result<Workspace, String> {
         let root = normalize(root);
+        inputs::record_toolchain(&root);
         let t = read_toml(&format!("{}/Cargo.toml", root))?;
         let w = table(&t, "workspace").cloned().unwrap_or_default();
         let mut patches = HashMap::new();
@@ -507,7 +509,7 @@ impl Workspace {
                 for c in &cur {
                     if seg.contains('*') {
                         let (pre, post) = seg.split_once('*').unwrap_or((seg, ""));
-                        if let Ok(rd) = crate::vfs::read_dir(c) {
+                        if let Ok(rd) = inputs::read_dir(c) {
                             for (name, dir) in rd {
                                 if dir && name.starts_with(pre) && name.ends_with(post) && !name.starts_with('.') {
                                     next.push(format!("{}/{}", c, name));
@@ -516,7 +518,7 @@ impl Workspace {
                         }
                     } else {
                         let p = join(c, seg);
-                        if crate::vfs::is_dir(&p) {
+                        if inputs::is_dir(&p) {
                             next.push(p);
                         }
                     }
@@ -592,6 +594,7 @@ impl Resolver {
 
     /// `new` with git dependencies kept in `git` (tests).
     pub fn with(sess: &std::sync::Arc<crate::Session>, dir: &str, git: GitPlaces) -> Result<Resolver, String> {
+        inputs::record_offline_config(dir);
         let offline = crate::git::cargo::offline(std::path::Path::new(dir))?;
         let git = std::cell::RefCell::new(GitDeps { places: git, pins: None, mounts: Vec::new(), found: HashMap::new() });
         let home = std::env::var("CARGO_HOME").ok().or_else(|| std::env::var("HOME").ok().map(|h| format!("{}/.cargo", h))).unwrap_or_default();
@@ -670,16 +673,12 @@ impl Resolver {
         };
         let src = &self.registry_src;
         for v in &vers {
-            if let Ok(rd) = std::fs::read_dir(src) {
-                for e in rd.flatten() {
-                    let d = format!("{}/{}/{}-{}", src, e.file_name().to_string_lossy(), name, v);
-                    if std::path::Path::new(&d).join("Cargo.toml").is_file() {
-                        return Ok(d);
-                    }
-                }
+            if let Some(dir) = inputs::registry_package(src, name, v) {
+                return Ok(dir);
             }
         }
         // the locked version from the crates.io index (registry.rs: cache first)
+        inputs::uncacheable(); // The registry can fetch and unpack sources.
         let mut last = String::new();
         for v in &vers {
             match crate::registry::exact(name, v, self.offline).and_then(|r| crate::registry::sources(name, &r, self.offline)) {
@@ -701,6 +700,7 @@ impl Resolver {
             reqs.push(req.to_string());
             return Ok(d.clone());
         }
+        inputs::uncacheable();
         let r = crate::registry::pick(name, req, &[], self.offline)?;
         let d = crate::registry::sources(name, &r, self.offline)?;
         self.fetched.borrow_mut().insert(name.to_string(), (r.version.clone(), d.clone(), vec![req.to_string()]));
@@ -712,7 +712,7 @@ impl Resolver {
     /// accepts, with Cargo.lock, the locked version, without, the only matching one there.
     fn vendored_dir(&self, vdir: &str, config: &str, name: &str, req: &str, exact: Option<&str>) -> Result<String, String> {
         let mut found: Vec<(String, String)> = Vec::new();
-        for (entry, is_dir) in crate::vfs::read_dir(vdir).map_err(|e| format!("{} (crates-io's replacement, {}): {}", vdir, config, e))? {
+        for (entry, is_dir) in inputs::read_dir(vdir).map_err(|e| format!("{} (crates-io's replacement, {}): {}", vdir, config, e))? {
             if !is_dir || !(entry == name || entry.strip_prefix(name).is_some_and(|r| r.starts_with('-') && r[1..].starts_with(|c: char| c.is_ascii_digit()))) {
                 continue;
             }
@@ -805,14 +805,14 @@ impl Resolver {
             Some(Toml::Bool(false, _)) => None,
             _ => {
                 let p = format!("{}/build.rs", dir);
-                crate::vfs::is_file(&p).then_some(p)
+                inputs::is_file(&p).then_some(p)
             }
         };
         // [lib]
         let lt = table(&t, "lib");
         let lib_path = lt.and_then(|l| s(l, "path")).map(|p| join(&dir, &p)).or_else(|| {
             let p = format!("{}/src/lib.rs", dir);
-            (pkg.get("autolib").and_then(|v| v.as_bool()) != Some(false) && crate::vfs::is_file(&p)).then_some(p)
+            (pkg.get("autolib").and_then(|v| v.as_bool()) != Some(false) && inputs::is_file(&p)).then_some(p)
         });
         let proc_macro = lt.is_some_and(|l| b(l, "proc-macro") == Some(true) || b(l, "proc_macro") == Some(true));
         let lib = lib_path.map(|path| {
@@ -845,7 +845,7 @@ impl Resolver {
                 Some(p) => join(&dir, &p),
                 None => {
                     let cands = [format!("{}/src/bin/{}.rs", dir, bname), format!("{}/src/bin/{}/main.rs", dir, bname), format!("{}/src/main.rs", dir)];
-                    let pick = if bname == name { cands.iter().rev().find(|c| crate::vfs::is_file(c)) } else { cands[..2].iter().find(|c| crate::vfs::is_file(c)) };
+                    let pick = if bname == name { cands.iter().rev().find(|c| inputs::is_file(c)) } else { cands[..2].iter().find(|c| inputs::is_file(c)) };
                     match pick {
                         Some(p) => p.clone(),
                         None => continue,
@@ -862,14 +862,14 @@ impl Resolver {
         if autobins {
             let mut found: Vec<(String, String)> = Vec::new();
             let main = format!("{}/src/main.rs", dir);
-            if crate::vfs::is_file(&main) {
+            if inputs::is_file(&main) {
                 found.push((name.clone(), main));
             }
-            if let Ok(rd) = crate::vfs::read_dir(format!("{}/src/bin", dir)) {
+            if let Ok(rd) = inputs::read_dir(format!("{}/src/bin", dir)) {
                 for (n, is_dir) in rd {
                     if is_dir {
                         let p = format!("{}/src/bin/{}/main.rs", dir, n);
-                        if crate::vfs::is_file(&p) {
+                        if inputs::is_file(&p) {
                             found.push((n, p));
                         }
                     } else if let Some(stem) = n.strip_suffix(".rs") {
@@ -896,7 +896,7 @@ impl Resolver {
                 Some(p) => join(&dir, &p),
                 None => {
                     let cands = [format!("{}/tests/{}.rs", dir, tname), format!("{}/tests/{}/main.rs", dir, tname)];
-                    match cands.iter().find(|c| crate::vfs::is_file(c)) {
+                    match cands.iter().find(|c| inputs::is_file(c)) {
                         Some(p) => p.clone(),
                         None => continue,
                     }
@@ -910,11 +910,11 @@ impl Resolver {
         };
         if autotests {
             let mut found: Vec<(String, String)> = Vec::new();
-            if let Ok(rd) = crate::vfs::read_dir(format!("{}/tests", dir)) {
+            if let Ok(rd) = inputs::read_dir(format!("{}/tests", dir)) {
                 for (n, is_dir) in rd {
                     if is_dir {
                         let p = format!("{}/tests/{}/main.rs", dir, n);
-                        if crate::vfs::is_file(&p) {
+                        if inputs::is_file(&p) {
                             found.push((n, p));
                         }
                     } else if let Some(stem) = n.strip_suffix(".rs") {
@@ -940,7 +940,7 @@ impl Resolver {
                 Some(p) => join(&dir, &p),
                 None => {
                     let cands = [format!("{}/examples/{}.rs", dir, ename), format!("{}/examples/{}/main.rs", dir, ename)];
-                    match cands.iter().find(|c| crate::vfs::is_file(c)) {
+                    match cands.iter().find(|c| inputs::is_file(c)) {
                         Some(p) => p.clone(),
                         None => continue,
                     }
@@ -956,11 +956,11 @@ impl Resolver {
         };
         if autoexamples {
             let mut found: Vec<(String, String)> = Vec::new();
-            if let Ok(rd) = crate::vfs::read_dir(format!("{}/examples", dir)) {
+            if let Ok(rd) = inputs::read_dir(format!("{}/examples", dir)) {
                 for (n, is_dir) in rd {
                     if is_dir {
                         let p = format!("{}/examples/{}/main.rs", dir, n);
-                        if crate::vfs::is_file(&p) {
+                        if inputs::is_file(&p) {
                             found.push((n, p));
                         }
                     } else if let Some(stem) = n.strip_suffix(".rs") {
@@ -1110,6 +1110,7 @@ impl Resolver {
 
     /// The folder of package `package` in the git source `src` (fetched and mounted once).
     fn git_dir(&self, src: &GitSrc, package: &str) -> Result<String, String> {
+        inputs::uncacheable(); // A cache hit cannot replay git pins and VFS mounts.
         if let Some(d) = self.git.borrow().found.get(&(src.clone(), package.to_string())) {
             return Ok(d.clone());
         }
@@ -1119,7 +1120,7 @@ impl Resolver {
             let dir = if rel.is_empty() { root.clone() } else { format!("{}/{}", root, rel) };
             let path = format!("{}/Cargo.toml", dir);
             // parsed only when the text names the package
-            let Ok(text) = crate::vfs::read_to_string(&path) else { continue };
+            let Ok(text) = inputs::read_to_string(&path) else { continue };
             if !text.contains(package) {
                 continue;
             }
@@ -1191,7 +1192,7 @@ impl Resolver {
         if self.git.borrow().pins.is_none() {
             let path = self.git_lock_path();
             let mut pins = BTreeMap::new();
-            if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(text) = inputs::read_disk_to_string(&path) {
                 for line in text.lines() {
                     if let Some((id, c)) = line.split_once('\t') {
                         pins.insert(id.to_string(), c.trim().to_string());
@@ -1238,7 +1239,7 @@ impl Resolver {
         let needle = format!("\"{}\"", package);
         for d in &queue {
             let path = format!("{}/Cargo.toml", d);
-            if crate::vfs::read_to_string(&path).is_ok_and(|t| t.contains(&needle)) {
+            if inputs::read_to_string(&path).is_ok_and(|t| t.contains(&needle)) {
                 match self.load(d, Source::Path) {
                     Ok(i) if self.manifests[i].name == package => return Ok(i),
                     Ok(_) => {}
@@ -1249,7 +1250,7 @@ impl Resolver {
         let mut seen: BTreeSet<String> = BTreeSet::new();
         while let Some(d) = queue.pop() {
             let d = normalize(&d);
-            if !seen.insert(d.clone()) || !crate::vfs::is_file(format!("{}/Cargo.toml", d)) {
+            if !seen.insert(d.clone()) || !inputs::is_file(format!("{}/Cargo.toml", d)) {
                 continue;
             }
             let i = match self.load(&d, Source::Path) {
@@ -1300,6 +1301,11 @@ impl Resolver {
 /// The package's lib path, bins and integration tests: (name, path, harness) each. Missing
 /// required features skip implicit targets and reject explicitly named targets before any run.
 pub fn test_targets(sess: &std::sync::Arc<crate::Session>, dir: &str, package: &str, flags: &[String], bin_names: &[String], test_names: &[String], example_names: &[String]) -> Result<TestTargets, String> {
+    test_targets_with_dir(sess, dir, package, flags, bin_names, test_names, example_names).map(|(_, targets)| targets)
+}
+
+/// Returns the selected targets and the package directory found during the same resolution.
+pub fn test_targets_with_dir(sess: &std::sync::Arc<crate::Session>, dir: &str, package: &str, flags: &[String], bin_names: &[String], test_names: &[String], example_names: &[String]) -> Result<(String, TestTargets), String> {
     let o = parse_flags(flags)?;
     let mut r = Resolver::new(sess, dir)?;
     let i = r.find_member(package)?;
@@ -1331,11 +1337,12 @@ pub fn test_targets(sess: &std::sync::Arc<crate::Session>, dir: &str, package: &
     };
     let all_bins = every(&m.bins)?;
     let all_examples = every(&m.examples)?;
-    Ok(TestTargets { lib: m.lib.as_ref().map(|l| LibTarget { path: l.path.clone(), test: l.test, doctest: l.doctest }), bins, tests, examples, all_bins, all_examples })
+    Ok((m.dir.clone(), TestTargets { lib: m.lib.as_ref().map(|l| LibTarget { path: l.path.clone(), test: l.test, doctest: l.doctest }), bins, tests, examples, all_bins, all_examples }))
 }
 
 /// A package's targets as `cargo test` selects them (`test_targets`): the lib, and (name, source
 /// path, harness) of each bin, integration test and example with `test = true` or named.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TestTargets {
     pub lib: Option<LibTarget>,
     pub bins: Vec<(String, String, bool)>,
@@ -1349,6 +1356,7 @@ pub struct TestTargets {
 }
 
 /// The package's lib as `cargo test` sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LibTarget {
     pub path: String,
     /// `[lib] test = false`: its unit tests run only when asked for (`--lib`)
@@ -1472,9 +1480,9 @@ fn checkout_manifests(root: &str) -> Result<Vec<String>, String> {
     while let Some(rel) = todo.pop() {
         let dir = if rel.is_empty() { root.to_string() } else { format!("{root}/{rel}") };
         if !rel.is_empty() && crate::vfs::exists(format!("{dir}/.git")) { continue; }
-        let manifest = crate::vfs::is_file(format!("{dir}/Cargo.toml"));
+        let manifest = inputs::is_file(format!("{dir}/Cargo.toml"));
         if manifest { out.push(rel.clone()); }
-        let entries = crate::vfs::read_dir(&dir).map_err(|e| format!("{dir}: {e}"))?;
+        let entries = inputs::read_dir(&dir).map_err(|e| format!("{dir}: {e}"))?;
         for (name, is_dir) in entries.into_iter().rev() {
             if is_dir && !name.starts_with('.') && !(manifest && name == "target") {
                 todo.push(if rel.is_empty() { name } else { format!("{rel}/{name}") });
@@ -1502,7 +1510,7 @@ fn vendor_dir(dir: &str) -> Result<Option<(Vendor, String)>, String> {
     while let Some(d) = cur {
         for f in ["config.toml", "config"] {
             let path = format!("{}/.cargo/{}", d, f);
-            if crate::vfs::is_file(&path) {
+            if inputs::is_file(&path) {
                 configs.push((d.clone(), read_toml(&path)?));
                 break;
             }
@@ -1559,7 +1567,7 @@ pub fn find_root(dir: &str) -> Result<String, String> {
 /// $CARGO_HOME's when none of those is it. Each with the folder its relative paths resolve
 /// against: the one holding that `.cargo` (the folder above CARGO_HOME for its config).
 pub fn cargo_config_files(dir: &str) -> Vec<(String, String)> {
-    let in_dir = |d: &str| ["config", "config.toml"].iter().map(|f| format!("{}/{}", d, f)).find(|p| crate::vfs::is_file(p));
+    let in_dir = |d: &str| ["config", "config.toml"].iter().map(|f| format!("{}/{}", d, f)).find(|p| inputs::is_file(p));
     let mut files: Vec<(String, String)> = Vec::new();
     let mut cur = Some(normalize(dir));
     while let Some(d) = cur {
@@ -1782,7 +1790,7 @@ pub struct Profile {
 /// own profiles, as the config files and the environment set them: no manifest tables, no members.
 pub fn profile(dir: &str, name: &str) -> Result<Profile, String> {
     let mut up = Some(normalize(dir));
-    let manifest_above = std::iter::from_fn(|| { let d = up.take()?; up = parent(&d); Some(d) }).any(|d| crate::vfs::is_file(format!("{d}/Cargo.toml")));
+    let manifest_above = std::iter::from_fn(|| { let d = up.take()?; up = parent(&d); Some(d) }).any(|d| inputs::is_file(format!("{d}/Cargo.toml")));
     let root = if manifest_above { find_root(dir)? } else { normalize(dir) };
     let manifest = format!("{}/Cargo.toml", root);
     // the `[profile]` tables, the highest precedence first: the config files', then the manifest's
@@ -1963,7 +1971,7 @@ fn find_root_in(dir: &str, ceiling: Option<&str>) -> Result<String, String> {
     let mut cur = Some(start.clone());
     let mut current: Option<String> = None;
     while let Some(d) = cur {
-        if crate::vfs::is_file(format!("{}/Cargo.toml", d)) {
+        if inputs::is_file(format!("{}/Cargo.toml", d)) {
             current = Some(d);
             break;
         }
@@ -1973,7 +1981,7 @@ fn find_root_in(dir: &str, ceiling: Option<&str>) -> Result<String, String> {
     let mut cur = Some(current.clone());
     while let Some(d) = cur {
         let path = format!("{}/Cargo.toml", d);
-        if crate::vfs::is_file(&path) {
+        if inputs::is_file(&path) {
             // a manifest on the way up that does not parse is the answer, as cargo's workspace
             // search reads each one (find_workspace_root_with_loader): skipped, its members were
             // resolved as standalone packages and named a missing [workspace.dependencies] entry
@@ -2584,12 +2592,15 @@ pub struct Units {
     pub unified: Vec<Unified>,
 }
 
+/// The complete result of workspace unit resolution.
+pub type ResolvedWorkspace = Units;
+
 /// A provided crate's closure as the loader's own build resolved it: the JIT binds the crate to
 /// the loader's compiled copy, so the program's graph builds the closure's packages with the
 /// loader's features, as cargo unifies a package's features across a workspace with the program
 /// and the loader as members. The crate and each package are (name with `_` for `-`, version);
 /// the features are the loader's target-side ones, `host-shims` aside (srchash.rs).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Unify {
     pub root: (String, String),
     pub pkgs: Vec<((String, String), Vec<String>)>,
@@ -2786,7 +2797,7 @@ pub fn cargo_metadata(sess: &std::sync::Arc<crate::Session>, dir: &str, flags: &
             loop {
                 let d = cur.ok_or_else(|| format!("no Cargo.toml in {dir} or any folder above it"))?;
                 let p = format!("{d}/Cargo.toml");
-                if crate::vfs::is_file(&p) { break p; }
+                if inputs::is_file(&p) { break p; }
                 cur = parent(&d);
             }
         }
@@ -2916,7 +2927,7 @@ fn metadata_targets(m: &Manifest) -> Result<Vec<String>, String> {
                 Some(path) => join(&m.dir, &path),
                 None => {
                     let paths = [format!("{}/{}/{}.rs", m.dir, folder, name), format!("{}/{}/{}/main.rs", m.dir, folder, name)];
-                    let Some(path) = paths.iter().find(|p| crate::vfs::is_file(p)) else { continue };
+                    let Some(path) = paths.iter().find(|p| inputs::is_file(p)) else { continue };
                     path.clone()
                 }
             };
@@ -2924,11 +2935,11 @@ fn metadata_targets(m: &Manifest) -> Result<Vec<String>, String> {
             found.push((name, path, if types.is_empty() { bin.clone() } else { types }));
         }
         if b(pkg, auto).unwrap_or(m.edition != "2015" || explicit.is_empty()) {
-            if let Ok(entries) = crate::vfs::read_dir(format!("{}/{}", m.dir, folder)) {
+            if let Ok(entries) = inputs::read_dir(format!("{}/{}", m.dir, folder)) {
                 for (name, is_dir) in entries {
                     let (name, path) = if is_dir {
                         let path = format!("{}/{}/{}/main.rs", m.dir, folder, name);
-                        if !crate::vfs::is_file(&path) { continue; }
+                        if !inputs::is_file(&path) { continue; }
                         (name, path)
                     } else if let Some(stem) = name.strip_suffix(".rs") {
                         (stem.to_string(), format!("{}/{}/{}", m.dir, folder, name))

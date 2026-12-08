@@ -21,7 +21,7 @@ pub fn visit_reachable_results(results: &Results<'_>, visitor: &mut dyn ResultsV
 }
 
 fn visit_block(results: &Results<'_>, block: BasicBlock, state: &mut BitSet, visitor: &mut dyn ResultsVisitor) {
-    state.clone_from(results.entry_state(block));
+    results.copy_entry_state_into(block, state);
     let analysis = results.analysis;
     let forward = analysis.direction() == Direction::Forward;
     if forward { visitor.visit_block_start(block, state); }

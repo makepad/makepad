@@ -129,10 +129,6 @@ script_mod! {
         // item, which is why anything that varies per instance stayed on the
         // stream. The defaults are the old instance defaults.
         depth_clip: uniform(1.0)
-        // 1.0 flips back-facing vertex normals toward the camera (the two-sided
-        // diffuse convention for open sheets/soffits). Single-sided PBR meshes
-        // set 0.0 alongside `CullMode::Back` so smooth silhouettes never invert.
-        double_sided: uniform(1.0)
         // 1.0 = show the baked light alone (`HostSettings::lm_debug`).
         lm_debug: uniform(0.0)
         // 1.0 = show baked AO alone, contrast-stretched (the host's AO
@@ -623,17 +619,14 @@ script_mod! {
             let raw_world_normal = normalize((model_view * vec4(normal_in.x, normal_in.y, normal_in.z, 0.0)).xyz)
             self.world = model_view * vec4(pos.x, pos.y, pos.z, 1.0)
             let view_pos = self.draw_pass.camera_view * self.world
-            // Face-forward only the side the camera actually sees on two-sided
-            // layers (`double_sided > 0.5`). Perspective rays start at the eye;
-            // orthographic rays run parallel to -Z in view space. Single-sided
-            // meshes are back-face culled (`CullMode::Back`) and keep their
-            // authored outward normals intact so smooth silhouettes never flip.
+            // Face-forward only the side the camera actually sees. This is
+            // the two-sided material convention: an authored back face gets
+            // the opposite normal, so N.L, hemisphere fill, CSM bias and the
+            // PBR lobe all agree instead of an underside rendering black.
             let raw_view_normal = (self.draw_pass.camera_view
                 * vec4(raw_world_normal.x, raw_world_normal.y, raw_world_normal.z, 0.0)).xyz
-            let persp = clamp((self.draw_pass.camera_projection * vec4(0.0, 0.0, -1.0, 0.0)).w, 0.0, 1.0)
-            let view_ray = view_pos.xyz * persp + vec3(0.0, 0.0, persp - 1.0)
             var face_sign = 1.0
-            if self.double_sided > 0.5 && dot(raw_view_normal, view_ray) > 0.0 {
+            if dot(raw_view_normal, view_pos.xyz) > 0.0 {
                 face_sign = 0.0 - 1.0
             }
             let world_normal = raw_world_normal * face_sign

@@ -1,4 +1,5 @@
 //! Authored source identities. IDs belong to one load, never to parser byte offsets.
+use crate::conc::{AppendVec, MemoMap};
 use std::sync::{Arc, OnceLock};
 use relax_session::sync::Mutex;
 
@@ -113,12 +114,17 @@ pub struct SourceFile {
     pub path: String,
     pub src: SourceBytes,
     pub lines: OnceLock<Vec<u32>>,
+    pub from_disk: bool,
     hash: OnceLock<u128>,
 }
 
 impl SourceFile {
     pub fn new(path: String, src: SourceBytes) -> Self {
-        Self { path, src, lines: OnceLock::new(), hash: OnceLock::new() }
+        Self::with_from_disk(path, src, false)
+    }
+
+    fn with_from_disk(path: String, src: SourceBytes, from_disk: bool) -> Self {
+        Self { path, src, lines: OnceLock::new(), from_disk, hash: OnceLock::new() }
     }
 
     /// A source snapshot is immutable, including its path identity. Shared
@@ -153,26 +159,42 @@ struct Entry {
 struct EntryState {
     source: Option<Arc<SourceFile>>,
     snapshot: Option<SourceBytes>,
+    from_disk: bool,
 }
 
 impl Entry {
     fn new(path: &str, snapshot: Option<SourceBytes>) -> Arc<Self> {
-        Arc::new(Self { path: path.into(), state: Mutex::new(EntryState { source: None, snapshot }) })
+        Arc::new(Self { path: path.into(), state: Mutex::new(EntryState { snapshot, ..Default::default() }) })
     }
     fn state(&self) -> relax_session::sync::MutexGuard<'_, EntryState> { self.state.lock().unwrap_or_else(|e| e.into_inner()) }
 }
 
 struct Registry {
     /// by `key`: one identity per file however its path is spelled
-    paths: crate::fxhash::HashMap<String, u32>,
-    entries: Vec<Arc<Entry>>,
+    paths: MemoMap<String, u32>,
+    /// Keep the common case's chunk directory small. The second directory covers the
+    /// rest of the u32 ID space and is allocated only when the first one fills.
+    entries: AppendVec<Arc<Entry>>,
+    more_entries: OnceLock<AppendVec<Arc<Entry>>>,
     /// Image-local source IDs can be sparse; preserve them without allocating their gaps.
-    imported: crate::fxhash::HashMap<u32, Arc<Entry>>,
+    imported: OnceLock<MemoMap<u32, Arc<Entry>>>,
     first: u32,
+    /// Serializes ID assignment and publication across both indexes.
+    insert: Mutex<()>,
 }
+
+const FIRST_ENTRIES: usize = 1 << 16;
+
 impl Default for Registry {
     fn default() -> Self {
-        Self { paths: Default::default(), entries: Vec::new(), imported: Default::default(), first: 1 }
+        Self {
+            paths: MemoMap::with_bits(12),
+            entries: AppendVec::with_capacity(FIRST_ENTRIES),
+            more_entries: OnceLock::new(),
+            imported: OnceLock::new(),
+            first: 1,
+            insert: Mutex::new(()),
+        }
     }
 }
 
@@ -190,7 +212,7 @@ fn key(path: &str) -> String {
 /// a later lazy expansion reads the disk again.
 #[derive(Default)]
 pub struct SourceRegistry {
-    identities: Arc<Mutex<Registry>>,
+    identities: Arc<Registry>,
     overrides: crate::fxhash::HashMap<u32, Arc<Entry>>,
 }
 
@@ -201,9 +223,8 @@ impl SourceRegistry {
 
     /// Owned authored snapshots, including discovery-only inputs; counted once per registry.
     pub fn heap_bytes(&self) -> u64 {
-        let r = self.identities.lock().unwrap_or_else(|e| e.into_inner());
-        r.entries.iter().enumerate().map(|(i, e)| (i as u32 + r.first, e))
-            .chain(r.imported.iter().map(|(id, e)| (*id, e))).map(|(id, e)| {
+        let r = &self.identities;
+        let bytes = |id, e: &Arc<Entry>| {
             let e = self.overrides.get(&id).unwrap_or(e);
             let st = e.state();
             let owned = |b: &SourceBytes| if let SourceBytes::Shared(src) = b { src.len() } else { 0 };
@@ -213,7 +234,12 @@ impl SourceRegistry {
                 None => source.map_or(0, |s| owned(&s.src)),
             };
             (bytes + source.map_or(0, |s| s.lines.get().map_or(0, |lines| lines.capacity() * 4)) + e.path.capacity()) as u64
-        }).sum()
+        };
+        // A second directory can only exist once the first is full.
+        let more = r.more_entries.get();
+        let dense = r.entries.iter().chain(more.into_iter().flat_map(|entries| entries.iter()));
+        dense.enumerate().map(|(i, e)| bytes(r.first + i as u32, e)).sum::<u64>()
+            + r.imported.get().map_or(0, |imports| imports.snapshot().iter().map(|(&id, e)| bytes(id, e)).sum())
     }
 
     /// A candidate version keeps stable IDs for existing paths while owning its
@@ -229,23 +255,41 @@ impl SourceRegistry {
     /// Reading the snapshot is deferred until `get`, or supplied explicitly by `register`.
     pub fn source_id(&self, path: &str) -> u32 {
         let k = key(path);
-        let mut r = self.identities.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(id) = r.paths.get(&k) { return *id; }
-        let id = u32::try_from(r.entries.len()).ok().and_then(|n| r.first.checked_add(n)).expect("source ID overflow");
-        r.entries.push(Entry::new(path, None));
+        let r = &self.identities;
+        if let Some(id) = r.paths.get(&k) { return id; }
+        let _insert = r.insert.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(id) = r.paths.get(&k) { return id; }
+        let len = r.entries.len() + r.more_entries.get().map_or(0, AppendVec::len);
+        let id = u32::try_from(len).ok().and_then(|n| r.first.checked_add(n)).expect("source ID overflow");
+        let entries = if len < FIRST_ENTRIES {
+            &r.entries
+        } else {
+            r.more_entries.get_or_init(|| AppendVec::with_capacity(u32::MAX as usize - FIRST_ENTRIES))
+        };
+        entries.push(Entry::new(path, None));
         r.paths.insert(k, id);
         id
     }
 
     pub fn find(&self, path: &str) -> Option<u32> {
-        self.identities.lock().unwrap_or_else(|e| e.into_inner()).paths.get(&key(path)).copied()
+        self.identities.paths.get(&key(path))
     }
 
     fn entry(&self, id: u32) -> Result<Arc<Entry>, String> {
         if let Some(entry) = self.overrides.get(&id) { return Ok(entry.clone()); }
-        let r = self.identities.lock().unwrap_or_else(|e| e.into_inner());
-        r.imported.get(&id).or_else(|| id.checked_sub(r.first).and_then(|i| r.entries.get(i as usize)))
-            .cloned().ok_or_else(|| format!("unregistered source ID {id}"))
+        let r = &self.identities;
+        let entry = if let Some(index) = id.checked_sub(r.first) {
+            let index = index as usize;
+            if index < FIRST_ENTRIES {
+                (index < r.entries.len()).then(|| r.entries[index].clone())
+            } else {
+                let i = index - FIRST_ENTRIES;
+                r.more_entries.get().and_then(|entries| (i < entries.len()).then(|| entries[i].clone()))
+            }
+        } else {
+            r.imported.get().and_then(|imports| imports.get(&id))
+        };
+        entry.ok_or_else(|| format!("unregistered source ID {id}"))
     }
 
     /// A certified image's snapshot under its recorded ID: true if `path` already has `id`
@@ -253,11 +297,15 @@ impl SourceRegistry {
     /// image-local range and is taken now.
     pub fn adopt_mapped(&self, id: u32, path: &str, src: &'static [u8]) -> bool {
         let k = key(path);
-        let mut r = self.identities.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&have) = r.paths.get(&k) { return have == id; }
-        if id == 0 || id >= r.first || r.imported.contains_key(&id) { return false; }
+        let r = &self.identities;
+        if let Some(have) = r.paths.get(&k) { return have == id; }
+        let _insert = r.insert.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(have) = r.paths.get(&k) { return have == id; }
+        if id == 0 || id >= r.first { return false; }
+        let imports = r.imported.get_or_init(|| MemoMap::with_bits(12));
+        if imports.contains_key(&id) { return false; }
+        imports.insert(id, Entry::new(path, Some(SourceBytes::Mapped(src))));
         r.paths.insert(k, id);
-        r.imported.insert(id, Entry::new(path, Some(SourceBytes::Mapped(src))));
         true
     }
 
@@ -267,12 +315,13 @@ impl SourceRegistry {
         let mut r = Registry::default();
         for (id, path, src) in snapshots {
             let k = key(&path);
-            if id == 0 || r.imported.contains_key(&id) || r.paths.contains_key(&k) { return None; }
+            let imports = r.imported.get_or_init(|| MemoMap::with_bits(12));
+            if id == 0 || imports.contains_key(&id) || r.paths.contains_key(&k) { return None; }
             r.first = r.first.max(id.checked_add(1)?);
             r.paths.insert(k, id);
-            r.imported.insert(id, Entry::new(&path, Some(SourceBytes::Mapped(src))));
+            imports.insert(id, Entry::new(&path, Some(SourceBytes::Mapped(src))));
         }
-        Some(Self { identities: Arc::new(Mutex::new(r)), overrides: Default::default() })
+        Some(Self { identities: Arc::new(r), overrides: Default::default() })
     }
 
     /// Publish an in-memory/VFS snapshot before parsing. A load never silently changes it.
@@ -307,13 +356,23 @@ impl SourceRegistry {
         let src = match &st.snapshot {
             Some(src) => src.clone(),
             None => {
-                let read = crate::vfs::read_shared(&entry.path).map_err(|e| format!("{}: {e}", entry.path))?;
+                let (read, direct) = crate::vfs::read_shared_with_origin(&entry.path).map_err(|e| format!("{}: {e}", entry.path))?;
+                st.from_disk = direct;
                 st.snapshot.insert(SourceBytes::Shared(read)).clone()
             }
         };
-        let source = Arc::new(SourceFile::new(entry.path.clone(), src));
+        let source = Arc::new(SourceFile::with_from_disk(entry.path.clone(), src, st.from_disk));
         st.source = Some(source.clone());
         Ok(source)
+    }
+
+    /// Checks an existing disk snapshot for this exact path without loading a reserved source.
+    pub fn is_disk_snapshot(&self, path: &str, authored: &[u8]) -> bool {
+        let Some(id) = self.find(path) else { return false };
+        let Ok(entry) = self.entry(id) else { return false };
+        if entry.path != path { return false; }
+        let st = entry.state();
+        st.from_disk && st.snapshot.as_ref().is_some_and(|snap| &**snap == authored)
     }
 
     /// Register a snapshot from any `SourceBytes` variant without forcing a copy.
@@ -398,6 +457,88 @@ impl SourceLocation<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_registry_concurrent_lookup_and_insert() {
+        let image_id = u32::MAX - 3;
+        let sources = SourceRegistry::from_mapped([(image_id, "/image.rs".into(), &b"image"[..])]).unwrap();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let workers = ["/one.rs", "/two.rs"].map(|path| {
+                let (sources, start) = (&sources, &start);
+                scope.spawn(move || {
+                    let _z = crate::zone_alloc::compiler_thread();
+                    start.wait();
+                    let common = sources.source_id("/common.rs");
+                    assert_eq!(sources.find("/common.rs"), Some(common));
+                    assert_eq!(sources.entry(common).unwrap().path, "/common.rs");
+                    assert!(sources.adopt_mapped(1, "/early.rs", b"early"));
+                    assert_eq!(&*sources.get(1).unwrap().src, b"early");
+                    let id = sources.source_id(path);
+                    assert_eq!(sources.entry(id).unwrap().path, path);
+                    (common, id)
+                })
+            });
+            let [(a, one), (b, two)] = workers.map(|worker| worker.join().unwrap());
+            assert_eq!(a, b);
+            let mut ids = [a, one, two];
+            ids.sort_unstable();
+            assert_eq!(ids, [image_id + 1, image_id + 2, u32::MAX]);
+        });
+        assert!(sources.entry(0).is_err());
+        assert!(sources.entry(image_id - 1).is_err());
+        assert!(!sources.adopt_mapped(1, "/conflict.rs", b"conflict"));
+        assert_eq!(sources.find("/conflict.rs"), None);
+        // Every published identity remains readable while another writer owns the insertion lock.
+        let _insert = sources.identities.insert.lock().unwrap();
+        assert_eq!(sources.find("/early.rs"), Some(1));
+        assert_eq!(sources.source_id("/image.rs"), image_id);
+        assert_eq!(sources.entry(image_id).unwrap().path, "/image.rs");
+        assert!(sources.entry(u32::MAX).is_ok());
+    }
+
+    #[test]
+    fn source_file_from_disk_and_is_disk_snapshot_reject_non_disk_origins() {
+        let path = std::env::temp_dir().join(format!("relax-source-origin-{}.rs", std::process::id()));
+        let path = crate::vfs::normalize_path(&path.to_string_lossy());
+        std::fs::write(&path, b"disk").unwrap();
+        let disk = SourceRegistry::default();
+        let id = disk.source_id(&path);
+        assert!(!disk.is_disk_snapshot(&path, b"disk"), "reservation performed a read");
+        assert!(disk.get(id).unwrap().from_disk);
+        assert!(disk.is_disk_snapshot(&path, b"disk"));
+        assert!(!disk.is_disk_snapshot(&path, b"edit"));
+        assert!(!disk.is_disk_snapshot(&format!("{path}/."), b"disk"));
+        assert!(disk.map_authored(&path, b"disk"));
+        assert!(disk.get(id).unwrap().from_disk && disk.is_disk_snapshot(&path, b"disk"));
+        let check = |r: &SourceRegistry| {
+            let file = r.get(r.find(&path).unwrap()).unwrap();
+            assert_eq!(&*file.src, b"edit");
+            assert!(!file.from_disk && !r.is_disk_snapshot(&path, b"edit"));
+        };
+        check(&disk.overlay(&path, Arc::from(&b"edit"[..])));
+        let r = SourceRegistry::default();
+        r.register(&path, Arc::from(&b"edit"[..])).unwrap();
+        assert!(r.overridden_paths().is_empty());
+        check(&r);
+        let r = SourceRegistry::default();
+        r.register_mapped(&path, b"edit").unwrap();
+        check(&r);
+        let r = SourceRegistry::default();
+        r.register_bytes(&path, SourceBytes::Mapped(b"edit")).unwrap();
+        check(&r);
+        let r = SourceRegistry::from_mapped([(2, path.clone(), &b"edit"[..])]).unwrap();
+        check(&r);
+        let r = SourceRegistry::from_mapped([(2, String::from("other.rs"), &b"other"[..])]).unwrap();
+        assert!(r.adopt_mapped(1, &path, b"edit"));
+        check(&r);
+        let r = SourceRegistry::default();
+        r.source_id(&path);
+        crate::vfs::hold_read(&path, Some(Arc::from(&b"edit"[..])));
+        check(&r);
+        crate::vfs::release_read(Some(&path));
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn registry_ids_are_stable_across_workers_and_snapshots_are_immutable() {

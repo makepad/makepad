@@ -5,6 +5,9 @@ use super::*;
 /// The real-time reach of the program's unit (owner only; a mutex for the static).
 #[derive(Default)]
 pub(super) struct RealTime {
+    /// An explicit waiter, an armed or realtime thread, or the first present released startup work.
+    urgent: bool,
+    deferred_startup: bool,
     /// slots reached, in order (what the disk cache records)
     pub(super) set: Vec<u32>,
     pub(super) seen: crate::fxhash::HashSet<u32>,
@@ -58,6 +61,13 @@ pub(super) struct RealTime {
     /// Callable addresses by signature, including data thunks through this symbol cursor.
     pub(super) sig_slots: crate::fxhash::HashMap<u64, Vec<u32>>,
     pub(super) sig_indexed: crate::fxhash::HashSet<u32>,
+    /// A crossing type supplies its ABI class. A readable call-site note supplies only arity.
+    pub(super) sig_meta: crate::fxhash::HashMap<u64, (u16, Option<bool>)>,
+    pub(super) open_buckets: crate::fxhash::HashSet<(u16, bool)>,
+    pub(super) open_all_buckets: bool,
+    /// Indexed slots still waiting for a compatible call, and those now ready to hash.
+    pub(super) sig_buckets: crate::fxhash::HashMap<(u16, bool), Vec<u32>>,
+    pub(super) hash_backlog: Vec<u32>,
     pub(super) sym_cursor: usize,
     /// The index's catch-up (realtime_sig_open): the slots installed code had taken when the index
     /// started, still to index (Next::Taken, a budget at a time).
@@ -228,6 +238,14 @@ impl RealTime {
 
     pub(super) fn sig_way(&self, hash: u64) -> RtWay {
         if self.host_sigs.contains(&hash) { RtWay::Host } else { RtWay::Signature }
+    }
+
+    fn open_bucket(&mut self, bucket: (u16, bool)) {
+        if self.open_buckets.insert(bucket) {
+            if let Some(mut slots) = self.sig_buckets.remove(&bucket) {
+                self.hash_backlog.append(&mut slots);
+            }
+        }
     }
 }
 
@@ -400,6 +418,22 @@ pub(super) fn with_rt<R>(f: impl FnOnce(&mut RealTime) -> R) -> R {
     crate::zone_alloc::kept_with(|| f(g.get_or_insert_with(Default::default)))
 }
 
+fn post_realtime_step(up: *mut Unit) {
+    // A reach may compile or run an initializer. Only serve it outside nested owner waits.
+    let upn = up as usize;
+    owner::post_queued(owner::Class::Program, move || unsafe { realtime_step(upn as *mut Unit) });
+}
+
+pub(super) fn realtime_resume_urgent() {
+    let up = cur_unit();
+    if up.is_null() { return; }
+    let post = with_rt(|rt| {
+        rt.urgent = true;
+        std::mem::take(&mut rt.deferred_startup) && !std::mem::replace(&mut rt.scheduled, true)
+    });
+    if post { post_realtime_step(up); }
+}
+
 /// std::relax::realtime: `root` is the address of `__realtime_root::<T>` (its slot names T), `data`
 /// the value's address, `meta` a trait object's vtable (0: sized), `wake` the program's fn called
 /// (on a thread of its own) once the reach is compiled. The roots are taken now (the value is only
@@ -413,11 +447,12 @@ pub(super) extern "C" fn __relax_realtime(root: usize, data: usize, meta: usize,
         }
         let ticket = RT_TICKET.fetch_add(1, Ordering::AcqRel) + 1;
         let scope = crate::domain::callback();
-        let due = wall_ns() + rt_wait_ns();
-        crate::zone_alloc::kept_with(|| RT_DUE.lock().unwrap_or_else(|e| e.into_inner()).push((ticket, due)));
         // the wake also comes when the ticket is due (the reach may still run)
         if wake != 0 {
             let wait = rt_wait_ns();
+            let due = wall_ns() + wait;
+            crate::zone_alloc::kept_with(|| RT_DUE.lock().unwrap_or_else(|e| e.into_inner()).push((ticket, due)));
+            realtime_resume_urgent();
             let _ = crate::run_threads::spawn("run-rt-wake", move || {
                 if crate::run_threads::sleep(std::time::Duration::from_nanos(wait)) && RT_DONE.load(Ordering::Acquire) < ticket {
                     if rt_trace() {
@@ -438,20 +473,38 @@ pub(super) extern "C" fn __relax_realtime(root: usize, data: usize, meta: usize,
 /// first call there, reported: a click beats no audio).
 pub(super) extern "C" fn __relax_realtime_ready(ticket: u64) -> bool {
     crate::jit::host_boundary("__relax_realtime_ready", move || {
-        RT_DONE.load(Ordering::Acquire) >= ticket || RT_DUE.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(t, at)| t == ticket && wall_ns() >= at)
+        if RT_DONE.load(Ordering::Acquire) >= ticket { return true; }
+        let expired = {
+            let mut due = RT_DUE.lock().unwrap_or_else(|e| e.into_inner());
+            if RT_DONE.load(Ordering::Acquire) >= ticket { return true; }
+            if let Some(&(_, at)) = due.iter().find(|&&(t, _)| t == ticket) {
+                wall_ns() >= at
+            } else {
+                if ticket <= RT_TICKET.load(Ordering::Acquire) {
+                    crate::zone_alloc::kept_with(|| due.push((ticket, wall_ns() + rt_wait_ns())));
+                }
+                false
+            }
+        };
+        realtime_resume_urgent();
+        expired || RT_DONE.load(Ordering::Acquire) >= ticket
     })
 }
 
 /// std::relax::Realtime::compiled: the strict ready. Everything the mark reaches is compiled and
 /// nothing real-time code can reach waits for a compile: never true because a wait ran out.
 pub(crate) extern "C" fn __relax_realtime_compiled(ticket: u64) -> bool {
-    crate::jit::host_boundary("__relax_realtime_compiled", move || RT_DONE.load(Ordering::Acquire) >= ticket && realtime_pending() == 0)
+    crate::jit::host_boundary("__relax_realtime_compiled", move || {
+        realtime_resume_urgent();
+        RT_DONE.load(Ordering::Acquire) >= ticket && realtime_pending() == 0
+    })
 }
 
 /// std::relax::Realtime::lazy: how many fns real-time code can reach that would still compile on
 /// their first call (0: none), at least 1 while the mark's own reach is not done.
 pub(crate) extern "C" fn __relax_realtime_lazy(ticket: u64) -> u32 {
     crate::jit::host_boundary("__relax_realtime_lazy", move || {
+        realtime_resume_urgent();
         let n = realtime_pending();
         let n = if RT_DONE.load(Ordering::Acquire) < ticket { n.max(1) } else { n };
         n.min(u32::MAX as u64) as u32
@@ -469,6 +522,7 @@ pub(crate) extern "C" fn __relax_realtime_arm(on: bool) {
     crate::jit::host_boundary("__relax_realtime_arm", move || {
         if on {
             RT_ARMED.fetch_add(1, Ordering::AcqRel);
+            realtime_resume_urgent();
             // the invariant at the arm (a reach still running checks it when it is done)
             let up = cur_unit();
             if !up.is_null() && RT_ANY.load(Ordering::Acquire) {
@@ -501,7 +555,8 @@ pub(super) fn realtime_pending() -> u64 {
         // (the thunk scan runs once a signature is both called and crossing: RT_SIGS)
         let symbols = RT_SIGS.load(Ordering::Acquire) && unsafe { cur_unit().as_ref() }.is_some_and(|u| rt.thunks_scanned < u.syms.thunk_count());
         (rt.todo.len() + rt.link.len() + rt.out.len() + rt.new_notes.len() + rt.new_statics.len() + rt.new_named.len() + rt.x_todo.len() + rt.x_vts.len() + rt.held.len() + rt.failed.len()) as u64
-            + rt.scheduled as u64 + symbols as u64 + !rt.taken_backlog.is_empty() as u64 + !rt.load_keys.is_empty() as u64
+            + rt.scheduled as u64 + rt.deferred_startup as u64 + symbols as u64 + !rt.taken_backlog.is_empty() as u64
+            + !rt.hash_backlog.is_empty() as u64 + !rt.load_keys.is_empty() as u64
     })
 }
 
@@ -557,7 +612,7 @@ pub(super) unsafe fn realtime_mark(up: *mut Unit, root: u64, data: u64, meta: u6
 pub(crate) unsafe fn realtime_reach_queued(up: *mut Unit, roots: Vec<u32>, why: &'static str) {
     RT_ANY.store(true, Ordering::Release);
     let post = with_rt(|rt| {
-        if !rt.scheduled && rt.held.is_empty() && rt.out.is_empty() {
+        if !rt.scheduled && !rt.deferred_startup && rt.held.is_empty() && rt.out.is_empty() {
             rt.n0 = rt.set.len();
             rt.notes0 = rt.notes.len();
             rt.compiled = 0;
@@ -570,13 +625,20 @@ pub(crate) unsafe fn realtime_reach_queued(up: *mut Unit, roots: Vec<u32>, why: 
         }
         let origin = rt.origin(why);
         for id in roots { rt.queue(id, RtWay::Direct, origin); }
+        if !rt.scheduled && !rt.urgent && (why == "mark" || rt.deferred_startup)
+            && LIVE_NEEDS_PRESENT.load(Ordering::Acquire) && !FIRST_PRESENT.load(Ordering::Acquire)
+            && RT_ARMED.load(Ordering::Acquire) == 0 && !rt_live()
+        {
+            rt.deferred_startup = true;
+            return false;
+        }
+        rt.deferred_startup = false;
         let post = !rt.scheduled;
         rt.scheduled = true;
         post
     });
     if post {
-        let upn = up as usize;
-        owner::post_queued(owner::Class::Program, move || unsafe { realtime_step(upn as *mut Unit) });
+        post_realtime_step(up);
     }
 }
 
@@ -676,7 +738,12 @@ pub(super) unsafe fn realtime_step_for(up: *mut Unit, budget: u64) {
     let mut over = |items: u32| {
         let now = wall_ns();
         if now - t0 >= budget { return true; }
-        if sync || items == 0 || kept || !owner::main_waiting() { return false; }
+        if sync || items == 0 || kept { return false; }
+        let main = owner::main_waiting();
+        if !main && !owner::program_waiting() { return false; }
+        let done = RT_DONE.load(Ordering::Acquire);
+        let due = RT_DUE.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|&&(t, _)| t > done).map(|&(_, at)| at).min();
+        if !main { return due.is_none(); }
         let pace = now.saturating_sub(began) / (items0 + items as u64).max(1);
         let installs = RT_PUB[2][0].load(Ordering::Relaxed);
         let per_build = if installs == 0 { pace } else { (0..3).map(|k| RT_PUB[k][1].load(Ordering::Relaxed)).sum::<u64>() / installs };
@@ -686,14 +753,13 @@ pub(super) unsafe fn realtime_step_for(up: *mut Unit, budget: u64) {
             n => longest.max(RT_GIVE_GAP[1].load(Ordering::Relaxed) / n),
         };
         let need = left * pace + out * per_build + RT_STEP_NS + reserve;
-        let done = RT_DONE.load(Ordering::Acquire);
-        let due = RT_DUE.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|&&(t, _)| t > done).map(|&(_, at)| at).min();
         let give = due.is_none_or(|d| now + need < d);
         RT_MAIN_ASKED[give as usize].fetch_add(1, Ordering::Relaxed);
         kept = !give;
         gave = give;
         give
     };
+    let mut batch = [0; RT_SIG_BATCH];
     let done = loop {
         if over(items) {
             break false;
@@ -709,7 +775,8 @@ pub(super) unsafe fn realtime_step_for(up: *mut Unit, budget: u64) {
             Static(u32),
             Named(Vec<(u64, String)>),
             Cross,
-            Taken,
+            HashBacklog(usize),
+            Taken(usize),
             Symbols(usize),
             Done,
         }
@@ -731,10 +798,11 @@ pub(super) unsafe fn realtime_step_for(up: *mut Unit, budget: u64) {
             }
             let syms = &(&*up).syms;
             if rt.vt_cursor < syms.vtable_count() { return Next::Vtables; }
+            if !rt.hash_backlog.is_empty() { return Next::HashBacklog(pop_slot_batch(&mut rt.hash_backlog, &mut batch)); }
             if let Some(d) = rt.new_statics.pop() { return Next::Static(d); }
             if !rt.new_named.is_empty() { return Next::Named(std::mem::take(&mut rt.new_named)); }
             if !rt.x_todo.is_empty() || !rt.x_vts.is_empty() { return Next::Cross; }
-            if !rt.taken_backlog.is_empty() { return Next::Taken; }
+            if !rt.taken_backlog.is_empty() { return Next::Taken(pop_slot_batch(&mut rt.taken_backlog, &mut batch)); }
             if RT_SIGS.load(Ordering::Acquire) && rt.thunks_scanned < syms.thunk_count() { return Next::Symbols(rt.sym_cursor); }
             Next::Done
         });
@@ -749,7 +817,7 @@ pub(super) unsafe fn realtime_step_for(up: *mut Unit, budget: u64) {
             Next::Named(_) => 7,
             Next::Cross => 8,
             Next::Symbols(_) | Next::Done => 9,
-            Next::Taken => 10,
+            Next::Taken(_) | Next::HashBacklog(_) => 10,
         });
         match next {
             Next::Load => {
@@ -824,8 +892,9 @@ pub(super) unsafe fn realtime_step_for(up: *mut Unit, budget: u64) {
                 // (the whole reach here: a back end whose fronts the owner made runs here too)
                 if let Some(RtBack(w)) = with_rt(|rt| rt.backs.remove(&id)) {
                     let _keep = RtKeepOn::on();
+                    let mut guard = FlightGuard::new(up, w.slots.clone());
                     let d = w.run();
-                    let _ = split_finish(up, d);
+                    let _ = split_finish(up, d, &mut guard);
                 }
                 // its take bailed off the owner (a wait for another build, a front only the owner
                 // makes): the owner makes its fronts, its back end goes off the owner again
@@ -874,24 +943,20 @@ pub(super) unsafe fn realtime_step_for(up: *mut Unit, budget: u64) {
                 });
             }
             Next::Cross => { realtime_cross_step(&*up); }
-            Next::Taken => {
-                let u = &*up;
-                while let Some(id) = with_rt(|rt| rt.taken_backlog.pop()) {
-                    realtime_index_candidates(u, std::slice::from_ref(&id));
-                    if over(items) { break; }
-                }
-            }
+            Next::HashBacklog(n) => { realtime_hash_candidates(&*up, &batch[..n]); }
+            Next::Taken(n) => { realtime_index_candidates(&*up, &batch[..n]); }
             Next::Symbols(cursor) => {
                 let u = &*up;
                 let (mut end, mut thunks) = (cursor, 0);
                 for (i, kind) in u.syms.kinds_from(cursor) {
                     if let crate::syms::SymKind::Thunk(id) = kind {
-                        realtime_index_candidates(u, std::slice::from_ref(id));
+                        batch[thunks] = *id;
                         thunks += 1;
                     }
                     end = i + 1;
-                    if over(items) { break; }
+                    if thunks == RT_SIG_BATCH || (end - cursor) % RT_SIG_BATCH == 0 && over(items) { break; }
                 }
+                realtime_index_candidates(u, &batch[..thunks]);
                 with_rt(|rt| {
                     rt.sym_cursor = end;
                     rt.thunks_scanned += thunks;
@@ -934,8 +999,7 @@ pub(super) unsafe fn realtime_step_for(up: *mut Unit, budget: u64) {
             rt_tail(&[wall_ns() - tail0, 0, 0, 0]);
         }
         // the program's requests that queued meanwhile go first
-        let upn = up as usize;
-        owner::post_queued(owner::Class::Program, move || unsafe { realtime_step(upn as *mut Unit) });
+        post_realtime_step(up);
         return;
     }
     let tail1 = wall_ns();
@@ -1120,7 +1184,7 @@ pub(super) unsafe fn realtime_audit(up: *mut Unit, why: &str, full: bool) -> boo
         let candidates = |ids: &[u32]| -> Vec<u32> {
             ids.iter().copied().filter(|&s| {
                 let i = s as usize;
-                i < u.fns.len() && u.fns[i].compiled && rt.audited.get(&s) != Some(&u.fns[i].code)
+                i < u.fns.len() && u.fns[i].compiled && rt.audited.get(&s) != Some(&u.fns[u.resolve_alias(s) as usize].code)
             }).collect()
         };
         if full {
@@ -1131,12 +1195,14 @@ pub(super) unsafe fn realtime_audit(up: *mut Unit, why: &str, full: bool) -> boo
     });
     realtime_add_dirty(&mut check, dirty);
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-    enum Hole { Slot(u32), Note(u32), NoRecord, Unnoted }
+    enum Hole { Slot(u32), Exemplar(u32), Note(u32), NoRecord, Unnoted }
     let mut refs = Vec::new();
     if !check.is_empty() {
         let code = u.code.read().unwrap_or_else(|e| e.into_inner());
         for &s in &check {
-            if let Some(r) = code.refs_at(u.fns[s as usize].code) {
+            let target = u.resolve_alias(s);
+            if target != s { refs.push((s, Hole::Exemplar(target))); }
+            if let Some(r) = code.refs_at(u.fns[target as usize].code) {
                 refs.extend(realtime_ref_slots(u, r).into_iter().map(|c| (s, Hole::Slot(c))));
                 refs.extend(r.notes().iter().map(|&n| (s, Hole::Note(n))));
             } else {
@@ -1145,9 +1211,10 @@ pub(super) unsafe fn realtime_audit(up: *mut Unit, why: &str, full: bool) -> boo
         }
     }
     let mut holes = with_rt(|rt| {
-        for &s in &check { rt.audited.insert(s, u.fns[s as usize].code); }
+        for &s in &check { rt.audited.insert(s, u.fns[u.resolve_alias(s) as usize].code); }
         refs.retain(|&(_, h)| match h {
             Hole::Slot(c) => !rt.seen.contains(&c) && !rt.held.contains(&c),
+            Hole::Exemplar(p) => !rt.seen.contains(&p),
             Hole::Note(n) => !rt.notes.contains(&n),
             _ => true,
         });
@@ -1169,9 +1236,10 @@ pub(super) unsafe fn realtime_audit(up: *mut Unit, why: &str, full: bool) -> boo
     RT_HOLES.fetch_add(holes.len() as u64, Ordering::Relaxed);
     let code = u.code.read().unwrap_or_else(|e| e.into_inner());
     for &(s, h) in &holes {
-        let k = code.kind_of(u.fns[s as usize].code);
+        let k = code.kind_of(u.fns[u.resolve_alias(s) as usize].code);
         let message = match h {
             Hole::Slot(c) => format!("references unreached slot {}", short_name(&u.fns[c as usize].name)),
+            Hole::Exemplar(p) => format!("runs unreached exemplar {}", short_name(&u.fns[p as usize].name)),
             Hole::Note(n) => format!("references unread {}", crate::syms::describe(u, relax_backend::rir::Sym::new(n))),
             Hole::NoRecord => "has no reference record".to_string(),
             Hole::Unnoted => "has an indirect call without a call-site note".to_string(),
@@ -1183,7 +1251,7 @@ pub(super) unsafe fn realtime_audit(up: *mut Unit, why: &str, full: bool) -> boo
         let mut walk = false;
         for (_, h) in holes {
             match h {
-                Hole::Slot(c) => {
+                Hole::Slot(c) | Hole::Exemplar(c) => {
                     let origin = rt.origin("audit");
                     rt.queue(c, RtWay::Direct, origin);
                 }
@@ -1366,12 +1434,14 @@ pub(super) fn realtime_vtable_self_types(u: &Unit, addr: u64) -> Vec<TyId> {
         if (id as usize) >= u.fns.len() { continue; }
         match &u.fns[id as usize].key {
             FnKey::Inst(d, args) => {
-                if let Some(p) = u.tcx.fn_sig(&u.prog, *d).and_then(|s| s.params.first().copied()) {
+                if let Some(p) = u.tcx.fn_sig(&u.prog, *d).and_then(|s| s.params(&u.tcx.tys).first().copied()) {
                     out.push(u.tcx.tys.subst_erasing_regions(p, args));
                 }
             }
             FnKey::Shim(sh) => out.extend(sh.args.iter().copied()),
             FnKey::Glue(GLUE_DROP, t) => out.push(*t),
+            // a canonical drop plan: the types its drop reaches (its own type is not in its key)
+            FnKey::Glue(g, _) if crate::jit::is_drop_plan_glue(*g) => out.extend(crate::lower::drop_plan::plan_types(u, crate::jit::drop_plan_id(*g))),
             _ => {}
         }
     }
@@ -1389,10 +1459,12 @@ pub(super) fn realtime_root_params(u: &Unit, roots: &[u32], types: &[TyId]) -> V
         match &u.fns[id as usize].key {
             FnKey::Inst(d, args) => {
                 if let Some(sig) = u.tcx.fn_sig(&u.prog, *d) {
-                    out.extend(sig.params.iter().map(|p| u.tcx.tys.subst_erasing_regions(*p, args)));
+                    out.extend(sig.params(&u.tcx.tys).iter().map(|p| u.tcx.tys.subst_erasing_regions(*p, args)));
                 }
             }
             FnKey::Glue(GLUE_DROP, t) => out.push(*t),
+            // a canonical drop plan: the types its drop reaches (its own type is not in its key)
+            FnKey::Glue(g, _) if crate::jit::is_drop_plan_glue(*g) => out.extend(crate::lower::drop_plan::plan_types(u, crate::jit::drop_plan_id(*g))),
             _ => {}
         }
     }
@@ -1429,11 +1501,15 @@ pub(super) fn realtime_cross_step(u: &Unit) {
         todo.extend(realtime_vtable_self_types(u, addr).into_iter().map(|t| (t.0, o)));
     }
     let mut keys: Vec<(String, u32)> = Vec::new();
-    let mut sigs: Vec<(u64, u32)> = Vec::new();
+    let mut sigs = Vec::new();
     for (t, o) in todo {
         let calls = rt_cross_calls(u, TyId(t), &mut seen);
         keys.extend(calls.dyns.into_iter().map(|d| (rt_trait_key(u, TyId(d)), o)));
-        sigs.extend(calls.sigs.into_iter().filter_map(|f| Some((realtime_fn_ptr_key(u, TyId(f))?, o))));
+        for f in calls.sigs {
+            if let Some(sig) = realtime_fn_ptr_sig(u, TyId(f)) {
+                sigs.push((rt_sig_hash(u, sig.params, sig.ret, sig.c_like), sig.bucket(), o));
+            }
+        }
     }
     let open = with_rt(|rt| {
         rt.x_seen = seen;
@@ -1452,7 +1528,8 @@ pub(super) fn realtime_cross_step(u: &Unit) {
             }
         }
         let mut open = Vec::new();
-        for (h, o) in sigs {
+        for (h, (arity, c_like), o) in sigs {
+            rt.sig_meta.insert(h, (arity, Some(c_like)));
             if rt.cross_sigs.contains_key(&h) { continue; }
             rt.cross_sigs.insert(h, o);
             if rt.sigs.contains(&h) { open.push(h); }
@@ -1632,50 +1709,176 @@ pub(crate) fn rt_share_note(u: &Unit, dy: TyId) -> String {
     RtNote::Share(&rt_trait_key(u, dy)).name()
 }
 
-/// The signature key of fn-pointer type `t`.
-pub(super) fn realtime_fn_ptr_key(u: &Unit, t: TyId) -> Option<u64> {
-    match u.tcx.tys.kind(t) {
-        TyKind::FnPtr(ps, r, header, _) => Some(rt_sig_hash(u, u.tcx.tys.list(*ps), *r, header.abi.is_c_like())),
-        _ => None,
+/// Read the outer parameter count from a note. Delimiters in nested types and the arrow
+/// of a nested fn pointer are part of that type. Unrecognised text opens every bucket.
+fn parse_fn_ptr_arity(readable: &str) -> Option<u16> {
+    let text = readable.trim();
+    let text = text.strip_prefix("extern \"C\" ").unwrap_or(text).strip_prefix("fn(")?;
+    // (a C-variadic tail is no parameter of the fn-pointer type: its note opens every bucket)
+    if text.contains("...") { return None; }
+    let mut closes = Vec::new();
+    let mut start = 0;
+    let mut arity = 0u16;
+    let mut in_return = false;
+    let mut bytes = text.bytes().enumerate();
+    while let Some((i, b)) = bytes.next() {
+        match b {
+            b',' | b')' if closes.is_empty() && !in_return => {
+                if !text[start..i].trim().is_empty() {
+                    arity = arity.checked_add(1)?;
+                } else if b == b',' || arity != 0 {
+                    return None;
+                }
+                start = i + 1;
+                if b == b')' {
+                    let tail = text[start..].trim();
+                    if tail.is_empty() { return Some(arity); }
+                    if tail.strip_prefix("->")?.trim().is_empty() { return None; }
+                    in_return = true;
+                }
+            }
+            b'(' => closes.push(b')'),
+            b'<' => closes.push(b'>'),
+            b'[' => closes.push(b']'),
+            b'{' => closes.push(b'}'),
+            b'>' if i > 0 && text.as_bytes()[i - 1] == b'-' => {}
+            b')' | b'>' | b']' | b'}' => {
+                if closes.pop() != Some(b) { return None; }
+            }
+            b',' if !closes.is_empty() => {}
+            b'"' if text[..i].ends_with("extern ") && text[i..].starts_with("\"C\" fn(") => {
+                bytes.next();
+                bytes.next();
+            }
+            b'_' | b':' | b';' | b'&' | b'*' | b'!' | b'+' | b'-' | b'#' | b'.' | b'^' => {}
+            b if b.is_ascii_alphanumeric() || b.is_ascii_whitespace() || !b.is_ascii() => {}
+            // In particular, a const expression can contain quoted delimiters or comments.
+            _ => return None,
+        }
+    }
+    (in_return && closes.is_empty()).then_some(arity)
+}
+
+struct RtSignature<'a> {
+    params: &'a [TyId],
+    ret: TyId,
+    c_like: bool,
+}
+
+impl RtSignature<'_> {
+    fn bucket(&self) -> (u16, bool) {
+        (self.params.len() as u16, self.c_like)
     }
 }
 
-/// The signature key a fn pointer to slot `c` has: a fn item's (or its reify shim's) signature, a
-/// capture-free closure's as a fn pointer. None for other slots (glue, vtable shims).
-pub(super) fn realtime_slot_key(u: &Unit, c: u32) -> Option<u64> {
-    let item = |d: DefId, args: &[TyId]| {
-        let sig = u.tcx.fn_sig(&u.prog, d)?;
-        let params: Vec<TyId> = sig.params.iter().map(|&p| u.tcx.tys.subst_erasing_regions(p, args)).collect();
-        Some(rt_sig_hash(u, &params, u.tcx.tys.subst_erasing_regions(sig.ret, args), sig.header.abi.is_c_like()))
-    };
+fn realtime_fn_ptr_sig(u: &Unit, t: TyId) -> Option<RtSignature<'_>> {
+    let TyKind::FnPtr(ps, ret, header, _) = u.tcx.tys.kind(t) else { return None };
+    Some(RtSignature { params: u.tcx.tys.list(*ps), ret: *ret, c_like: header.abi.is_c_like() })
+}
+
+/// Item and reify signatures still need their instance arguments. A closure shim carries
+/// its concrete fn-pointer type. In either case substitution preserves arity and ABI.
+fn realtime_slot_sig(u: &Unit, c: u32) -> Option<(RtSignature<'_>, Option<&[TyId]>)> {
     if (c as usize) >= u.fns.len() {
         return None;
     }
-    match &u.fns[c as usize].key {
-        FnKey::Inst(d, args) => item(*d, args.as_slice()),
+    let (d, args) = match &u.fns[c as usize].key {
+        FnKey::Inst(d, args) => (*d, args.as_slice()),
         FnKey::Shim(sh) => match sh.kind {
-            ShimKind::Reify(d, _) => item(d, sh.args.as_slice()),
-            ShimKind::ClosureOnce { .. } => sh.args.iter().find_map(|&t| match u.tcx.tys.kind(t) {
-                TyKind::Closure(_, _, a) => realtime_fn_ptr_key(u, a.closure_sig_as_fn_ptr_ty),
+            ShimKind::Reify(d, _) => (d, sh.args.as_slice()),
+            ShimKind::ClosureOnce { .. } => return sh.args.iter().find_map(|&t| match u.tcx.tys.kind(t) {
+                TyKind::Closure(_, _, a) => Some((realtime_fn_ptr_sig(u, a.closure_sig_as_fn_ptr_ty)?, None)),
                 _ => None,
             }),
-            _ => None,
+            _ => return None,
         },
-        _ => None,
+        _ => return None,
+    };
+    let sig = u.tcx.fn_sig(&u.prog, d)?;
+    Some((RtSignature { params: sig.params(&u.tcx.tys), ret: sig.ret, c_like: sig.header.abi.is_c_like() }, Some(args)))
+}
+
+fn realtime_slot_bucket(u: &Unit, c: u32) -> Option<(u16, bool)> {
+    Some(realtime_slot_sig(u, c)?.0.bucket())
+}
+
+/// The full signature key, computed once a compatible bucket opens.
+pub(super) fn realtime_slot_key(u: &Unit, c: u32) -> Option<u64> {
+    let (sig, args) = realtime_slot_sig(u, c)?;
+    if let Some(args) = args {
+        let params: Vec<_> = sig.params.iter().map(|&p| u.tcx.tys.subst_erasing_regions(p, args)).collect();
+        Some(rt_sig_hash(u, &params, u.tcx.tys.subst_erasing_regions(sig.ret, args), sig.c_like))
+    } else {
+        Some(rt_sig_hash(u, sig.params, sig.ret, sig.c_like))
     }
+}
+
+const RT_SIG_BATCH: usize = 64;
+
+fn pop_slot_batch(backlog: &mut Vec<u32>, batch: &mut [u32; RT_SIG_BATCH]) -> usize {
+    let n = backlog.len().min(batch.len());
+    for (out, id) in batch.iter_mut().zip(backlog.drain(backlog.len() - n..).rev()) {
+        *out = id;
+    }
+    n
+}
+
+/// Publish a batch of full keys together. Substitution and type hashing run outside the RT lock.
+fn realtime_hash_candidates(u: &Unit, slots: &[u32]) -> usize {
+    if slots.is_empty() { return 0; }
+    let mut keys = [None; RT_SIG_BATCH];
+    for (&id, key) in slots.iter().zip(&mut keys[..slots.len()]) {
+        *key = realtime_slot_key(u, id);
+    }
+    with_rt(|rt| {
+        let mut added = 0;
+        for (&id, &key) in slots.iter().zip(&keys) {
+            let Some(hash) = key else { continue };
+            rt.sig_slots.entry(hash).or_default().push(id);
+            if rt.sigs.contains(&hash) && rt.cross_sigs.contains_key(&hash) {
+                let origin = rt.sig_origin.get(&hash).copied().unwrap_or(0);
+                added += rt.queue(id, rt.sig_way(hash), origin) as usize;
+            }
+        }
+        added
+    })
 }
 
 /// Indexes each candidate once and queues it if a matching fn-pointer call is known.
 pub(super) fn realtime_index_candidates(u: &Unit, slots: &[u32]) -> usize {
     let mut added = 0;
-    for &id in slots {
-        if !with_rt(|rt| rt.sig_indexed.insert(id)) { continue; }
-        let Some(hash) = realtime_slot_key(u, id) else { continue };
-        added += with_rt(|rt| {
-            rt.sig_slots.entry(hash).or_default().push(id);
-            let origin = rt.sig_origin.get(&hash).copied().unwrap_or(0);
-            rt.sigs.contains(&hash) && rt.cross_sigs.contains_key(&hash) && rt.queue(id, rt.sig_way(hash), origin)
-        }) as usize;
+    for batch in slots.chunks(RT_SIG_BATCH) {
+        let mut ids = [0; RT_SIG_BATCH];
+        let n = with_rt(|rt| {
+            let mut n = 0;
+            for &id in batch {
+                if rt.sig_indexed.insert(id) {
+                    ids[n] = id;
+                    n += 1;
+                }
+            }
+            n
+        });
+        if n == 0 { continue; }
+        let mut buckets = [None; RT_SIG_BATCH];
+        for (&id, bucket) in ids[..n].iter().zip(&mut buckets) {
+            *bucket = realtime_slot_bucket(u, id);
+        }
+        let ready = with_rt(|rt| {
+            let mut ready = 0;
+            for (i, &bucket) in buckets[..n].iter().enumerate() {
+                let Some(bucket) = bucket else { continue };
+                let id = ids[i];
+                if rt.open_all_buckets || rt.open_buckets.contains(&bucket) {
+                    ids[ready] = id;
+                    ready += 1;
+                } else {
+                    rt.sig_buckets.entry(bucket).or_default().push(id);
+                }
+            }
+            ready
+        });
+        added += realtime_hash_candidates(u, &ids[..ready]);
     }
     added
 }
@@ -1697,6 +1900,21 @@ pub(super) fn realtime_sig_open(u: &Unit, hash: u64) -> usize {
         with_rt(|rt| rt.taken_backlog = taken);
     }
     with_rt(|rt| {
+        if !rt.open_all_buckets {
+            match rt.sig_meta.get(&hash).copied() {
+                Some((arity, Some(c_like))) => rt.open_bucket((arity, c_like)),
+                Some((arity, None)) => {
+                    rt.open_bucket((arity, false));
+                    rt.open_bucket((arity, true));
+                }
+                None => {
+                    rt.open_all_buckets = true;
+                    for (_, mut slots) in rt.sig_buckets.drain() {
+                        rt.hash_backlog.append(&mut slots);
+                    }
+                }
+            }
+        }
         let origin = rt.sig_origin.get(&hash).copied().unwrap_or(0);
         let way = rt.sig_way(hash);
         let slots = rt.sig_slots.get(&hash).cloned().unwrap_or_default();
@@ -1708,24 +1926,22 @@ pub(super) fn realtime_sig_open(u: &Unit, hash: u64) -> usize {
 pub(super) fn realtime_index_vtables(u: &Unit) -> usize {
     let cursor = with_rt(|rt| rt.vt_cursor);
     let (tables, end) = u.syms.vtables_from(cursor);
-    let mut added = 0;
-    for (addr, name) in tables {
-        added += with_rt(|rt| {
-            let mut n = 0;
+    with_rt(|rt| {
+        let mut added = 0;
+        for (addr, name) in tables {
             for key in crate::syms::vtable_name_keys(&name) {
                 if let Some(v) = rt.vt_keys.get_mut(key) {
                     v.push(addr);
                 } else {
                     rt.vt_keys.insert(key.to_string(), vec![addr]);
                 }
-                n += rt.called_words(u, addr, key, false, key);
-                if rt.shares.contains(key) { n += rt.called_words(u, addr, "-", true, key); }
+                added += rt.called_words(u, addr, key, false, key);
+                if rt.shares.contains(key) { added += rt.called_words(u, addr, "-", true, key); }
             }
-            n
-        });
-    }
-    with_rt(|rt| rt.vt_cursor = end);
-    added
+        }
+        rt.vt_cursor = end;
+        added
+    })
 }
 
 /// Records a call through one key and applies it to the vtables already indexed under that key.
@@ -1798,11 +2014,16 @@ pub(super) fn realtime_note(u: &Unit, id: u32) {
             let n = tables.iter().map(|&a| with_rt(|rt| rt.called_words(u, a, "-", true, key))).sum();
             (tables.len(), n)
         }
-        RtNote::Sig { hash, host, .. } => {
+        RtNote::Sig { hash, readable, host } => {
             // the gate: the slots taken under a called signature join only once it crosses (a
             // host call's signature does: native code can hold a fn pointer made anywhere)
             let open = with_rt(|rt| {
                 if !rt.sigs.insert(hash) { return false; }
+                if !rt.sig_meta.contains_key(&hash) {
+                    if let Some(arity) = parse_fn_ptr_arity(readable) {
+                        rt.sig_meta.insert(hash, (arity, None));
+                    }
+                }
                 let origin = rt.origin(&name);
                 rt.sig_origin.insert(hash, origin);
                 if host {
@@ -1891,7 +2112,7 @@ pub(super) unsafe fn realtime_walked(up: *mut Unit, id: u32, way: RtWay, origin:
 pub(super) unsafe fn realtime_send(up: *mut Unit, id: u32) -> Result<(), u8> {
     let u = &*up;
     let f = &u.fns[id as usize];
-    let why = if f.compiled { 0 } else if f.inflight { 1 } else if f.building { 2 } else if f.build_err.is_some() { 3 } else if !pipelined() { 4 }
+    let why = if f.compiled { 0 } else if f.inflight.load(Ordering::Acquire) { 1 } else if f.building { 2 } else if f.build_err.is_some() { 3 } else if !pipelined() { 4 }
         else if plain_path(u, id) { 5 } else if !queue::takes_jobs() { 6 } else { u8::MAX };
     if why != u8::MAX {
         return Err(why);
@@ -1925,8 +2146,7 @@ pub(super) unsafe fn realtime_give_back(up: *mut Unit, id: u32) {
         !std::mem::replace(&mut rt.scheduled, true)
     });
     if post {
-        let upn = up as usize;
-        owner::post_queued(owner::Class::Program, move || unsafe { realtime_step(upn as *mut Unit) });
+        post_realtime_step(up);
     }
 }
 
@@ -1953,14 +2173,13 @@ pub(super) unsafe fn reach_build(up: *mut Unit, id: u32) -> Result<(), usize> {
         RT_SPLIT[2].fetch_add(1, Ordering::Relaxed);
         let Some(post) = reach_back(up, id, w) else { return Err(3) };
         if post {
-            let upn = up as usize;
-            owner::post_queued(owner::Class::Program, move || unsafe { realtime_step(upn as *mut Unit) });
+            post_realtime_step(up);
         }
         return Ok(());
     }
     let free = |up: *mut Unit| {
         let f = &(&*up).fns[id as usize];
-        !SPEC_STOP.load(Ordering::SeqCst) && !(f.inflight || f.building || f.build_err.is_some())
+        !SPEC_STOP.load(Ordering::SeqCst) && !(f.inflight.load(Ordering::Acquire) || f.building || f.build_err.is_some())
     };
     enum Take { Walked(bool), Owner, Build, Begin(Begin), Rir(bool) }
     // (an always-O3 slot: its RIR in the take, its O3 build here, reach_o3)
@@ -2058,8 +2277,7 @@ pub(super) unsafe fn reach_build(up: *mut Unit, id: u32) -> Result<(), usize> {
         }
     };
     if post {
-        let upn = up as usize;
-        owner::post_queued(owner::Class::Program, move || unsafe { realtime_step(upn as *mut Unit) });
+        post_realtime_step(up);
     }
     Ok(())
 }
@@ -2068,11 +2286,12 @@ pub(super) unsafe fn reach_build(up: *mut Unit, id: u32) -> Result<(), usize> {
 /// walk reads the new code (realtime_walk_out). Some: installed (true: post a step); None: a live
 /// patch landed meanwhile (the owner builds it from the new source).
 pub(super) unsafe fn reach_back(up: *mut Unit, id: u32, w: BackWork) -> Option<bool> {
+    let mut guard = FlightGuard::new(up, w.slots.clone());
     let d = w.run();
     let r = owner::publish(|| {
         let _pub = RtPub::start(2, id, 0);
         let _keep = RtKeepOn::on();
-        match split_finish(up, d) {
+        match split_finish(up, d, &mut guard) {
             Split::Installed(_) if (&*up).fns[id as usize].compiled => {
                 let _ph = rt_ph(7);
                 Some(realtime_walk_out(up, id))
@@ -2095,7 +2314,7 @@ pub(super) unsafe fn reach_back(up: *mut Unit, id: u32, w: BackWork) -> Option<b
 pub(super) unsafe fn realtime_split(up: *mut Unit, id: u32, way: RtWay, origin: u32) -> bool {
     let u = &*up;
     let f = &u.fns[id as usize];
-    if f.compiled || f.inflight || f.building || f.build_err.is_some() || !pipelined() || !queue::takes_jobs() || plain_path(u, id)
+    if f.compiled || f.inflight.load(Ordering::Acquire) || f.building || f.build_err.is_some() || !pipelined() || !queue::takes_jobs() || plain_path(u, id)
         || relax_level(u, id) == 4 && u.tier1.is_some() || SPEC_STOP.load(Ordering::SeqCst) {
         return false;
     }
@@ -2142,8 +2361,9 @@ pub(super) unsafe fn realtime_back_for_wait(up: *mut Unit, id: u32) -> bool {
     let Some(RtBack(w)) = back else { return false };
     RT_SPLIT[3].fetch_add(1, Ordering::Relaxed);
     let _keep = RtKeepOn::on();
+    let mut guard = FlightGuard::new(up, w.slots.clone());
     let d = w.run();
-    let _ = split_finish(up, d);
+    let _ = split_finish(up, d, &mut guard);
     COMPILE_LAST.store(wall_ns(), Ordering::Relaxed);
     true
 }
@@ -2160,8 +2380,7 @@ pub(super) unsafe fn realtime_back_off_owner(up: *mut Unit, root: u32) -> bool {
     let Some(RtBack(w)) = back else { return false };
     RT_SPLIT[3].fetch_add(1, Ordering::Relaxed);
     if reach_back(up, root, w) == Some(true) {
-        let upn = up as usize;
-        owner::post_queued(owner::Class::Program, move || unsafe { realtime_step(upn as *mut Unit) });
+        post_realtime_step(up);
     }
     true
 }
@@ -2285,14 +2504,14 @@ pub(crate) unsafe fn realtime_reach(up: *mut Unit, roots: Vec<u32>, why: &'stati
 
 /// The vtables a body names, directly or under data objects it names: (start, name). Their
 /// called words pass the gate (reached code made the trait objects).
-pub(super) fn realtime_named_vtables(u: &Unit, refs: &CodeRefs) -> Vec<(u64, String)> {
+pub(super) fn realtime_named_vtables(u: &Unit, refs: CodeRefsRef<'_>) -> Vec<(u64, String)> {
     let mut idx = Vec::new();
     for &i in refs.data() { crate::syms::data_obj_vtables(u, i, &mut idx); }
     idx.into_iter().filter_map(|i| Some((u.syms.obj_info(i)?.0, u.syms.obj_name(i)?))).collect()
 }
 
 /// Direct code references and thunk words under non-vtable data objects.
-pub(super) fn realtime_ref_slots(u: &Unit, refs: &CodeRefs) -> Vec<u32> {
+pub(super) fn realtime_ref_slots(u: &Unit, refs: CodeRefsRef<'_>) -> Vec<u32> {
     let mut out = refs.slots().to_vec();
     for &i in refs.data() {
         if !u.syms.is_vtable_obj(i) { crate::syms::data_obj_thunks(u, i, &mut out); }
@@ -2316,7 +2535,7 @@ pub(super) fn realtime_seen(id: u32, dirty: bool) -> bool {
 /// walked; none when `id` is not real-time code. A diverging slot stays out (the walk stops
 /// there). An O2/O3 build or a verdict's rebuild can call slots the code it replaces did not
 /// (SPEC-V twins and their verified bodies are separate slots).
-pub(super) fn realtime_new_refs(u: &Unit, id: u32, refs: &CodeRefs, held_covered: bool, dirty: bool) -> Vec<u32> {
+pub(super) fn realtime_new_refs(u: &Unit, id: u32, refs: CodeRefsRef<'_>, held_covered: bool, dirty: bool) -> Vec<u32> {
     if !realtime_seen(id, dirty) {
         return Vec::new();
     }
@@ -2329,7 +2548,7 @@ pub(super) fn realtime_new_refs(u: &Unit, id: u32, refs: &CodeRefs, held_covered
 }
 
 /// Initial values referenced by a replacement whose fn pointers still need indexing.
-pub(super) fn realtime_new_statics(id: u32, refs: &CodeRefs, queued_covered: bool) -> Vec<u32> {
+pub(super) fn realtime_new_statics(id: u32, refs: CodeRefsRef<'_>, queued_covered: bool) -> Vec<u32> {
     if refs.statics().is_empty() {
         return Vec::new();
     }
@@ -2342,14 +2561,14 @@ pub(super) fn realtime_new_statics(id: u32, refs: &CodeRefs, queued_covered: boo
 }
 
 /// Vtables a replacement of real-time code names that the gate does not know as named yet.
-pub(super) fn realtime_new_named(u: &Unit, id: u32, refs: &CodeRefs) -> Vec<(u64, String)> {
+pub(super) fn realtime_new_named(u: &Unit, id: u32, refs: CodeRefsRef<'_>) -> Vec<(u64, String)> {
     if refs.data().is_empty() || !with_rt(|rt| rt.seen.contains(&id)) { return Vec::new(); }
     let named = realtime_named_vtables(u, refs);
     with_rt(|rt| named.into_iter().filter(|v| !rt.named.contains(&v.0)).collect())
 }
 
 /// Call-site notes of a replacement that the reach must read before the install.
-pub(super) fn realtime_new_notes(id: u32, refs: &CodeRefs, queued_covered: bool) -> Vec<u32> {
+pub(super) fn realtime_new_notes(id: u32, refs: CodeRefsRef<'_>, queued_covered: bool) -> Vec<u32> {
     if refs.notes().is_empty() { return Vec::new(); }
     with_rt(|rt| {
         if !rt.seen.contains(&id) { return Vec::new(); }
@@ -2364,7 +2583,7 @@ pub(super) fn realtime_new_notes(id: u32, refs: &CodeRefs, queued_covered: bool)
 /// hole because a real-time thread can call its new targets before the walk. It is reported and
 /// counted by std::relax::realtime_holes. A first successful install after a failed compile
 /// schedules its references for the walk.
-pub(super) unsafe fn realtime_installed(up: *mut Unit, id: u32, refs: &CodeRefs, site: &'static std::panic::Location<'static>) {
+pub(super) unsafe fn realtime_installed(up: *mut Unit, id: u32, refs: CodeRefsRef<'_>, site: &'static std::panic::Location<'static>) {
     if !RT_ANY.load(Ordering::Acquire) { return; }
     let u = &*up;
     // Keep the candidate index current even for code compiled by the walk.
@@ -2438,9 +2657,9 @@ pub(crate) unsafe fn realtime_before_install(up: *mut Unit, id: u32, relocs: &[r
         let u = &*up;
         // (a slot held for its own build in flight is not walked yet: this install waits for it)
         let refs = CodeRefs::of_relocs(u, relocs);
-        let new = realtime_new_refs(u, id, &refs, false, false);
-        let statics = realtime_new_statics(id, &refs, false);
-        let notes = realtime_new_notes(id, &refs, false);
+        let new = realtime_new_refs(u, id, refs.as_ref(), false, false);
+        let statics = realtime_new_statics(id, refs.as_ref(), false);
+        let notes = realtime_new_notes(id, refs.as_ref(), false);
         if new.is_empty() && statics.is_empty() && notes.is_empty() {
             return 0;
         }
@@ -2530,7 +2749,7 @@ impl Drop for RtBuild {
             !std::mem::replace(&mut rt.scheduled, true)
         });
         if post {
-            owner::post_queued(owner::Class::Program, move || unsafe { realtime_step(upn as *mut Unit) });
+            post_realtime_step(upn as *mut Unit);
         }
     }
 }
@@ -2539,7 +2758,8 @@ impl Drop for RtBuild {
 /// O3 already. RELAX_RT_TRACE: the tiers they run at now.
 pub(super) unsafe fn realtime_top_tier(up: *mut Unit, ids: &[u32]) {
     if !queue::takes_jobs() { return; }
-    let (mut base, mut o3, mut o2, mut o1) = (0, 0, 0, 0);
+    let (mut base, mut o3, mut o2, mut o1) = (Vec::new(), 0, 0, Vec::new());
+    let o2_seen = O2_SEEN.lock().unwrap_or_else(|e| e.into_inner());
     for &id in ids {
         let u = &*up;
         if (id as usize) >= u.fns.len() || !u.fns[id as usize].compiled || matches!(u.fns[id as usize].key, FnKey::Glue(..) | FnKey::Sandbox(_) | FnKey::Ctfe(_)) {
@@ -2549,19 +2769,20 @@ pub(super) unsafe fn realtime_top_tier(up: *mut Unit, ids: &[u32]) {
             o3 += 1;
             continue;
         }
-        let seen = O2_SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains(&(up as usize, id)));
+        let seen = o2_seen.as_ref().is_some_and(|m| m.contains(&(up as usize, id)));
         if u.fns[id as usize].base_code.load(Ordering::Relaxed) {
-            base += 1;
-            o2_base(up, id);
+            base.push(id);
         } else if seen {
             o2 += 1;
         } else {
-            o1 += 1;
-            o2_hot(up, id);
+            o1.push(id);
         }
     }
+    drop(o2_seen);
+    for &id in &base { o2_base(up, id); }
+    for &id in &o1 { o2_hot(up, id); }
     if rt_trace() {
-        eprintln!("relax rt: tiers of {} real-time slots: {} baseline, {} O1 (both queued for O2), {} O2, {} O3", ids.len(), base, o1, o2, o3);
+        eprintln!("relax rt: tiers of {} real-time slots: {} baseline, {} O1 (both queued for O2), {} O2, {} O3", ids.len(), base.len(), o1.len(), o2, o3);
     }
 }
 
@@ -2577,6 +2798,9 @@ pub(super) unsafe fn realtime_refs(up: *mut Unit, id: u32) -> (Vec<u32>, Vec<u32
         let f = &u.fns[id as usize];
         if !f.compiled {
             return Default::default();
+        }
+        if let Some(p) = f.alias_of {
+            return (vec![p], Vec::new(), Vec::new(), Vec::new());
         }
         // (every install records its code's references: code without a record is a hole the
         // audit names when the reach is done)
@@ -2619,4 +2843,133 @@ pub fn manifest_order(u: &Unit, order: Vec<u32>, present: usize) -> (Vec<u32>, u
     let n = out.len();
     out.extend(order[present..].iter().copied().filter(|id| !addset.contains(id)));
     (out, n)
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    fn realtime_arity_bucketing_matches_unbucketed_reach_on_open_and_late_sigs() {
+        isolated_test!(realtime_arity_bucketing_matches_unbucketed_reach_on_open_and_late_sigs);
+        for (text, arity) in [
+            ("fn( ) -> ()", Some(0)),
+            ("extern \"C\" fn(Map<A, (B, C)>, fn([T; {N}]) -> (D, E)) -> F", Some(2)),
+            ("fn(fn() -> fn(X, Y) -> Z, [u8; 2], ())", Some(3)),
+            ("fn(extern \"C\" fn(A, B) -> C) -> ()", Some(1)),
+            ("fn([A, B)) -> ()", None), ("fn(A,, B)", None), ("fn(A", None),
+            ("fn(A) ->", None), ("fn(A) -> (", None), ("fn(@) -> ()", None),
+            ("fn([u8; b')'])", None), ("unknown", None), ("extern \"C\" fn(A, ...) -> B", None),
+        ] {
+            assert_eq!(parse_fn_ptr_arity(text), arity, "{text}");
+        }
+
+        fn check_reach(u: &mut Unit, ids: &[u32], open: &[u64]) {
+            let mut expected: Vec<_> = ids.iter().copied().filter(|&id| open.contains(&realtime_slot_key(u, id).unwrap())).collect();
+            unsafe { realtime_step_for(u, u64::MAX); }
+            let mut actual = with_rt(|rt| rt.set.clone());
+            actual.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(actual, expected, "reach differed from hashing all candidates");
+        }
+
+        crate::borrowck::lazy::disable_gandalf();
+        let names = ["r0", "c0", "r1", "c1", "r2", "c2", "r3", "c3", "r4", "c4", "r5", "c5", "other", "late"];
+        let source = r#"#![no_std]
+            pub fn r0() {}                             pub extern "C" fn c0() {}
+            pub fn r1(_: u8) {}                        pub extern "C" fn c1(_: u8) {}
+            pub fn r2(_: u8, _: u8) {}                 pub extern "C" fn c2(_: u8, _: u8) {}
+            pub fn r3(_: u8, _: u8, _: u8) {}          pub extern "C" fn c3(_: u8, _: u8, _: u8) {}
+            pub fn r4(_: u8, _: u8, _: u8, _: u8) {}   pub extern "C" fn c4(_: u8, _: u8, _: u8, _: u8) {}
+            pub fn r5(_: u8, _: u8, _: u8, _: u8, _: u8) {} pub extern "C" fn c5(_: u8, _: u8, _: u8, _: u8, _: u8) {}
+            pub extern "C" fn other(_: u8, _: bool) {} pub extern "C" fn late(_: u8, _: u8) {}
+        "#;
+        let (mut u, ids) = crate::jit::tests::unit_of("rt_buckets", source, &names, false);
+        owner::call(owner::Class::Program, || {
+            use crate::types::{Abi, FnHeader};
+            unsafe { adopt_runtime_unit(&mut *u); }
+            let a = u.tcx.tys.u8_;
+            let ret = u.tcx.tys.unit;
+            let c2 = rt_sig_hash(&u, &[a, a], ret, true);
+            let r1 = rt_sig_hash(&u, &[a], ret, false);
+            let c0 = rt_sig_hash(&u, &[], ret, true);
+            let (&late, initial) = ids.split_last().unwrap();
+            realtime_index_candidates(&u, initial);
+            let call = rt_sig_note(&u, &[a, a], ret, true, false);
+            realtime_note(&u, u.syms.note(call).id);
+            assert!(with_rt(|rt| rt.sig_slots.is_empty() && rt.hash_backlog.is_empty()),
+                "a call alone must wait for a crossing");
+
+            let header = FnHeader { abi: Abi::C, ..FnHeader::RUST };
+            let fp = u.tcx.tys.intern(TyKind::FnPtr(u.tcx.tys.mk_list(&[a, a]), ret, header, 0));
+            realtime_cross_sources(&u, &[], &[fp]);
+            realtime_cross_step(&u);
+            with_rt(|rt| {
+                assert_eq!(rt.sig_meta[&c2], (2, Some(true)));
+                assert!(rt.hash_backlog.len() == 2 && [ids[5], ids[12]].iter().all(|id| rt.hash_backlog.contains(id)),
+                    "only two-parameter C slots should be promoted");
+                assert_eq!(rt.sig_buckets.len(), 11);
+                assert!(rt.sig_slots.is_empty(), "promotion must defer hashing to the owner step");
+                rt.taken_backlog.extend_from_slice(&ids); // includes duplicates and a newly taken slot
+            });
+            check_reach(&mut u, &ids, &[c2]);
+            with_rt(|rt| {
+                assert!(rt.set.contains(&late));
+                assert_eq!(rt.sig_slots.values().map(Vec::len).sum::<usize>(), 3, "hash each matching-bucket slot once");
+            });
+
+            let host = rt_sig_note(&u, &[a], ret, false, true);
+            realtime_note(&u, u.syms.note(host).id);
+            with_rt(|rt| {
+                assert_eq!(rt.sig_meta[&r1], (1, None));
+                assert!(rt.hash_backlog.len() == 2 && [ids[2], ids[3]].iter().all(|id| rt.hash_backlog.contains(id)),
+                    "host note should promote both ABI classes");
+            });
+            check_reach(&mut u, &ids, &[c2, r1]);
+
+            let unknown = RtNote::Sig { hash: c0, readable: "unknown", host: true }.name();
+            realtime_note(&u, u.syms.note(unknown).id);
+            assert!(with_rt(|rt| rt.open_all_buckets && rt.sig_buckets.is_empty()), "unknown spelling must promote every bucket");
+            check_reach(&mut u, &ids, &[c2, r1, c0]);
+        });
+    }
+
+    #[test]
+    fn realtime_wake_none_defers_until_first_present_and_wakes_on_urgent() {
+        isolated_test!(realtime_wake_none_defers_until_first_present_and_wakes_on_urgent);
+        crate::borrowck::lazy::disable_gandalf();
+        let (mut u, ids) = crate::jit::tests::unit_of("rt_defer", "#![no_std] pub fn body() {}", &["body"], false);
+        let up = &mut *u as *mut Unit;
+        unsafe { adopt_runtime_unit(up); }
+        extern "C" fn wake() {}
+        for trigger in ["poll", "compiled", "lazy", "arm", "wake", "present", "thread"] {
+            live_needs_present(true);
+            FIRST_PRESENT.store(false, Ordering::Release);
+            with_rt(|rt| rt.urgent = false);
+            let mark = __relax_realtime(0, 0, 0, 0);
+            let mut ticket = owner::call(owner::Class::Program, || unsafe { realtime_mark_slots(up, ids.clone()) });
+            assert!(with_rt(|rt| rt.deferred_startup && !rt.scheduled), "{trigger}: mark started walking");
+            assert!(RT_DONE.load(Ordering::Acquire) < mark && realtime_pending() > 0);
+            assert!(RT_DUE.lock().unwrap().iter().all(|&(t, _)| t != mark));
+            match trigger {
+                "poll" => { __relax_realtime_ready(ticket); }
+                "compiled" => { __relax_realtime_compiled(ticket); }
+                "lazy" => { __relax_realtime_lazy(ticket); }
+                "arm" => __relax_realtime_arm(true),
+                "wake" => ticket = __relax_realtime(0, 0, 0, wake as *const () as usize),
+                "present" => relax_first_present(),
+                _ => __relax_realtime_thread(),
+            }
+            assert!(with_rt(|rt| rt.urgent && !rt.deferred_startup), "{trigger}: still deferred");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while RT_DONE.load(Ordering::Acquire) < ticket {
+                assert!(std::time::Instant::now() < deadline, "{trigger}: reach did not finish");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!(realtime_pending(), 0, "{trigger}");
+            assert_eq!(__relax_realtime_holes(), 0, "{trigger}");
+            assert_eq!(__relax_realtime_misses(), 0, "{trigger}");
+            if trigger == "arm" { __relax_realtime_arm(false); }
+        }
+    }
 }

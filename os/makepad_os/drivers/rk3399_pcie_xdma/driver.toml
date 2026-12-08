@@ -1,0 +1,32 @@
+# MakepadOS source-driver manifest. The driver manager loads this crate only when the hardware
+# matches, compiles it ahead of time and caches the result.
+
+[driver]
+name = "rk3399_pcie_xdma"
+crate = "makepad-os-driver-rk3399-pcie-xdma"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+entry = "src/lib.rs"
+# Pure safe Rust: hardware MMIO/DMA is supplied by the kernel through safe capabilities.
+allow_unsafe = false
+# The root complex comes up at boot; the XDMA engine binds again whenever the FPGA endpoint
+# reappears after an FPGA (re)boot.
+load_stage = "both"
+
+[match]
+dtb_compatible = ["rockchip,rk3399-pcie"]
+pci = ["10ee:7022"]
+
+[capabilities]
+# APB client/core registers, the AXI outbound window (config region 0 + MEM regions), GRF for the PHY.
+mmio = [
+    { name = "apb", base = 0xfd000000, len = 0x01000000 },
+    { name = "axi", base = 0xf8000000, len = 0x02000000 },
+    { name = "mem", base = 0xfa000000, len = 0x01e00000 },
+    { name = "grf", base = 0xff770000, len = 0x00010000 },
+]
+gpio = ["GPIO2_C2"]        # PERST#
+cru_resets = ["pcie_core", "pcie_mgmt", "pcie_mgmt_sticky", "pcie_pipe", "pcie_pm", "pcie_pclk", "pcie_aclk", "pcie_phy"]
+irq = true
+# RK3399 PCIe is not cache coherent: descriptor rings and buffers must be non-cacheable.
+dma = "noncoherent"

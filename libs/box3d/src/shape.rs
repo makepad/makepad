@@ -1097,7 +1097,15 @@ pub fn get_shape_centroid(shape: &Shape) -> Vec3 {
         ShapeGeometry::Capsule(capsule) => lerp(capsule.center1, capsule.center2, 0.5),
         ShapeGeometry::Tube(tube) => crate::tube::compute_tube_mass(tube, 1.0).center,
         ShapeGeometry::Field(field) => crate::math_functions::aabb_center(field.bounds()),
-        ShapeGeometry::BoxSet(set) => box_set::compute_box_set_mass(set, 1.0).center,
+        ShapeGeometry::BoxSet(set) => {
+            // A set built without mass data has no center of mass: use its bounds' center.
+            let mass = box_set::compute_box_set_mass(set, 1.0);
+            if mass.mass > 0.0 {
+                mass.center
+            } else {
+                set.bounds().map_or(Vec3::ZERO, crate::math_functions::aabb_center)
+            }
+        }
         ShapeGeometry::Compound(compound) => {
             let aabb = crate::compound::compute_compound_aabb(compound, Transform::IDENTITY);
             crate::math_functions::aabb_center(aabb)

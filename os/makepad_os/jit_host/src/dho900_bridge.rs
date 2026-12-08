@@ -1,0 +1,473 @@
+//! Bare-metal Rigol DHO924S hardware C-ABI bridge for JITted `makepad-dso`.
+//!
+//! Exports and registers the four exact `extern "C"` host symbols consumed by `makepad-dso`:
+//! - `__mkp_dho900_configure`: configures Zynq FPGA timebase, WPU gain, TPU edge trigger & auto mode
+//! - `__mkp_dho900_capture`: arms SCU, performs XDMA C2H DMA scatter-gather readout, unpacks CH1..CH4
+//! - `__mkp_dho900_panel_read`: non-blocking read of raw bytes from Front-Panel MCU UART0
+//! - `__mkp_dho900_panel_write`: write raw bytes (LEDs / power-cancel / UI-loaded) to UART0
+
+use crate::hal_mali::{PalClock, PalMmio};
+use dho900_fpga::acq_tpu_wpu::{
+    self as acq, CaptureConfig, CaptureError, FrameError, FrameSource, Levels, Timebase, Trigger,
+    HEADER_WORDS,
+};
+use dho900_fpga::adc_spu::reg::{
+    ADC_CTRL, DDR_STATUS, FRAME_CTRL, SCU_CTRL, SCU_MODE, SPU_CTRL,
+};
+use dho900_fpga::bus::{Fpga, MmioFpga};
+use dho900_fpga::fpga_boot::{REG_VERSION, VERSION_MAIN};
+use dho900_input::uart::{Dw8250, UART0_BASE};
+use dho900_input::UartBus;
+use makepad_os_core::abi::{KernelPalTable, PciDeviceDesc, DMA_FLAG_BELOW_4G};
+use makepad_os_core::drv::DmaMem;
+use makepad_os_std_shim as shim;
+use rk3399_pcie_xdma::pcie_rc::{XDMA_DEVICE, XDMA_VENDOR};
+use rk3399_pcie_xdma::xdma::{Bar1Bus, Completion, DmaRing, Xdma};
+use std::sync::Mutex;
+
+const EINVAL: i32 = 22;
+const ENODEV: i32 = 19;
+const EIO: i32 = 5;
+
+#[inline]
+fn dma_barrier() {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: ensures Normal-NC DMA writes/reads complete before/after XDMA scatter-gather transfers.
+    unsafe {
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Physically contiguous 32-bit DMA buffer allocated through `KernelPalTable::dma_alloc`.
+struct PalDmaBuf {
+    pal: &'static KernelPalTable,
+    va: u64,
+    pa: u64,
+    len: usize,
+}
+
+impl PalDmaBuf {
+    fn alloc(pal: &'static KernelPalTable, min_bytes: usize) -> Option<Self> {
+        let bytes = min_bytes.max(4096).next_multiple_of(4096);
+        let mut va = 0u64;
+        let mut pa = 0u64;
+        let rc = (pal.dma_alloc)(bytes, DMA_FLAG_BELOW_4G, &mut va, &mut pa);
+        if rc != 0 || va == 0 || pa == 0 {
+            return None;
+        }
+        dma_barrier();
+        Some(Self { pal, va, pa, len: bytes })
+    }
+}
+
+impl Drop for PalDmaBuf {
+    fn drop(&mut self) {
+        if self.va != 0 {
+            let _ = (self.pal.dma_free)(self.va);
+        }
+    }
+}
+
+impl DmaMem for PalDmaBuf {
+    fn bus(&self) -> u64 {
+        self.pa
+    }
+    fn len(&self) -> usize {
+        self.len
+    }
+    fn read(&self, off: usize, dst: &mut [u8]) {
+        assert!(off.checked_add(dst.len()).is_some_and(|end| end <= self.len));
+        dma_barrier();
+        // SAFETY: `self.va` is a valid Normal-NC DMA mapping of `self.len` bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (self.va + off as u64) as *const u8,
+                dst.as_mut_ptr(),
+                dst.len(),
+            );
+        }
+    }
+    fn write(&self, off: usize, src: &[u8]) {
+        assert!(off.checked_add(src.len()).is_some_and(|end| end <= self.len));
+        // SAFETY: `self.va` is a valid Normal-NC DMA mapping of `self.len` bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                src.as_ptr(),
+                (self.va + off as u64) as *mut u8,
+                src.len(),
+            );
+        }
+        dma_barrier();
+    }
+    fn r32(&self, off: usize) -> u32 {
+        assert!(off.checked_add(4).is_some_and(|end| end <= self.len));
+        dma_barrier();
+        // SAFETY: `self.va + off` is 4-byte accessible within the DMA mapping.
+        unsafe { ((self.va + off as u64) as *const u32).read_volatile() }
+    }
+    fn w32(&self, off: usize, v: u32) {
+        assert!(off.checked_add(4).is_some_and(|end| end <= self.len));
+        // SAFETY: `self.va + off` is 4-byte accessible within the DMA mapping.
+        unsafe { ((self.va + off as u64) as *mut u32).write_volatile(v) };
+        dma_barrier();
+    }
+    fn r64(&self, off: usize) -> u64 {
+        assert!(off.checked_add(8).is_some_and(|end| end <= self.len));
+        dma_barrier();
+        // SAFETY: `self.va + off` is 8-byte accessible within the DMA mapping.
+        unsafe { ((self.va + off as u64) as *const u64).read_volatile() }
+    }
+    fn w64(&self, off: usize, v: u64) {
+        assert!(off.checked_add(8).is_some_and(|end| end <= self.len));
+        // SAFETY: `self.va + off` is 8-byte accessible within the DMA mapping.
+        unsafe { ((self.va + off as u64) as *mut u64).write_volatile(v) };
+        dma_barrier();
+    }
+}
+
+struct XdmaFrameSource<'a> {
+    xdma: &'a mut Xdma<PalMmio>,
+    ring: &'a DmaRing<PalDmaBuf>,
+    sample_buf: &'a PalDmaBuf,
+    clock: PalClock,
+}
+
+impl FrameSource for XdmaFrameSource<'_> {
+    fn read_frame(&mut self, buf: &mut [u8]) -> Result<(), FrameError> {
+        if buf.len() > self.sample_buf.len() {
+            return Err(FrameError);
+        }
+        self.xdma
+            .read_c2h(0, self.ring, self.sample_buf.bus(), buf.len(), &self.clock, Completion::Poll)
+            .map_err(|_| FrameError)?;
+        self.sample_buf.read(0, buf);
+        Ok(())
+    }
+}
+
+struct AcqBridge {
+    pal: &'static KernelPalTable,
+    xdma: Xdma<PalMmio>,
+    ring: DmaRing<PalDmaBuf>,
+    sample_buf: PalDmaBuf,
+    fpga: Fpga<MmioFpga<Bar1Bus<PalMmio>>>,
+    ch_mask: u8,
+    points: u32,
+    auto_trig: bool,
+    captures: i64,
+}
+
+static ACQ_BRIDGE: Mutex<Option<AcqBridge>> = Mutex::new(None);
+static PANEL_UART: Mutex<Option<Dw8250<PalMmio>>> = Mutex::new(None);
+
+/// Probe Xilinx XDMA (`10ee:7022`) BAR0/BAR1, initialize the Zynq FPGA acquisition bridge and
+/// Front-Panel MCU UART0, and register all four `__mkp_dho900_*` C-ABI symbols with `std_shim`.
+pub fn init(pal: &'static KernelPalTable) {
+    // Always register the 4 host symbols so JITted code links cleanly even if PCIe is absent.
+    for (name, addr) in [
+        ("__mkp_dho900_configure", __mkp_dho900_configure as *const () as usize),
+        ("__mkp_dho900_capture", __mkp_dho900_capture as *const () as usize),
+        ("__mkp_dho900_panel_read", __mkp_dho900_panel_read as *const () as usize),
+        ("__mkp_dho900_panel_write", __mkp_dho900_panel_write as *const () as usize),
+    ] {
+        if !shim::register_host_symbol(name, addr) {
+            println!("[dho900-bridge] WARNING: host symbol table full registering {name}");
+        }
+    }
+
+    // Front-Panel MCU UART0 (`0xff18_0000`) is already initialized at 1.5 Mbaud 8N1 by the RK3399 kernel.
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut guard = PANEL_UART.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(Dw8250::new(PalMmio::from_pa(UART0_BASE)));
+        }
+    }
+
+    // Probe PCIe bus for Xilinx XDMA (`10ee:7022`) via `KernelPalTable`.
+    let mut acq_guard = ACQ_BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
+    if acq_guard.is_some() {
+        return;
+    }
+
+    let dev_count = (pal.pci_device_count)();
+    let mut found_idx = None;
+    for idx in 0..dev_count {
+        let mut desc = PciDeviceDesc::default();
+        if (pal.pci_device_info)(idx, &mut desc) == 0
+            && desc.vendor_id == XDMA_VENDOR
+            && desc.device_id == XDMA_DEVICE
+        {
+            found_idx = Some(idx);
+            break;
+        }
+    }
+    let Some(pci_idx) = found_idx else {
+        println!("[dho900-bridge] Xilinx XDMA 10ee:7022 not present on PCIe ({dev_count} devices)");
+        return;
+    };
+
+    let (mut bar0_va, mut bar0_sz) = (0u64, 0u64);
+    let (mut bar1_va, mut bar1_sz) = (0u64, 0u64);
+    if (pal.pci_map_bar)(pci_idx, 0, 0, &mut bar0_va, &mut bar0_sz) != 0 || bar0_va == 0 {
+        println!("[dho900-bridge] failed to map XDMA BAR0");
+        return;
+    }
+    if (pal.pci_map_bar)(pci_idx, 1, 0, &mut bar1_va, &mut bar1_sz) != 0 || bar1_va == 0 {
+        println!("[dho900-bridge] failed to map Zynq FPGA BAR1");
+        return;
+    }
+
+    let mut xdma = match Xdma::probe(PalMmio::from_va(bar0_va)) {
+        Ok(x) => x,
+        Err(e) => {
+            println!("[dho900-bridge] XDMA probe failed: {e:?}");
+            return;
+        }
+    };
+    xdma.timeout_ns = 150_000_000;
+
+    let bar1 = Bar1Bus::new(PalMmio::from_va(bar1_va));
+    let ver = bar1.rd(REG_VERSION);
+    let ddr_st = bar1.rd(DDR_STATUS);
+    let spu_c = bar1.rd(SPU_CTRL);
+    let frm_c = bar1.rd(FRAME_CTRL);
+    let adc_c = bar1.rd(ADC_CTRL);
+    let scu_c = bar1.rd(SCU_CTRL);
+    let scu_m = bar1.rd(SCU_MODE);
+
+    if ver != VERSION_MAIN || (ddr_st & (1 << 29)) == 0 {
+        println!("[dho900-bridge] FPGA not in MAIN/DDR-ready state (ver={ver:#x}, ddr={ddr_st:#x})");
+        return;
+    }
+
+    let (Some(desc_buf), Some(wb_buf), Some(sample_buf)) = (
+        PalDmaBuf::alloc(pal, 4096),
+        PalDmaBuf::alloc(pal, 4096),
+        PalDmaBuf::alloc(pal, 256 * 1024),
+    ) else {
+        println!("[dho900-bridge] failed to allocate XDMA DMA32 ring/sample buffers");
+        return;
+    };
+    let Ok(ring) = DmaRing::new(desc_buf, wb_buf) else {
+        println!("[dho900-bridge] failed to build XDMA DmaRing");
+        return;
+    };
+
+    let mut fpga = Fpga::new(MmioFpga(Bar1Bus::new(PalMmio::from_va(bar1_va))));
+    // Seed write-only register shadows from live FPGA registers to preserve boot calibration.
+    fpga.sh.set(SPU_CTRL, spu_c);
+    fpga.sh.set(FRAME_CTRL, frm_c | 0x2000_0000);
+    fpga.sh.set(ADC_CTRL, adc_c);
+    fpga.sh.set(SCU_CTRL, scu_c);
+    let scu_mode_init = (scu_m & !((1 << 26) | (1 << 24))) | (1 << 23);
+    fpga.sh.set(SCU_MODE, scu_mode_init);
+    fpga.wr(SCU_MODE, scu_mode_init);
+
+    let clock = PalClock::new(pal);
+    acq::set_timebase(
+        &mut fpga,
+        &clock,
+        &Timebase { ch_mask: 0x1, rate_hz: 1_000_000, depth: 1000, post_points: 500, k: 1 },
+    );
+    acq::set_channel_gain(&mut fpga, 0x1, 0, &acq::wpu_gain(1.0, None));
+    acq::set_trigger(
+        &mut fpga,
+        &Trigger::Edge { ch: 1, rising: true, level_nv: 0 },
+        &Levels::new(1_000_000_000),
+    );
+    acq::set_auto(&mut fpga, true, 100_000_000, 0);
+
+    let (h2c, c2h) = xdma.channels();
+    println!(
+        "[dho900-bridge] LIVE XDMA (h2c={h2c}, c2h={c2h}) + Zynq FPGA ver={ver:#x} ddr={ddr_st:#x}"
+    );
+    *acq_guard = Some(AcqBridge {
+        pal,
+        xdma,
+        ring,
+        sample_buf,
+        fpga,
+        ch_mask: 0x1,
+        points: 1000,
+        auto_trig: true,
+        captures: 0,
+    });
+}
+
+/// Configure FPGA/ADC acquisition parameters. Returns `0` on success or negative errno.
+#[no_mangle]
+pub extern "C" fn __mkp_dho900_configure(
+    ch_mask: u8,
+    rate_hz: u64,
+    points: u32,
+    volts_per_div: f64,
+    trig_ch: u8,
+    trig_rising: u8,
+    trig_level_v: f64,
+    auto_trig: u8,
+) -> i32 {
+    let mut guard = ACQ_BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(eng) = guard.as_mut() else {
+        return -ENODEV;
+    };
+
+    let mask = if ch_mask & 0x0f == 0 { 0x01 } else { ch_mask & 0x0f };
+    let depth = points.clamp(64, 1_000_000);
+    let rate = rate_hz.max(1_000);
+    let vpd = if volts_per_div.is_finite() && volts_per_div > 0.0 {
+        volts_per_div
+    } else {
+        1.0
+    };
+    let scale_nv = ((vpd * 1e9) as i64).clamp(1_000_000, 100_000_000_000);
+    let trig_source = trig_ch.clamp(1, 4);
+    let level_nv = if trig_level_v.is_finite() {
+        (trig_level_v * 1e9) as i64
+    } else {
+        0
+    };
+    let auto_on = auto_trig != 0;
+
+    let clock = PalClock::new(eng.pal);
+    acq::set_timebase(
+        &mut eng.fpga,
+        &clock,
+        &Timebase { ch_mask: mask, rate_hz: rate, depth, post_points: depth / 2, k: 1 },
+    );
+    let unity = acq::wpu_gain(1.0, None);
+    for ch in 0..4 {
+        if mask & (1 << ch) != 0 {
+            acq::set_channel_gain(&mut eng.fpga, mask, ch, &unity);
+        }
+    }
+    acq::set_trigger(
+        &mut eng.fpga,
+        &Trigger::Edge { ch: trig_source, rising: trig_rising != 0, level_nv },
+        &Levels::new(scale_nv),
+    );
+    let timebase_ps = (u128::from(depth) * 1_000_000_000_000u128 / (u128::from(rate) * 10))
+        .clamp(1_000, 100_000_000_000_000) as u64;
+    acq::set_auto(&mut eng.fpga, auto_on, timebase_ps, 0);
+
+    eng.ch_mask = mask;
+    eng.points = depth;
+    eng.auto_trig = auto_on;
+    0
+}
+
+/// Capture one live acquisition frame via XDMA C2H and unpack per-channel `u16` samples into
+/// `out_samples` (`4 * cap_per_ch` slots) and `out_counts` (`4` u32s).
+///
+/// Returns `> 0` (hardware frame sequence counter) on success, `0` on trigger timeout, `< 0` on error.
+#[no_mangle]
+pub extern "C" fn __mkp_dho900_capture(
+    ch_mask: u8,
+    out_samples: *mut u16,
+    cap_per_ch: u32,
+    out_counts: *mut u32,
+    out_forced: *mut u8,
+) -> i64 {
+    if out_samples.is_null() || out_counts.is_null() || cap_per_ch == 0 {
+        return -i64::from(EINVAL);
+    }
+    let mut guard = ACQ_BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(eng) = guard.as_mut() else {
+        return -i64::from(ENODEV);
+    };
+
+    let eff_mask = if ch_mask & 0x0f != 0 { ch_mask & 0x0f } else { eng.ch_mask };
+    let pts = eng.points.min(cap_per_ch.saturating_add(HEADER_WORDS as u32)).max(64);
+    let ratio = acq::ratio_for_mask(eff_mask);
+    let need_bytes = (2 * ratio * acq::roundup8(pts)) as usize;
+    if need_bytes > eng.sample_buf.len() {
+        let Some(bigger) = PalDmaBuf::alloc(eng.pal, need_bytes) else {
+            return -i64::from(EIO);
+        };
+        eng.sample_buf = bigger;
+    }
+
+    let clock = PalClock::new(eng.pal);
+    let cfg = CaptureConfig {
+        ch_mask: eff_mask,
+        first: 0,
+        points: pts,
+        timeout_ns: 120_000_000,
+        force_after_ns: eng.auto_trig.then_some(30_000_000),
+    };
+    let mut src = XdmaFrameSource {
+        xdma: &mut eng.xdma,
+        ring: &eng.ring,
+        sample_buf: &eng.sample_buf,
+        clock,
+    };
+
+    match acq::capture(&mut eng.fpga, &clock, &mut src, &cfg) {
+        Ok(cap) => {
+            eng.captures = eng.captures.saturating_add(1).max(1);
+            let unpacked = acq::unpack(&cap.frame, eff_mask, HEADER_WORDS);
+            let cap_usize = cap_per_ch as usize;
+            for ch in 0..4 {
+                let samples = &unpacked[ch];
+                let n = samples.len().min(cap_usize);
+                // SAFETY: caller provides `out_samples` of `4 * cap_per_ch` u16s and `out_counts` of 4 u32s.
+                unsafe {
+                    if n > 0 {
+                        core::ptr::copy_nonoverlapping(
+                            samples.as_ptr(),
+                            out_samples.add(ch * cap_usize),
+                            n,
+                        );
+                    }
+                    out_counts.add(ch).write(n as u32);
+                }
+            }
+            if !out_forced.is_null() {
+                // SAFETY: non-null caller output pointer for forced-trigger flag.
+                unsafe { out_forced.write(u8::from(cap.forced)) };
+            }
+            eng.captures
+        }
+        Err(CaptureError::NoTrigger) => 0,
+        Err(CaptureError::Frame) => -i64::from(EIO),
+    }
+}
+
+/// Non-blocking read of raw bytes from Front-Panel MCU UART0. Returns bytes read (`>= 0`) or `< 0`.
+#[no_mangle]
+pub extern "C" fn __mkp_dho900_panel_read(out: *mut u8, cap: usize) -> isize {
+    if out.is_null() {
+        return -(EINVAL as isize);
+    }
+    if cap == 0 {
+        return 0;
+    }
+    let mut guard = PANEL_UART.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(uart) = guard.as_mut() else {
+        return -(ENODEV as isize);
+    };
+    // SAFETY: caller guarantees `out` points to `cap` writable bytes.
+    let buf = unsafe { core::slice::from_raw_parts_mut(out, cap) };
+    uart.read(buf) as isize
+}
+
+/// Write raw bytes (LEDs / power-cancel / UI-loaded) to Front-Panel MCU UART0.
+#[no_mangle]
+pub extern "C" fn __mkp_dho900_panel_write(data: *const u8, len: usize) -> isize {
+    if data.is_null() && len > 0 {
+        return -(EINVAL as isize);
+    }
+    if len == 0 {
+        return 0;
+    }
+    let mut guard = PANEL_UART.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(uart) = guard.as_mut() else {
+        return -(ENODEV as isize);
+    };
+    // SAFETY: caller guarantees `data` points to `len` readable bytes.
+    let slice = unsafe { core::slice::from_raw_parts(data, len) };
+    uart.write(slice);
+    len as isize
+}

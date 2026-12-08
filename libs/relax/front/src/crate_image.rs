@@ -10,9 +10,8 @@ use crate::{
 };
 use std::sync::Arc;
 
-// Expansion-made imports retain each path and its visibility in file images and replay.
-// An item's relax-api hint attributes stay on it, rewritten (item_hints), instead of expanding.
-pub const VERSION: u32 = 32;
+// Collected modules store the restricting module of a single import beside its flags.
+pub const VERSION: u32 = 34;
 
 pub(crate) mod strings;
 
@@ -288,7 +287,7 @@ impl Codec for crate::lexer::T {
     }
     fn get(r: &mut Decode<'_>) -> Option<Self> {
         let n = u8::get(r)?;
-        if n > Self::DocComment as u8 {
+        if n > Self::LazyBody as u8 {
             return None;
         }
         Some(unsafe { std::mem::transmute::<u8, Self>(n) })

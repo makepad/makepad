@@ -241,7 +241,7 @@ pub fn script_mod(vm: &mut ScriptVm) {
 
     // `host.request` refuses a heap no embedder tagged, before it reads the
     // args, roots a callback or touches the queue: only a host client asks.
-    vm.add_method(
+    vm.add_method_fn(
         host,
         id_lut!(request),
         script_args_def!(service = NIL, args = NIL, on_result = NIL),
@@ -297,7 +297,7 @@ pub fn script_mod(vm: &mut ScriptVm) {
         },
     );
 
-    vm.add_method(host, id_lut!(capabilities), script_args_def!(), |vm, _args| {
+    vm.add_method_fn(host, id_lut!(capabilities), script_args_def!(), |vm, _args| {
         let heap_key = vm.heap_key();
         let caps = BRIDGE.with(|b| b.borrow().caps.get(&heap_key).cloned().unwrap_or_default());
         let array = vm.heap_mut().new_array();
@@ -308,7 +308,7 @@ pub fn script_mod(vm: &mut ScriptVm) {
         array.into()
     });
 
-    vm.add_method(host, id_lut!(has), script_args_def!(cap = NIL), |vm, args| {
+    vm.add_method_fn(host, id_lut!(has), script_args_def!(cap = NIL), |vm, args| {
         let cap_val = script_value!(vm, args.cap);
         let mut cap = None;
         vm.string_with(cap_val, |_vm, s| cap = Some(s.to_string()));

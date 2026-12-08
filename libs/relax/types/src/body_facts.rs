@@ -3,9 +3,9 @@
 
 use crate::borrowck::{event::BorrowError, field_views::{FvRecordRaw, RelaxedRecord}};
 use crate::fxhash::{FxBuild, HashMap};
-use crate::lint::{AttrKey, Reported};
+use crate::lint::{AttrKey, Level, Reported};
 use crate::lint_dead::BodyInfo;
-use crate::program::{capture_import_uses, outside_capture, record_import_uses, DefId, DefKind, ImportUses, Program, Sym};
+use crate::program::{capture_import_uses, outside_capture, record_import_uses, DefId, DefKind, ImportUses, Program, Sym, NO_DEF};
 use relax_session::sync::Mutex;
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -37,6 +37,8 @@ thread_local! {
     static OWNER: Cell<Option<DefId>> = const { Cell::new(None) };
     /// This owner's side effects, kept off the shared sinks until its scope ends.
     static BUFFER: RefCell<BodyFacts> = RefCell::new(BodyFacts::default());
+    /// A reused crate's nested body check has no facts to publish.
+    static DISCARD: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Names a stored body's definitions, modules, crates and names by index into the store's table
@@ -78,8 +80,135 @@ pub(crate) fn read_u32(bytes: &mut &[u8]) -> Option<u32> {
     Some(x)
 }
 
+/// Consumes a length-prefixed UTF-8 text.
+pub(crate) fn read_str(bytes: &mut &[u8]) -> Option<String> {
+    let n = read_u32(bytes)? as usize;
+    let s = String::from_utf8(bytes.get(..n)?.to_vec()).ok()?;
+    *bytes = &bytes[n..];
+    Some(s)
+}
+
+/// Writes a length-prefixed UTF-8 text.
+pub(crate) fn write_str(out: &mut Vec<u8>, s: &str) -> Option<()> {
+    out.extend_from_slice(&u32::try_from(s.len()).ok()?.to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+    Some(())
+}
+
+/// A body's lint report as its stored verdict keeps it: its position relative to the start of
+/// its owner's item (`owner_place`) and its line's text after the place (`path:line:col: `), so a
+/// replay reports it where the item is now, lines above it added or removed.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct StoredReport {
+    pub level: Level,
+    /// The lint (a hard error of the check is never stored).
+    pub lint: &'static str,
+    /// The definition whose scope it was reported in (NO_DEF: none).
+    pub def: DefId,
+    /// Its position less the owner's item start.
+    pub rel: u32,
+    /// The line after its place: `warning: msg [lint]`.
+    pub tail: String,
+}
+
+/// An expectation (`#[expect(..)]` name) a body met, as its stored verdict keeps it: the
+/// attribute's token relative to the item that carries it, or for a module file's inner
+/// attributes (`root`) its token in that file. Both stand while the body's key does: the tokens
+/// between are the item's own text, or the file's inner attributes (cache/items.rs: interface text).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct StoredFulfilled {
+    /// The owner, an enclosing item, or (`root`) the module whose file holds the attribute.
+    pub anchor: DefId,
+    pub root: bool,
+    /// The attribute's token less the anchor item's first token (`root`: the token itself).
+    pub delta: i32,
+    /// The name's index in the attribute.
+    pub name: u32,
+}
+
+/// Owner `d`'s item in its file's own text (not in a lazily parsed body's part): (file, start,
+/// end). A stored verdict places its reports and notes relative to the start: the item's text
+/// is its body's key and its crate's interface byte for byte (cache/items.rs).
+fn owner_place(prog: &Program, d: DefId) -> Option<(u32, u32, u32)> {
+    let def = prog.def(d);
+    let pf = prog.files.get(def.file as usize)?;
+    if !pf.ast.has_item(def.item) { return None; }
+    let it = pf.ast.item(def.item);
+    (it.lo <= it.hi && (it.hi as usize) <= pf.src.len()).then_some((def.file, it.lo, it.hi))
+}
+
+/// The index of the token of `file` that starts at byte `pos`.
+fn tok_at(prog: &Program, file: u32, pos: u32) -> Option<u32> {
+    let toks = &prog.files.get(file as usize)?.toks;
+    let (mut lo, mut hi) = (0usize, toks.len());
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if toks.get(mid)?.lo < pos { lo = mid + 1 } else { hi = mid }
+    }
+    (toks.get(lo)?.lo == pos).then_some(lo as u32)
+}
+
+/// Whether item `d`'s attribute list holds the attribute whose tokens start at `tok`.
+fn item_has_attr(prog: &Program, d: DefId, tok: u32) -> bool {
+    let def = prog.def(d);
+    let Some(pf) = prog.files.get(def.file as usize) else { return false };
+    pf.ast.has_item(def.item) && pf.ast.list(pf.ast.item(def.item).attrs).iter().any(|a| a.toks.lo == tok)
+}
+
+/// `key`, an expectation body `owner` (in `place`) met, as a stored verdict keeps it: an
+/// attribute of the owner's item or in its text, of an enclosing item, or a module file's inner
+/// attribute (lint.rs `scopes`); None for another (an attribute around an item a body defines).
+fn stored_fulfilled(prog: &Program, owner: DefId, place: (u32, u32, u32), key: AttrKey) -> Option<StoredFulfilled> {
+    let (file, tok, name) = key;
+    let item_rel = |anchor: DefId| -> Option<StoredFulfilled> {
+        let def = prog.def(anchor);
+        let pf = prog.files.get(def.file as usize)?;
+        let base = tok_at(prog, def.file, pf.ast.item(def.item).lo)?;
+        Some(StoredFulfilled { anchor, root: false, delta: i32::try_from(tok as i64 - base as i64).ok()?, name })
+    };
+    let at = prog.files.get(file as usize)?.tok(tok).lo;
+    if file == place.0 && ((at >= place.1 && at <= place.2) || item_has_attr(prog, owner, tok)) { return item_rel(owner); }
+    let mut d = prog.def(owner).parent;
+    while d != NO_DEF {
+        let dd = prog.def(d);
+        match dd.kind {
+            DefKind::Mod => {
+                if prog.block_owner.contains_key(&dd.sub) { return None; }
+                if dd.parent != NO_DEF && file == dd.file && item_has_attr(prog, d, tok) { return item_rel(d); }
+                let m = &prog.mods[dd.sub as usize];
+                if (dd.parent == NO_DEF || m.file != dd.file) && file == m.file
+                    && prog.files.get(m.file as usize)?.ast.root_attrs.iter().any(|a| a.toks.lo == tok) {
+                    return Some(StoredFulfilled { anchor: d, root: true, delta: i32::try_from(tok).ok()?, name });
+                }
+            }
+            DefKind::AnonConst | DefKind::Closure | DefKind::OpaqueTy | DefKind::Prim(_) => {}
+            _ => if file == dd.file && item_has_attr(prog, d, tok) { return item_rel(d); },
+        }
+        d = dd.parent;
+    }
+    None
+}
+
+/// A stored expectation's key in this program.
+fn fulfilled_key(prog: &Program, f: StoredFulfilled) -> Option<AttrKey> {
+    let def = prog.def(f.anchor);
+    if f.root {
+        if def.kind != DefKind::Mod { return None; }
+        let m = prog.mods.get(def.sub as usize)?;
+        return Some((m.file, u32::try_from(f.delta).ok()?, f.name));
+    }
+    let pf = prog.files.get(def.file as usize)?;
+    if !pf.ast.has_item(def.item) { return None; }
+    let base = tok_at(prog, def.file, pf.ast.item(def.item).lo)?;
+    Some((def.file, u32::try_from(base as i64 + f.delta as i64).ok()?, f.name))
+}
+
+fn level_code(l: Level) -> u8 { match l { Level::Allow => 0, Level::Warn => 1, Level::Deny => 2, Level::Forbid => 3 } }
+
+fn level_of(x: u8) -> Option<Level> { Some(match x { 0 => Level::Allow, 1 => Level::Warn, 2 => Level::Deny, 3 => Level::Forbid, _ => return None }) }
+
 /// One owner's facts in recording order, including its closures and anonymous constants.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct BodyFacts {
     /// Lint reports with their original sequence numbers, for the check's diagnostic ordering.
     pub reported: Vec<Reported>,
@@ -97,20 +226,76 @@ pub struct BodyFacts {
     pub fv_records: Vec<FvRecordRaw>,
     /// Other relaxed acceptances, for strict reports and fixes.
     pub relaxed_records: Vec<RelaxedRecord>,
+    /// A stored verdict's reports and expectations met (`stored`), placed again by `placed`.
+    pub stored_reports: Vec<StoredReport>,
+    pub stored_fulfilled: Vec<StoredFulfilled>,
 }
 
 /// Combining scopes preserves each owner's recording order, including work from retries.
 impl BodyFacts {
-    /// Keeps the position-free facts that a later check can publish, omitting foreign dead refs.
+    /// Owner `owner`'s facts as a later check can publish them, omitting foreign dead refs: its
+    /// reports, expectations met and dead-code notes placed relative to its item (`StoredReport`).
+    /// None when one cannot be (a report outside the item's own text, a hard error, a note under
+    /// attributes) or it holds what relaxed Rust alone accepted.
+    pub fn stored_for(&self, prog: &Program, owner: DefId) -> Option<BodyFacts> {
+        self.stored_in(prog, prog.def(owner).krate, Some(owner))
+    }
+
+    /// `stored_for` of facts that hold no position (none: None), of an owner of crate `krate`.
     pub fn stored(&self, prog: &Program, krate: u32) -> Option<BodyFacts> {
-        if !self.reported.is_empty() || !self.fulfilled.is_empty() || !self.fv_only.is_empty()
-            || !self.fv_records.is_empty() || !self.relaxed_records.is_empty() { return None; }
+        self.stored_in(prog, krate, None)
+    }
+
+    fn stored_in(&self, prog: &Program, krate: u32, owner: Option<DefId>) -> Option<BodyFacts> {
+        if !self.fv_only.is_empty() || !self.fv_records.is_empty() || !self.relaxed_records.is_empty() { return None; }
+        let placed = !self.reported.is_empty() || !self.fulfilled.is_empty() || self.refs.iter().any(|(_, i)| i.has_notes());
+        let place = if placed { Some(owner_place(prog, owner?)?) } else { None };
+        let owner = owner.unwrap_or(NO_DEF);
+        let mut reported: Vec<&Reported> = self.reported.iter().collect();
+        reported.sort_by_key(|r| r.seq);
+        let stored_reports = reported.into_iter().map(|r| {
+            let (file, lo, hi) = place?;
+            if r.lint.is_empty() || r.at.0 != file || r.at.1 < lo || r.at.1 > hi { return None; }
+            let tail = crate::lint::line_tail(prog, &r.line, file, r.at.1)?;
+            Some(StoredReport { level: r.level, lint: crate::lint::static_name(r.lint)?, def: r.def, rel: r.at.1 - lo, tail: tail.to_string() })
+        }).collect::<Option<Vec<_>>>()?;
+        let stored_fulfilled = self.fulfilled.iter().map(|&k| stored_fulfilled(prog, owner, place?, k)).collect::<Option<Vec<_>>>()?;
         Some(BodyFacts {
-            refs: self.refs.iter().map(|(holder, info)| Some((*holder, info.stored(prog, krate)?))).collect::<Option<_>>()?,
+            refs: self.refs.iter().map(|(holder, info)| {
+                let at = place.filter(|p| prog.def(*holder).file == p.0).map(|p| (p.1, p.2));
+                Some((*holder, info.stored(prog, krate, at)?))
+            }).collect::<Option<_>>()?,
             method_traits: self.method_traits.clone(),
             import_uses: self.import_uses.clone(),
+            stored_reports,
+            stored_fulfilled,
             ..Default::default()
         })
+    }
+
+    /// Decoded facts of owner `owner` as its check would leave them here: its stored reports,
+    /// expectations and notes at the owner's item's place now, the reports numbered after every
+    /// report made so far in their stored order. None: one has no place in this program.
+    pub fn placed(mut self, prog: &Program, owner: DefId) -> Option<BodyFacts> {
+        if self.stored_reports.is_empty() && self.stored_fulfilled.is_empty() && !self.refs.iter().any(|(_, i)| i.has_notes()) { return Some(self); }
+        let (file, lo, hi) = owner_place(prog, owner)?;
+        let len = prog.files.get(file as usize)?.src.len() as u32;
+        let at = |rel: u32| lo.checked_add(rel).filter(|&p| p <= hi && p <= len);
+        let mut reported = Vec::with_capacity(self.stored_reports.len());
+        for r in &self.stored_reports {
+            let pos = at(r.rel)?;
+            reported.push((r, pos));
+        }
+        let fulfilled = self.stored_fulfilled.iter().map(|&f| fulfilled_key(prog, f)).collect::<Option<Vec<_>>>()?;
+        for (_, info) in &mut self.refs { info.place(&at)?; }
+        let _k = crate::zone_alloc::kept();
+        for (r, pos) in reported {
+            self.reported.push(Reported { level: r.level, lint: r.lint, def: r.def, seq: crate::lint::next_seq(), line: crate::lint::line_at(prog, file, pos, &r.tail), at: (file, pos) });
+        }
+        self.fulfilled.extend(fulfilled);
+        self.stored_reports.clear();
+        self.stored_fulfilled.clear();
+        Some(self)
     }
 
     /// Keeps the import uses made in modules of the crates `keep` names and the extern names
@@ -153,6 +338,22 @@ impl BodyFacts {
                 out.extend_from_slice(&c.krate(krate)?.to_le_bytes());
                 out.extend_from_slice(&c.sym(sym)?.to_le_bytes());
             }
+            out.extend_from_slice(&u32::try_from(self.stored_reports.len()).ok()?.to_le_bytes());
+            for r in &self.stored_reports {
+                out.push(level_code(r.level));
+                write_str(out, r.lint)?;
+                let def = if r.def == NO_DEF { u32::MAX } else { c.def(r.def).filter(|&x| x != u32::MAX)? };
+                out.extend_from_slice(&def.to_le_bytes());
+                out.extend_from_slice(&r.rel.to_le_bytes());
+                write_str(out, &r.tail)?;
+            }
+            out.extend_from_slice(&u32::try_from(self.stored_fulfilled.len()).ok()?.to_le_bytes());
+            for f in &self.stored_fulfilled {
+                out.extend_from_slice(&c.def(f.anchor)?.to_le_bytes());
+                out.push(f.root as u8);
+                out.extend_from_slice(&f.delta.to_le_bytes());
+                out.extend_from_slice(&f.name.to_le_bytes());
+            }
             Some(())
         })().is_some()
     }
@@ -179,6 +380,19 @@ impl BodyFacts {
         for _ in 0..read_u32(&mut bytes)? {
             facts.import_uses.ext.push((d.krate(read_u32(&mut bytes)?)?, d.sym(read_u32(&mut bytes)?)?));
         }
+        for _ in 0..read_u32(&mut bytes)? {
+            let level = level_of(read_u8(&mut bytes)?)?;
+            let lint = crate::lint::static_name(&read_str(&mut bytes)?)?;
+            let def = match read_u32(&mut bytes)? { u32::MAX => NO_DEF, i => d.def(i)? };
+            let rel = read_u32(&mut bytes)?;
+            facts.stored_reports.push(StoredReport { level, lint, def, rel, tail: read_str(&mut bytes)? });
+        }
+        for _ in 0..read_u32(&mut bytes)? {
+            let anchor = d.def(read_u32(&mut bytes)?)?;
+            let root = match read_u8(&mut bytes)? { 0 => false, 1 => true, _ => return None };
+            let delta = read_u32(&mut bytes)? as i32;
+            facts.stored_fulfilled.push(StoredFulfilled { anchor, root, delta, name: read_u32(&mut bytes)? });
+        }
         bytes.is_empty().then_some(facts)
     }
 
@@ -192,7 +406,11 @@ impl BodyFacts {
         method_traits.dedup();
         let mut import_uses = self.import_uses.clone();
         import_uses.sort_dedup();
-        BodyFacts { refs: crate::lint_dead::canonical_refs(&self.refs), method_traits, import_uses, ..Default::default() }
+        // (reports keep their order: a body's liveness lints are printed in it)
+        let mut stored_fulfilled = self.stored_fulfilled.clone();
+        stored_fulfilled.sort_unstable();
+        stored_fulfilled.dedup();
+        BodyFacts { refs: crate::lint_dead::canonical_refs(&self.refs), method_traits, import_uses, stored_reports: self.stored_reports.clone(), stored_fulfilled, ..Default::default() }
     }
 
     /// The first fact only one of two canonical verdicts holds (`self` the stored one, `fresh` the
@@ -216,6 +434,15 @@ impl BodyFacts {
         if let Some(((k, s), stored)) = first_only(&self.import_uses.ext, &fresh.import_uses.ext) {
             return Some(format!("a use of the extern name `{}` by crate {}: {}", prog.syms.str(s), krate(k), side(stored)));
         }
+        if let Some(why) = crate::lint_dead::first_note_difference(&self.refs, &fresh.refs) { return Some(why); }
+        if self.stored_reports != fresh.stored_reports {
+            let at = self.stored_reports.iter().zip(&fresh.stored_reports).take_while(|(a, b)| a == b).count();
+            let says = |r: Option<&StoredReport>| r.map_or("nothing".to_string(), |r| format!("`{}` {} bytes into the item", r.tail, r.rel));
+            return Some(format!("report {at}: the stored verdict's {}, the body's check's {}", says(self.stored_reports.get(at)), says(fresh.stored_reports.get(at))));
+        }
+        if let Some((f, stored)) = first_only(&self.stored_fulfilled, &fresh.stored_fulfilled) {
+            return Some(format!("the expectation {} of `{}` (token {:+}, name {}) met: {}", if f.root { "in the file" } else { "on the item" }, prog.def_path(f.anchor), f.delta, f.name, side(stored)));
+        }
         None
     }
 
@@ -224,6 +451,7 @@ impl BodyFacts {
         self.refs.len() == other.refs.len()
             && self.refs.iter().zip(&other.refs).all(|((a, x), (b, y))| a == b && x.same_stored(y))
             && self.method_traits == other.method_traits && self.import_uses == other.import_uses
+            && self.stored_reports == other.stored_reports && self.stored_fulfilled == other.stored_fulfilled
     }
 
     /// Adds a completed scope without reordering the facts already held for this owner.
@@ -236,6 +464,8 @@ impl BodyFacts {
         self.fv_only.append(&mut other.fv_only);
         self.fv_records.append(&mut other.fv_records);
         self.relaxed_records.append(&mut other.relaxed_records);
+        self.stored_reports.append(&mut other.stored_reports);
+        self.stored_fulfilled.append(&mut other.stored_fulfilled);
     }
 }
 
@@ -436,11 +666,23 @@ fn fact_owner(prog: &Program, d: DefId) -> DefId {
 /// Restores a nested owner and publishes this scope's facts even when a body deliberately unwinds.
 struct Restore {
     /// The owner whose completed buffer is appended to the store.
-    key: DefId,
+    key: Option<DefId>,
     /// The enclosing scope's owner, or none when this thread entered its first body.
     owner: Option<DefId>,
     /// The enclosing scope's facts, suspended while a different owner is checked.
     buffer: BodyFacts,
+    discard: bool,
+}
+
+impl Restore {
+    fn enter(key: Option<DefId>) -> Self {
+        Self {
+            key,
+            owner: OWNER.with(|o| o.replace(key)),
+            buffer: BUFFER.with(|b| b.take()),
+            discard: DISCARD.with(|d| d.replace(key.is_none())),
+        }
+    }
 }
 
 /// Scope exit restores the thread before publishing, on both normal return and unwind.
@@ -449,8 +691,11 @@ impl Drop for Restore {
     fn drop(&mut self) {
         let got = BUFFER.with(|b| b.replace(std::mem::take(&mut self.buffer)));
         OWNER.with(|o| o.set(self.owner));
-        let _k = crate::zone_alloc::kept();
-        FACTS.lock().unwrap_or_else(|e| e.into_inner()).entry(self.key).or_default().append(got);
+        DISCARD.with(|d| d.set(self.discard));
+        if let Some(key) = self.key {
+            let _k = crate::zone_alloc::kept();
+            FACTS.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_default().append(got);
+        }
     }
 }
 
@@ -459,7 +704,7 @@ pub fn with_owner<R>(prog: &Program, d: DefId, f: impl FnOnce() -> R) -> R {
     if !ACTIVE.load(Ordering::Acquire) { return f(); }
     let key = fact_owner(prog, d);
     if OWNER.with(|o| o.get() == Some(key)) { return f(); }
-    let _restore = Restore { key, owner: OWNER.with(|o| o.replace(Some(key))), buffer: BUFFER.with(|b| std::mem::take(&mut *b.borrow_mut())) };
+    let _restore = Restore::enter(Some(key));
     // Catch inside the front-end capture so it returns import uses even on unwind; then pass
     // the same panic on to def_work after those uses join this owner's other partial facts.
     let (r, mut uses) = capture_import_uses(|| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)));
@@ -472,8 +717,24 @@ pub fn with_owner<R>(prog: &Program, d: DefId, f: impl FnOnce() -> R) -> R {
     match r { Ok(r) => r, Err(p) => std::panic::resume_unwind(p) }
 }
 
+/// A provider miss can check a different owner directly, including one in a reused crate.
+pub fn with_typeck_owner<R>(prog: &Program, def: DefId, f: impl FnOnce() -> R) -> R {
+    if !ACTIVE.load(Ordering::Acquire) { return f(); }
+    let key = fact_owner(prog, def);
+    if OWNER.with(|o| o.get()) == Some(key) && !DISCARD.with(Cell::get) { return f(); }
+    let fresh = FRESH.lock().unwrap_or_else(|e| e.into_inner())
+        .get(prog.def(key).krate as usize).copied().unwrap_or(false);
+    if fresh { return with_owner(prog, key, f); }
+    let _restore = Restore::enter(None);
+    capture_import_uses(f).0
+}
+
+/// Whether this thread is inside a discarded nested typeck scope (a reused or unchecked crate).
+pub(crate) fn discarding() -> bool { DISCARD.with(Cell::get) }
+
 /// Records on the current owner, or counts a body-phase escape and leaves the caller its old sink.
 pub fn record(f: impl FnOnce(&mut BodyFacts)) -> bool {
+    if DISCARD.with(Cell::get) { return true; }
     if OWNER.with(|o| o.get().is_some()) {
         let _k = crate::zone_alloc::kept();
         BUFFER.with(|b| f(&mut b.borrow_mut()));

@@ -3,8 +3,7 @@
 //! `Permissions`, `ReadDir` and `DirEntry` can never exist, so their methods only match on the
 //! uninhabited field. Same public API as fs_unix.rs / fs_windows.rs.
 
-use alloc::string::String;
-use alloc::vec::Vec;
+use super::TryLockError;
 use core::fmt;
 use core::hash::{Hash, Hasher};
 
@@ -51,55 +50,8 @@ impl OpenOptions {
     }
 }
 
-impl Default for OpenOptions {
-    fn default() -> OpenOptions {
-        OpenOptions::new()
-    }
-}
-
-#[derive(Debug)]
-pub enum TryLockError {
-    Error(io::Error),
-    WouldBlock,
-}
-
-impl fmt::Display for TryLockError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            TryLockError::Error(_) => f.pad("lock acquisition failed due to I/O error"),
-            TryLockError::WouldBlock => f.pad("lock acquisition failed because the operation would block"),
-        }
-    }
-}
-
-impl core::error::Error for TryLockError {}
-
-impl From<TryLockError> for io::Error {
-    fn from(err: TryLockError) -> io::Error {
-        match err {
-            TryLockError::Error(e) => e,
-            TryLockError::WouldBlock => io::ErrorKind::WouldBlock.into(),
-        }
-    }
-}
-
 impl File {
-    pub fn open<P: AsRef<Path>>(path: P) -> io::Result<File> {
-        OpenOptions::new().read(true).open(path.as_ref())
-    }
-    pub fn create<P: AsRef<Path>>(path: P) -> io::Result<File> {
-        OpenOptions::new().write(true).create(true).truncate(true).open(path.as_ref())
-    }
-    pub fn create_new<P: AsRef<Path>>(path: P) -> io::Result<File> {
-        OpenOptions::new().read(true).write(true).create_new(true).open(path.as_ref())
-    }
-    pub fn options() -> OpenOptions {
-        OpenOptions::new()
-    }
     pub fn sync_all(&self) -> io::Result<()> {
-        self.0
-    }
-    pub fn sync_data(&self) -> io::Result<()> {
         self.0
     }
     pub fn set_len(&self, _size: u64) -> io::Result<()> {
@@ -115,9 +67,6 @@ impl File {
         self.0
     }
     pub fn set_times(&self, _times: FileTimes) -> io::Result<()> {
-        self.0
-    }
-    pub fn set_modified(&self, _time: SystemTime) -> io::Result<()> {
         self.0
     }
     pub fn lock(&self) -> io::Result<()> {
@@ -137,21 +86,8 @@ impl File {
     }
 }
 
-impl Read for File {
-    fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
-        self.0
-    }
-}
 impl Read for &File {
     fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
-        self.0
-    }
-}
-impl Write for File {
-    fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-        self.0
-    }
-    fn flush(&mut self) -> io::Result<()> {
         self.0
     }
 }
@@ -160,11 +96,6 @@ impl Write for &File {
         self.0
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.0
-    }
-}
-impl Seek for File {
-    fn seek(&mut self, _pos: SeekFrom) -> io::Result<u64> {
         self.0
     }
 }
@@ -354,16 +285,12 @@ impl fmt::Debug for DirEntry {
 
 #[derive(Debug)]
 pub struct DirBuilder {
-    recursive: bool,
+    pub(super) recursive: bool,
 }
 
 impl DirBuilder {
     pub fn new() -> DirBuilder {
         DirBuilder { recursive: false }
-    }
-    pub fn recursive(&mut self, recursive: bool) -> &mut DirBuilder {
-        self.recursive = recursive;
-        self
     }
     /// rustc's std::fs `DirBuilder::create`: the recursive form returns Ok for "" and for a root
     /// (no parent) before its first `mkdir`; every `mkdir` is unsupported.
@@ -376,31 +303,7 @@ impl DirBuilder {
     }
 }
 
-impl Default for DirBuilder {
-    fn default() -> DirBuilder {
-        DirBuilder::new()
-    }
-}
-
 // ---- free functions
-
-pub fn read<P: AsRef<Path>>(path: P) -> io::Result<Vec<u8>> {
-    let mut file = File::open(path.as_ref())?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
-pub fn read_to_string<P: AsRef<Path>>(path: P) -> io::Result<String> {
-    let mut file = File::open(path.as_ref())?;
-    let mut s = String::new();
-    file.read_to_string(&mut s)?;
-    Ok(s)
-}
-
-pub fn write<P: AsRef<Path>, C: AsRef<[u8]>>(path: P, contents: C) -> io::Result<()> {
-    File::create(path.as_ref())?.write_all(contents.as_ref())
-}
 
 pub fn metadata<P: AsRef<Path>>(_path: P) -> io::Result<Metadata> {
     unsupported()
@@ -428,14 +331,6 @@ pub fn hard_link<P: AsRef<Path>, Q: AsRef<Path>>(_original: P, _link: Q) -> io::
 
 pub fn copy<P: AsRef<Path>, Q: AsRef<Path>>(_from: P, _to: Q) -> io::Result<u64> {
     unsupported()
-}
-
-pub fn create_dir<P: AsRef<Path>>(_path: P) -> io::Result<()> {
-    unsupported()
-}
-
-pub fn create_dir_all<P: AsRef<Path>>(path: P) -> io::Result<()> {
-    DirBuilder::new().recursive(true).create(path.as_ref())
 }
 
 pub fn remove_dir<P: AsRef<Path>>(_path: P) -> io::Result<()> {

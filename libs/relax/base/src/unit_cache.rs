@@ -1,0 +1,901 @@
+//! Disk-backed workspace resolution. The thread performing a miss records the inputs it
+//! actually consulted, including unsuccessful probes. Hits validate those inputs before
+//! returning either the graph or the test command's target discovery.
+use crate::resolve::{self, GraphUnit, LibTarget, ProfileChecks, ScriptFolders, TestTargets, Unified, Unify, Units};
+use crate::sip::Sip128;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::fmt::Debug;
+use std::hash::Hash;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{env, fs};
+
+pub const UNIT_CACHE_MAGIC: [u8; 8] = *b"RLXUG001";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    pub path: String,
+    pub exists: bool,
+    pub len: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirStamp {
+    pub path: String,
+    pub exists: bool,
+    pub mtime_sec: i64,
+    pub mtime_nsec: u32,
+    pub entry_hash: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct CachedResolve<T = resolve::ResolvedWorkspace> {
+    pub key: u128,
+    pub files: Vec<FileStamp>,
+    pub dirs: Vec<DirStamp>,
+    pub env_vars: Vec<(String, Option<String>)>,
+    pub units: T,
+}
+
+type Time = (i64, u32);
+
+fn timestamp(t: SystemTime) -> Option<Time> {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => Some((d.as_secs().try_into().ok()?, d.subsec_nanos())),
+        Err(e) => {
+            let d = e.duration();
+            let sec: i64 = d.as_secs().try_into().ok()?;
+            Some(if d.subsec_nanos() == 0 { (-sec, 0) } else { (-sec - 1, 1_000_000_000 - d.subsec_nanos()) })
+        }
+    }
+}
+
+fn mature(mtime: Time, at: Time) -> bool {
+    (mtime.0.saturating_add(2), mtime.1) <= at
+}
+
+fn absent(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
+}
+
+fn metadata(path: &Path) -> Option<Option<fs::Metadata>> {
+    match fs::metadata(path) {
+        Ok(m) => Some(Some(m)),
+        Err(e) if absent(&e) => Some(None),
+        _ => None,
+    }
+}
+
+fn file_stat(path: &Path) -> Option<(bool, u64, Time)> {
+    match metadata(path)? {
+        Some(m) if m.is_file() => Some((true, m.len(), timestamp(m.modified().ok()?)?)),
+        _ => Some((false, 0, (0, 0))),
+    }
+}
+
+fn dir_stat(path: &Path) -> Option<(bool, Time)> {
+    match metadata(path)? {
+        Some(m) if m.is_dir() => Some((true, timestamp(m.modified().ok()?)?)),
+        _ => Some((false, (0, 0))),
+    }
+}
+
+// Include the kind: a directory replacing foo.rs under the same name changes autobins.
+fn entry_hash(sorted: &[(String, bool)]) -> u64 {
+    let mut hash = Sip128::new();
+    for (name, dir) in sorted {
+        hash.str(name);
+        hash.u8(*dir as u8);
+    }
+    hash.finish128() as u64
+}
+
+fn disk_entries(path: &Path) -> io::Result<Vec<(String, bool)>> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        entries.push((entry.file_name().to_string_lossy().into_owned(), entry.file_type()?.is_dir()));
+    }
+    entries.sort();
+    Ok(entries)
+}
+
+#[derive(Default)]
+struct ResolveRecorder {
+    files: BTreeMap<String, FileStamp>,
+    dirs: BTreeMap<String, DirStamp>,
+    // For a file read in its timestamp tick, metadata alone cannot detect an equal-size
+    // rewrite in that tick, even if the next invocation is much later.
+    recent_files: BTreeMap<String, u64>,
+    started: Time,
+    uncacheable: bool,
+}
+
+thread_local! {
+    static RECORDER: RefCell<Option<ResolveRecorder>> = const { RefCell::new(None) };
+}
+
+fn recording(f: impl FnOnce(&mut ResolveRecorder)) {
+    RECORDER.with(|r| {
+        if let Some(r) = r.borrow_mut().as_mut() {
+            if !r.uncacheable { f(r); }
+        }
+    });
+}
+
+pub(crate) fn uncacheable() {
+    recording(|r| r.uncacheable = true);
+}
+
+impl ResolveRecorder {
+    fn record_file(&mut self, path: &Path) -> Option<&FileStamp> {
+        let name = path.to_str()?;
+        if !self.files.contains_key(name) {
+            let (exists, len, (mtime_sec, mtime_nsec)) = file_stat(path)?;
+            if crate::vfs::is_virtual(name) { return None; }
+            self.files.insert(name.to_owned(), FileStamp { path: name.to_owned(), exists, len, mtime_sec, mtime_nsec });
+        }
+        self.files.get(name)
+    }
+
+    fn file(&mut self, path: &Path) {
+        if self.record_file(path).is_none() { self.uncacheable = true; }
+    }
+
+    fn contents(&mut self, path: &Path, read: &io::Result<String>) {
+        let Some(f) = path.to_str().and_then(|p| self.files.get(p)) else { return };
+        match read {
+            Ok(text) if f.exists && f.len == text.len() as u64 => {
+                if !mature((f.mtime_sec, f.mtime_nsec), self.started) {
+                    let sum = sum64(text.as_bytes());
+                    if self.recent_files.insert(f.path.clone(), sum).is_some_and(|old| old != sum) {
+                        self.uncacheable = true;
+                    }
+                }
+            }
+            Err(e) if !f.exists && absent(e) => {}
+            _ => self.uncacheable = true,
+        }
+    }
+
+    fn config_file(&mut self, path: &Path) {
+        let started = self.started;
+        let Some(f) = self.record_file(path) else { self.uncacheable = true; return };
+        if f.exists && !mature((f.mtime_sec, f.mtime_nsec), started) {
+            self.contents(path, &fs::read_to_string(path));
+        }
+    }
+
+    fn record_dir(&mut self, path: &Path, stat: Option<(bool, Time)>, entries: &io::Result<Vec<(String, bool)>>) {
+        let Some((name, (exists, (mtime_sec, mtime_nsec)))) = path.to_str().zip(stat) else {
+            self.uncacheable = true;
+            return;
+        };
+        let hash = match entries {
+            Ok(list) if exists => entry_hash(list),
+            Err(e) if !exists && absent(e) => 0,
+            _ => { self.uncacheable = true; return; }
+        };
+        if crate::vfs::is_virtual(name) { self.uncacheable = true; return; }
+        let stamp = DirStamp { path: name.to_owned(), exists, mtime_sec, mtime_nsec, entry_hash: hash };
+        if self.dirs.get(name).is_some_and(|old| old != &stamp) {
+            self.uncacheable = true;
+        } else {
+            self.dirs.insert(name.to_owned(), stamp);
+        }
+    }
+}
+
+fn read_text(path: &Path, read: impl FnOnce(&Path) -> io::Result<String>) -> io::Result<String> {
+    recording(|r| r.file(path));
+    let result = read(path);
+    recording(|r| r.contents(path, &result));
+    result
+}
+
+pub(crate) fn read_to_string(path: impl AsRef<Path>) -> io::Result<String> {
+    read_text(path.as_ref(), |p| crate::vfs::read_to_string(p))
+}
+
+pub(crate) fn read_disk_to_string(path: &Path) -> io::Result<String> {
+    read_text(path, |p| fs::read_to_string(p))
+}
+
+pub(crate) fn is_file(path: impl AsRef<Path>) -> bool {
+    let path = path.as_ref();
+    let found = crate::vfs::is_file(path);
+    recording(|r| {
+        if r.record_file(path).map(|s| s.exists) != Some(found) { r.uncacheable = true; }
+    });
+    found
+}
+
+pub(crate) fn is_dir(path: impl AsRef<Path>) -> bool {
+    let path = path.as_ref();
+    let found = crate::vfs::is_dir(path);
+    recording(|r| {
+        if let Some(d) = path.to_str().and_then(|p| r.dirs.get(p)) {
+            if d.exists != found { r.uncacheable = true; }
+            return;
+        }
+        let stat = dir_stat(path);
+        if stat.map(|s| s.0) != Some(found) { r.uncacheable = true; return; }
+        r.record_dir(path, stat, &disk_entries(path));
+    });
+    found
+}
+
+pub(crate) fn read_dir(path: impl AsRef<Path>) -> io::Result<Vec<(String, bool)>> {
+    let path = path.as_ref();
+    let mut stat = None;
+    recording(|_| stat = dir_stat(path));
+    let result = crate::vfs::read_dir(path);
+    recording(|r| r.record_dir(path, stat, &result));
+    result
+}
+
+/// Preserve Cargo home lookup's native enumeration order. If two roots have the same
+/// package, a sorted directory stamp cannot establish which one the next resolve will pick.
+pub(crate) fn registry_package(src: &str, name: &str, version: &str) -> Option<String> {
+    let path = Path::new(src);
+    let mut capture = false;
+    let mut stat = None;
+    recording(|_| { capture = true; stat = dir_stat(path); });
+    let rd = match fs::read_dir(path) {
+        Ok(rd) => rd,
+        Err(e) => {
+            recording(|r| r.record_dir(path, stat, &Err(e)));
+            return None;
+        }
+    };
+    let mut chosen = None;
+    let mut entries = Vec::new();
+    for entry in rd {
+        let Ok(entry) = entry else { uncacheable(); continue };
+        let entry_name = entry.file_name().to_string_lossy().into_owned();
+        let dir = format!("{src}/{entry_name}/{name}-{version}");
+        let manifest = Path::new(&dir).join("Cargo.toml");
+        let found = manifest.is_file();
+        if capture {
+            recording(|r| {
+                if r.record_file(&manifest).map(|s| s.exists) != Some(found) { r.uncacheable = true; }
+            });
+            match entry.file_type() {
+                Ok(kind) => entries.push((entry_name, kind.is_dir())),
+                Err(_) => uncacheable(),
+            }
+        }
+        if found {
+            if !capture { return Some(dir); }
+            if chosen.is_some() {
+                uncacheable();
+                return chosen;
+            }
+            chosen = Some(dir);
+        }
+    }
+    recording(|r| {
+        entries.sort();
+        r.record_dir(path, stat, &Ok(entries));
+    });
+    chosen
+}
+
+pub(crate) fn record_toolchain(root: &str) {
+    recording(|r| {
+        for name in ["rust-toolchain.toml", "rust-toolchain"] {
+            r.config_file(&Path::new(root).join(name));
+        }
+    });
+}
+
+/// git::cargo::offline reads the ancestry and cargo-home config outside resolve.rs.
+pub(crate) fn record_offline_config(dir: &str) {
+    recording(|r| {
+        let Ok(start) = std::path::absolute(dir) else { r.uncacheable = true; return };
+        for config in start.ancestors().map(|p| p.join(".cargo")).chain([crate::git::cargo::home()]) {
+            for name in ["config", "config.toml"] {
+                r.config_file(&config.join(name));
+            }
+        }
+    });
+}
+
+fn recorded<T>(started: Time, fresh: impl FnOnce() -> T) -> (T, ResolveRecorder) {
+    struct Restore(Option<ResolveRecorder>);
+    impl Drop for Restore {
+        fn drop(&mut self) { RECORDER.with(|r| r.replace(self.0.take())); }
+    }
+    let previous = RECORDER.with(|r| r.replace(Some(ResolveRecorder { started, ..Default::default() })));
+    let _scope = Restore(previous);
+    let value = fresh();
+    (value, RECORDER.with(|r| r.take().unwrap()))
+}
+
+const ENV_KEYS: &[&str] = &["CARGO_HOME", "HOME", "USERPROFILE", "CARGO_TARGET_DIR", "RUSTFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS", "RELAX_CHECK_TARGET", "RELAX_FEATURES", "RELAX_PROFILE", "RELAX_HOME",
+    "CARGO_NET_OFFLINE", "RELAX_OFFLINE", "RELAX_TRACE"];
+
+fn environment() -> Option<Vec<(String, Option<String>)>> {
+    ENV_KEYS.iter().map(|&name| {
+        let value = match env::var(name) {
+            Ok(s) => Some(s),
+            Err(env::VarError::NotPresent) => None,
+            Err(_) => return None,
+        };
+        Some((name.to_owned(), value))
+    }).collect()
+}
+
+fn resolve_cache_slot(sess: &Arc<crate::Session>, workspace: &str, package: &str, profile: &str,
+                      flags: &[String], selection: &impl Hash, vars: &[(String, Option<String>)]) -> Option<u128> {
+    let mut h = Sip128::new();
+    // The start folder selects ancestor configs even within the same Cargo workspace. Resolved
+    // unit paths retain its spelling, including symlinks. Probe the actual root on a miss only.
+    h.str(fs::canonicalize(workspace).ok()?.to_str()?);
+    h.str(workspace);
+    h.str(env::current_dir().ok()?.to_str()?); // relative CARGO_HOME
+    h.str(package);
+    h.str(profile);
+    flags.hash(&mut h);
+    selection.hash(&mut h);
+    let cfg = crate::cfg::CfgSet::host(sess, &[]);
+    h.str(cfg.triple());
+    h.str(&format!("{:?}", sess.options.check_target));
+    cfg.set.hash(&mut h);
+    h.u8((sess.options.allow_c || sess.options.const_fuel) as u8);
+    vars.hash(&mut h);
+    Some(h.finish128())
+}
+
+// Builds share the filename but only accept payloads from their own build and format.
+fn build_key(slot128: u128, src_stamp: u128, version: &str) -> u128 {
+    let mut h = Sip128::new();
+    h.write(&UNIT_CACHE_MAGIC);
+    h.u128(src_stamp);
+    h.str(version);
+    h.u128(slot128);
+    h.finish128()
+}
+
+pub struct UnitGraphCache {
+    dir: PathBuf,
+    enabled: bool,
+    writable: bool,
+    verify: bool,
+}
+
+impl UnitGraphCache {
+    /// The caller validates both the run directory and its cache directory before opening.
+    pub fn from_private_dir_with(cache_dir: PathBuf, var: impl Fn(&str) -> Option<String>) -> Self {
+        let mode = var("RELAX_CACHE");
+        let mode = mode.as_deref();
+        let verify = var("RELAX_UNIT_GRAPH_VERIFY").as_deref() == Some("1");
+        Self { dir: cache_dir, enabled: !matches!(mode, Some("off" | "0")),
+            writable: mode != Some("readonly"), verify: verify || mode == Some("verify") }
+    }
+
+    pub fn unit_graph(&self, sess: &Arc<crate::Session>, workspace: &str, package: &str, flags: &[String], check: bool,
+                      unify: &[Unify], profile: &str) -> Result<Units, String> {
+        self.resolve(sess, workspace, package, profile, flags, &("units", check, unify), ||
+            resolve::unit_graph_for(sess, workspace, package, flags, check, unify))
+    }
+
+    pub fn test_targets(&self, sess: &Arc<crate::Session>, workspace: &str, package: &str, profile: &str,
+                        flags: &[String], bins: &[String], tests: &[String], examples: &[String]) -> Result<(String, TestTargets), String> {
+        self.resolve(sess, workspace, package, profile, flags, &("discovery", bins, tests, examples), ||
+            resolve::test_targets_with_dir(sess, workspace, package, flags, bins, tests, examples))
+    }
+
+    fn resolve<T: Wire + Debug + Eq>(&self, sess: &Arc<crate::Session>, workspace: &str, package: &str, profile: &str,
+                                     flags: &[String], selection: &impl Hash, fresh: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        if !self.enabled || crate::vfs::recording() || crate::why::enabled() || crate::vfs::is_virtual(workspace)
+            || env::var("RELAX_TRACE").is_ok_and(|v| v.split(',').any(|s| s == "units")) {
+            return fresh();
+        }
+        let Some(vars) = environment() else { return fresh() };
+        let Some(slot128) = resolve_cache_slot(sess, workspace, package, profile, flags, selection, &vars) else { return fresh() };
+        let key = build_key(slot128, crate::SRC_STAMP, env!("CARGO_PKG_VERSION"));
+        let path = self.dir.join(format!("unit-graph-{:016x}.bin", slot128 as u64));
+        let Some(now) = timestamp(SystemTime::now()) else { return fresh() };
+        if let Some((cached, guards)) = read_private(&self.dir, &path).and_then(|bytes| decode::<T>(&bytes, key)) {
+            if cached.env_vars == vars && validate_cached(&cached, &guards, now) {
+                if self.verify {
+                    assert_eq!(Ok(&cached.units), fresh().as_ref(), "unit graph cache diverged for {package} ({key:032x})");
+                }
+                // A just-created workspace only needs content witnesses through its timestamp tick.
+                if self.writable && mature(guards.started, now) && (!guards.recent_files.is_empty() ||
+                    cached.dirs.iter().any(|d| d.exists && !mature((d.mtime_sec, d.mtime_nsec), guards.started))) {
+                    let recent_files = guards.recent_files.into_iter().filter(|(p, _)| cached.files.binary_search_by(|s| s.path.cmp(p)).ok()
+                        .is_some_and(|i| !mature((cached.files[i].mtime_sec, cached.files[i].mtime_nsec), now))).collect();
+                    let _ = write_atomic(&path, &encode(&cached, &Guards { started: now, recent_files }));
+                }
+                return Ok(cached.units);
+            }
+        }
+        if !self.writable { return fresh(); }
+        let (units, r) = recorded(now, fresh);
+        let units = units?;
+        if r.uncacheable { return Ok(units); }
+        let cached = CachedResolve { key, files: r.files.into_values().collect(), dirs: r.dirs.into_values().collect(),
+            env_vars: vars, units };
+        let guards = Guards { started: now, recent_files: r.recent_files.into_iter().collect() };
+        let _ = write_atomic(&path, &encode(&cached, &guards));
+        Ok(cached.units)
+    }
+}
+
+struct Guards {
+    started: Time,
+    recent_files: Vec<(String, u64)>,
+}
+
+fn validate_cached<T>(c: &CachedResolve<T>, guards: &Guards, now: Time) -> bool {
+    let valid_file = |f: &FileStamp| {
+        !crate::vfs::is_virtual(&f.path) && file_stat(Path::new(&f.path)) == Some((f.exists, f.len, (f.mtime_sec, f.mtime_nsec)))
+    };
+    let valid_dir = |d: &DirStamp| {
+        let p = Path::new(&d.path);
+        if crate::vfs::is_virtual(&d.path) { return false; }
+        let Some((exists, mtime)) = dir_stat(p) else { return false };
+        if exists != d.exists { return false; }
+        !exists || (mtime == (d.mtime_sec, d.mtime_nsec) && mature(mtime, now) && mature(mtime, guards.started))
+            || disk_entries(p).is_ok_and(|v| entry_hash(&v) == d.entry_hash)
+    };
+    let (files, dirs) = (&c.files, &c.dirs);
+    let count = files.len() + dirs.len();
+    let valid = |i| if i < files.len() { valid_file(&files[i]) } else { valid_dir(&dirs[i - files.len()]) };
+    let workers = if files.len() >= 64 { makepad_cpu_budget::pool_cores().clamp(1, 8) as usize } else { 1 };
+    let stamps_ok = if workers == 1 { (0..count).all(valid) } else {
+        crate::pool::scope(|s| {
+            let chunk = count.div_ceil(workers);
+            let mut tasks = Vec::new();
+            for start in (chunk..count).step_by(chunk) {
+                tasks.push(s.spawn(move || (start..(start + chunk).min(count)).all(valid)));
+            }
+            (0..chunk).all(valid) && tasks.into_iter().all(|t| t.join().unwrap())
+        })
+    };
+    stamps_ok && guards.recent_files.iter().all(|(p, sum)| fs::read(p).is_ok_and(|bytes| sum64(&bytes) == *sum))
+}
+
+#[cfg(unix)]
+fn owned_and_private(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    extern "C" { fn getuid() -> u32; }
+    meta.uid() == unsafe { getuid() } && meta.permissions().mode() & 0o022 == 0
+}
+
+fn dir_is_private(dir: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dir) else { return false };
+    if !meta.is_dir() { return false; }
+    #[cfg(unix)]
+    return owned_and_private(&meta);
+    // On Windows the compiler opener verifies the local drive and the directory DACL.
+    #[cfg(not(unix))]
+    return true;
+}
+
+fn read_private(dir: &Path, path: &Path) -> Option<Vec<u8>> {
+    if !dir_is_private(dir) { return None; }
+    let lmeta = fs::symlink_metadata(path).ok()?;
+    if !lmeta.file_type().is_file() { return None; }
+    let mut file = fs::File::open(path).ok()?;
+    let fmeta = file.metadata().ok()?;
+    if !fmeta.is_file() { return None; }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (lmeta.dev(), lmeta.ino()) != (fmeta.dev(), fmeta.ino()) || !owned_and_private(&fmeta) {
+            return None;
+        }
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if !path.parent().is_some_and(dir_is_private) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "unit graph cache directory is not private"));
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    // create_new assigns ownership even if a process or thread reuses the clock tick.
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO).as_nanos();
+    for attempt in 0u64.. {
+        let tmp = path.with_extension(format!("{}.{}.{}.tmp", std::process::id(), nonce, attempt));
+        let mut file = match opts.open(&tmp) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            other => other?,
+        };
+        let result = file.write_all(bytes);
+        drop(file);
+        let result = result.and_then(|_| fs::rename(&tmp, path));
+        if result.is_err() { let _ = fs::remove_file(tmp); }
+        return result;
+    }
+    unreachable!()
+}
+
+// The one-shot form of compiler/store.rs sum64. The final zero-padded block is present
+// even when the payload filled the preceding block exactly.
+fn sum64(bytes: &[u8]) -> u64 {
+    const P: u64 = 0x9e37_79b9_7f4a_7c15;
+    const Q: u64 = 0xc2b2_ae3d_27d4_eb4f;
+    let mut lanes = [P, Q, P ^ Q, P.rotate_left(17)];
+    let mut blocks = bytes.chunks_exact(32);
+    let mut tail = [0; 32];
+    tail[..blocks.remainder().len()].copy_from_slice(blocks.remainder());
+    for block in blocks.by_ref().chain(std::iter::once(tail.as_slice())) {
+        for (lane, word) in lanes.iter_mut().zip(block.chunks_exact(8)) {
+            *lane = (*lane ^ u64::from_le_bytes(word.try_into().unwrap())).wrapping_mul(Q).rotate_left(29);
+        }
+    }
+    let h = lanes.into_iter().fold((bytes.len() as u64).wrapping_mul(P), |h, lane| (h ^ lane).wrapping_mul(P).rotate_left(31));
+    h ^ (h >> 29)
+}
+
+// All lengths and indices are fixed-width little-endian. A truncated entry, an unknown
+// discriminant or an impossible length is a miss. Cargo JSON drops several of Units' fields.
+trait Wire: Sized {
+    fn put(&self, out: &mut Vec<u8>);
+    fn get(input: &mut &[u8]) -> Option<Self>;
+}
+
+fn take<'a>(input: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+    let (a, b) = input.split_at_checked(n)?;
+    *input = b;
+    Some(a)
+}
+
+macro_rules! number {
+    ($t:ty) => {
+        impl Wire for $t {
+            fn put(&self, out: &mut Vec<u8>) { out.extend_from_slice(&self.to_le_bytes()); }
+            fn get(input: &mut &[u8]) -> Option<Self> { Some(Self::from_le_bytes(take(input, size_of::<Self>())?.try_into().ok()?)) }
+        }
+    };
+}
+number!(u32);
+number!(u64);
+number!(u128);
+number!(i64);
+
+impl Wire for usize {
+    fn put(&self, out: &mut Vec<u8>) { (*self as u64).put(out); }
+    fn get(input: &mut &[u8]) -> Option<Self> { u64::get(input)?.try_into().ok() }
+}
+impl Wire for bool {
+    fn put(&self, out: &mut Vec<u8>) { out.push(*self as u8); }
+    fn get(input: &mut &[u8]) -> Option<Self> {
+        match take(input, 1)? { [0] => Some(false), [1] => Some(true), _ => None }
+    }
+}
+impl Wire for String {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.len().put(out);
+        out.extend_from_slice(self.as_bytes());
+    }
+    fn get(input: &mut &[u8]) -> Option<Self> {
+        let n = usize::get(input)?;
+        Some(std::str::from_utf8(take(input, n)?).ok()?.to_owned())
+    }
+}
+impl<T: Wire> Wire for Vec<T> {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.len().put(out);
+        for v in self { v.put(out); }
+    }
+    fn get(input: &mut &[u8]) -> Option<Self> {
+        let n = usize::get(input)?;
+        if n > input.len() { return None; }
+        (0..n).map(|_| T::get(input)).collect()
+    }
+}
+impl<T: Wire> Wire for Option<T> {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.is_some().put(out);
+        if let Some(v) = self { v.put(out); }
+    }
+    fn get(input: &mut &[u8]) -> Option<Self> {
+        if bool::get(input)? { Some(Some(T::get(input)?)) } else { Some(None) }
+    }
+}
+impl<A: Wire, B: Wire> Wire for (A, B) {
+    fn put(&self, out: &mut Vec<u8>) { self.0.put(out); self.1.put(out); }
+    fn get(input: &mut &[u8]) -> Option<Self> { Some((A::get(input)?, B::get(input)?)) }
+}
+impl<A: Wire, B: Wire, C: Wire> Wire for (A, B, C) {
+    fn put(&self, out: &mut Vec<u8>) { self.0.put(out); self.1.put(out); self.2.put(out); }
+    fn get(input: &mut &[u8]) -> Option<Self> { Some((A::get(input)?, B::get(input)?, C::get(input)?)) }
+}
+
+macro_rules! record {
+    ($t:ty, $($field:ident),+) => {
+        impl Wire for $t {
+            fn put(&self, out: &mut Vec<u8>) { $(self.$field.put(out);)+ }
+            fn get(input: &mut &[u8]) -> Option<Self> { Some(Self { $($field: Wire::get(input)?),+ }) }
+        }
+    };
+}
+record!(FileStamp, path, exists, len, mtime_sec, mtime_nsec);
+record!(DirStamp, path, exists, mtime_sec, mtime_nsec, entry_hash);
+record!(ProfileChecks, debug_assertions, overflow_checks);
+record!(ScriptFolders, read, excluded, cwd);
+record!(Unified, name, version, dir, host, features);
+record!(GraphUnit, pkg_id, kind, name, src_path, edition, host, checks, mode, harness, sysroot, features, deps);
+record!(Units, units, roots, workspace_root, bins, script, unified);
+record!(LibTarget, path, test, doctest);
+record!(TestTargets, lib, bins, tests, examples, all_bins, all_examples);
+record!(Guards, started, recent_files);
+
+fn encode<T: Wire>(c: &CachedResolve<T>, guards: &Guards) -> Vec<u8> {
+    let mut out = UNIT_CACHE_MAGIC.to_vec();
+    c.key.put(&mut out);
+    c.files.put(&mut out);
+    c.dirs.put(&mut out);
+    c.env_vars.put(&mut out);
+    guards.put(&mut out);
+    c.units.put(&mut out);
+    sum64(&out).put(&mut out);
+    out
+}
+
+fn decode<T: Wire>(bytes: &[u8], key: u128) -> Option<(CachedResolve<T>, Guards)> {
+    let (payload, trailer) = bytes.split_at(bytes.len().checked_sub(8)?);
+    let mut input = payload.strip_prefix(&UNIT_CACHE_MAGIC)?;
+    if u128::get(&mut input)? != key || sum64(payload).to_le_bytes() != trailer { return None; }
+    let files = Vec::get(&mut input)?;
+    let dirs = Vec::get(&mut input)?;
+    let env_vars = Vec::get(&mut input)?;
+    let guards = Guards::get(&mut input)?;
+    let units = T::get(&mut input)?;
+    input.is_empty().then_some((CachedResolve { key, files, dirs, env_vars, units }, guards))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    struct Workspace {
+        root: PathBuf,
+        sess: Arc<crate::Session>,
+    }
+
+    impl Workspace {
+        fn new(case: &str) -> Self {
+            let root = env::temp_dir().join(format!("relax-unit-cache-{case}-{}", std::process::id()));
+            let ws = Self { root, sess: Arc::new(crate::Session::default()) };
+            ws.write("Cargo.toml", "[workspace]\nmembers = [\"app\", \"dep\"]\n");
+            ws.write("dep/Cargo.toml", "[package]\nname = \"dep\"\nversion = \"1.0.0\"\n");
+            ws.write("dep/src/lib.rs", "");
+            ws.write("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"1.0.0\"\nedition = \"2021\"\n[features]\nextra = []\n[dependencies]\ndep = { path = \"../dep\" }\n");
+            ws.write("app/src/lib.rs", "");
+            ws
+        }
+
+        fn write(&self, name: &str, text: &str) {
+            let path = self.root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+
+        fn dir(&self) -> &str { self.root.to_str().unwrap() }
+
+        fn cache(&self, vars: &[(&str, &str)]) -> UnitGraphCache {
+            let cache = UnitGraphCache::from_private_dir_with(self.root.join("target/relax/cache"),
+                |key| vars.iter().find(|(k, _)| *k == key).map(|p| p.1.to_string()));
+            if cache.enabled && cache.writable {
+                let mut builder = fs::DirBuilder::new();
+                builder.recursive(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                builder.create(&cache.dir).unwrap();
+            }
+            cache
+        }
+
+        fn graph(&self, cache: &UnitGraphCache, flags: &[String]) -> Units {
+            cache.unit_graph(&self.sess, self.dir(), "app", flags, true, &[], "dev").unwrap()
+        }
+    }
+
+    impl Drop for Workspace {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.root); }
+    }
+
+    #[test]
+    fn unit_cache_roundtrip_equals_fresh_resolve() {
+        let w = Workspace::new("roundtrip");
+        // Missing manifests are also resolver inputs. Exercise the parallel validation
+        // threshold with cheap negative probes before the matched workspace member.
+        w.write("Cargo.toml", "[workspace]\nmembers = [\"members/*\", \"app\", \"dep\"]\n");
+        for i in 0..64 {
+            fs::create_dir_all(w.root.join(format!("members/{i}"))).unwrap();
+        }
+        let cache = w.cache(&[("RELAX_UNIT_GRAPH_VERIFY", "1")]);
+        let flags = ["--lib".to_owned()];
+        let first = w.graph(&cache, &flags);
+        let file = fs::read_dir(&cache.dir).unwrap().next().unwrap().unwrap().path();
+        let bytes = fs::read(&file).unwrap();
+        let key = u128::from_le_bytes(bytes[8..24].try_into().unwrap());
+        let (entry, guards) = decode::<Units>(&bytes, key).unwrap();
+        assert_eq!(entry.units, first);
+        assert!(entry.files.len() >= 64, "the round trip takes the large-graph validation path");
+        assert!(validate_cached(&entry, &guards, timestamp(SystemTime::now()).unwrap()));
+        assert_eq!(w.graph(&cache, &flags), first);
+        assert_eq!(encode(&entry, &guards), bytes, "the codec round trip preserves every field");
+
+        // A hit returns without calling the resolver. Verification calls it exactly once.
+        let selection = ("units", true, &[] as &[Unify]);
+        let on = w.cache(&[]);
+        let hit: Units = on.resolve(&w.sess, w.dir(), "app", "dev", &flags, &selection, || panic!("warm graph missed")).unwrap();
+        let calls = Cell::new(0);
+        let verified = cache.resolve(&w.sess, w.dir(), "app", "dev", &flags, &selection, || {
+            calls.set(calls.get() + 1);
+            resolve::unit_graph_for(&w.sess, w.dir(), "app", &flags, true, &[])
+        }).unwrap();
+        assert_eq!((calls.get(), verified), (1, hit));
+
+        let mut damaged = bytes;
+        damaged[25] ^= 0x80;
+        fs::write(&file, damaged).unwrap();
+        assert_eq!(w.graph(&cache, &flags), first, "a checksum miss resolves again");
+        assert!(decode::<Units>(&fs::read(file).unwrap(), key).is_some());
+
+        w.write("members/63/Cargo.toml", "[package]\nname = \"late\"\n");
+        assert!(!validate_cached(&entry, &guards, timestamp(SystemTime::now()).unwrap()), "a new member manifest invalidates its negative probe");
+
+        w.write("app/tests/integration.rs", "");
+        let discover = || cache.test_targets(&w.sess, w.dir(), "app", "test", &[], &[], &[], &[]).unwrap();
+        let (dir, targets) = discover();
+        assert_eq!(Path::new(&dir), w.root.join("app"));
+        assert_eq!(targets.tests[0].0, "integration");
+        assert_eq!(discover(), (dir, targets), "test discovery uses its own projection and oracle");
+    }
+
+    #[test]
+    fn unit_cache_invalidates_on_cargo_toml_edit() {
+        let w = Workspace::new("manifest");
+        let cache = w.cache(&[]);
+        let manifest = w.root.join("dep/Cargo.toml");
+        let first = w.graph(&cache, &[]);
+        let mtime = fs::metadata(&manifest).unwrap().modified().unwrap();
+        let text = fs::read_to_string(&manifest).unwrap().replace("1.0.0", "2.0.0");
+        fs::write(&manifest, text).unwrap();
+        // Force the equal-size, same-timestamp case on fine-grained filesystems as well.
+        fs::File::options().write(true).open(&manifest).unwrap().set_modified(mtime).unwrap();
+        let changed = w.graph(&cache, &[]);
+        assert_ne!(changed, first);
+        assert!(changed.units.iter().any(|u| u.name == "dep" && u.pkg_id.contains("2.0.0")));
+        let mut file = fs::OpenOptions::new().append(true).open(manifest).unwrap();
+        writeln!(file, "[features]\ndefault = [\"new-feature\"]\nnew-feature = []").unwrap();
+        drop(file);
+        assert!(w.graph(&cache, &[]).units.iter().any(|u| u.name == "dep" && u.features.iter().any(|f| f == "new-feature")));
+    }
+
+    #[test]
+    fn unit_cache_invalidates_on_new_bin_or_build_rs() {
+        let w = Workspace::new("targets");
+        let cache = w.cache(&[]);
+        let bin = w.root.join("app/src/bin");
+        fs::create_dir_all(&bin).unwrap();
+        let before = w.graph(&cache, &[]);
+        let mtime = fs::metadata(&bin).unwrap().modified().unwrap();
+        w.write("app/src/bin/extra.rs", "fn main() {}");
+        // Preserve the timestamp to exercise the directory entry hash in the 2-second window.
+        #[cfg(unix)]
+        fs::File::open(&bin).unwrap().set_modified(mtime).unwrap();
+        #[cfg(not(unix))]
+        let _ = mtime;
+        let with_bin = w.graph(&cache, &[]);
+        assert_ne!(with_bin, before);
+        assert!(with_bin.units.iter().any(|u| u.name == "extra"));
+        w.write("app/build.rs", "fn main() {}");
+        let with_script = w.graph(&cache, &[]);
+        assert!(with_script.units.iter().any(|u| u.mode == "run-custom-build"));
+        fs::remove_file(w.root.join("app/build.rs")).unwrap();
+        assert_eq!(w.graph(&cache, &[]), with_bin, "removing build.rs also invalidates");
+    }
+
+    #[test]
+    fn unit_cache_invalidates_on_env_change() {
+        let w = Workspace::new("flags");
+        let cache = w.cache(&[]);
+        let before = w.graph(&cache, &[]);
+        let flags = ["--features".to_string(), "extra".to_string()];
+        let enabled = w.graph(&cache, &flags);
+        assert_ne!(before, enabled);
+        assert!(enabled.units.iter().any(|u| u.name == "app" && u.features.contains(&"extra".to_string())));
+        assert_eq!(fs::read_dir(&cache.dir).unwrap().count(), 2, "feature sets occupy distinct entries");
+        let key = |value: &str| {
+            let vars = vec![("RUSTFLAGS".to_owned(), Some(value.to_owned()))];
+            resolve_cache_slot(&w.sess, w.dir(), "app", "dev", &flags, &"units", &vars).unwrap()
+        };
+        assert_ne!(key(""), key("--cfg=alternate"), "RUSTFLAGS is part of the key");
+    }
+
+    #[test]
+    fn unit_cache_overwrites_previous_build_in_place() {
+        let w = Workspace::new("rebuild");
+        let cache = w.cache(&[]);
+        let vars = environment().unwrap();
+        let selection = ("units", true, &[] as &[Unify]);
+        let slot = resolve_cache_slot(&w.sess, w.dir(), "app", "dev", &[], &selection, &vars).unwrap();
+        let path = cache.dir.join(format!("unit-graph-{:016x}.bin", slot as u64));
+        let version = env!("CARGO_PKG_VERSION");
+        let old_key = build_key(slot, crate::SRC_STAMP ^ 1, version);
+        let key = build_key(slot, crate::SRC_STAMP, version);
+        let old = CachedResolve { key: old_key, files: Vec::new(), dirs: Vec::new(), env_vars: vars, units: Units::default() };
+        let guards = Guards { started: timestamp(SystemTime::now()).unwrap(), recent_files: Vec::new() };
+        write_atomic(&path, &encode(&old, &guards)).unwrap();
+
+        let graph = w.graph(&cache, &[]);
+        assert_ne!(graph, old.units, "a different compiler build must resolve afresh");
+        let bytes = read_private(&cache.dir, &path).unwrap();
+        assert_eq!(decode::<Units>(&bytes, key).unwrap().0.units, graph);
+        assert!(decode::<Units>(&bytes, old_key).is_none());
+        assert_eq!(fs::read_dir(&cache.dir).unwrap().count(), 1, "both builds use the same filename");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unit_cache_writes_private_file_and_refuses_untrusted_cache() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let w = Workspace::new("file-permissions");
+        let cache = w.cache(&[]);
+        let graph = w.graph(&cache, &[]);
+        let readonly = w.cache(&[("RELAX_CACHE", "readonly")]);
+        let lookup = || readonly.resolve(&w.sess, w.dir(), "app", "dev", &[], &("units", true, &[] as &[Unify]),
+            || Ok(Units::default())).unwrap();
+        assert_ne!(graph, Units::default());
+        assert_eq!(lookup(), graph, "a private entry is a hit");
+        let path = fs::read_dir(&cache.dir).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        let bytes = read_private(&cache.dir, &path).unwrap();
+
+        fs::set_permissions(&cache.dir, fs::Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(lookup(), Units::default(), "group-writable directory");
+        assert_eq!(write_atomic(&path, b"replacement").unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        fs::set_permissions(&cache.dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(read_private(&cache.dir, &path).unwrap(), bytes);
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o660)).unwrap();
+        assert_eq!(lookup(), Units::default(), "group-writable entry");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let target = w.root.join("valid.bin");
+        fs::rename(&path, &target).unwrap();
+        symlink(&target, &path).unwrap();
+        assert_eq!(lookup(), Units::default(), "symlink to an otherwise valid entry");
+    }
+
+    #[test]
+    fn unit_cache_disabled_under_relax_cache_off() {
+        let w = Workspace::new("off");
+        let off = w.cache(&[("RELAX_CACHE", "off")]);
+        let first = w.graph(&off, &[]);
+        assert!(!off.dir.exists(), "an off resolve creates no cache");
+        let on = w.cache(&[]);
+        assert_eq!(w.graph(&on, &[]), first);
+        let file = fs::read_dir(&on.dir).unwrap().next().unwrap().unwrap().path();
+        let bytes = fs::read(&file).unwrap();
+        let result = off.resolve(&w.sess, w.dir(), "app", "dev", &[], &("units", true, &[] as &[Unify]), || Ok(Units::default())).unwrap();
+        assert_eq!(result, Units::default(), "off bypasses a valid warm entry");
+        assert_eq!(fs::read(file).unwrap(), bytes, "off leaves the existing entry untouched");
+    }
+}

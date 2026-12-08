@@ -1,0 +1,422 @@
+//! Draw-call helpers for CSS boxes, gradients, shadows and textures.
+
+use crate::affine::Affine;
+use crate::draw_web_box::{DrawWebBox, DrawWebSvg, DrawWebTexture, RoundedClip};
+use crate::wt;
+use makepad_widgets::*;
+
+const MODE_FILL: f32 = 0.0;
+const MODE_GRADIENT: f32 = 1.0;
+const MODE_BORDER: f32 = 2.0;
+const MODE_SHADOW: f32 = 3.0;
+const MODE_SHADOW_INSET: f32 = 4.0;
+const MODE_WAVY: f32 = 5.0;
+
+/// The smallest Gaussian sigma the shadow integral is evaluated at; a sharper shadow is drawn at
+/// this one, which is under a device pixel.
+const MIN_SHADOW_SIGMA: f32 = 0.25;
+
+struct GradientGeometry {
+    tile: Vec4f,
+    geometry: Vec4f,
+    params: Vec4f,
+}
+
+impl GradientGeometry {
+    fn new(rect: wt::Rect, tile: wt::Rect, pitch: wt::Size, kind: wt::GradientKind) -> Self {
+        let (mode, geometry) = match kind {
+            wt::GradientKind::Linear { angle_deg } => {
+                let (dx, cos) = angle_deg.to_radians().sin_cos();
+                let length = (tile.width * dx).abs() + (tile.height * cos).abs();
+                (0.0, vec4(dx, -cos, length, 0.0))
+            }
+            wt::GradientKind::Radial { center, radii } =>
+                (1.0, vec4(center.x, center.y, radii.width, radii.height)),
+            wt::GradientKind::Conic { center, from_deg } =>
+                (2.0, vec4(center.x, center.y, from_deg / 360.0, 0.0)),
+        };
+        Self { tile: vec4(tile.x - rect.x, tile.y - rect.y, tile.width, tile.height),
+            geometry, params: vec4(MODE_GRADIENT, mode, pitch.width, pitch.height) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+    use makepad_widgets::test_cx::{checkout_test_cx, on_test_cx};
+
+    #[test]
+    fn gradient_instances_keep_tile_relative_geometry() {
+        let rect = wt::Rect::new(30.0, 10.0, 100.0, 50.0);
+        let tile = wt::Rect::new(25.0, 15.0, 20.0, 12.0);
+        let pitch = wt::Size::new(24.0, 0.0);
+        let pack = |kind| GradientGeometry::new(rect, tile, pitch, kind);
+        let linear = pack(wt::GradientKind::Linear { angle_deg: 0.0 });
+        assert_eq!(linear.tile, vec4(-5.0, 5.0, 20.0, 12.0));
+        assert_eq!(linear.params, vec4(MODE_GRADIENT, 0.0, 24.0, 0.0));
+        assert_eq!(linear.geometry, vec4(0.0, -1.0, 12.0, 0.0));
+        let center = wt::Point::new(2.0, 4.0);
+        let radial = pack(wt::GradientKind::Radial { center, radii: wt::Size::new(5.0, 3.0) });
+        assert_eq!(radial.params.y, 1.0);
+        assert_eq!(radial.geometry, vec4(2.0, 4.0, 5.0, 3.0));
+        let conic = pack(wt::GradientKind::Conic { center, from_deg: -90.0 });
+        assert_eq!(conic.params.y, 2.0);
+        assert_eq!(conic.geometry, vec4(2.0, 4.0, -0.25, 0.0));
+    }
+
+    #[test]
+    fn decoration_uses_the_run_baseline_and_author_thickness() {
+        use wt::DecorationStyle::*;
+        check_decoration_instances(&[Solid, Dotted, Dashed, Double]);
+    }
+
+    #[test]
+    fn wavy_instance_is_the_software_sine() {
+        check_decoration_instances(&[wt::DecorationStyle::Wavy]);
+    }
+
+    fn check_decoration_instances(styles: &'static [wt::DecorationStyle]) {
+        use wt::DecorationStyle::*;
+        on_test_cx(move || {
+            let mut cx = checkout_test_cx(|vm| { makepad_widgets::script_mod(vm); crate::script_mod(vm); });
+            let mut painter = cx.with_vm(crate::DisplayListPainter::script_new_with_default);
+            let store = crate::WebResourceStore::new();
+            let font = wt::FontSpec::default();
+            let layout = painter.fonts.layout_with(&mut cx, &font, "A", &store);
+            let ascent = layout.rows[0].ascender_in_lpxs;
+            let width = layout.rows[0].width_without_hanging_in_lpxs();
+            let pass = DrawPass::new(&mut cx);
+            let size = dvec2(80.0, 80.0);
+            pass.set_size(&mut cx, size);
+            let event = DrawEvent::default();
+            let mut list = DrawList2d::new(&mut cx);
+            let mut draw = CxDraw::new(&mut cx, &event);
+            let mut drawing = Cx2d::new(&mut draw);
+            drawing.begin_pass(&pass, None);
+            list.begin_always(&mut drawing);
+            drawing.begin_root_turtle(size, Layout::flow_down());
+            let pos = wt::Point::new(4.25, 8.0);
+            for &style in styles {
+                let overline = style == Double;
+                let offset = if style == Wavy { 35.5 } else { -3.0 };
+                let decoration = wt::TextDecoration { overline, underline: !overline, underline_offset: Some(offset),
+                    thickness: Some(2.0), color: wt::Color::WHITE, style, ..Default::default() };
+                let run = wt::DisplayItem::TextRun { pos, max_width: 40.0, text: "A".into(), font: font.clone(),
+                    color: wt::Color::TRANSPARENT, decoration };
+                let page = wt::DisplayList { items: vec![run], ..Default::default() };
+                painter.paint(&mut drawing, dvec2(0.0, 0.0), &page, &store);
+                let stroke = &painter.draw_box;
+                let top = if overline { pos.y - 4.0 } else { pos.y + ascent + offset };
+                let band_top = if style == Wavy { top - 2.0 } else { top };
+                assert_eq!(stroke.rect_pos.y + stroke.box_rect.y, band_top, "{style:?} stroke position");
+                match style {
+                    Dotted | Dashed => {
+                        assert_eq!(stroke.params.x, MODE_BORDER);
+                        assert_eq!(stroke.vec_a.x, 2.0);
+                        assert_eq!(stroke.vec_b.x, if style == Dotted { 3.0 } else { 2.0 });
+                    }
+                    Wavy => {
+                        assert_eq!(stroke.params, vec4(MODE_WAVY, 2.0, 12.0, 0.0), "thickness and wavelength");
+                        assert_eq!(stroke.rect_pos.x + stroke.box_rect.x, pos.x, "phase begins at the run left");
+                        assert_eq!(stroke.box_rect.z, width, "samples are cut to the run width");
+                        assert_eq!(band_top + stroke.box_rect.w, top + 4.0, "bottom of the sine band");
+                        assert!(stroke.rect_pos.x < pos.x && stroke.rect_pos.x + stroke.rect_size.x > pos.x + width,
+                            "edge pixels can contribute subsamples on both ends");
+                        let bounds = crate::paint_plan::item_bounds(&page.items[0]).unwrap();
+                        assert!(bounds.x <= pos.x && bounds.right() >= pos.x + width &&
+                            bounds.y <= band_top && bounds.bottom() >= band_top + stroke.box_rect.w,
+                            "culling bounds {bounds:?} must include the offset wave");
+                    }
+                    _ => assert_eq!((stroke.params.x, stroke.rect_size.y), (MODE_FILL, 2.0)),
+                }
+            }
+            drawing.end_pass_sized_turtle();
+            list.end(&mut drawing);
+            drawing.end_pass(&pass);
+        });
+    }
+}
+
+/// `color` premultiplied, with `opacity` folded in.
+pub fn premultiplied(color: wt::Color, opacity: f32) -> Vec4f {
+    let a = color.a as f32 / 255.0 * opacity.clamp(0.0, 1.0);
+    vec4(color.r as f32 / 255.0 * a, color.g as f32 / 255.0 * a, color.b as f32 / 255.0 * a, a)
+}
+
+/// CSS caps corner radii so that two on one side never overlap: all four scale down together.
+pub fn fit_radii(radii: wt::BorderRadii, width: f32, height: f32) -> wt::BorderRadii {
+    let r = wt::BorderRadii {
+        tl: radii.tl.max(0.0),
+        tr: radii.tr.max(0.0),
+        br: radii.br.max(0.0),
+        bl: radii.bl.max(0.0),
+    };
+    let mut scale = 1.0f32;
+    for (side, sum) in [(width, r.tl + r.tr), (width, r.bl + r.br), (height, r.tl + r.bl), (height, r.tr + r.br)] {
+        if sum > side && sum > 0.0 {
+            scale = scale.min(side.max(0.0) / sum);
+        }
+    }
+    wt::BorderRadii { tl: r.tl * scale, tr: r.tr * scale, br: r.br * scale, bl: r.bl * scale }
+}
+
+fn radii_vec(r: wt::BorderRadii) -> Vec4f {
+    vec4(r.tl, r.tr, r.br, r.bl)
+}
+
+fn grow_radii(r: wt::BorderRadii, by: f32) -> wt::BorderRadii {
+    // A square corner stays square when its box grows, as CSS has it for spread.
+    let grow = |v: f32| if v > 0.0 { (v + by).max(0.0) } else { 0.0 };
+    wt::BorderRadii { tl: grow(r.tl), tr: grow(r.tr), br: grow(r.br), bl: grow(r.bl) }
+}
+
+fn border_style_code(style: wt::BorderStyle) -> f32 {
+    match style {
+        wt::BorderStyle::None | wt::BorderStyle::Hidden => 0.0,
+        wt::BorderStyle::Solid => 1.0,
+        wt::BorderStyle::Dashed => 2.0,
+        wt::BorderStyle::Dotted => 3.0,
+        wt::BorderStyle::Double => 4.0,
+    }
+}
+
+/// Expand one device pixel along both local axes for the oblique edges' AA fringes.
+fn padded_quad(cx: &Cx2d, xf: Affine, r: wt::Rect, pad_upright: bool) -> (wt::Rect, f32) {
+    let pad = if !pad_upright && xf.is_axis_aligned() { 0.0 } else {
+        let (sx, sy) = xf.scale_axes();
+        sx.max(sy) / ((xf.a * xf.d - xf.b * xf.c).abs() * cx.current_dpi_factor() as f32)
+    };
+    (wt::Rect::new(r.x - pad, r.y - pad, r.width + pad * 2.0, r.height + pad * 2.0), pad)
+}
+
+pub(crate) fn clip_vectors(clip: Option<RoundedClip>) -> (Vec4f, Vec4f) {
+    if let Some(RoundedClip { rect, radii }) = clip {
+        (vec4(rect.x, rect.y, rect.width, rect.height), radii_vec(fit_radii(radii, rect.width, rect.height)))
+    } else {
+        (Vec4f::default(), Vec4f::default())
+    }
+}
+
+impl DrawWebSvg {
+    /// The SVG sample plane starts at the tile origin and uses scaled layout pixels. The tile is
+    /// the document's viewport: geometry outside it is clipped, also when no background clips it.
+    pub(crate) fn set_background_clip(&mut self, cx: &Cx, tile: wt::Rect, scale: f32, clip: Option<RoundedClip>) {
+        self.draw_vars.set_uniform(cx, live_id!(view_size), &[tile.width * scale, tile.height * scale]);
+        let (mut rect, radii) = clip_vectors(clip);
+        rect.x -= tile.x;
+        rect.y -= tile.y;
+        let rect = rect * scale;
+        let radii = radii * scale;
+        self.draw_vars.set_uniform(cx, live_id!(bg_rect), &[rect.x, rect.y, rect.z, rect.w]);
+        self.draw_vars.set_uniform(cx, live_id!(bg_radii), &[radii.x, radii.y, radii.z, radii.w]);
+    }
+}
+
+impl DrawWebTexture {
+    pub fn draw_texture(&mut self, cx: &mut Cx2d, xf: Affine, rect: wt::Rect, opacity: f32, clip: Option<RoundedClip>) {
+        self.tile = Vec4f::default();
+        self.submit(cx, xf, rect, opacity, clip);
+    }
+
+    pub(crate) fn draw_tiled(&mut self, cx: &mut Cx2d, xf: Affine, rect: wt::Rect, radii: wt::BorderRadii,
+        tile: wt::Rect, pitch: wt::Size, src: wt::Size, opacity: f32, clip: Option<RoundedClip>) {
+        if tile.width <= 0.0 || tile.height <= 0.0 { return; }
+        self.tile = vec4(tile.x - rect.x, tile.y - rect.y, tile.width, tile.height);
+        self.pitch = vec2(pitch.width, pitch.height);
+        self.src_size = vec2(src.width, src.height);
+        self.radii = radii_vec(fit_radii(radii, rect.width, rect.height));
+        self.submit(cx, xf, rect, opacity, clip);
+    }
+
+    fn submit(&mut self, cx: &mut Cx2d, xf: Affine, rect: wt::Rect, opacity: f32, clip: Option<RoundedClip>) {
+        let (quad, pad) = padded_quad(cx, xf, rect, self.tile.z > 0.0);
+        self.xf_abcd = vec4(xf.a, xf.b, xf.c, xf.d);
+        self.xf_txty_op = vec4(xf.tx, xf.ty, opacity, pad);
+        self.box_rect = vec4(pad, pad, rect.width, rect.height);
+        (self.clip_rect, self.clip_radii) = clip_vectors(clip);
+        self.draw_abs(cx, Rect { pos: dvec2(quad.x as f64, quad.y as f64), size: dvec2(quad.width as f64, quad.height as f64) });
+    }
+}
+
+impl DrawWebBox {
+    /// Draws the quad `quad` with the box `rect` inside it; both in absolute layout pixels.
+    fn submit(&mut self, cx: &mut Cx2d, xf: Affine, quad: wt::Rect, rect: wt::Rect, radii: wt::BorderRadii, clip: Option<RoundedClip>) {
+        // A wave's subpixel samples can reach the run even when the pixel centre is outside it.
+        let (quad, pad) = padded_quad(cx, xf, quad, self.params.x == MODE_WAVY);
+        self.xf_abcd = vec4(xf.a, xf.b, xf.c, xf.d);
+        self.xf_txty_aa = vec4(xf.tx, xf.ty, pad, 0.0);
+        if self.params.x == MODE_SHADOW || self.params.x == MODE_SHADOW_INSET {
+            self.aux_rect.x += pad;
+            self.aux_rect.y += pad;
+        }
+        self.box_rect = vec4(rect.x - quad.x, rect.y - quad.y, rect.width, rect.height);
+        self.radii = radii_vec(fit_radii(radii, rect.width, rect.height));
+        (self.clip_rect, self.clip_radii) = clip_vectors(clip);
+        self.draw_super.draw_abs(
+            cx,
+            Rect {
+                pos: dvec2(quad.x as f64, quad.y as f64),
+                size: dvec2(quad.width as f64, quad.height as f64),
+            },
+        );
+    }
+
+    /// A filled rounded rectangle. `color` is premultiplied.
+    pub fn draw_fill(&mut self, cx: &mut Cx2d, xf: Affine, rect: wt::Rect, radii: wt::BorderRadii, color: Vec4f, clip: Option<RoundedClip>) {
+        self.params = vec4(MODE_FILL, 0.0, 0.0, 0.0);
+        self.color0 = color;
+        self.submit(cx, xf, rect, rect, radii, clip);
+    }
+
+    /// `rect.y` is the top edge of the decoration, and `rect.height` is its stroke thickness.
+    pub(crate) fn draw_decoration(&mut self, cx: &mut Cx2d, xf: Affine, rect: wt::Rect, style: wt::DecorationStyle, overline: bool,
+        color: Vec4f, clip: Option<RoundedClip>) {
+        use wt::DecorationStyle::*;
+        let radii = wt::BorderRadii::ZERO;
+        match style {
+            Solid | Double => {
+                self.draw_fill(cx, xf, rect, radii, color, clip);
+                if style == Double {
+                    let offset = if overline { -2.0 } else { 2.0 };
+                    let second = wt::Rect { y: rect.y + offset * rect.height, ..rect };
+                    self.draw_fill(cx, xf, second, radii, color, clip);
+                }
+            }
+            Dotted | Dashed => {
+                let border = if style == Dotted { wt::BorderStyle::Dotted } else { wt::BorderStyle::Dashed };
+                let widths = wt::EdgeSizes { top: rect.height, ..wt::EdgeSizes::default() };
+                self.draw_border(cx, xf, rect, radii, widths, [color; 4], [border; 4], clip);
+            }
+            Wavy => {
+                let t = rect.height;
+                let band = wt::Rect { y: rect.y - t, height: 3.0 * t, ..rect };
+                self.params = vec4(MODE_WAVY, t, 6.0 * t, 0.0);
+                self.color0 = color;
+                self.submit(cx, xf, band, band, radii, clip);
+            }
+        }
+    }
+
+    /// Four stops fit one instance. Adjacent windows share their end stops and tile geometry.
+    pub(crate) fn draw_gradient(
+        &mut self,
+        cx: &mut Cx2d,
+        xf: Affine,
+        rect: wt::Rect,
+        radii: wt::BorderRadii,
+        tile: wt::Rect,
+        pitch: wt::Size,
+        fill: &wt::GradientFill,
+        stops: &[(f32, Vec4f)],
+        clip: Option<RoundedClip>,
+    ) {
+        if stops.is_empty() || tile.width <= 0.0 || tile.height <= 0.0 { return; }
+        let packed = GradientGeometry::new(rect, tile, pitch, fill.kind);
+        self.params = packed.params;
+        self.vec_b = packed.geometry;
+        self.gradient_tile = packed.tile;
+        let stops = match fill.kind {
+            wt::GradientKind::Radial { radii, .. } if radii.width <= 0.0 || radii.height <= 0.0 => &stops[stops.len() - 1..],
+            _ => stops,
+        };
+        let last = stops.len() - 1;
+        let first = stops[0].0;
+        let period = if fill.repeating { stops[last].0 - first } else { -1.0 };
+        let mut start = 0;
+        loop {
+            let end = (start + 3).min(last);
+            let at = |i: usize| stops[(start + i).min(end)];
+            self.color0 = at(0).1;
+            self.color1 = at(1).1;
+            self.color2 = at(2).1;
+            self.color3 = at(3).1;
+            self.vec_a = vec4(at(0).0, at(1).0, at(2).0, at(3).0);
+            let from = if start == 0 { f32::NEG_INFINITY } else { stops[start].0 };
+            let to = if end == last { f32::INFINITY } else { stops[end].0 };
+            self.aux_rect = vec4(from, to, first, period);
+            self.submit(cx, xf, rect, rect, radii, clip);
+            if end == last { break; }
+            start = end;
+        }
+    }
+
+    /// A border inside `rect`. `widths` of sides whose style is `None` or `Hidden` do not draw.
+    /// `colors` are premultiplied: top, right, bottom, left.
+    pub fn draw_border(
+        &mut self,
+        cx: &mut Cx2d,
+        xf: Affine,
+        rect: wt::Rect,
+        radii: wt::BorderRadii,
+        widths: wt::EdgeSizes,
+        colors: [Vec4f; 4],
+        styles: [wt::BorderStyle; 4],
+        clip: Option<RoundedClip>,
+    ) {
+        let codes = styles.map(border_style_code);
+        let width = |w: f32, code: f32| if code > 0.0 && w.is_finite() { w.max(0.0) } else { 0.0 };
+        let w = [
+            width(widths.top, codes[0]),
+            width(widths.right, codes[1]),
+            width(widths.bottom, codes[2]),
+            width(widths.left, codes[3]),
+        ];
+        if w.iter().all(|w| *w <= 0.0) {
+            return;
+        }
+        self.params = vec4(MODE_BORDER, 0.0, 0.0, 0.0);
+        self.vec_a = vec4(w[0], w[1], w[2], w[3]);
+        self.vec_b = vec4(codes[0], codes[1], codes[2], codes[3]);
+        let side = |i: usize| if w[i] > 0.0 { colors[i] } else { vec4(0.0, 0.0, 0.0, 0.0) };
+        [self.color0, self.color1, self.color2, self.color3] = [side(0), side(1), side(2), side(3)];
+        self.submit(cx, xf, rect, rect, radii, clip);
+    }
+
+    /// A box shadow of the box `rect`, as CSS draws it: `blur` is the blur radius (twice the
+    /// Gaussian sigma), `spread` grows the shadow (or, inset, shrinks the lit area). An outer
+    /// shadow is not drawn under the box; an inset one only inside it. `color` is premultiplied.
+    pub fn draw_shadow(
+        &mut self,
+        cx: &mut Cx2d,
+        xf: Affine,
+        rect: wt::Rect,
+        radii: wt::BorderRadii,
+        offset: wt::Point,
+        blur: f32,
+        spread: f32,
+        color: Vec4f,
+        inset: bool,
+        clip: Option<RoundedClip>,
+    ) {
+        let sigma = (blur.max(0.0) * 0.5).max(MIN_SHADOW_SIGMA);
+        let grow = if inset { -spread } else { spread };
+        let caster = wt::Rect {
+            x: rect.x + offset.x - grow,
+            y: rect.y + offset.y - grow,
+            width: (rect.width + grow * 2.0).max(0.0),
+            height: (rect.height + grow * 2.0).max(0.0),
+        };
+        let caster_radii = fit_radii(grow_radii(radii, grow), caster.width, caster.height);
+        // The integral takes one corner radius: the largest keeps round boxes round.
+        let corner = caster_radii.tl.max(caster_radii.tr).max(caster_radii.br).max(caster_radii.bl);
+        let quad = if inset {
+            rect
+        } else {
+            let reach = sigma * 3.0;
+            wt::Rect {
+                x: caster.x - reach,
+                y: caster.y - reach,
+                width: caster.width + reach * 2.0,
+                height: caster.height + reach * 2.0,
+            }
+        };
+        if quad.width <= 0.0 || quad.height <= 0.0 {
+            return;
+        }
+        self.params = vec4(if inset { MODE_SHADOW_INSET } else { MODE_SHADOW }, sigma, corner, 0.0);
+        self.color0 = color;
+        self.aux_rect = vec4(caster.x - quad.x, caster.y - quad.y, caster.width, caster.height);
+        self.submit(cx, xf, quad, rect, radii, clip);
+    }
+}

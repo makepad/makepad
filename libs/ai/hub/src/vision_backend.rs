@@ -38,15 +38,10 @@ use crate::backend::GenerateParams;
 use crate::backend::{ArtifactData, BackendCtx, CancelToken, ContentBackend, ProgressSink};
 use crate::error::AssetAiError;
 
-/// Largest request image payload accepted, in decoded bytes. A turntable
-/// sheet is a few hundred KB; this is the "somebody posted a video file"
-/// guard, refused with a 400-class error before any decode happens.
-pub const MAX_INPUT_BYTES: usize = 32 * 1024 * 1024;
-
-/// Largest decoded image accepted, in pixels. A 32 MiB PNG can expand to
-/// gigabytes; the tower only ever sees a few hundred pixels a side, so
-/// anything past this is refused rather than decoded and thrown away.
-pub const MAX_INPUT_PIXELS: usize = 32 * 1024 * 1024;
+pub use crate::control_image::{
+    check_image_dimensions, check_image_dimensions_within, image_kind, ImageKind, MAX_INPUT_BYTES,
+    MAX_INPUT_PIXELS,
+};
 
 /// Hard cap on generated answer tokens, whatever the request asks for.
 pub const MAX_NEW_TOKENS: u32 = 512;
@@ -146,65 +141,6 @@ pub fn validate_vision_params(params: &GenerateParams) -> Result<(), AssetAiErro
     // What CANNOT be decided here is whether a real PNG decodes — that is the
     // decoder's answer, and it needs the weights' worker anyway.
     image_kind(&params.input_bytes).map(|_| ())
-}
-
-/// The container formats the vision domain accepts, identified by magic
-/// bytes rather than by the caller's `input_content_type` (a client that
-/// mislabels its own PNG should still get an answer; one that labels a zip
-/// "image/png" must still be refused). `Clip` is an mp4/mov whose FIRST
-/// frame is the image: a client whose cache already holds hardware-encoded
-/// intra frames sends its stored bytes untouched.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ImageKind {
-    Png,
-    Jpeg,
-    Clip,
-}
-
-/// `Err` (a 400-class `Params`) for anything that is neither.
-pub fn image_kind(bytes: &[u8]) -> Result<ImageKind, AssetAiError> {
-    const PNG_MAGIC: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
-    if bytes.starts_with(PNG_MAGIC) {
-        return Ok(ImageKind::Png);
-    }
-    if bytes.starts_with(&[0xff, 0xd8]) {
-        return Ok(ImageKind::Jpeg);
-    }
-    // ISO-BMFF (mp4/mov): a size-prefixed `ftyp` box leads the file.
-    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
-        return Ok(ImageKind::Clip);
-    }
-    Err(AssetAiError::Params(
-        "vision: input_b64 is not a PNG or JPEG image or an mp4/mov clip".to_string(),
-    ))
-}
-
-/// Refuses a decoded image whose pixel count would be pointless to hold: the
-/// tower sees a few hundred pixels a side no matter what arrives.
-pub fn check_image_dimensions(width: usize, height: usize) -> Result<(), AssetAiError> {
-    check_image_dimensions_within(width, height, MAX_INPUT_PIXELS)
-}
-
-/// The same refusal against a caller-chosen ceiling: the ocr domain feeds
-/// pages at document resolution and admits 33 MP manuscript scans.
-pub fn check_image_dimensions_within(
-    width: usize,
-    height: usize,
-    max_pixels: usize,
-) -> Result<(), AssetAiError> {
-    if width == 0 || height == 0 {
-        return Err(AssetAiError::Params(
-            "vision: input image has a zero dimension".to_string(),
-        ));
-    }
-    let pixels = width.saturating_mul(height);
-    if pixels > max_pixels {
-        return Err(AssetAiError::Params(format!(
-            "vision: input image is {width}x{height} ({pixels} pixels), over the \
-             {max_pixels} pixel limit"
-        )));
-    }
-    Ok(())
 }
 
 /// Decodes a PNG or JPEG request payload into tightly packed RGB8.
@@ -364,13 +300,7 @@ fn to_rgb8(src: &[u8], pixel_count: usize, components: usize) -> Vec<u8> {
     out
 }
 
-pub(crate) fn fitted_size(width: usize, height: usize, max_edge: usize) -> (usize, usize) {
-    let longest = width.max(height);
-    if longest <= max_edge || max_edge == 0 || width == 0 || height == 0 {
-        return (width, height);
-    }
-    (((width * max_edge) / longest).max(1), ((height * max_edge) / longest).max(1))
-}
+pub(crate) use crate::control_image::fitted_size;
 
 /// Box-average downscale so the longest edge is at most `max_edge`, aspect
 /// preserved. Images already inside the budget pass through untouched —

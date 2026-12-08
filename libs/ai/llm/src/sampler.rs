@@ -7,7 +7,7 @@
 //! `exp_poly((l - m) / T)`, and the weights are summed in a fixed tree. It
 //! hands on the sum and the heaviest [`WEIGH_CANDIDATES`] tokens, and every
 //! weight when the nucleus turns out wider than those. The CUDA executor weighs
-//! on the device (`mkllm_sample_weigh` in the LLM kernels) with the same
+//! on the device (`sample_weigh` in the LLM kernels) with the same
 //! operations in the same order: the exponential is the polynomial below, op
 //! for op with explicit fused multiply-adds, and the sum is the same tree. Both
 //! give the same bits, so every other backend weighs here and the two meet in

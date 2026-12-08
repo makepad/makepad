@@ -208,8 +208,8 @@ pub(crate) fn analyze(cx: &crate::tcx::EvalCx<'_>, prog: &Program, tcx: &Tcx, bo
         });
     let span = match pending.source {
         CaptureSource::Expr(e) => {
-            let e = pf.ast.expr(e);
-            Span { lo: e.lo, hi: e.hi }
+            let (lo, hi) = pf.ast.expr_span(e);
+            Span { lo, hi }
         }
         CaptureSource::Block(b) => {
             let b = pf.ast.block(b);
@@ -326,7 +326,7 @@ pub(crate) fn coroutine_closure_views(prog: &Program, tcx: &Tcx, body: &mut Body
         if ce & crate::tcx::ASYNC_FN_BODY != 0 {
             continue;
         }
-        let ExprKind::Closure(row) = ast.expr(ExprId(ce)).kind else {
+        let ExprKind::Closure(row) = ast.expr(ExprId(ce)).kind() else {
             continue;
         };
         let crate::ast::ClosureRow { is_async: true, body: child, .. } = *ast.row(row) else {

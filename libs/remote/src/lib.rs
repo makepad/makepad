@@ -42,16 +42,8 @@ pub mod app;
 pub mod ask;
 pub mod audio;
 pub mod carrier;
-pub mod cmd;
-pub mod params;
-pub mod conn;
-pub mod discovery;
-pub mod endpoint;
-pub mod frame;
 pub mod frames;
 pub mod group;
-pub mod procs;
-pub mod hello;
 pub mod jit;
 pub mod hosts;
 pub mod hub;
@@ -59,15 +51,15 @@ pub mod hot;
 pub mod lines;
 pub mod pair;
 pub mod peer;
-pub mod program;
 pub mod link;
 pub mod mcp;
 pub mod relay;
-pub mod ring;
 pub mod snapshot;
-pub mod stream;
-pub mod watch;
-mod served;
+
+// the local core (frames, connections, the endpoint, its services and local carriers), under
+// the paths it had in this crate
+pub use makepad_remote_core::{cmd, conn, discovery, endpoint, frame, hello, params, procs, program, ring, stream, watch};
+pub(crate) use makepad_remote_core::served;
 
 #[cfg(all(test, unix))]
 mod tests;

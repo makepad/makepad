@@ -14,6 +14,7 @@
 
 use alloc::vec::Vec;
 use core::ffi::c_void;
+use super::{ChildDir, ExitStatusError, Output, Stdio, TOOL_REFUSED};
 use core::fmt;
 
 use crate::ffi::{OsStr, OsString};
@@ -111,9 +112,6 @@ pub fn id() -> u32 {
     unsafe { win::GetCurrentProcessId() }
 }
 
-/// `__relax_tool_spawn`'s answer for a refused spawn (Relax tool.rs TOOL_REFUSED)
-const TOOL_REFUSED: u64 = u64::MAX;
-
 extern "C" {
     /// The runtime's exit (Relax run.rs): its at-exit work, then the end of the process without
     /// the exiting thread's fiber-local destructors (as unix's exit() skips the main thread's
@@ -122,9 +120,6 @@ extern "C" {
     /// Relax run.rs relax_self_spawn: the disk cache written before this program spawns itself
     /// again.
     fn __relax_self_spawn();
-    fn __relax_spawn_env(edits: *const u8, edits_len: usize, host: *const u8, host_len: usize, flags: u32, out: *mut *const u8, out_len: *mut usize);
-    /// relax-base progenv.rs prepared_bin: 1 for a package binary this run prepared
-    fn __relax_prepared_bin(path: *const u8, len: usize) -> i32;
     /// Relax tool.rs: a build script's `$RUSTC` question answered by this process (a handle), or 0
     fn __relax_tool_spawn(argv: *const u8, len: usize, stdin: i64, stdout: i64, stderr: i64, plain: i32) -> u64;
     fn __relax_tool_wait(handle: u64, block: i32) -> i64;
@@ -145,7 +140,7 @@ pub fn abort() -> ! {
 
 // ---- Stdio
 
-enum StdioKind {
+pub(super) enum StdioKind {
     Inherit,
     Null,
     Piped,
@@ -154,17 +149,15 @@ enum StdioKind {
     InheritSpecific(u32),
 }
 
-pub struct Stdio(StdioKind);
-
-impl Stdio {
-    pub fn piped() -> Stdio {
-        Stdio(StdioKind::Piped)
+impl StdioKind {
+    pub(super) fn piped() -> Self {
+        Self::Piped
     }
-    pub fn inherit() -> Stdio {
-        Stdio(StdioKind::Inherit)
+    pub(super) fn inherit() -> Self {
+        Self::Inherit
     }
-    pub fn null() -> Stdio {
-        Stdio(StdioKind::Null)
+    pub(super) fn null() -> Self {
+        Self::Null
     }
 }
 
@@ -198,12 +191,6 @@ impl From<io::PipeWriter> for Stdio {
 impl From<OwnedHandle> for Stdio {
     fn from(h: OwnedHandle) -> Stdio {
         Stdio(StdioKind::Handle(h))
-    }
-}
-
-impl fmt::Debug for Stdio {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.debug_struct("Stdio").finish_non_exhaustive()
     }
 }
 
@@ -255,125 +242,9 @@ impl fmt::Display for ExitStatus {
     }
 }
 
-#[derive(PartialEq, Eq, Clone, Copy)]
-pub struct ExitStatusError(ExitStatus);
-
-impl ExitStatusError {
-    pub fn code(&self) -> Option<i32> {
-        self.0.code()
-    }
-    pub fn into_status(&self) -> ExitStatus {
-        self.0
-    }
-}
-
 impl fmt::Debug for ExitStatusError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "ExitStatusError(ExitStatusError({}))", self.0 .0)
-    }
-}
-
-impl fmt::Display for ExitStatusError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "process exited unsuccessfully: {}", self.0)
-    }
-}
-
-impl core::error::Error for ExitStatusError {}
-
-#[derive(PartialEq, Eq, Clone, Copy, Debug)]
-pub struct ExitCode(u32);
-
-impl ExitCode {
-    pub const SUCCESS: ExitCode = ExitCode(0);
-    pub const FAILURE: ExitCode = ExitCode(1);
-    pub fn exit_process(self) -> ! {
-        exit(self.0 as i32)
-    }
-    pub(crate) fn from_raw_code(raw: u32) -> ExitCode {
-        ExitCode(raw)
-    }
-}
-
-impl ExitCode {
-    #[doc(hidden)]
-    pub fn to_i32(self) -> i32 {
-        self.0 as i32
-    }
-}
-
-/// rustc library/std/src/process.rs: what `fn main` may return.
-#[lang = "termination"]
-pub trait Termination {
-    fn report(self) -> ExitCode;
-}
-
-impl Termination for () {
-    fn report(self) -> ExitCode {
-        ExitCode::SUCCESS
-    }
-}
-
-impl Termination for ! {
-    fn report(self) -> ExitCode {
-        self
-    }
-}
-
-impl Termination for ExitCode {
-    fn report(self) -> ExitCode {
-        self
-    }
-}
-
-impl<T: Termination, E: fmt::Debug> Termination for Result<T, E> {
-    fn report(self) -> ExitCode {
-        match self {
-            Ok(val) => val.report(),
-            Err(err) => {
-                eprintln!("Error: {:?}", err);
-                ExitCode::FAILURE
-            }
-        }
-    }
-}
-
-/// `makepad run` calls this instead of `main` when main returns a value (rustc rt.rs lang_start:
-/// `main().report().to_i32()` becomes the process exit status).
-#[doc(hidden)]
-pub fn __relax_lang_start<T: Termination>(main: fn() -> T) {
-    let code = main().report().to_i32();
-    if code != 0 {
-        exit(code)
-    }
-}
-
-impl From<u8> for ExitCode {
-    fn from(c: u8) -> ExitCode {
-        ExitCode(c as u32)
-    }
-}
-
-#[derive(PartialEq, Eq, Clone)]
-pub struct Output {
-    pub status: ExitStatus,
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
-}
-
-impl fmt::Debug for Output {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let mut d = f.debug_struct("Output");
-        d.field("status", &self.status);
-        match core::str::from_utf8(&self.stdout) {
-            Ok(s) => d.field("stdout", &s),
-            Err(_) => d.field("stdout", &self.stdout),
-        };
-        match core::str::from_utf8(&self.stderr) {
-            Ok(s) => d.field("stderr", &s),
-            Err(_) => d.field("stderr", &self.stderr),
-        };
-        d.finish()
     }
 }
 
@@ -396,18 +267,18 @@ impl Arg {
 }
 
 pub struct Command {
-    program: OsString,
+    pub(super) program: OsString,
     args: Vec<Arg>,
-    env_clear: bool,
+    pub(super) env_clear: bool,
     /// changed variables in the order first set; keys compare case-insensitively (EnvKey)
-    env: Vec<(OsString, Option<OsString>)>,
-    cwd: Option<OsString>,
+    pub(super) env: Vec<(OsString, Option<OsString>)>,
+    pub(super) cwd: Option<OsString>,
     flags: u32,
     show_window: Option<u16>,
     force_quotes: bool,
-    stdin: Option<Stdio>,
-    stdout: Option<Stdio>,
-    stderr: Option<Stdio>,
+    pub(super) stdin: Option<Stdio>,
+    pub(super) stdout: Option<Stdio>,
+    pub(super) stderr: Option<Stdio>,
 }
 
 impl Command {
@@ -418,20 +289,8 @@ impl Command {
         self.args.push(Arg::Regular(arg.as_ref().to_os_string()));
         self
     }
-    pub fn args<I: IntoIterator<Item = S>, S: AsRef<OsStr>>(&mut self, args: I) -> &mut Command {
-        for a in args {
-            self.arg(a);
-        }
-        self
-    }
     pub fn env<K: AsRef<OsStr>, V: AsRef<OsStr>>(&mut self, key: K, val: V) -> &mut Command {
         self.set_env(key.as_ref().to_os_string(), Some(val.as_ref().to_os_string()));
-        self
-    }
-    pub fn envs<I: IntoIterator<Item = (K, V)>, K: AsRef<OsStr>, V: AsRef<OsStr>>(&mut self, vars: I) -> &mut Command {
-        for (k, v) in vars {
-            self.env(k, v);
-        }
         self
     }
     pub fn env_remove<K: AsRef<OsStr>>(&mut self, key: K) -> &mut Command {
@@ -456,37 +315,9 @@ impl Command {
         }
         self.env.push((key, val));
     }
-    pub fn current_dir<P: AsRef<Path>>(&mut self, dir: P) -> &mut Command {
-        self.cwd = Some(dir.as_ref().as_os_str().to_os_string());
-        self
-    }
-    pub fn stdin<T: Into<Stdio>>(&mut self, cfg: T) -> &mut Command {
-        self.stdin = Some(cfg.into());
-        self
-    }
-    pub fn stdout<T: Into<Stdio>>(&mut self, cfg: T) -> &mut Command {
-        self.stdout = Some(cfg.into());
-        self
-    }
-    pub fn stderr<T: Into<Stdio>>(&mut self, cfg: T) -> &mut Command {
-        self.stderr = Some(cfg.into());
-        self
-    }
-    pub fn get_program(&self) -> &OsStr {
-        &self.program
-    }
     /// The arguments after the program (std: `get_args`).
     pub fn get_args(&self) -> CommandArgs<'_> {
         CommandArgs { inner: self.args.iter() }
-    }
-    /// The variables set or removed explicitly, in key order (std keeps them in a BTreeMap).
-    pub fn get_envs(&self) -> CommandEnvs<'_> {
-        let mut v: Vec<(&OsStr, Option<&OsStr>)> = self.env.iter().map(|(k, x)| (k.as_os_str(), x.as_deref())).collect();
-        v.sort_by(|a, b| a.0.cmp(b.0));
-        CommandEnvs { inner: v.into_iter() }
-    }
-    pub fn get_current_dir(&self) -> Option<&Path> {
-        self.cwd.as_ref().map(|d| Path::new(d))
     }
     pub(crate) fn set_creation_flags(&mut self, flags: u32) {
         self.flags = flags;
@@ -516,63 +347,6 @@ impl Command {
     pub fn status(&mut self) -> io::Result<ExitStatus> {
         let mut child = self.spawn_with(StdioKind::Inherit, true)?;
         child.wait()
-    }
-
-    /// The shared spawn policy keeps the child's host settings apart from its program values.
-    fn envp(&self, self_exec: bool, dir: &ChildDir, host: &[(OsString, OsString)]) -> io::Result<Vec<u16>> {
-        let mut edits: Vec<u8> = Vec::new();
-        for (k, v) in &self.env {
-            wire_push(&mut edits, k.as_encoded_bytes(), v.as_ref().map(|v| v.as_encoded_bytes()));
-        }
-        let mut plumbing: Vec<u8> = Vec::new();
-        for (k, v) in host {
-            wire_push(&mut plumbing, k.as_encoded_bytes(), Some(v.as_encoded_bytes()));
-        }
-        let mut flags: u32 = 0;
-        if self.env_clear {
-            flags |= 1;
-        }
-        if self_exec {
-            flags |= 2;
-        }
-        // a package binary this run prepared (a test's CARGO_BIN_EXE_<name>): its host builds as
-        // this run did (relax-base progenv.rs, relax issue 168)
-        let program = self.program.as_encoded_bytes();
-        if unsafe { __relax_prepared_bin(program.as_ptr(), program.len()) } != 0 {
-            flags |= 16;
-        }
-        match dir {
-            ChildDir::Same => {}
-            ChildDir::Virtual(workspace, vfs) => {
-                flags |= 4;
-                wire_push(&mut plumbing, b"RELAX_WORKSPACE", Some(workspace.as_encoded_bytes()));
-                wire_push(&mut plumbing, b"RELAX_VFS", Some(vfs.as_encoded_bytes()));
-            }
-            ChildDir::Real => flags |= 8,
-        }
-        let mut p: *const u8 = core::ptr::null();
-        let mut n: usize = 0;
-        unsafe { __relax_spawn_env(edits.as_ptr(), edits.len(), plumbing.as_ptr(), plumbing.len(), flags, &mut p, &mut n) };
-        let mut s: &[u8] = if p.is_null() { &[] } else { unsafe { core::slice::from_raw_parts(p, n) } };
-        let mut map: Vec<(OsString, OsString)> = Vec::new();
-        while let Some(colon) = s.iter().position(|&b| b == b':') {
-            let mut len: usize = 0;
-            for &d in &s[..colon] {
-                len = len * 10 + (d - b'0') as usize;
-            }
-            let e = &s[colon + 1..colon + 1 + len];
-            // the first '=' after position 0 splits; drive-current-directory keys start with '='
-            let mut i = 1;
-            while i < e.len() && e[i] != b'=' {
-                i += 1;
-            }
-            if i < e.len() {
-                env_map_set(&mut map, OsString::from_bytes_vec(e[..i].to_vec()), Some(OsString::from_bytes_vec(e[i + 1..].to_vec())));
-            }
-            s = &s[colon + 1 + len..];
-        }
-        map.sort_by(|a, b| env_key_cmp(&a.0, &b.0));
-        make_envp(map)
     }
 
     /// Under `makepad run` the program's executable is its own hard link of Relax (Relax
@@ -794,34 +568,28 @@ impl Command {
     }
 }
 
-/// Where the child runs, for relax-base progenv.rs's spawn policy.
-enum ChildDir {
-    Same,
-    Virtual(OsString, OsString),
-    Real,
-}
+pub(super) type Envp = Vec<u16>;
 
-/// One wire entry: its byte length, `:`, `NAME=value`, or `NAME` for a removal.
-fn wire_push(out: &mut Vec<u8>, k: &[u8], v: Option<&[u8]>) {
-    let n = k.len() + v.map_or(0, |v| v.len() + 1);
-    let mut digits = [0u8; 20];
-    let mut i = digits.len();
-    let mut m = n;
-    loop {
-        i -= 1;
-        digits[i] = b'0' + (m % 10) as u8;
-        m /= 10;
-        if m == 0 {
-            break;
+pub(super) fn decode_envp(mut s: &[u8]) -> io::Result<Envp> {
+    let mut map: Vec<(OsString, OsString)> = Vec::new();
+    while let Some(colon) = s.iter().position(|&b| b == b':') {
+        let mut len: usize = 0;
+        for &d in &s[..colon] {
+            len = len * 10 + (d - b'0') as usize;
         }
+        let e = &s[colon + 1..colon + 1 + len];
+        // the first '=' after position 0 splits; drive-current-directory keys start with '='
+        let mut i = 1;
+        while i < e.len() && e[i] != b'=' {
+            i += 1;
+        }
+        if i < e.len() {
+            env_map_set(&mut map, OsString::from_bytes_vec(e[..i].to_vec()), Some(OsString::from_bytes_vec(e[i + 1..].to_vec())));
+        }
+        s = &s[colon + 1 + len..];
     }
-    out.extend_from_slice(&digits[i..]);
-    out.push(b':');
-    out.extend_from_slice(k);
-    if let Some(v) = v {
-        out.push(b'=');
-        out.extend_from_slice(v);
-    }
+    map.sort_by(|a, b| env_key_cmp(&a.0, &b.0));
+    make_envp(map)
 }
 
 impl fmt::Debug for Command {
@@ -1574,16 +1342,6 @@ impl Drop for Tool {
     }
 }
 
-impl fmt::Debug for Child {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.debug_struct("Child")
-            .field("stdin", &self.stdin)
-            .field("stdout", &self.stdout)
-            .field("stderr", &self.stderr)
-            .finish_non_exhaustive()
-    }
-}
-
 pub struct ChildStdin {
     handle: OwnedHandle,
 }
@@ -1624,14 +1382,6 @@ impl Write for &ChildStdin {
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
-    }
-}
-impl Write for ChildStdin {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        (&*self).write(buf)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        (&*self).flush()
     }
 }
 impl Read for ChildStdout {
@@ -1695,22 +1445,6 @@ impl From<ChildStderr> for Stdio {
     }
 }
 
-impl fmt::Debug for ChildStdin {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.debug_struct("ChildStdin").finish_non_exhaustive()
-    }
-}
-impl fmt::Debug for ChildStdout {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.debug_struct("ChildStdout").finish_non_exhaustive()
-    }
-}
-impl fmt::Debug for ChildStderr {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.debug_struct("ChildStderr").finish_non_exhaustive()
-    }
-}
-
 /// Iterator over a Command's arguments (Command::get_args).
 #[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct CommandArgs<'a> {
@@ -1736,27 +1470,5 @@ impl<'a> ExactSizeIterator for CommandArgs<'a> {
 impl<'a> fmt::Debug for CommandArgs<'a> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(self.inner.clone().map(|a| a.as_os_str())).finish()
-    }
-}
-
-/// Iterator over a Command's explicitly set / removed variables (Command::get_envs).
-#[must_use = "iterators are lazy and do nothing unless consumed"]
-pub struct CommandEnvs<'a> {
-    inner: alloc::vec::IntoIter<(&'a OsStr, Option<&'a OsStr>)>,
-}
-
-impl<'a> Iterator for CommandEnvs<'a> {
-    type Item = (&'a OsStr, Option<&'a OsStr>);
-    fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next()
-    }
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-}
-
-impl<'a> ExactSizeIterator for CommandEnvs<'a> {
-    fn len(&self) -> usize {
-        self.inner.len()
     }
 }

@@ -51,9 +51,8 @@ impl Builder<'_> {
                 block = b;
                 // Overwrite temp local info if we have something more interesting to record.
                 if !matches!(local_info, LocalInfo::Boring) {
-                    let decl_info = &mut self.local_decls[operand.0 as usize].local_info;
-                    if let LocalInfo::Boring | LocalInfo::BlockTailTemp(_) = decl_info {
-                        *decl_info = local_info;
+                    if let LocalInfo::Boring | LocalInfo::BlockTailTemp(_) = self.local_decls.local_info(operand) {
+                        self.local_decls.set_local_info(operand, local_info);
                     }
                 }
                 Ok(block.and(Operand::Move(Place::local(operand))))

@@ -1,0 +1,107 @@
+# Clean-room catalog of AMD GPU architectures (MIT OR Apache-2.0)
+# Evidence: public AMD ISA manuals (Vega, RDNA2, RDNA3, RDNA4) and Mesa ACO/RADV baseline, 2026-12-06.
+
+[[gpu]]
+id = "gfx9_vega"
+family = "Gfx9Vega"
+isa = "GCN5"
+default_wave_size = 64
+supports_wave32 = false
+vgpr_granule_wave64 = 4
+vgpr_granule_wave32 = 4
+sgpr_granule = 8
+max_vgprs = 256
+max_sgprs = 102
+interp_encoding = "vintrp_32bit"
+smem_enc_bits = "0b110000"
+exp_enc_bits = "0b110001"
+pm4_version = 9
+sdma_version = 4
+vm_levels = 4
+va_bits = 48
+confidence = "COMMUNITY-RE"
+notes = "Vega dGPUs and Raven/Picasso/Renoir/Cezanne APUs. Fixed Wave64 execution, VINTRP 32-bit interpolation."
+
+[[gpu]]
+id = "gfx10_3_rdna2"
+family = "Gfx10_3Rdna2"
+isa = "RDNA2"
+default_wave_size = 32
+supports_wave32 = true
+vgpr_granule_wave64 = 4
+vgpr_granule_wave32 = 8
+sgpr_granule = 8
+max_vgprs = 256
+max_sgprs = 106
+interp_encoding = "vintrp_32bit"
+smem_enc_bits = "0b111101"
+exp_enc_bits = "0b111110"
+pm4_version = 10
+sdma_version = 5
+vm_levels = 4
+va_bits = 48
+confidence = "COMMUNITY-RE"
+notes = "Navi 2x dGPUs and Van Gogh/Rembrandt/Mendocino/Raphael APUs. Native Wave32 with WGP pairs."
+
+[[gpu]]
+id = "gfx11_rdna3"
+family = "Gfx11Rdna3"
+isa = "RDNA3"
+default_wave_size = 32
+supports_wave32 = true
+vgpr_granule_wave64 = 4
+vgpr_granule_wave32 = 8
+sgpr_granule = 8
+max_vgprs = 256
+max_sgprs = 106
+interp_encoding = "vinterp_64bit"
+smem_enc_bits = "0b111101"
+exp_enc_bits = "0b111110"
+pm4_version = 11
+sdma_version = 6
+vm_levels = 4
+va_bits = 48
+confidence = "COMMUNITY-RE"
+notes = "Navi 3x dGPUs and Phoenix/Hawk Point APUs. Dual-issue VALU, 64-bit VINTERP, updated SOPP/VOP2 opcodes."
+
+[[gpu]]
+id = "gfx11_5_rdna3_5"
+family = "Gfx11_5Rdna3_5"
+isa = "RDNA3.5"
+default_wave_size = 32
+supports_wave32 = true
+vgpr_granule_wave64 = 4
+vgpr_granule_wave32 = 8
+sgpr_granule = 8
+max_vgprs = 256
+max_sgprs = 106
+interp_encoding = "vinterp_64bit"
+smem_enc_bits = "0b111101"
+exp_enc_bits = "0b111110"
+pm4_version = 11
+sdma_version = 6
+vm_levels = 4
+va_bits = 48
+confidence = "COMMUNITY-RE"
+notes = "Strix Point / Strix Halo / Krackan Point APUs. Binary-compatible with core GFX11 shader ISA plus power/sampler enhancements."
+
+[[gpu]]
+id = "gfx12_rdna4"
+family = "Gfx12Rdna4"
+isa = "RDNA4"
+default_wave_size = 32
+supports_wave32 = true
+vgpr_granule_wave64 = 4
+vgpr_granule_wave32 = 8
+sgpr_granule = 8
+max_vgprs = 256
+max_sgprs = 106
+interp_encoding = "vinterp_64bit"
+smem_enc_bits = "0b111101"
+exp_enc_bits = "0b111110"
+pm4_version = 12
+sdma_version = 7
+vm_levels = 4
+va_bits = 48
+confidence = "PROVISIONAL"
+notes = "Navi 44 / Navi 48 dGPUs. Splits S_WAITCNT into individual counter waits; driver discovery & ring setup supported."

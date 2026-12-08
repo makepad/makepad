@@ -56,6 +56,7 @@ use crate::{
     makepad_derive_widget::*,
     makepad_draw::*, view::View, widget::*,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// What a spinner draws inside its square.
@@ -618,11 +619,14 @@ fn glass_arrives(blur: bool, was: f64, now: f64) -> bool {
 /// HH:MM of the wall clock, shifted east of UTC by `offset_minutes`. The
 /// platform has no local-time query, so the offset is the host's to give.
 fn clock_hhmm(offset_minutes: f64) -> String {
-    let secs = SystemTime::now()
+    #[cfg(target_arch = "wasm32")]
+    let now_secs = Cx::time_now() as i64;
+    #[cfg(not(target_arch = "wasm32"))]
+    let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-        + (offset_minutes as i64) * 60;
+        .unwrap_or(0);
+    let secs = now_secs + (offset_minutes as i64) * 60;
     let day = secs.rem_euclid(86_400);
     format!("{:02}:{:02}", day / 3600, (day % 3600) / 60)
 }

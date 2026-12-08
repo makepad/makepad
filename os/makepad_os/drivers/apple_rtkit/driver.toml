@@ -1,0 +1,23 @@
+# MakepadOS source-driver manifest. The driver manager loads this crate only when the hardware
+# matches, compiles it ahead of time and caches the result.
+
+[driver]
+name = "apple_rtkit"
+crate = "makepad-os-driver-apple-rtkit"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+entry = "src/lib.rs"
+# Pure safe Rust: hardware MMIO/DMA is supplied by the kernel through safe capabilities.
+allow_unsafe = false
+# SMC, ANS2 NVMe and DCP are RTKit coprocessors: the root file system needs it.
+load_stage = "boot"
+
+[match]
+dtb_compatible = ["apple,asc-mailbox-v4", "apple,m3-mailbox", "apple,m3-mailbox-v2"]
+
+[capabilities]
+# The mailbox block and the coprocessor's ASC (CPU_CONTROL) block come from the node's `reg`.
+mmio = "dtb"
+irq = true
+# Crash-log, syslog, ioreport and oslog buffers are mapped through the coprocessor's DART.
+dma = "coherent"

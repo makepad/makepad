@@ -83,8 +83,8 @@ pub fn lower_intrinsics(prog: &Program, tcx: &Tcx, body: &mut Body) {
                 let [Operand::Copy(place) | Operand::Move(place)] = args.as_slice() else {
                     panic!("read_via_copy requires a local");
                 };
-                assert!(place.projection.is_empty(), "read_via_copy requires a local");
-                let deref = Place { local: place.local, projection: vec![PlaceElem::Deref] };
+                assert!(place.proj.is_empty(), "read_via_copy requires a local");
+                let deref = body.projs.project_place(*place, PlaceElem::Deref);
                 Some(assign(Rvalue::Use(Operand::Copy(deref))))
             }
             // lower_intrinsics.rs:184-202.
@@ -92,8 +92,7 @@ pub fn lower_intrinsics(prog: &Program, tcx: &Tcx, body: &mut Body) {
                 let [Operand::Copy(place) | Operand::Move(place)] = args.as_slice() else {
                     panic!("discriminant_value requires a place");
                 };
-                let mut place = place.clone();
-                place.projection.push(PlaceElem::Deref);
+                let place = body.projs.project_place(*place, PlaceElem::Deref);
                 Some(assign(Rvalue::Discriminant(place)))
             }
             // lower_intrinsics.rs:220-265. TyKind pointer/reference mutability is a bool.
@@ -101,10 +100,9 @@ pub fn lower_intrinsics(prog: &Program, tcx: &Tcx, body: &mut Body) {
                 let [Operand::Copy(place) | Operand::Move(place), Operand::Copy(index) | Operand::Move(index)] = args.as_slice() else {
                     panic!("slice_get_unchecked requires places");
                 };
-                assert!(!place.projection.contains(&PlaceElem::Deref), "slice pointer must not be indirect");
-                assert!(index.projection.is_empty(), "slice index must be a local");
-                let mut place = place.clone();
-                place.projection.extend([PlaceElem::Deref, PlaceElem::Index(index.local)]);
+                assert!(!body.projs.is_indirect(place.proj), "slice pointer must not be indirect");
+                assert!(index.proj.is_empty(), "slice index must be a local");
+                let place = body.projs.extend_place(*place, &[PlaceElem::Deref, PlaceElem::Index(index.local)]);
                 let ret_ty = tcx.tys.list(generic_args)[0];
                 let rv = match *tcx.tys.kind(ret_ty) {
                     TyKind::Ptr(false, _) => Rvalue::RawPtr(RawPtrKind::Const, place),

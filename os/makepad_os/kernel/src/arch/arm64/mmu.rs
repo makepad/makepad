@@ -1,0 +1,355 @@
+//! ARMv8-A stage-1 translation, 4 KiB granule, four levels, 48-bit VAs: TTBR0 for the lower
+//! half (boot identity map, JIT code and data, anonymous memory), TTBR1 for the kernel (its
+//! image, the direct map of RAM at `VA_HHDM_BASE`, device registers at `VA_MMIO_BASE`, and
+//! non-cacheable DMA aliases at `VA_DMA_BASE`).
+//!
+//! Descriptors come from `makepad_os_core::arm64::PteFlags`, where no kind is both writable and
+//! executable. Tables come from a pool in BSS until the frame allocator runs, then from it.
+//!
+//! Non-coherent DMA (the RK3399's PCIe, SDMMC and GMAC masters do not snoop the CPU caches):
+//! `map_dma_nc` maps a buffer Normal non-cacheable, after cleaning and invalidating its
+//! cacheable direct-map alias, so no dirty line can later be written back over device data.
+//! Buffers that stay cacheable use `dcache_clean_range` before a device reads them and
+//! `dcache_invalidate_range` before the CPU reads what a device wrote.
+
+use super::{mm_heap, RacyCell};
+use core::arch::asm;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use makepad_os_core::abi::{VA_DMA_BASE, VA_HHDM_BASE, VA_KERNEL_BASE, VA_MMIO_BASE};
+use makepad_os_core::arm64::{block_desc, desc_is_valid, desc_pa, page_desc, table_desc, va_index, va_is_canonical, va_is_high, PteFlags, BLOCK_2M, DESC_SW_OWNED, DESC_TABLE_OR_PAGE, PAGE_SIZE};
+use makepad_os_core::hal::HalError;
+use makepad_os_core::sync::TicketSpinLock;
+
+pub const OFF_L0_LO: usize = 0x0000;
+pub const OFF_L1_LO: usize = 0x1000;
+pub const OFF_L2_LO: usize = 0x2000;
+pub const OFF_L0_HI: usize = 0x6000;
+pub const OFF_L1_KERNEL: usize = 0x7000;
+pub const OFF_L2_KERNEL: usize = 0x8000;
+pub const OFF_L3_KERNEL: usize = 0x9000;
+
+type Table = [u64; 512];
+
+/// The tables `entry` builds before the MMU is on.
+#[repr(C, align(4096))]
+pub struct BootTables {
+    pub l0_lo: Table,
+    pub l1_lo: Table,
+    pub l2_lo: [Table; 4],
+    pub l0_hi: Table,
+    pub l1_kernel: Table,
+    pub l2_kernel: Table,
+    pub l3_kernel: [Table; 8],
+}
+
+pub static BOOT_TABLES: RacyCell<BootTables> = RacyCell::new(BootTables {
+    l0_lo: [0; 512],
+    l1_lo: [0; 512],
+    l2_lo: [[0; 512]; 4],
+    l0_hi: [0; 512],
+    l1_kernel: [0; 512],
+    l2_kernel: [0; 512],
+    l3_kernel: [[0; 512]; 8],
+});
+
+/// Tables for the direct map and the device window, before the frame allocator exists.
+const POOL_PAGES: usize = 64;
+#[repr(C, align(4096))]
+struct Pool([Table; POOL_PAGES]);
+static POOL: RacyCell<Pool> = RacyCell::new(Pool([[0; 512]; POOL_PAGES]));
+static POOL_NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// Physical address of the kernel's first byte (`_head`), set once at boot.
+static KERNEL_PA: AtomicU64 = AtomicU64::new(0);
+static KERNEL_END_VA: AtomicU64 = AtomicU64::new(0);
+/// Set once the direct map covers RAM.
+static HHDM_READY: AtomicU64 = AtomicU64::new(0);
+
+static LOCK: TicketSpinLock<()> = TicketSpinLock::new(());
+
+extern "C" {
+    static __kernel_end: u8;
+}
+
+pub fn init_kernel_layout(kernel_pa: u64) {
+    KERNEL_PA.store(kernel_pa, Ordering::Release);
+    // SAFETY: only the address is taken.
+    KERNEL_END_VA.store(core::ptr::addr_of!(__kernel_end) as u64, Ordering::Release);
+}
+
+pub fn kernel_pa() -> u64 {
+    KERNEL_PA.load(Ordering::Acquire)
+}
+
+pub fn kernel_image_len() -> u64 {
+    KERNEL_END_VA.load(Ordering::Acquire) - VA_KERNEL_BASE
+}
+
+/// The physical address of a kernel-image virtual address (static data, code).
+pub fn kernel_virt_to_phys(va: u64) -> u64 {
+    va - VA_KERNEL_BASE + kernel_pa()
+}
+
+pub fn phys_to_virt(pa: u64) -> u64 {
+    VA_HHDM_BASE + pa
+}
+
+pub fn mmio_va(pa: u64) -> u64 {
+    VA_MMIO_BASE + pa
+}
+
+pub fn mark_hhdm_ready() {
+    HHDM_READY.store(1, Ordering::Release);
+}
+
+/// Where a table page is reachable: through the kernel image (boot tables and the pool), else
+/// the direct map.
+fn table_ptr(pa: u64) -> *mut u64 {
+    let kpa = kernel_pa();
+    if pa >= kpa && pa < kpa + kernel_image_len() {
+        (pa - kpa + VA_KERNEL_BASE) as *mut u64
+    } else {
+        phys_to_virt(pa) as *mut u64
+    }
+}
+
+fn alloc_table() -> Result<u64, HalError> {
+    let i = POOL_NEXT.fetch_add(1, Ordering::AcqRel);
+    if i < POOL_PAGES {
+        // SAFETY: each pool page is handed out once.
+        let va = unsafe { (*POOL.get()).0[i].as_mut_ptr() } as u64;
+        return Ok(kernel_virt_to_phys(va));
+    }
+    if HHDM_READY.load(Ordering::Acquire) == 0 {
+        return Err(HalError::OutOfMemory);
+    }
+    let pa = mm_heap::alloc_frames(0).ok_or(HalError::OutOfMemory)?;
+    // SAFETY: a fresh frame, reachable through the direct map.
+    unsafe { core::ptr::write_bytes(phys_to_virt(pa) as *mut u8, 0, PAGE_SIZE as usize) };
+    Ok(pa)
+}
+
+fn root_pa(va: u64) -> u64 {
+    let tables = kernel_virt_to_phys(BOOT_TABLES.get() as u64);
+    tables + if va_is_high(va) { OFF_L0_HI as u64 } else { OFF_L0_LO as u64 }
+}
+
+/// The entry for `va` at `level` (2 = 2 MiB blocks, 3 = pages), creating tables on the way.
+fn entry_ptr(va: u64, level: u32, create: bool) -> Result<*mut u64, HalError> {
+    if !va_is_canonical(va) {
+        return Err(HalError::InvalidArg);
+    }
+    let mut table = root_pa(va);
+    for l in 0..level {
+        let e = table_ptr(table).wrapping_add(va_index(va, l));
+        // SAFETY: `e` is inside a live table page.
+        let d = unsafe { e.read_volatile() };
+        if desc_is_valid(d) {
+            if d & DESC_TABLE_OR_PAGE == 0 {
+                return Err(HalError::AlreadyMapped); // a block covers it
+            }
+            table = desc_pa(d);
+        } else if create {
+            let next = alloc_table()?;
+            // SAFETY: as above; the table is zeroed before it is linked.
+            unsafe { e.write_volatile(table_desc(next)) };
+            dsb_ishst();
+            table = next;
+        } else {
+            return Err(HalError::NotMapped);
+        }
+    }
+    Ok(table_ptr(table).wrapping_add(va_index(va, level)))
+}
+
+fn dsb_ishst() {
+    // SAFETY: a barrier.
+    unsafe { asm!("dsb ishst", options(nostack, preserves_flags)) }
+}
+
+/// Invalidates the translation of one page on every core.
+pub fn tlbi_va(va: u64) {
+    // SAFETY: TLB maintenance has no memory effects beyond translation.
+    unsafe { asm!("dsb ishst", "tlbi vaae1is, {}", "dsb ish", "isb", in(reg) (va >> 12) & 0xFFF_FFFF_FFFF, options(nostack, preserves_flags)) }
+}
+
+/// Maps one 4 KiB page. `owned`: the frame belongs to the mapping (freed by `unmap_page`).
+pub fn map_page_owned(va: u64, pa: u64, flags: PteFlags, owned: bool) -> Result<(), HalError> {
+    if va % PAGE_SIZE != 0 || pa % PAGE_SIZE != 0 {
+        return Err(HalError::UnalignedAddress);
+    }
+    let _g = LOCK.lock();
+    let e = entry_ptr(va, 3, true)?;
+    // SAFETY: a level-3 entry of a live table.
+    unsafe {
+        if desc_is_valid(e.read_volatile()) {
+            return Err(HalError::AlreadyMapped);
+        }
+        e.write_volatile(page_desc(pa, flags) | if owned { DESC_SW_OWNED } else { 0 });
+    }
+    dsb_ishst();
+    // SAFETY: a barrier.
+    unsafe { asm!("isb", options(nostack, preserves_flags)) };
+    Ok(())
+}
+
+pub fn map_page(va: u64, pa: u64, flags: PteFlags) -> Result<(), HalError> {
+    map_page_owned(va, pa, flags, false)
+}
+
+/// Removes a page mapping; returns its frame and whether the mapping owned it.
+pub fn unmap_page(va: u64) -> Result<(u64, bool), HalError> {
+    let _g = LOCK.lock();
+    let e = entry_ptr(va, 3, false)?;
+    // SAFETY: a level-3 entry of a live table.
+    let d = unsafe { e.read_volatile() };
+    if !desc_is_valid(d) {
+        return Err(HalError::NotMapped);
+    }
+    unsafe { e.write_volatile(0) };
+    tlbi_va(va);
+    Ok((desc_pa(d), d & DESC_SW_OWNED != 0))
+}
+
+/// Changes a mapped page's kind (W^X stays: a kind is never both).
+pub fn protect_page(va: u64, flags: PteFlags) -> Result<(), HalError> {
+    let _g = LOCK.lock();
+    let e = entry_ptr(va, 3, false)?;
+    // SAFETY: a level-3 entry of a live table.
+    let d = unsafe { e.read_volatile() };
+    if !desc_is_valid(d) {
+        return Err(HalError::NotMapped);
+    }
+    // Break before make: invalid, flush, then the new entry.
+    unsafe { e.write_volatile(0) };
+    tlbi_va(va);
+    unsafe { e.write_volatile(page_desc(desc_pa(d), flags) | (d & DESC_SW_OWNED)) };
+    dsb_ishst();
+    // SAFETY: a barrier.
+    unsafe { asm!("isb", options(nostack, preserves_flags)) };
+    Ok(())
+}
+
+/// The physical address `va` translates to, from the tables (not the TLB).
+pub fn translate(va: u64) -> Option<u64> {
+    let mut table = root_pa(va);
+    for level in 0..4 {
+        // SAFETY: walking live tables.
+        let d = unsafe { table_ptr(table).add(va_index(va, level)).read_volatile() };
+        if !desc_is_valid(d) {
+            return None;
+        }
+        let block = d & DESC_TABLE_OR_PAGE == 0;
+        if level == 3 || block {
+            let span = 1u64 << (39 - 9 * level); // 1 GiB, 2 MiB or 4 KiB
+            return Some(desc_pa(d) + (va & (span - 1)));
+        }
+        table = desc_pa(d);
+    }
+    None
+}
+
+/// Maps `[va, va + len)` to `[pa, ..)`: 2 MiB blocks where both are aligned, pages elsewhere.
+pub fn map_range(va: u64, pa: u64, len: u64, flags: PteFlags) -> Result<(), HalError> {
+    if va % PAGE_SIZE != 0 || pa % PAGE_SIZE != 0 || len % PAGE_SIZE != 0 {
+        return Err(HalError::UnalignedAddress);
+    }
+    let mut off = 0;
+    while off < len {
+        let (v, p) = (va + off, pa + off);
+        if v % BLOCK_2M == 0 && p % BLOCK_2M == 0 && len - off >= BLOCK_2M {
+            let _g = LOCK.lock();
+            let e = entry_ptr(v, 2, true)?;
+            // SAFETY: a level-2 entry of a live table.
+            unsafe {
+                if desc_is_valid(e.read_volatile()) {
+                    return Err(HalError::AlreadyMapped);
+                }
+                e.write_volatile(block_desc(p, flags));
+            }
+            off += BLOCK_2M;
+        } else {
+            map_page(v, p, flags)?;
+            off += PAGE_SIZE;
+        }
+    }
+    dsb_ishst();
+    // SAFETY: a barrier.
+    unsafe { asm!("isb", options(nostack, preserves_flags)) };
+    Ok(())
+}
+
+/// Maps device registers `[pa, pa + len)` Device-nGnRnE at `VA_MMIO_BASE + pa`. Already-mapped
+/// pages of the range are kept (the device window is mapped once at boot).
+pub fn map_mmio(pa: u64, len: u64) -> Result<u64, HalError> {
+    let start = pa & !(PAGE_SIZE - 1);
+    let end = (pa + len).next_multiple_of(PAGE_SIZE);
+    let mut p = start;
+    while p < end {
+        if translate(mmio_va(p)).is_none() {
+            map_page(mmio_va(p), p, PteFlags::DeviceMmio)?;
+        }
+        p += PAGE_SIZE;
+    }
+    Ok(mmio_va(pa))
+}
+
+/// Maps the physically contiguous `[pa, pa + len)` Normal non-cacheable at `VA_DMA_BASE + pa`,
+/// for a non-coherent DMA master. The cacheable direct-map alias is cleaned and invalidated
+/// first; the caller does not touch that alias while the buffer is in use.
+pub fn map_dma_nc(pa: u64, len: u64) -> Result<u64, HalError> {
+    if pa % PAGE_SIZE != 0 || len == 0 {
+        return Err(HalError::UnalignedAddress);
+    }
+    let len = len.next_multiple_of(PAGE_SIZE);
+    dcache_clean_invalidate_range(phys_to_virt(pa), len as usize);
+    for off in (0..len).step_by(PAGE_SIZE as usize) {
+        if let Err(e) = map_page(VA_DMA_BASE + pa + off, pa + off, PteFlags::NormalNcDma) {
+            unmap_dma_nc(VA_DMA_BASE + pa, off);
+            return Err(e);
+        }
+    }
+    Ok(VA_DMA_BASE + pa)
+}
+
+pub fn unmap_dma_nc(va: u64, len: u64) {
+    for off in (0..len.next_multiple_of(PAGE_SIZE)).step_by(PAGE_SIZE as usize) {
+        let _ = unmap_page(va + off);
+    }
+}
+
+fn dline() -> usize {
+    let ctr: usize;
+    // SAFETY: reading the cache type register.
+    unsafe { asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags)) };
+    4 << ((ctr >> 16) & 0xF)
+}
+
+macro_rules! dcache_op {
+    ($name:ident, $op:literal, $doc:literal) => {
+        #[doc = $doc]
+        pub fn $name(va: u64, len: usize) {
+            let line = dline();
+            let end = va as usize + len;
+            let mut a = va as usize & !(line - 1);
+            while a < end {
+                // SAFETY: cache maintenance by VA of mapped memory.
+                unsafe { asm!(concat!("dc ", $op, ", {}"), in(reg) a, options(nostack, preserves_flags)) };
+                a += line;
+            }
+            // SAFETY: a barrier.
+            unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
+        }
+    };
+}
+
+dcache_op!(dcache_clean_invalidate_range, "civac", "Writes back and drops the lines over `[va, va + len)` (`dc civac`).");
+dcache_op!(dcache_clean_range, "cvac", "Writes back the lines over `[va, va + len)` to the point of coherency (`dc cvac`), before a device reads them.");
+dcache_op!(dcache_invalidate_range, "ivac", "Drops the lines over `[va, va + len)` (`dc ivac`), before the CPU reads what a device wrote. Partial lines at the ends are lost: buffers are line-aligned.");
+
+/// Makes freshly written code visible to instruction fetch on every core.
+pub fn icache_sync_range(va: u64, len: usize) {
+    use makepad_os_core::hal::{Arch, VirtAddr};
+    // SAFETY: the range is mapped (the caller's contract).
+    unsafe { super::Arm64::icache_sync_range(VirtAddr(va), len) }
+}

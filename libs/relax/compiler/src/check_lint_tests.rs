@@ -664,8 +664,8 @@ fn an_allow_in_a_macros_expansion_covers_the_tokens_passed_in() {
 ///
 /// The same check proves the body-fact store codec (check_bodies.rs): every storable body's facts
 /// -- local refs and field reads, a std trait's method (`exercise`), imports, a glob, a fn nested
-/// in a body -- survive the table into a fresh resolver, and the one body whose facts carry a
-/// position (`warned`: a lint) is refused for storage, so it is checked again.
+/// in a body, and a body with a lint (`warned`) -- survive the table into a fresh resolver
+/// through owner-relative `BodyFacts` storage, with no body refused.
 #[test]
 fn a_tuple_field_read_through_pin_or_arc_is_read() {
     let Some(warnings) = warnings_in_child("check_lint_tests::a_tuple_field_read_through_pin_or_arc_is_read") else {
@@ -701,7 +701,7 @@ fn a_tuple_field_read_through_pin_or_arc_is_read() {
         "#, &[]);
         crate::check_bodies::FACT_CODEC_CHECK.with(|f| f.set(false));
         let refused = crate::check_bodies::FACT_CODEC_REFUSED.with(|r| std::mem::take(&mut *r.borrow_mut()));
-        return assert!(refused.len() == 1 && refused[0].ends_with("warned"), "only the body whose facts carry a position is refused for storage: {refused:?}");
+        return assert!(refused.is_empty(), "every body in the check fixture stores cleanly through owner-relative BodyFacts: {refused:?}");
     };
     assert_eq!(warnings, ["field `0` is never read [dead_code]", "unused variable: `unused` [unused_variables]"]);
 }

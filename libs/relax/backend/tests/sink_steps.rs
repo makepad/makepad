@@ -22,6 +22,16 @@ fn compile(f: &Func) -> Vec<u8> {
     c.code[..c.text_len as usize].to_vec()
 }
 
+/// The rewritten copy, or None when no step moves.
+fn sink_increments(o: &relax_session::Options, f: &Func) -> Option<Func> {
+    let mut cur = std::borrow::Cow::Borrowed(f);
+    regalloc::sink_increments_cow(o, &mut cur);
+    match cur {
+        std::borrow::Cow::Owned(g) => Some(g),
+        std::borrow::Cow::Borrowed(_) => None,
+    }
+}
+
 fn push(f: &mut Func, b: u32, i: Inst) {
     f.blocks[b as usize].insts.push(i);
     f.blocks[b as usize].pos.push(0);
@@ -69,7 +79,7 @@ fn step_block(f: &Func) -> usize {
 fn step_moves_past_dead_side_exits_to_the_latch() {
     let o = relax_session::Options::default();
     let f = build(false);
-    let g = regalloc::sink_increments(&o, &f).expect("the step moves");
+    let g = sink_increments(&o, &f).expect("the step moves");
     g.verify().unwrap();
     assert_eq!(step_block(&g), 5, "the step lands in the latch");
     // the copy `old = i` stays where it was (the allocator joins it)
@@ -80,7 +90,7 @@ fn step_moves_past_dead_side_exits_to_the_latch() {
 fn step_stays_when_a_side_exit_reads_the_counter() {
     let o = relax_session::Options::default();
     let f = build(true);
-    let g = regalloc::sink_increments(&o, &f);
+    let g = sink_increments(&o, &f);
     // it may move inside b2, never past the exit that returns i
     assert_eq!(step_block(g.as_ref().unwrap_or(&f)), 2);
 }
@@ -151,7 +161,7 @@ fn two_steps_before_a_common_reader_terminate() {
     push(&mut f, 0, Inst::IBin(IOp::Add, U64, r, x, y));
     f.blocks[0].term = Term::Ret(vec![r]);
     f.verify().unwrap();
-    let g = regalloc::sink_increments(&o, &f).expect("both move past the constant");
+    let g = sink_increments(&o, &f).expect("both move past the constant");
     let ins = &g.blocks[0].insts;
     assert!(matches!(ins[4], Inst::Iconst(..)), "{:?}", ins);
 }

@@ -968,3 +968,173 @@ fn a_result_buffer_joined_whole_stays_one_and_as_a_prefix_does_not() {
     assert_eq!(copies(&f), 0, "the smaller result is built in the larger one's start:\n{}", f.dump());
     assert!(!f.slots[rd_slot(&f) as usize].ret, "a call writing only the start of a slot does not write all of it:\n{}", f.dump());
 }
+
+fn slot_addr(f: &mut Func, size: u32, align: u32) -> (u32, VReg) {
+    let sl = f.slot(size, align);
+    let addr = f.vreg(Cls::I);
+    push(f, 0, Inst::SlotAddr(addr, sl));
+    (sl, addr)
+}
+
+fn offset_addr(f: &mut Func, base: VReg, off: i64) -> VReg {
+    let addr = f.vreg(Cls::I);
+    push(f, 0, Inst::IBinI(IOp::Add, U64, addr, base, off));
+    addr
+}
+
+// Build every word, move the payload, flip its flags, and consume every word and the tag.
+fn check_payload_loop(wrap: bool) {
+    let mut f = Func::new("option_payload".into(), 0);
+    for _ in 0..4 { f.block(); }
+    let n = f.vreg(Cls::I);
+    f.params.push(n);
+    f.rets.push(Cls::I);
+    let (large, outer) = slot_addr(&mut f, 152, 8);
+    let (small, inner) = slot_addr(&mut f, 144, 8);
+    let payload = offset_addr(&mut f, outer, 8);
+    let (src, dst) = if wrap { (inner, payload) } else { (payload, inner) };
+    let (i, acc, cond, word) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+    for off in [100, i32::MAX] {
+        f.dbg.push(DbgVar { ctx: 0, local: 0, loc: DbgLoc::Slot(small, off), k: vec![] });
+    }
+    let m = Mem::Int(8, false);
+    let flags = Mem::Int(4, false);
+    push(&mut f, 0, Inst::Iconst(i, 0));
+    push(&mut f, 0, Inst::Iconst(acc, 0));
+    f.blocks[0].term = Term::Jump(1);
+    push(&mut f, 1, Inst::ICmp(Cond::Lt, false, cond, i, n));
+    f.blocks[1].term = Term::Branch(cond, 2, 3);
+    push(&mut f, 2, Inst::Store(m, outer, 0, i));
+    for k in 0..18 {
+        push(&mut f, 2, Inst::IBinI(IOp::Add, U64, word, i, k));
+        push(&mut f, 2, Inst::Store(m, src, (8 * k) as i32, word));
+    }
+    // A write to the tag while all of the smaller source's bytes are live.
+    push(&mut f, 2, Inst::Store(m, outer, 0, n));
+    push(&mut f, 2, Inst::Copy(dst, src, 144));
+    push(&mut f, 2, Inst::Load(flags, word, dst, 100));
+    push(&mut f, 2, Inst::IBinI(IOp::Xor, U64, word, word, 1));
+    push(&mut f, 2, Inst::Store(flags, dst, 100, word));
+    push(&mut f, 2, Inst::Load(m, word, outer, 0));
+    push(&mut f, 2, Inst::IBin(IOp::Add, U64, acc, acc, word));
+    for k in 0..18 {
+        push(&mut f, 2, Inst::Load(m, word, dst, k * 8));
+        push(&mut f, 2, Inst::IBinI(IOp::Mul, U64, acc, acc, 31));
+        push(&mut f, 2, Inst::IBin(IOp::Add, U64, acc, acc, word));
+    }
+    push(&mut f, 2, Inst::IBinI(IOp::Add, U64, i, i, 1));
+    f.blocks[2].term = Term::Jump(1);
+    f.blocks[3].term = Term::Ret(vec![acc]);
+    assert!(opt::coalesce_slot_copies(&mut f, true));
+    assert_eq!(copies(&f), 0);
+    assert!(matches!(f.dbg[0].loc, DbgLoc::Slot(s, 108) if s == large));
+    assert!(matches!(f.dbg[1].loc, DbgLoc::Slot(u32::MAX, _)));
+    assert!(f.blocks.iter().all(|b| b.pos.len() == b.insts.len()));
+    f.verify().unwrap();
+    for n in 0..=20 {
+        let expected = (0..n).fold(0u64, |sum, i| (0..18).fold(sum.wrapping_add(n), |a, k| {
+            let w = (i + k) ^ if k == 12 { 1 << 32 } else { 0 };
+            a.wrapping_mul(31).wrapping_add(w)
+        }));
+        assert_eq!(run(&f, n), expected, "wrap={wrap}, n={n}");
+    }
+}
+
+#[test]
+fn option_payload_unwrap_and_mutate_coalesces_at_nonzero_offset() {
+    check_payload_loop(false);
+}
+
+#[test]
+fn option_payload_wrap_coalesces_smaller_into_larger_at_nonzero_offset() {
+    check_payload_loop(true);
+}
+
+#[test]
+fn nonzero_offset_chain_from_sret_eliminates_all_intermediate_copies() {
+    let mut f = Func::new("payload_chain".into(), 0);
+    for _ in 0..3 { f.block(); }
+    let again = f.vreg(Cls::I);
+    f.params.push(again);
+    f.rets.push(Cls::I);
+    let (s2, result) = slot_addr(&mut f, 152, 8);
+    let payload = offset_addr(&mut f, result, 8);
+    let (_, a) = slot_addr(&mut f, 144, 8);
+    let (_, b) = slot_addr(&mut f, 144, 8);
+    let (_, prefix) = slot_addr(&mut f, 104, 8);
+    let (_, whole) = slot_addr(&mut f, 144, 8);
+    f.slots[s2 as usize].ret = true;
+    f.sret_callees.push(7);
+    f.nocapture.push((Callee::Fn(7), 0, false, Some(Access { read: (0, 0), write: (0, 152) })));
+    let (x, y) = (f.vreg(Cls::I), f.vreg(Cls::I));
+    f.blocks[0].term = Term::Jump(1);
+    for inst in [Inst::Call(Callee::Fn(7), vec![result], vec![]), Inst::Copy(a, payload, 144), Inst::Copy(b, a, 144),
+        Inst::Copy(prefix, b, 104), Inst::Copy(whole, b, 144), Inst::Load(Mem::Int(8, false), x, prefix, 96),
+        Inst::Load(Mem::Int(8, false), y, whole, 136), Inst::IBin(IOp::Add, U64, x, x, y)] {
+        push(&mut f, 1, inst);
+    }
+    f.blocks[1].term = Term::Branch(again, 1, 2);
+    f.blocks[2].term = Term::Ret(vec![x]);
+    assert!(opt::coalesce_slot_copies(&mut f, true));
+    assert_eq!(copies(&f), 0, "{}", f.dump());
+    assert!(f.slots[s2 as usize].ret);
+    f.verify().unwrap();
+}
+
+#[test]
+fn nonzero_offset_misaligned_smaller_slot_stays_apart() {
+    let mut f = Func::new("payload_alignment".into(), 0);
+    f.block();
+    let (_, large) = slot_addr(&mut f, 32, 8);
+    let (_, small) = slot_addr(&mut f, 16, 16);
+    let payload = offset_addr(&mut f, large, 8);
+    push(&mut f, 0, Inst::Copy(small, payload, 16));
+    f.blocks[0].term = Term::Ret(vec![]);
+    assert!(!opt::coalesce_slot_copies(&mut f, true));
+    assert_eq!(copies(&f), 1);
+}
+
+#[test]
+fn nonzero_offset_second_copy_at_different_offset_keeps_slots_apart() {
+    let mut f = Func::new("payload_overlap".into(), 0);
+    for _ in 0..3 { f.block(); }
+    let cond = f.vreg(Cls::I);
+    f.params.push(cond);
+    let (_, large) = slot_addr(&mut f, 64, 8);
+    let (_, small) = slot_addr(&mut f, 40, 8);
+    let payload = offset_addr(&mut f, large, 8);
+    f.blocks[0].term = Term::Branch(cond, 1, 2);
+    push(&mut f, 1, Inst::Copy(small, payload, 40));
+    push(&mut f, 2, Inst::Copy(large, small, 40));
+    for b in 1..=2 { f.blocks[b].term = Term::Ret(vec![]); }
+    assert!(!opt::coalesce_slot_copies(&mut f, true));
+    assert_eq!(copies(&f), 2);
+}
+
+#[test]
+fn smaller_sret_joined_into_larger_clears_ret_and_preserves_chained_joins() {
+    for second_call in [true, false] {
+        let mut f = Func::new("partial_sret".into(), 0);
+        f.block();
+        let v = f.vreg(Cls::I);
+        f.params.push(v);
+        f.rets.push(Cls::I);
+        let (large, a) = slot_addr(&mut f, 16, 8);
+        let (small, b) = slot_addr(&mut f, 8, 8);
+        let (_, d) = slot_addr(&mut f, 16, 8);
+        f.slots[small as usize].ret = true;
+        f.sret_callees.push(7);
+        let m = Mem::Int(8, false);
+        push(&mut f, 0, Inst::Store(m, a, 8, v));
+        push(&mut f, 0, Inst::Call(Callee::Fn(7), vec![b], vec![]));
+        push(&mut f, 0, Inst::Copy(a, b, 8));
+        push(&mut f, 0, Inst::Copy(d, a, 16));
+        if second_call { push(&mut f, 0, Inst::Call(Callee::Fn(7), vec![a], vec![])); }
+        push(&mut f, 0, Inst::Load(m, v, d, 8));
+        f.blocks[0].term = Term::Ret(vec![v]);
+        assert!(opt::coalesce_slot_copies(&mut f, true));
+        assert!(!f.slots[large as usize].ret);
+        assert_eq!(copies(&f), usize::from(second_call), "second sret call={second_call}\n{}", f.dump());
+        f.verify().unwrap();
+    }
+}

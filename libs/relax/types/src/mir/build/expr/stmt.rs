@@ -103,7 +103,7 @@ impl Builder<'_> {
                 );
 
                 if let Some(span) = adjusted_span {
-                    self.local_decls[temp.0 as usize].source_info.span = span;
+                    self.local_decls.source_info(temp).span = span;
                     self.block_context.pop();
                 }
 

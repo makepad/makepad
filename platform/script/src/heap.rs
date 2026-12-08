@@ -1680,6 +1680,16 @@ impl ScriptHeap {
         if v.is_opcode() {
             return true;
         }
+        // Scalar pods (`1u64`, `0xffu8`, a literal above 2^53) read as their number.
+        if let Some(u) = self.pod_scalar_u64(v) {
+            return u != 0;
+        }
+        if let Some(i) = self.pod_scalar_i64(v) {
+            return i != 0;
+        }
+        if let Some(n) = self.pod_scalar_number(v) {
+            return n != 0.0;
+        }
         false
     }
 

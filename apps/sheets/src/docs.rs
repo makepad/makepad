@@ -4,11 +4,31 @@
 use crate::sheet;
 use crate::sheet::{Sheet, Workbook};
 
+use crate::xlsx::WorkbookMeta;
+use std::path::Path;
+
+pub(crate) fn is_xlsx(key: &str) -> bool {
+    Path::new(key)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx"))
+}
+
+pub enum Document {
+    Sheet(Sheet),
+    Workbook(Workbook, WorkbookMeta),
+}
+
 pub trait SheetDocs {
     fn initial(&self) -> Workbook;
     fn demos(&self) -> &[DemoDoc];
     fn load(&self, key: &str) -> Result<Sheet, String>;
     fn save(&self, key: &str, sheet: &Sheet) -> Result<(), String>;
+    fn load_document(&self, key: &str) -> Result<Document, String> {
+        self.load(key).map(Document::Sheet)
+    }
+    fn save_document(&self, key: &str, wb: &Workbook, _meta: &WorkbookMeta) -> Result<(), String> {
+        self.save(key, wb.sheet())
+    }
     fn can_save(&self) -> bool;
     /// Whether something already exists at `key`, so Save can ask before
     /// replacing a file that is not the sheet's own.
@@ -117,7 +137,27 @@ impl SheetDocs for FsDocs {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            write_atomic(key, sheet::to_csv(sheet).as_bytes())
+            write_atomic(Path::new(key), sheet::to_csv(sheet).as_bytes())
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn load_document(&self, key: &str) -> Result<Document, String> {
+        if is_xlsx(key) {
+            crate::xlsx::load_workbook(Path::new(key))
+                .map(|(book, meta)| Document::Workbook(book, meta))
+                .map_err(|e| e.to_string())
+        } else {
+            self.load(key).map(Document::Sheet)
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn save_document(&self, key: &str, wb: &Workbook, meta: &WorkbookMeta) -> Result<(), String> {
+        if is_xlsx(key) {
+            crate::xlsx::save_workbook_atomic(Path::new(key), wb, meta).map_err(|e| e.to_string())
+        } else {
+            self.save(key, wb.sheet())
         }
     }
 
@@ -140,35 +180,39 @@ impl SheetDocs for FsDocs {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn write_atomic(_target: &Path, _bytes: &[u8]) -> Result<(), String> {
+    Err("disk access is unavailable on the web".into())
+}
+
 /// Write `bytes` to `path` so a crash or a full disk never leaves a
 /// half-written file: the bytes go to a temporary file in the same folder
 /// (same volume, so the rename is atomic), are flushed, and only then
 /// renamed over the target. On failure the target is untouched and the
 /// temporary file is removed.
-#[cfg(all(not(feature = "demo"), not(target_arch = "wasm32")))]
-fn write_atomic(path: &str, bytes: &[u8]) -> Result<(), String> {
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
-    use std::path::Path;
-    if path.trim().is_empty() {
-        return Err("no file name".to_string());
-    }
-    let target = Path::new(path);
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
     let name = target
         .file_name()
-        .ok_or_else(|| format!("{path} is not a file name"))?
-        .to_string_lossy()
-        .to_string();
-    let folder = match target.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-        _ => std::path::PathBuf::from("."),
+        .ok_or_else(|| "no file name".to_string())?
+        .to_string_lossy();
+    let folder = target.parent().unwrap_or_else(|| Path::new("."));
+    let (temp, mut file) = loop {
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let temp = folder.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+        {
+            Ok(file) => break (temp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
     };
-    let temp = folder.join(format!(".{name}.tmp.{}", std::process::id()));
-    // create_new: never write through something already at the temp name.
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)
-        .map_err(|e| e.to_string())?;
     let result = (|| {
         file.write_all(bytes)?;
         file.sync_all()?;

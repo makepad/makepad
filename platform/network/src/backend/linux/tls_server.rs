@@ -11,16 +11,17 @@ use std::ptr;
 
 use crate::backend::linux::socket_stream::{
     init_openssl, ERR_error_string_n, ERR_get_error, SSL_CTX_free, SSL_CTX_new,
-    SSL_CTX_ctrl, SSL_CTX_set_cipher_list, NativeEngine, SSL_CTX, SSL_METHOD,
+    configure_groups_and_suites, ECDSA_SUITES, SSL_CTX_ctrl, NativeEngine, SSL_CTX, SSL_METHOD,
 };
 use crate::tls::x509;
 
-#[link(name = "ssl")]
-#[link(name = "crypto")]
+#[cfg_attr(not(feature = "makepados"), link(name = "ssl"))]
+#[cfg_attr(not(feature = "makepados"), link(name = "crypto"))]
 extern "C" {
     fn EVP_CIPHER_CTX_new() -> *mut c_void;
     fn EVP_CIPHER_CTX_free(ctx: *mut c_void);
     fn EVP_aes_128_ecb() -> *const c_void;
+    fn EVP_aes_256_ecb() -> *const c_void;
     fn EVP_EncryptInit_ex(ctx: *mut c_void, cipher: *const c_void, engine: *mut c_void, key: *const u8, iv: *const u8) -> c_int;
     fn EVP_CIPHER_CTX_set_padding(ctx: *mut c_void, padding: c_int) -> c_int;
     fn EVP_EncryptUpdate(ctx: *mut c_void, out: *mut u8, written: *mut c_int, input: *const u8, len: c_int) -> c_int;
@@ -155,13 +156,16 @@ pub fn ecdh_p256(key: &[u8; 97], peer_point: &[u8]) -> io::Result<[u8; 32]> {
     }
 }
 
-pub(super) struct NativeAes128Ecb(*mut c_void);
+pub(super) type NativeAes128Ecb = NativeAesEcb<16>;
+pub(super) type NativeAes256Ecb = NativeAesEcb<32>;
+
+pub(super) struct NativeAesEcb<const KEY_LEN: usize>(*mut c_void);
 
 // SAFETY: the EVP context is exclusively owned and has no thread affinity.
-unsafe impl Send for NativeAes128Ecb {}
+unsafe impl<const KEY_LEN: usize> Send for NativeAesEcb<KEY_LEN> {}
 
-impl NativeAes128Ecb {
-    pub(super) fn new(key: &[u8; 16]) -> io::Result<Self> {
+impl<const KEY_LEN: usize> NativeAesEcb<KEY_LEN> {
+    pub(super) fn new(key: &[u8; KEY_LEN]) -> io::Result<Self> {
         init_openssl()?;
         // SAFETY: the returned context is checked before use and then owned by the wrapper.
         let ctx = unsafe { EVP_CIPHER_CTX_new() };
@@ -169,9 +173,14 @@ impl NativeAes128Ecb {
             return Err(ssl_error("EVP_CIPHER_CTX_new"));
         }
         let aes = Self(ctx);
-        // SAFETY: ctx is fresh and the key has the AES-128 length. ECB needs no IV.
+        // SAFETY: ctx is fresh and the selected cipher matches the key length. ECB needs no IV.
         unsafe {
-            if EVP_EncryptInit_ex(ctx, EVP_aes_128_ecb(), ptr::null_mut(), key.as_ptr(), ptr::null()) != 1 {
+            let cipher = match KEY_LEN {
+                16 => EVP_aes_128_ecb(),
+                32 => EVP_aes_256_ecb(),
+                _ => return Err(io::ErrorKind::InvalidInput.into()),
+            };
+            if EVP_EncryptInit_ex(ctx, cipher, ptr::null_mut(), key.as_ptr(), ptr::null()) != 1 {
                 return Err(ssl_error("EVP_EncryptInit_ex"));
             }
             if EVP_CIPHER_CTX_set_padding(ctx, 0) != 1 {
@@ -198,7 +207,7 @@ impl NativeAes128Ecb {
     }
 }
 
-impl Drop for NativeAes128Ecb {
+impl<const KEY_LEN: usize> Drop for NativeAesEcb<KEY_LEN> {
     fn drop(&mut self) {
         // SAFETY: this value owns the context from EVP_CIPHER_CTX_new and frees it once.
         unsafe { EVP_CIPHER_CTX_free(self.0) };
@@ -265,12 +274,10 @@ impl ServerConfig {
                 return Err(ssl_error("set TLS 1.2 minimum"));
             }
             let suites = match key {
-                ServerKey::P256(_) => c"ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305",
-                ServerKey::Rsa(_) => c"ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-CHACHA20-POLY1305",
+                ServerKey::P256(_) => ECDSA_SUITES,
+                ServerKey::Rsa(_) => c"ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-RSA-AES128-GCM-SHA256",
             };
-            if SSL_CTX_set_cipher_list(ctx, suites.as_ptr()) != 1 {
-                return Err(ssl_error("SSL_CTX_set_cipher_list"));
-            }
+            configure_groups_and_suites(ctx, false, Some(suites))?;
             if SSL_CTX_use_certificate_ASN1(ctx, cert_der.len() as c_int, cert_der.as_ptr()) != 1 {
                 return Err(ssl_error("SSL_CTX_use_certificate_ASN1"));
             }

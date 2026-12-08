@@ -9,15 +9,19 @@ license = "MIT OR Apache-2.0"
 windows = {}
 
 [features]
+# Hub HTTP/WS service and its model backends. Whisper also decodes audio in STT-only builds.
+server = ["dep:makepad-audio-decode", "dep:makepad-zip-file"]
+# The standalone design listener and its worker.
+design-listener = []
 ai-common = ["dep:makepad-ai-common"]
 # Default for a build of this crate itself: the local LLM and Whisper
 # speech-to-text. Apps depend on the hub with defaults off and name what
 # they use; the standalone service (apps/ai-hub) lists every backend in its
 # own default feature set.
-default = ["localai", "stt", "kernel"]
+default = ["server", "localai", "stt", "kernel"]
 # The `kernel` domain's node side: Splash compute programs from fleet clients run on this
 # node's CPUs (src/program_serve.rs). CPU only, no model weights.
-kernel = ["program", "dep:makepad-script-compute-sched"]
+kernel = ["server", "program", "dep:makepad-script-compute-sched"]
 # Compute program sessions on a node (src/kernel_client.rs, src/program_client.rs): the
 # client side. The node side (src/program_serve.rs) comes with `kernel`.
 program = ["dep:makepad-compute-program"]
@@ -28,84 +32,84 @@ localai = ["llm"]
 # Box-provisioned Python/Torch reference backends (FlashWorld, Music3,
 # Depth-Anything-3, and the rig/motion oracles). Not in default: a native
 # service must not advertise or instantiate a Python runtime.
-python-backends = []
+python-backends = ["server"]
 # TEST BUILDS ONLY: claude_cli::enable_stub serves a fake claude executable unsandboxed
 # (fleet round-trip tests on any OS without anyone's login). Never in a shipped build.
 claude-stub = []
 # Real Flux image generation via makepad-ai-flux.
-flux = ["dep:makepad-ai-flux", "ai-common"]
+flux = ["server", "dep:makepad-ai-flux", "ai-common"]
 # The generative-PBR paint domain: mesh GLB + reference image -> PBR-textured
 # GLB + semantic maps + provenance manifest. Ships the deterministic
 # "paint-test" tier everywhere. The standalone service default (apps/ai-hub)
 # also enables `paint-cuda`, so a
 # Windows/Linux fleet box advertises Hunyuan Paint and downloads weights
 # like any other registry model.
-paint = ["dep:makepad-ai-paint", "dep:makepad-gltf", "dep:makepad-remesh", "dep:makepad-xatlas"]
+paint = ["server", "dep:makepad-ai-paint", "dep:makepad-gltf", "dep:makepad-remesh", "dep:makepad-xatlas"]
 # Windows/Linux CUDA Hunyuan executor (in the standalone service default).
 paint-cuda = ["paint", "makepad-ai-paint/cuda-taps", "ai-common"]
 # Real LLM prompt expansion via makepad-ai-llm (Qwen3.5/3.6 GGUF).
-llm = ["dep:makepad-ai-llm"]
+llm = ["server", "dep:makepad-ai-llm"]
 # The CUDA kernels for every local model backend (makepad-ai-cuda `cuda`; Linux/Windows,
-# the toolkit named by MAKEPAD_CUDA_ROOT). Only a hub app enables it (apps/aihub `node`,
+# with cuBLAS loaded at run time, MAKEPAD_CUDA_ROOT among its search roots). Only a hub app enables it (apps/aihub `node`,
 # apps/ai-hub): apps that run models in-process stay CPU-only.
 cuda = ["dep:makepad-ai-cuda", "makepad-ai-cuda/cuda"]
 # Speech sessions (AiHub::start_stt / start_tts): the OS engines as the
 # stt.system / tts.system pipes plus the in-process / machine / LAN ladder.
 speech = ["dep:makepad-system-speech"]
 # Whisper speech-to-text (stt.whisper), in-process and on the wire.
-stt = ["speech", "dep:makepad-ai-speech", "makepad-ai-speech/whisper"]
+stt = ["speech", "dep:makepad-audio-decode", "dep:makepad-ai-speech", "makepad-ai-speech/whisper"]
 # Real Kokoro speech synthesis via makepad-ai-speech.
 tts = ["dep:makepad-ai-speech", "makepad-ai-speech/kokoro"]
 # Real IndexTTS-2.5 character-voice TTS via makepad-ai-speech.
-indextts = ["dep:makepad-ai-speech", "makepad-ai-speech/indextts", "ai-common"]
+indextts = ["server", "dep:makepad-ai-speech", "makepad-ai-speech/indextts", "ai-common"]
 # Real MiniMax H3 video generation via makepad-ai-h3 plus the hardware
 # video file encoder (makepad-platform-video). Does NOT pull the UI platform crate.
-video = ["dep:makepad-ai-h3", "ai-common", "dep:makepad-video"]
+video = ["server", "dep:makepad-ai-h3", "ai-common", "dep:makepad-video"]
 # Native Practical-RIFE v4.26 frame interpolation as an optional post-stage
 # of the video backend (`interpolate: 2|4`). Independent of `video`: the
 # stage sits after the generator, so the stubbed CI video path exercises it
 # too. Weights ride along with each H3 tier through the "interpolate" file
 # role, so the domain never grows a second selectable model.
-interpolate = ["dep:makepad-ai-rife", "ai-common"]
+interpolate = ["server", "dep:makepad-ai-rife", "ai-common"]
 # Real SA3 / MOSS / Woosh / ACE / Music3 audio via the sfx + music crates.
-audio = ["dep:makepad-ai-sfx", "dep:makepad-ai-music", "ai-common"]
+audio = ["server", "dep:makepad-ai-sfx", "dep:makepad-ai-music", "ai-common"]
 # Real TRELLIS.2 image->GLB via makepad-ai-trellis plus the in-repo remesher.
 # Also needs H3's noise helper and BiRefNet (via matte-native).
-mesh = ["matte-native", "depth-native", "dep:makepad-ai-trellis", "dep:makepad-ai-h3", "ai-common", "dep:makepad-remesh", "dep:makepad-gltf", "dep:makepad-xatlas"]
+mesh = ["server", "matte-native", "depth-native", "dep:makepad-ai-trellis", "dep:makepad-ai-h3", "ai-common", "dep:makepad-remesh", "dep:makepad-gltf", "dep:makepad-xatlas"]
 # Native BiRefNet image matting. Separate from `mesh` so a matte-only
 # service does not pull TRELLIS/remesh.
-matte-native = ["dep:makepad-ai-vision", "ai-common"]
+matte-native = ["server", "dep:makepad-ai-vision", "ai-common"]
 # Native DA3METRIC-LARGE metric depth. Independent of `mesh`.
-depth-native = ["dep:makepad-ai-vision", "ai-common"]
+depth-native = ["server", "dep:makepad-ai-vision", "ai-common"]
 # MapAnything multi-view geometry; CUDA only.
-multiview-native = ["dep:makepad-ai-vision", "ai-common", "dep:makepad-ai-cuda"]
+multiview-native = ["server", "dep:makepad-ai-vision", "ai-common", "dep:makepad-ai-cuda"]
 # Native SAM 3.1 multiplex segmentation. Independent of `mesh`.
-segment-native = ["dep:makepad-ai-vision", "ai-common"]
+segment-native = ["server", "dep:makepad-ai-vision", "ai-common"]
 # Native SAM 3D Body pose estimation.
-body-native = ["dep:makepad-ai-body", "ai-common"]
+body-native = ["server", "dep:makepad-ai-body", "ai-common"]
 # Native RealESRGAN x4plus general-image upscaling. Independent of `mesh`.
-upscale-native = ["dep:makepad-ai-vision", "ai-common"]
+upscale-native = ["server", "dep:makepad-ai-vision", "ai-common"]
 # Native HY-Motion decode -> rig retarget -> animated GLB.
-motion-native = ["dep:makepad-ai-motion", "ai-common", "dep:makepad-gltf", "dep:makepad-render"]
+motion-native = ["server", "dep:makepad-ai-motion", "ai-common", "dep:makepad-gltf", "dep:makepad-render"]
 # Native TripoSplat image -> 3D gaussian splat. Needs BiRefNet (via
 # matte-native) for the cutout and the FLUX.2 VAE encoder (via the flux
 # family crate, which makepad-ai-splat depends on directly).
-splat-native = ["matte-native", "dep:makepad-ai-splat", "ai-common"]
+splat-native = ["server", "matte-native", "dep:makepad-ai-splat", "ai-common"]
 # Native SkinTokens checkpoint conversion, inference, surface transfer and
 # lossless skinned-GLB augmentation. The reference Torch/bpy backend remains
 # separately available as `rig-oracle` through `python-backends`.
-rig-native = ["dep:makepad-ai-rig", "ai-common", "dep:makepad-gltf"]
+rig-native = ["server", "dep:makepad-ai-rig", "ai-common", "dep:makepad-gltf"]
 # In-process registry/downloader/backend runner for desktop applications.
 # Opt-in so featureless fleet clients do not pull the GPU model substrate.
-local = ["ai-common"]
+local = ["server", "ai-common"]
 # Native Beat This! audio -> beat/downbeat JSON analysis.
-beats-native = ["dep:makepad-ai-beats", "ai-common"]
+beats-native = ["server", "dep:makepad-ai-beats", "ai-common"]
 # Native BS-RoFormer music source separation. Clients use the featureless hub
 # slice; only fleet service builds compile and load this model.
-stems-native = ["dep:makepad-ai-stems", "ai-common", "dep:makepad-audio-encode"]
+stems-native = ["server", "dep:makepad-ai-stems", "ai-common", "dep:makepad-audio-encode"]
 # Native Spotify Basic Pitch audio -> notes/MIDI transcription. The model is
 # tiny and has a CPU fallback, so this lane is available without a GPU.
-notes-native = ["dep:makepad-ai-notes"]
+notes-native = ["server", "dep:makepad-ai-notes"]
 
 [dependencies]
 makepad-micro-serde = { path = "../../micro_serde" }
@@ -122,12 +126,12 @@ makepad-zune-core = { path = "../../zune/zune-core" }
 makepad-zune-png = { path = "../../zune/zune-png" }
 # Vision-domain request images arrive as PNG or JPEG.
 makepad-zune-jpeg = { path = "../../zune/zune-jpeg" }
-makepad-zip-file = { path = "../../zip_file" }
+makepad-zip-file = { path = "../../zip_file", optional = true }
 makepad-script-compute-sched = { path = "../../../platform/script/compute_sched", optional = true }
 makepad-compute-program = { path = "../../compute_program", optional = true }
 # Music reference clips arrive as any audio file the in-repo decoders read
 # (MP3 / FLAC / Ogg Vorbis here, WAV in crate::wav). No deps, no unsafe.
-makepad-audio-decode = { path = "../../audio_decode" }
+makepad-audio-decode = { path = "../../audio_decode", optional = true }
 # Stems as Ogg Vorbis artifacts (`codec: "ogg"`), the form a library stores.
 makepad-audio-encode = { path = "../../audio_encode", optional = true }
 makepad-ai-common = { path = "../../ai/models/common", optional = true }
@@ -201,6 +205,7 @@ path = "src/bin/context_ladder.rs"
 [[bin]]
 name = "makepad-design-listener"
 path = "src/bin/design_listener.rs"
+required-features = ["design-listener"]
 
 # The OCR bench: every page image in a directory through the resident ocr
 # backend (local weights) or through a box's wire, one HTML per page, and
@@ -209,7 +214,7 @@ path = "src/bin/design_listener.rs"
 [[bin]]
 name = "ocr-bench"
 path = "src/bin/ocr_bench.rs"
-required-features = ["llm"]
+required-features = ["llm", "server"]
 
 # TTS -> STT through the hub's own speech sessions, scored as word error rate:
 # the scoreboard for comparing engines and the end-to-end check of the ladder.
@@ -248,12 +253,32 @@ required-features = ["local"]
 [[bin]]
 name = "program-bench"
 path = "src/bin/program_bench.rs"
-required-features = ["kernel"]
+required-features = ["kernel", "server"]
 
 [[bin]]
 name = "multiview-check"
 path = "src/bin/multiview_check.rs"
-required-features = ["multiview-native"]
+required-features = ["multiview-native", "server"]
+
+[[test]]
+name = "h3_tiers"
+required-features = ["server"]
+
+[[test]]
+name = "peer_transfer"
+required-features = ["server"]
+
+[[test]]
+name = "service_e2e"
+required-features = ["server"]
+
+[[test]]
+name = "service_stop"
+required-features = ["server"]
+
+[[test]]
+name = "talk"
+required-features = ["server"]
 
 [[test]]
 name = "program_remote"

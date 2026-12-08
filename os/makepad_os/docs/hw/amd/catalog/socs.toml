@@ -1,0 +1,182 @@
+# Clean-room catalog of AMD Embedded and APU SoCs (MIT OR Apache-2.0)
+# Evidence: public AMD product specifications, Linux amdgpu IP version tables, 2026-12-06.
+
+[[soc]]
+id = "raven"
+marketing_family = "Ryzen Embedded V1000 / R1000"
+cpu_arch = "Zen 1"
+gpu_family = "gfx9"
+gc_version = "9.1.0"
+sdma_version = "4.1.0"
+dcn_version = "1.0.0"
+mmhub_version = "9.1.0"
+fch = "Kern / Promontory FCH (0x1022:0x790B)"
+ip_discovery = false
+unified_memory = true
+confidence = "COMMUNITY-RE"
+notes = "Carved-out UMA framebuffer aperture; pre-IP-discovery static register segment offsets."
+
+[[soc]]
+id = "picasso"
+marketing_family = "Ryzen Embedded V1000 / R1000 Refresh"
+cpu_arch = "Zen+"
+gpu_family = "gfx9"
+gc_version = "9.1.0"
+sdma_version = "4.1.0"
+dcn_version = "1.0.1"
+mmhub_version = "9.1.0"
+fch = "Kern FCH (0x1022:0x790B)"
+ip_discovery = false
+unified_memory = true
+confidence = "COMMUNITY-RE"
+notes = "12nm Zen+ APU sharing Raven GFX9.1 register layout."
+
+[[soc]]
+id = "renoir"
+marketing_family = "Ryzen Embedded V2000"
+cpu_arch = "Zen 2"
+gpu_family = "gfx9"
+gc_version = "9.3.0"
+sdma_version = "4.1.2"
+dcn_version = "2.1.0"
+mmhub_version = "9.3.0"
+fch = "Renoir FCH (0x1022:0x790B)"
+ip_discovery = false
+unified_memory = true
+confidence = "COMMUNITY-RE"
+notes = "Up to 8 Vega CUs, DCN 2.1, widely used in compact embedded boards."
+
+[[soc]]
+id = "cezanne"
+marketing_family = "Ryzen Embedded R2000 / 5000G"
+cpu_arch = "Zen 3"
+gpu_family = "gfx9"
+gc_version = "9.3.0"
+sdma_version = "4.1.2"
+dcn_version = "2.1.0"
+mmhub_version = "9.3.0"
+fch = "Cezanne FCH (0x1022:0x790B)"
+ip_discovery = false
+unified_memory = true
+confidence = "COMMUNITY-RE"
+notes = "Shares Renoir GFX9.3 / DCN 2.1 GPU complex with Zen 3 cores (also Lucienne / Barcelo)."
+
+[[soc]]
+id = "van_gogh"
+marketing_family = "Custom Aerith / Sephiroth Embedded APU"
+cpu_arch = "Zen 2"
+gpu_family = "gfx10_3"
+gc_version = "10.3.1"
+sdma_version = "5.2.1"
+dcn_version = "3.0.1"
+mmhub_version = "2.3.0"
+fch = "Van Gogh FCH (0x1022:0x790B)"
+ip_discovery = true
+unified_memory = true
+confidence = "COMMUNITY-RE"
+notes = "First RDNA2 APU with VRAM-top IP Discovery table and DCN 3.0.1."
+
+[[soc]]
+id = "rembrandt"
+marketing_family = "Ryzen Embedded V3000 / 6000 / 7035"
+cpu_arch = "Zen 3+"
+gpu_family = "gfx10_3"
+gc_version = "10.3.3"
+sdma_version = "5.2.3"
+dcn_version = "3.1.2"
+mmhub_version = "2.4.0"
+fch = "Rembrandt FCH (0x1022:0x790B)"
+ip_discovery = true
+unified_memory = true
+confidence = "COMMUNITY-RE"
+notes = "RDNA2 iGPU (up to 12 CUs), LPDDR5/DDR5, USB4/xHCI, DCN 3.1.2."
+
+[[soc]]
+id = "mendocino"
+marketing_family = "Ryzen 7020 / Athlon Embedded"
+cpu_arch = "Zen 2"
+gpu_family = "gfx10_3"
+gc_version = "10.3.6"
+sdma_version = "5.2.6"
+dcn_version = "3.1.3"
+mmhub_version = "2.4.0"
+fch = "Mendocino FCH (0x1022:0x790B)"
+ip_discovery = true
+unified_memory = true
+confidence = "COMMUNITY-RE"
+notes = "Compact 2-CU RDNA2 embedded APU."
+
+[[soc]]
+id = "raphael"
+marketing_family = "Ryzen 7000 / 9000 Desktop / EPYC 4004"
+cpu_arch = "Zen 4 / Zen 5"
+gpu_family = "gfx10_3"
+gc_version = "10.3.6"
+sdma_version = "5.2.6"
+dcn_version = "3.1.5"
+mmhub_version = "2.4.0"
+fch = "Raphael / Granite Ridge IOD FCH"
+ip_discovery = true
+unified_memory = true
+confidence = "COMMUNITY-RE"
+notes = "2-CU RDNA2 IOD integrated display/compute GPU on AM5 (also Granite Ridge 0x13C0)."
+
+[[soc]]
+id = "phoenix"
+marketing_family = "Ryzen Embedded 7040 / 8040 / Hawk Point"
+cpu_arch = "Zen 4"
+gpu_family = "gfx11"
+gc_version = "11.0.1"
+sdma_version = "6.0.1"
+dcn_version = "3.1.4"
+mmhub_version = "3.0.1"
+fch = "Phoenix FCH (0x1022:0x790B)"
+ip_discovery = true
+unified_memory = true
+confidence = "COMMUNITY-RE"
+notes = "RDNA3 APU (up to 12 CUs, Wave32, VINTERP, DCN 3.1.4); includes Phoenix2 (GC 11.0.4) and Hawk Point."
+
+[[soc]]
+id = "strix_point"
+marketing_family = "Ryzen AI 300 / Embedded Strix Point"
+cpu_arch = "Zen 5 / Zen 5c"
+gpu_family = "gfx11_5"
+gc_version = "11.5.0"
+sdma_version = "6.1.0"
+dcn_version = "3.5.0"
+mmhub_version = "3.3.0"
+fch = "Strix FCH (0x1022:0x790B)"
+ip_discovery = true
+unified_memory = true
+confidence = "COMMUNITY-RE"
+notes = "RDNA3.5 APU (up to 16 CUs), DCN 3.5, SDMA 6.1, unified LPDDR5X."
+
+[[soc]]
+id = "strix_halo"
+marketing_family = "Ryzen AI Max / Embedded Strix Halo"
+cpu_arch = "Zen 5"
+gpu_family = "gfx11_5"
+gc_version = "11.5.1"
+sdma_version = "6.1.1"
+dcn_version = "3.5.0"
+mmhub_version = "3.3.1"
+fch = "Strix Halo FCH (0x1022:0x790B)"
+ip_discovery = true
+unified_memory = true
+confidence = "COMMUNITY-RE"
+notes = "Large 40-CU RDNA3.5 chiplet APU with 256-bit unified LPDDR5X."
+
+[[soc]]
+id = "krackan_point"
+marketing_family = "Ryzen AI 300 / Embedded Krackan Point"
+cpu_arch = "Zen 5 / Zen 5c"
+gpu_family = "gfx11_5"
+gc_version = "11.5.2"
+sdma_version = "6.1.2"
+dcn_version = "3.5.1"
+mmhub_version = "3.3.0"
+fch = "Krackan FCH (0x1022:0x790B)"
+ip_discovery = true
+unified_memory = true
+confidence = "COMMUNITY-RE"
+notes = "Mid-range 8-CU RDNA3.5 embedded/mobile APU."

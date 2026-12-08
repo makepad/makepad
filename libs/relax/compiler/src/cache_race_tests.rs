@@ -44,7 +44,7 @@ fn with_cache(tag: &str, test: impl FnOnce(&mut Unit, DefId, u32, u32)) {
         assert!(body.errors.is_empty(), "{:?}", body.errors);
         let ast = &u.prog.files[body.file as usize].ast;
         let closure = (0..body.expr_ty.len()).map(|i| body.expr_at(i)).find(|&e| {
-            ast.has_expr(e) && matches!(ast.expr(e).kind, crate::ast::ExprKind::Closure(_))
+            ast.has_expr(e) && matches!(ast.expr(e).kind(), crate::ast::ExprKind::Closure(_))
         }).expect("closure in caller");
         let closure_id = u.fn_id(FnKey::Closure(body.file, closure.0, caller_id));
 

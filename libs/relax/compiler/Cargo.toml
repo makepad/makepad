@@ -11,7 +11,7 @@ autotests = false
 
 # files outside this crate its build reads (makepad-source-slice ships them in a slice or source archive)
 [package.metadata.commercial]
-include = ["../build_stamp.rs", "../self_stamp.rs", "std"]
+include = ["../print_vfs.rs", "../build_stamp.rs", "../self_stamp.rs", "std"]
 
 # devhub runs these tests in the lane's tree, never a JIT overlay: the build script runs cargo
 # metadata on this manifest, and an overlay's tree is one only the JIT process reads
@@ -52,7 +52,7 @@ makepad-cpu-budget = { workspace = true }
 makepad-core-util = { path = "../../core_util", version = "0.1.0" }
 # the git store's deflate/inflate (src/inflate), the manifests' TOML (src/toml) and the
 # proc-macro token model (makepad's libs/relax/lex) need no registry dependencies.
-relax-backend = { workspace = true }
+relax-backend = { workspace = true, features = ["cross-backends"] }
 relax-codegen = { workspace = true }
 # the layers below the JIT, each its own crate so they compile in parallel/pipelined and are
 # reused when only a layer above changes: relax-base <- relax-front <- relax-types <- relax-compiler
@@ -72,6 +72,12 @@ relax-native-macros = { workspace = true }
 # the payload a panic of JIT code takes through rustc's frames, which their shims recognise
 # (jit.rs native_raise, relax_api::caught)
 relax-api = { workspace = true }
+
+[features]
+# The compiler inside MakepadOS's resident JIT image (os/makepad_os/jit_host): code memory
+# comes from the kernel's dual-view reservations (src/os/makepados.rs), and no OpenSSL is
+# linked. Off everywhere else.
+makepados = ["makepad-remote/makepados", "relax-light-http/makepados", "relax-lex/no-avx2", "relax-base/makepados"]
 
 # inspect's stack capture on Windows (threads.rs, pe_unwind.rs): the generated Win32 bindings
 [target.'cfg(windows)'.dependencies]

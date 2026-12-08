@@ -87,16 +87,131 @@ impl ReachQueue {
 /// The symbols of the closure's strings.
 struct Symbols { syms: Syms, file_module: Vec<Sym>, items: Vec<Vec<ItemSyms>> }
 
+enum FrozenIndex<P> {
+    Empty,
+    Dense { base: Sym, offsets: Vec<u32>, data: Vec<P> },
+    Sparse { ranges: HashMap<Sym, (u32, u32)>, data: Vec<P> },
+    Wide(HashMap<Sym, Vec<P>>),
+}
+
+impl<P> Default for FrozenIndex<P> {
+    fn default() -> Self { Self::Empty }
+}
+
+impl<P: Copy + Ord> FrozenIndex<P> {
+    /// Sorts & deduplicates `(sym, posting)` pairs and freezes into a single flat `data` array.
+    /// Dense direct-indexed `offsets` when `span <= max(4 * distinct_keys, 256)`, else sparse `ranges`.
+    fn from_pairs(mut pairs: Vec<(Sym, P)>) -> Self {
+        if pairs.is_empty() { return Self::Empty; }
+        pairs.sort_unstable();
+        pairs.dedup();
+        if pairs.len() > u32::MAX as usize {
+            let mut map: HashMap<Sym, Vec<P>> = HashMap::default();
+            for (sym, val) in pairs { map.entry(sym).or_default().push(val); }
+            return Self::Wide(map);
+        }
+        let min_sym = pairs[0].0;
+        let max_sym = pairs[pairs.len() - 1].0;
+        let mut distinct = 1u64;
+        for w in pairs.windows(2) {
+            if w[0].0 != w[1].0 { distinct += 1; }
+        }
+        let span = (max_sym as u64 - min_sym as u64) + 1;
+        let dense_ok = span <= distinct.saturating_mul(4).max(256)
+            && usize::try_from(span).ok().and_then(|s| s.checked_add(1)).is_some();
+        if dense_ok {
+            let span_usize = span as usize;
+            let mut offsets = vec![0u32; span_usize + 1];
+            let mut data = Vec::with_capacity(pairs.len());
+            // `pairs` is already sorted by `sym`, so pushing `val` writes `data` in final CSR order.
+            for (sym, val) in pairs {
+                offsets[(sym - min_sym) as usize + 1] += 1;
+                data.push(val);
+            }
+            for i in 1..=span_usize { offsets[i] += offsets[i - 1]; }
+            debug_assert_eq!(offsets[span_usize] as usize, data.len());
+            Self::Dense { base: min_sym, offsets, data }
+        } else {
+            let mut ranges = HashMap::default();
+            ranges.reserve(distinct as usize);
+            let mut data = Vec::with_capacity(pairs.len());
+            let mut i = 0;
+            while i < pairs.len() {
+                let sym = pairs[i].0;
+                let start = data.len() as u32;
+                while i < pairs.len() && pairs[i].0 == sym {
+                    data.push(pairs[i].1);
+                    i += 1;
+                }
+                ranges.insert(sym, (start, data.len() as u32 - start));
+            }
+            Self::Sparse { ranges, data }
+        }
+    }
+
+    #[inline]
+    fn get(&self, sym: Sym) -> &[P] {
+        match self {
+            Self::Empty => &[],
+            Self::Dense { base, offsets, data } => {
+                let Some(idx) = sym.checked_sub(*base) else { return &[]; };
+                let idx = idx as usize;
+                if idx >= offsets.len() - 1 { return &[]; }
+                &data[offsets[idx] as usize..offsets[idx + 1] as usize]
+            }
+            Self::Sparse { ranges, data } => match ranges.get(&sym) {
+                Some(&(start, len)) => &data[start as usize..start as usize + len as usize],
+                None => &[],
+            },
+            Self::Wide(map) => map.get(&sym).map_or(&[], Vec::as_slice),
+        }
+    }
+}
+
+enum FilePostings {
+    Compact(FrozenIndex<u32>),
+    Wide(FrozenIndex<usize>),
+}
+impl Default for FilePostings {
+    fn default() -> Self { Self::Compact(FrozenIndex::Empty) }
+}
+impl FilePostings {
+    #[inline]
+    fn for_each(&self, sym: Sym, mut f: impl FnMut(usize)) {
+        match self {
+            Self::Compact(idx) => for &v in idx.get(sym) { f(v as usize); },
+            Self::Wide(idx) => for &v in idx.get(sym) { f(v); },
+        }
+    }
+}
+
+enum ItemPostings {
+    Compact(FrozenIndex<(u32, u32)>),
+    Wide(FrozenIndex<(usize, usize)>),
+}
+impl Default for ItemPostings {
+    fn default() -> Self { Self::Compact(FrozenIndex::Empty) }
+}
+impl ItemPostings {
+    #[inline]
+    fn for_each(&self, sym: Sym, mut f: impl FnMut((usize, usize))) {
+        match self {
+            Self::Compact(idx) => for &(a, b) in idx.get(sym) { f((a as usize, b as usize)); },
+            Self::Wide(idx) => for &v in idx.get(sym) { f(v); },
+        }
+    }
+}
+
 /// Reverse dependency indexes: a new name schedules only the files and items it can affect,
 /// including impl conjunctions and dynamic dispatch markers.
 #[derive(Default)]
 struct Index {
     trait_members: HashMap<Sym, Vec<Sym>>,
-    declarations: HashMap<Sym, Vec<usize>>,
-    impl_files: HashMap<Sym, Vec<usize>>,
-    modules: HashMap<Sym, Vec<usize>>,
-    users: HashMap<Sym, Vec<(usize, usize)>>,
-    member_users: HashMap<Sym, Vec<(usize, usize)>>,
+    declarations: FilePostings,
+    impl_files: FilePostings,
+    modules: FilePostings,
+    users: ItemPostings,
+    member_users: ItemPostings,
 }
 
 /// What every round reads.
@@ -218,47 +333,67 @@ fn trait_members(names: &demand::Names, cache: &mut demand::SymCache, files: &[F
 fn build_index(names: &demand::Names, cache: &mut demand::SymCache, files: &[FileInput<'_>], parsed: &[Arc<Vec<Item>>], symbols: &Symbols,
     trait_members: HashMap<Sym, Vec<Sym>>, state: &mut State,
 ) -> Index {
-    let mut declarations: HashMap<Sym, Vec<usize>> = HashMap::default();
+    let fits_u32 = files.len() <= u32::MAX as usize && parsed.iter().all(|items| items.len() <= u32::MAX as usize);
+    if fits_u32 {
+        build_index_with(names, cache, files, parsed, symbols, trait_members, state, |i| i as u32, FilePostings::Compact, ItemPostings::Compact)
+    } else {
+        build_index_with(names, cache, files, parsed, symbols, trait_members, state, |i| i, FilePostings::Wide, ItemPostings::Wide)
+    }
+}
+
+fn build_index_with<I: Copy + Ord>(
+    names: &demand::Names, cache: &mut demand::SymCache, files: &[FileInput<'_>], parsed: &[Arc<Vec<Item>>], symbols: &Symbols,
+    trait_members: HashMap<Sym, Vec<Sym>>, state: &mut State, coordinate: impl Fn(usize) -> I,
+    file_postings: impl Fn(FrozenIndex<I>) -> FilePostings, item_postings: impl Fn(FrozenIndex<(I, I)>) -> ItemPostings,
+) -> Index {
+    let mut declarations = Vec::new();
     // Impl headers are globally visible through the self-type/trait index,
     // even when no body reaches the module containing the impl. Concrete
     // candidates are keyed by self type; blanket/structural ones by trait.
     // Loading their declarations does not demand their method bodies.
-    let mut impl_files: HashMap<Sym, Vec<usize>> = HashMap::default();
-    let mut modules: HashMap<Sym, Vec<usize>> = HashMap::default();
-    let mut users: HashMap<Sym, Vec<(usize, usize)>> = HashMap::default();
-    let mut member_users: HashMap<Sym, Vec<(usize, usize)>> = HashMap::default();
+    let mut impl_files = Vec::new();
+    let mut modules = Vec::new();
+    let mut users = Vec::new();
+    let mut member_users = Vec::new();
     for (f, items) in parsed.iter().enumerate() {
-        modules.entry(symbols.file_module[f]).or_default().push(f);
-        declarations.entry(symbols.file_module[f]).or_default().push(f);
+        let file = coordinate(f);
+        modules.push((symbols.file_module[f], file));
+        declarations.push((symbols.file_module[f], file));
         for name in files[f].index.impls.iter().map(|(_, ty)| ty).chain(&files[f].index.blankets) {
-            impl_files.entry(names.sym(cache, name)).or_default().push(f);
+            impl_files.push((names.sym(cache, name), file));
         }
         if files[f].root || files[f].force || files[f].surface.is_none() {
             let cause = if files[f].root { "crate-root" } else if files[f].force { "forced-file" } else { "no-surface" };
             state.reach_queue.add(f, || (cause.to_owned(), String::new()));
         }
         for (i, item) in items.iter().enumerate() {
+            let posting = (file, coordinate(i));
             let s = symbols.items[f][i];
             for &name in symbols.syms.get(s.names) {
-                declarations.entry(name).or_default().push(f);
-                users.entry(name).or_default().push((f, i));
+                declarations.push((name, file));
+                users.push((name, posting));
             }
-            for &member in symbols.syms.get(s.members) { member_users.entry(member).or_default().push((f, i)); }
+            for &member in symbols.syms.get(s.members) { member_users.push((member, posting)); }
             if files[f].force || item.global || item.head.is_some() { state.queue.insert((f, i)); }
             if item.head.is_some() {
-                for &name in symbols.syms.get(s.selves).iter().chain(symbols.syms.get(s.traits)) { users.entry(name).or_default().push((f, i)); }
+                for &name in symbols.syms.get(s.selves).iter().chain(symbols.syms.get(s.traits)) { users.push((name, posting)); }
                 for (&name, &dyn_member) in symbols.syms.get(s.traits).iter().zip(symbols.syms.get(s.dyns)) {
-                    member_users.entry(dyn_member).or_default().push((f, i));
+                    member_users.push((dyn_member, posting));
                     if let Some(members) = trait_members.get(&name) {
-                        for &member in members { member_users.entry(member).or_default().push((f, i)); }
+                        for &member in members { member_users.push((member, posting)); }
                     }
                 }
             }
         }
     }
-    for files in declarations.values_mut().chain(impl_files.values_mut()) { files.sort_unstable(); files.dedup(); }
-    for items in users.values_mut().chain(member_users.values_mut()) { items.sort_unstable(); items.dedup(); }
-    Index { trait_members, declarations, impl_files, modules, users, member_users }
+    Index {
+        trait_members,
+        declarations: file_postings(FrozenIndex::from_pairs(declarations)),
+        impl_files: file_postings(FrozenIndex::from_pairs(impl_files)),
+        modules: file_postings(FrozenIndex::from_pairs(modules)),
+        users: item_postings(FrozenIndex::from_pairs(users)),
+        member_users: item_postings(FrozenIndex::from_pairs(member_users)),
+    }
 }
 
 /// Takes the pending names and members: each new one queues the files and items it can affect.
@@ -266,25 +401,25 @@ fn build_index(names: &demand::Names, cache: &mut demand::SymCache, files: &[Fil
 fn absorb(cx: &ReachCx<'_, '_>, names: &demand::Names, state: &mut State) {
     for (strength, name) in state.pending.drain(..) {
         if state.declared.insert(name) {
-            for &f in cx.index.declarations.get(&name).into_iter().flatten() {
+            cx.index.declarations.for_each(name, |f| {
                 if !state.reached[f] { state.reach_queue.add(f, || { let text = names.spelling_of(name); if cx.trace { state.trace.trigger[f] = Some(text.clone()); } ("name".to_owned(), text) }); }
-            }
-            for &f in cx.index.impl_files.get(&name).into_iter().flatten() {
+            });
+            cx.index.impl_files.for_each(name, |f| {
                 if !state.reached[f] { state.reach_queue.add(f, || { let text = names.spelling_of(name); if cx.trace { state.trace.trigger[f] = Some(text.clone()); } ("impl-index".to_owned(), text) }); }
-            }
+            });
             // Forwarding scopes matter even when a glob has no local item.
             if let Some(scope) = names.scope_of(name) {
-                for &f in cx.index.modules.get(&scope).into_iter().flatten() {
+                cx.index.modules.for_each(scope, |f| {
                     if !state.reached[f] { state.reach_queue.add(f, || { if cx.trace { state.trace.trigger[f] = Some(names.spelling_of(name)); } ("scope".to_owned(), names.spelling_of(scope)) }); }
-                }
+                });
             }
         }
         if strength == Strength::Used && state.used.insert(name) {
-            for &user in cx.index.users.get(&name).into_iter().flatten() { state.queue.insert(user); }
+            cx.index.users.for_each(name, |user| state.queue.insert(user));
         }
     }
     for name in std::mem::take(&mut state.pending_members) {
-        if state.members.insert(name) { for &user in cx.index.member_users.get(&name).into_iter().flatten() { state.queue.insert(user); } }
+        if state.members.insert(name) { cx.index.member_users.for_each(name, |user| state.queue.insert(user)); }
     }
 }
 
@@ -765,4 +900,42 @@ pub fn closure(names: &mut demand::Names, files: &mut [FileInput<'_>], seeds: BT
     publish_counts(files, &parsed, &state.reached, &state.item_used, parts);
     let State { reached, reasons, trace, .. } = state;
     Closure { reached, reasons, items, used_items, parents: trace_parents(trace) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frozen_index_dense_sparse_dedup_order_and_late_syms() {
+        let empty = FrozenIndex::<u32>::from_pairs(vec![]);
+        assert!(matches!(empty, FrozenIndex::Empty));
+        assert!(empty.get(0).is_empty() && empty.get(u32::MAX).is_empty());
+
+        let dense = FrozenIndex::from_pairs(vec![
+            (12, (2, 1)), (10, (4, 0)), (12, (0, 3)), (20, (1, 0)), (12, (2, 1)),
+        ]);
+        assert!(matches!(dense, FrozenIndex::Dense { .. }));
+        assert_eq!(dense.get(12), &[(0, 3), (2, 1)]);
+        assert_eq!(dense.get(10), &[(4, 0)]);
+        assert_eq!(dense.get(20), &[(1, 0)]);
+        for sym in [0, 9, 11, 21, u32::MAX] { assert!(dense.get(sym).is_empty(), "{sym}"); }
+        let zero_based = FrozenIndex::from_pairs(vec![(0, 1)]);
+        assert!(zero_based.get(u32::MAX).is_empty());
+
+        let sparse = FrozenIndex::from_pairs(vec![(100_000, 4), (5, 3), (5, 1), (5, 3)]);
+        assert!(matches!(sparse, FrozenIndex::Sparse { .. }));
+        assert_eq!(sparse.get(5), &[1, 3]);
+        assert_eq!(sparse.get(100_000), &[4]);
+        for sym in [0, 50_000, 100_001, u32::MAX] { assert!(sparse.get(sym).is_empty(), "{sym}"); }
+
+        let files = FilePostings::Wide(FrozenIndex::from_pairs(vec![(5, usize::MAX), (5, 1)]));
+        let items = ItemPostings::Wide(FrozenIndex::from_pairs(vec![(5, (usize::MAX, 0)), (5, (1, usize::MAX))]));
+        let mut file_ids = Vec::new();
+        let mut item_ids = Vec::new();
+        files.for_each(5, |file| file_ids.push(file));
+        items.for_each(5, |item| item_ids.push(item));
+        assert_eq!(file_ids, [1, usize::MAX]);
+        assert_eq!(item_ids, [(1, usize::MAX), (usize::MAX, 0)]);
+    }
 }

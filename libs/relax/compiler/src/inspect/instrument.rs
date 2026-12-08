@@ -222,7 +222,7 @@ fn arg_plan(u: &crate::jit::Unit, id: u32, f: &relax_backend::rir::Func) -> ArgP
         let def = u.prog.def(*d);
         let file = &u.prog.files[def.file as usize];
         if let crate::ast::ItemKind::Fn(fsig, _, _) = &file.ast.item(def.item).kind {
-            if sig.self_kind != 0 {
+            if sig.self_kind() != 0 {
                 names.push("self".into());
             }
             for p in file.ast.list(file.ast.fn_sig(*fsig).params) {
@@ -235,7 +235,7 @@ fn arg_plan(u: &crate::jit::Unit, id: u32, f: &relax_backend::rir::Func) -> ArgP
     }
     let mut params = Vec::new();
     let mut words = 0usize;
-    for (k, t) in sig.params.iter().enumerate() {
+    for (k, t) in sig.params(&u.tcx.tys).iter().enumerate() {
         let t = u.tcx.tys.erase_regions(u.tcx.tys.subst(*t, gargs));
         let text = crate::typeck::ty_to_string(false, &u.prog, &u.tcx, t);
         let (n, shape) = match u.tcx.tys.kind(t) {
@@ -393,7 +393,7 @@ pub fn fn_spans_line(u: &crate::jit::Unit, id: u32, line: u32) -> bool {
             crate::jit::FnKey::Closure(file, e, _) => {
                 let Some(pf) = u.prog.files.get(*file as usize) else { return false };
                 let x = pf.ast.expr(crate::ast::ExprId(*e));
-                let (lo, hi) = (pf.line_col(x.lo).0 as u32, pf.line_col(x.hi).0 as u32);
+                let (lo, hi) = (pf.line_col(x.lo).0 as u32, pf.line_col(pf.ast.expr_hi(crate::ast::ExprId(*e))).0 as u32);
                 return lo <= line && line <= hi;
             }
             crate::jit::FnKey::Inst(..) => return matches!(super::codever::fn_lines(u, id), Some((_, lo, hi)) if lo <= line && line <= hi),
@@ -1589,7 +1589,7 @@ mod pause_imp {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod pause_imp {
     use std::sync::atomic::Ordering::{Relaxed, SeqCst};
     static HELD: relax_session::sync::Mutex<Vec<(u64, &'static crate::inspect::threads::HoldSlot)>> = relax_session::sync::Mutex::new(Vec::new());
@@ -1655,7 +1655,7 @@ mod pause_imp {
     }
 }
 
-#[cfg(any(all(windows, not(target_arch = "x86_64")), target_os = "android"))]
+#[cfg(any(all(windows, not(target_arch = "x86_64")), all(target_os = "linux", not(target_arch = "x86_64")), target_os = "android"))]
 mod pause_imp {
     pub fn pause(_want: &'static (dyn Fn(&crate::inspect::threads::Thread) -> bool + Sync)) -> usize {
         0

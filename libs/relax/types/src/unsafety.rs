@@ -72,7 +72,7 @@ fn check_body_errors(prog: &Program, tcx: &Tcx, body: &Body) -> Vec<String> {
     let ast = &pf.ast;
     let sig = tcx.fn_sig(prog, body.def);
     let ctx = match sig {
-        Some(s) if s.header.safety == Safety::Unsafe && !s.safe_target_features => Ctx::UnsafeFn,
+        Some(s) if s.header.safety == Safety::Unsafe && !s.safe_target_features() => Ctx::UnsafeFn,
         _ => Ctx::Safe,
     };
     let mut v = V {
@@ -81,7 +81,7 @@ fn check_body_errors(prog: &Program, tcx: &Tcx, body: &Body) -> Vec<String> {
         op_in_unsafe_fn_allowed: lint::level(prog, body.def, &lint::UNSAFE_OP_IN_UNSAFE_FN) == Level::Allow,
         call_hi: 0,
         unused_unsafe_allowed: lint::level(prog, body.def, &lint::UNUSED_UNSAFE) == Level::Allow,
-        body_features: sig.map_or(Vec::new(), |s| s.target_features.iter().map(|f| f.name).collect()),
+        body_features: sig.map_or(Vec::new(), |s| s.target_features().iter().map(|f| f.name).collect()),
         errors: Vec::new(), unused: Vec::new(),
     };
     match ast.item(d.item).kind {
@@ -135,14 +135,14 @@ impl V<'_> {
         let mut cur = place;
         loop {
             cur = self.peel(cur);
-            let base = match self.ast.expr(cur).kind {
+            let base = match self.ast.expr(cur).kind() {
                 ExprKind::Field(b, _) | ExprKind::TupleField(b, _) | ExprKind::Index(b, _) => b,
                 _ => break,
             };
             let bt = self.body.ty(base);
             // an implicit or explicit dereference ends the place
             if matches!(self.tcx.tys.kind(bt), TyKind::Ref(..) | TyKind::Ptr(..)) { break; }
-            if matches!(self.ast.expr(cur).kind, ExprKind::Index(..)) && !matches!(self.tcx.tys.kind(bt), TyKind::Array(..)) { break; }
+            if matches!(self.ast.expr(cur).kind(), ExprKind::Index(..)) && !matches!(self.tcx.tys.kind(bt), TyKind::Array(..)) { break; }
             if let TyKind::Adt(d, _, _) = self.tcx.tys.kind(bt) {
                 if let Some(a) = self.tcx.adts.get(d) {
                     if a.repr_packed > 0 && pack.map_or(true, |(p, _)| a.repr_packed < p) { pack = Some((a.repr_packed, a.is_union)); }
@@ -165,7 +165,7 @@ impl V<'_> {
         let def = self.prog.def(d);
         let parent = self.prog.def(def.parent);
         if parent.kind == DefKind::Impl {
-            if let Some(&t) = self.tcx.impl_self.get(&def.parent) {
+            if let Some(t) = self.tcx.impl_self(self.prog, def.parent) {
                 let s = crate::typeck::ty_to_string(false, self.prog, self.tcx, t);
                 return format!("{}::{}", s, self.prog.syms.str(def.name));
             }
@@ -229,21 +229,21 @@ impl V<'_> {
 
     fn call_def(&mut self, pos: u32, d: DefId) {
         let Some(sig) = self.tcx.fn_sig(self.prog, d) else { return };
-        if sig.header.safety == Safety::Unsafe && !sig.safe_target_features {
+        if sig.header.safety == Safety::Unsafe && !sig.safe_target_features() {
             self.requires_unsafe(pos, Op::CallToUnsafeFunction(Some(d)));
-        } else if !sig.target_features.iter().all(|f| self.body_features.contains(&f.name)) {
+        } else if !sig.target_features().iter().all(|f| self.body_features.contains(&f.name)) {
             self.requires_unsafe(pos, Op::CallToFunctionWith(d));
         }
     }
 
     fn peel(&self, mut e: ExprId) -> ExprId {
-        while let ExprKind::Paren(x) = self.ast.expr(e).kind { e = x; }
+        while let ExprKind::Paren(x) = self.ast.expr(e).kind() { e = x; }
         e
     }
 
     /// The static a path expression names, if it is one: (def, mutable, safe foreign static).
     fn static_of(&self, e: ExprId) -> Option<(DefId, bool, bool)> {
-        let ExprKind::Path(_) = self.ast.expr(e).kind else { return None };
+        let ExprKind::Path(_) = self.ast.expr(e).kind() else { return None };
         let Some(Res::Def(d)) = self.body.res.get(&e.0) else { return None };
         let def = self.prog.def(*d);
         if !matches!(def.kind, DefKind::Static | DefKind::ForeignStatic) { return None; }
@@ -366,15 +366,15 @@ impl V<'_> {
         let ex = *self.ast.expr(e);
         let lo = ex.lo;
         // could this be the left side of an assignment to a union field?
-        if !matches!(ex.kind, ExprKind::Field(..) | ExprKind::TupleField(..) | ExprKind::Paren(_) | ExprKind::Cast(..)) {
+        if !matches!(ex.kind(), ExprKind::Field(..) | ExprKind::TupleField(..) | ExprKind::Paren(_) | ExprKind::Cast(..)) {
             self.assignment = false;
         }
-        match ex.kind {
+        match ex.kind() {
             ExprKind::Call(f, args) => {
                 if !self.body.call_traits.contains_key(&e.0) {
                     let mut t = self.body.ty(f);
                     while let TyKind::Ref(_, p, _) = self.tcx.tys.kind(t) { t = *p; }
-                    self.call_hi = self.ast.expr(e).hi;
+                    self.call_hi = self.ast.expr_hi(e);
                     match *self.tcx.tys.kind(t) {
                         TyKind::FnDef(d, args, _) => {
                             self.call_def(lo, d);
@@ -407,12 +407,12 @@ impl V<'_> {
                 if raw {
                     // a raw borrow of a dereference (or of a static) is safe: only the
                     // dereferenced pointer is checked
-                    if let ExprKind::Unary(UnOp::Deref, y) = self.ast.expr(x).kind { return self.expr(y); }
+                    if let ExprKind::Unary(UnOp::Deref, y) = self.ast.expr(x).kind() { return self.expr(y); }
                     if self.static_of(x).is_some() { return; }
                     // and of union fields
                     let mut peeled = x;
                     loop {
-                        match self.ast.expr(peeled).kind {
+                        match self.ast.expr(peeled).kind() {
                             ExprKind::Field(b, n) if self.union_field(peeled, b, Some(n)) => peeled = self.peel(b),
                             ExprKind::TupleField(b, _) if self.union_field(peeled, b, None) => peeled = self.peel(b),
                             _ => break,
@@ -564,7 +564,7 @@ impl V<'_> {
     fn path_is_static_mut(&self, mut x: ExprId) -> bool {
         loop {
             x = self.peel(x);
-            match self.ast.expr(x).kind {
+            match self.ast.expr(x).kind() {
                 ExprKind::Field(b, _) | ExprKind::TupleField(b, _) => x = b,
                 _ => break,
             }
@@ -587,7 +587,7 @@ impl V<'_> {
         if !self.path_is_static_mut(recv) { return; }
         let Some(m) = self.body.methods.get(&e.0) else { return };
         let Some(sig) = self.tcx.fn_sig(self.prog, m.def) else { return };
-        if let Some(&p) = sig.params.first() {
+        if let Some(&p) = sig.params(&self.tcx.tys).first() {
             if let TyKind::Ref(mutable, _, _) = self.tcx.tys.kind(p) {
                 self.static_mut_ref_lint(self.ast.expr(e).lo, *mutable);
             }
@@ -663,7 +663,7 @@ pub fn impl_errors(prog: &Program, tcx: &Tcx, d: DefId) -> Option<Vec<String>> {
 
 fn impl_errors_inner(prog: &Program, tcx: &Tcx, d: DefId) -> Vec<String> {
     let mut out = check_impl(prog, tcx, d);
-    let Some(&td) = tcx.impl_trait.get(&d) else { return out };
+    let Some(td) = tcx.impl_trait(prog, d) else { return out };
     let tdef = prog.def(td);
     let tast = &prog.files[tdef.file as usize].ast;
     let ItemKind::Trait(tr) = tast.item(tdef.item).kind else { return out };
@@ -701,7 +701,7 @@ pub fn check_impl(prog: &Program, tcx: &Tcx, d: DefId) -> Vec<String> {
         if imp.unsafe_ { err(path.lo, "E0198: negative impls cannot be unsafe".into()); }
         return out;
     }
-    let Some(&td) = tcx.impl_trait.get(&d) else { return out };
+    let Some(td) = tcx.impl_trait(prog, d) else { return out };
     let tdef = prog.def(td);
     let tast = &prog.files[tdef.file as usize].ast;
     let ItemKind::Trait(tr) = tast.item(tdef.item).kind else { return out };

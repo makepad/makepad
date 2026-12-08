@@ -15,7 +15,7 @@ use crate::mir::move_paths::MoveData;
 use crate::next_solver::type_op::QueryRegionConstraints;
 use crate::program::Program;
 use crate::tcx::Tcx;
-use crate::types::{RegionId, TyId, variance::V};
+use crate::types::{RegionId, TyId, TypeFlags, variance::V};
 use super::{Locations, MirTypeckRegionConstraints};
 
 /// `DropckOutlivesResult` plus the region constraints of the `DropckOutlives` type op
@@ -37,6 +37,9 @@ pub struct DropckOverflow { pub span: Span, pub ty: TyId, pub overflow_ty: TyId 
 
 /// The operations liveness needs from N01's inference context.
 pub trait LivenessOps {
+    /// True only when dropck can be proven to return no kinds, overflows or
+    /// region constraints within the crate's recursion limit.
+    fn is_trivially_empty_dropck(&mut self, _ty: TyId) -> bool { false }
     /// trace.rs `compute_drop_data`: the `DropckOutlives` type op for `ty`, performed in
     /// the body's environment. A failing query reports its errors and yields
     /// `DropckData::default()` (no kinds, no constraints).
@@ -59,6 +62,18 @@ pub struct LivenessComputation<'a> {
     prog: &'a Program, tcx: &'a Tcx, body: &'a Body, locations: &'a LocationMap, moves: &'a MoveData,
     uses: Vec<LocalUses>, predecessors: crate::borrowck::mir_nll::Predecessors,
     init_states: Option<Vec<Option<(BitSet, BitSet)>>>,
+    is_block_start: BitSet,
+    point_block: Vec<u32>,
+    // Marks are local to one traversal. Zero is reserved for unvisited points.
+    stamp: u32,
+    defs_stamp: Vec<u32>,
+    use_stamp: Vec<u32>,
+    drop_stamp: Vec<u32>,
+    stack: Vec<usize>,
+    touched_use: Vec<usize>,
+    touched_drop: Vec<usize>,
+    fast_ranges: Vec<(usize, usize)>,
+    drop_locations_buf: Vec<usize>,
 }
 /// One local's liveness: where its value may still be used, where it may only be dropped,
 /// and the drops that start the latter (`drop_locations`).
@@ -82,9 +97,22 @@ impl<'a> LivenessComputation<'a> {
             }
         }
         let mut uses = Uses { map: locations, wanted, locals: (0..body.local_decls.len()).map(|_| LocalUses::default()).collect() };
-        for (b, block) in body.basic_blocks.iter().enumerate() { uses.visit_basic_block_data(BasicBlock(b as u32), block); }
+        let n = locations.num_points();
+        let mut is_block_start = BitSet::new_empty(n);
+        let mut point_block = Vec::with_capacity(n);
+        for (b, block) in body.basic_blocks.iter().enumerate() {
+            let bb = BasicBlock(b as u32);
+            let start = locations.point(Location { block: bb, statement_index: 0 });
+            is_block_start.insert(start);
+            point_block.resize(start + block.statements.len() + 1, bb.0);
+            uses.visit_basic_block_data(&body.projs, bb, block);
+        }
+        // Each same-block range needs a distinct def and at least one use.
+        let max_ranges = uses.locals.iter().map(|row| row.defs.len().min(row.uses.len())).max().unwrap_or(0);
         Self { prog, tcx, body, locations, moves, uses: uses.locals, predecessors: locations.predecessors(body),
-            init_states: None }
+            init_states: None, is_block_start, point_block, stamp: 0, defs_stamp: vec![0; n], use_stamp: vec![0; n],
+            drop_stamp: vec![0; n], stack: Vec::new(), touched_use: Vec::new(), touched_drop: Vec::new(),
+            fast_ranges: Vec::with_capacity(max_ranges), drop_locations_buf: Vec::new() }
     }
     pub fn drops(&self, local: Local) -> &[usize] { &self.uses[local.0 as usize].drops }
     pub fn compute(&mut self, local: Local) -> (BitSet, BitSet) {
@@ -92,35 +120,83 @@ impl<'a> LivenessComputation<'a> {
         (l.use_live, l.drop_live)
     }
     pub fn compute_full(&mut self, local: Local) -> LocalLiveness {
+        self.trace_local(local, true);
         let mut use_live = BitSet::new_empty(self.locations.num_points());
-        let mut drop_live = use_live.clone();
-        let mut drop_locations = vec![];
+        let mut drop_live = BitSet::new_empty(self.locations.num_points());
+        for &p in &self.touched_use { use_live.insert(p); }
+        for &p in &self.touched_drop { drop_live.insert(p); }
+        LocalLiveness { use_live, drop_live, drop_locations: self.drop_locations_buf.clone() }
+    }
+
+    /// When every use encounters a def before reaching its block entry, DFS
+    /// visits exactly the points after that def through its last use.
+    fn same_block_ranges(&mut self, local: Local) -> bool {
         let row = &self.uses[local.0 as usize];
-        let mut defs = BitSet::new_empty(self.locations.num_points());
-        for &p in &row.defs { defs.insert(p); }
-        let mut stack = row.uses.clone();
-        while let Some(p) = stack.pop() {
-            if defs.contains(p) || !use_live.insert(p) { continue; }
-            stack.extend(&self.predecessors[p]);
+        self.fast_ranges.clear();
+        if row.defs.is_empty() { return false; }
+        debug_assert!(row.defs.is_sorted() && row.uses.is_sorted());
+        let mut di = 0;
+        for &u in &row.uses {
+            while di + 1 < row.defs.len() && row.defs[di + 1] <= u { di += 1; }
+            let d = row.defs[di];
+            if d > u || self.point_block[d] != self.point_block[u] { return false; }
+            if d == u { continue; }
+            let lo = d + 1;
+            if let Some(last) = self.fast_ranges.last_mut() {
+                if last.0 == lo { last.1 = u; continue; }
+            }
+            self.fast_ranges.push((lo, u));
         }
+        true
+    }
+
+    fn trace_local(&mut self, local: Local, need_drop: bool) {
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.defs_stamp.fill(0);
+            self.use_stamp.fill(0);
+            self.drop_stamp.fill(0);
+            self.stamp = 1;
+        }
+        let stamp = self.stamp;
+        self.touched_use.clear();
+        self.touched_drop.clear();
+        self.drop_locations_buf.clear();
+        debug_assert!(self.stack.is_empty());
+        let row = &self.uses[local.0 as usize];
+        for &p in &row.defs { self.defs_stamp[p] = stamp; }
+        self.stack.extend_from_slice(&row.uses);
+        while let Some(p) = self.stack.pop() {
+            if self.defs_stamp[p] == stamp || self.use_stamp[p] == stamp { continue; }
+            self.use_stamp[p] = stamp;
+            self.touched_use.push(p);
+            self.stack.extend_from_slice(&self.predecessors[p]);
+        }
+        if !need_drop { return; }
         if let Some(path) = self.moves.rev_lookup.find_local(local) {
             // LocalUseMap's appearance lists are LIFO: nightly sees the last drop first.
-            let drops = row.drops.clone();
-            for p in drops.into_iter().rev() {
-                if self.initialized_at(p, path, false) && drop_live.insert(p) { drop_locations.push(p); stack.push(p); }
+            for i in (0..row.drops.len()).rev() {
+                let p = self.drops(local)[i];
+                if self.drop_stamp[p] != stamp && self.initialized_at(p, path, false) {
+                    self.drop_stamp[p] = stamp;
+                    self.touched_drop.push(p);
+                    self.drop_locations_buf.push(p);
+                    self.stack.push(p);
+                }
             }
-            while let Some(p) = stack.pop() {
+            while let Some(p) = self.stack.pop() {
                 for i in self.predecessors.range(p) {
                     let q = self.predecessors.at(i);
-                    if defs.contains(q) || use_live.contains(q) { continue; }
+                    if self.defs_stamp[q] == stamp || self.use_stamp[q] == stamp || self.drop_stamp[q] == stamp { continue; }
                     // Check initializedness only at predecessor block exits. A
                     // move within a block was already a use-live boundary.
-                    if self.locations.location(p).statement_index == 0 && !self.initialized_at(q, path, true) { continue; }
-                    if drop_live.insert(q) { stack.push(q); }
+                    if self.is_block_start.contains(p) && !self.initialized_at(q, path, true) { continue; }
+                    self.drop_stamp[q] = stamp;
+                    self.touched_drop.push(q);
+                    self.stack.push(q);
                 }
             }
         }
-        LocalLiveness { use_live, drop_live, drop_locations }
     }
     fn initialized_at(&mut self, point: usize, path: usize, after: bool) -> bool {
         let states = self.init_states.get_or_insert_with(|| {
@@ -136,8 +212,7 @@ impl<'a> LivenessComputation<'a> {
                 Some((before, cursor.get().clone()))
             }).collect()
         });
-        let at = self.locations.location(point);
-        let Some((before, exit)) = &states[at.block.0 as usize] else { return false; };
+        let Some((before, exit)) = &states[self.point_block[point] as usize] else { return false; };
         let state = if after { exit } else { before };
         let mut initialized = false;
         crate::mir::drop_flag_effects::on_all_children_bits(self.moves, path, &mut |p| initialized |= state.contains(p));
@@ -176,11 +251,11 @@ pub fn generate(mut cx: LivenessCx<'_>) {
     let deferred_locals: Vec<Local> = if !cx.has_loans { vec![] } else {
         let mut boring_nll_locals = BitSet::new_empty(cx.body.local_decls.len());
         for l in &boring_locals { boring_nll_locals.insert(l.0 as usize); }
-        let deferred: Vec<Local> = cx.body.local_decls.iter().enumerate().filter_map(|(i, decl)| {
+        let deferred: Vec<Local> = cx.body.local_decls.tys().iter().enumerate().filter_map(|(i, &ty)| {
             let local = Local(i as u32);
             // The polonius-relevant locals are the ones whose types do not only contain universal regions.
             (boring_nll_locals.contains(i)
-                && !all_free_regions_meet(&cx, decl.ty, &|r| cx.universals.is_universal_region(r))).then_some(local)
+                && !all_free_regions_meet(&cx, ty, &|r| cx.universals.is_universal_region(r))).then_some(local)
         }).collect();
         cx.polonius.boring_nll_locals = boring_locals.clone();
         deferred
@@ -195,7 +270,10 @@ pub fn generate(mut cx: LivenessCx<'_>) {
 
 /// `tcx.all_free_regions_meet`: every free region of `ty` (as a vid) satisfies `pred`.
 fn all_free_regions_meet(cx: &LivenessCx<'_>, ty: TyId, pred: &dyn Fn(RegionVid) -> bool) -> bool {
-    polonius::regions_in(cx.tcx, cx.universals, ty).into_iter().all(pred)
+    if !cx.tcx.tys.flags(ty).intersects(TypeFlags::HAS_FREE_REGIONS) { return true; }
+    let mut all = true;
+    polonius::for_each_region_in(cx.tcx, cx.universals, ty, &mut |r| all = all && pred(r));
+    all
 }
 
 /// The subset of locals for which we need to do a liveness computation: those with some region
@@ -203,8 +281,8 @@ fn all_free_regions_meet(cx: &LivenessCx<'_>, ty: TyId, pred: &dyn Fn(RegionVid)
 /// the body). Returns (relevant, boring).
 fn compute_relevant_live_locals(cx: &LivenessCx<'_>, free_regions: &[bool]) -> (Vec<Local>, Vec<Local>) {
     let (mut relevant, mut boring) = (vec![], vec![]);
-    for (i, decl) in cx.body.local_decls.iter().enumerate() {
-        if all_free_regions_meet(cx, decl.ty, &|r| free_regions.get(r).copied().unwrap_or(false)) { boring.push(Local(i as u32)) } else { relevant.push(Local(i as u32)) }
+    for (i, &ty) in cx.body.local_decls.tys().iter().enumerate() {
+        if all_free_regions_meet(cx, ty, &|r| free_regions.get(r as usize).copied().unwrap_or(false)) { boring.push(Local(i as u32)) } else { relevant.push(Local(i as u32)) }
     }
     (relevant, boring)
 }
@@ -213,14 +291,15 @@ fn compute_relevant_live_locals(cx: &LivenessCx<'_>, free_regions: &[bool]) -> (
 /// to be live over the whole body, so no liveness is computed for them. A depth-first search
 /// from the universal regions over the reverse constraint graph (`R1: R2` is the edge `R2 -> R1`).
 fn regions_that_outlive_free_regions(universals: &UniversalRegions, constraints: &OutlivesConstraintSet) -> Vec<bool> {
-    let num = constraints.outlives.iter().flat_map(|c| [c.sup, c.sub]).chain(universals.universal_regions_iter()).max().map_or(0, |m| m + 1);
+    // Hot: reads `constraints.edges` only, never the blame.
+    let num = constraints.edges.iter().flat_map(|e| [e.sup, e.sub]).chain(universals.universal_regions_iter()).max().map_or(0, |m| m as usize + 1);
     let graph = constraints.reverse_graph(num);
     let mut outlives_free_region = vec![false; num];
     let mut stack: Vec<_> = universals.universal_regions_iter().collect();
-    for &r in &stack { outlives_free_region[r] = true; }
+    for &r in &stack { outlives_free_region[r as usize] = true; }
     while let Some(sub_region) = stack.pop() {
-        for c in graph.outgoing_edges_from_graph(sub_region, constraints) {
-            if !std::mem::replace(&mut outlives_free_region[c.sup], true) { stack.push(c.sup); }
+        for e in graph.outgoing_edges(sub_region, constraints) {
+            if !std::mem::replace(&mut outlives_free_region[e.sup as usize], true) { stack.push(e.sup); }
         }
     }
     outlives_free_region
@@ -238,34 +317,51 @@ fn trace(cx: &mut LivenessCx<'_>, relevant: &[Local], boring: &[Local], deferred
     let mut comp = LivenessComputation::for_locals(cx.prog, cx.tcx, cx.body, cx.locations, cx.moves, |l| covered[l.0 as usize]);
     let mut drop_data: HashMap<TyId, DropckData> = HashMap::default();
     for &local in relevant { compute_for_local(cx, &mut comp, &mut drop_data, local); }
+    let mut is_deferred = BitSet::new_empty(if deferred.is_empty() { 0 } else { cx.body.local_decls.len() });
+    for l in deferred { is_deferred.insert(l.0 as usize); }
     for &local in boring {
-        dropck_boring_local(cx, &mut comp, &mut drop_data, local, deferred.contains(&local));
+        dropck_boring_local(cx, &mut comp, &mut drop_data, local, !deferred.is_empty() && is_deferred.contains(local.0 as usize));
     }
 }
 
 fn compute_for_local(cx: &mut LivenessCx<'_>, comp: &mut LivenessComputation<'_>, drop_data: &mut HashMap<TyId, DropckData>, local: Local) {
-    let live = comp.compute_full(local);
-    let local_ty = cx.body.local_decls[local.0 as usize].ty;
+    let local_ty = cx.body.local_decls.ty(local);
+    let need_drop = cx.has_loans || (!comp.drops(local).is_empty() && !cx.infcx.is_trivially_empty_dropck(local_ty));
+    if !need_drop {
+        if comp.uses[local.0 as usize].uses.is_empty() { return; }
+        if comp.same_block_ranges(local) {
+            make_all_regions_live_ranges(cx, GenericArg::Type(local_ty), &comp.fast_ranges);
+            return;
+        }
+    }
+
+    comp.trace_local(local, need_drop);
     // #160670: variance comes from the whole local type, also for drops.
-    if !live.use_live.is_empty() || !live.drop_live.is_empty() {
+    if cx.has_loans && (!comp.touched_use.is_empty() || !comp.touched_drop.is_empty()) {
         polonius::record_live_region_variance(cx.tcx, cx.prog, &mut cx.polonius.live_region_variances, cx.universals, local_ty);
     }
-    if !live.use_live.is_empty() { make_all_regions_live(cx, GenericArg::Type(local_ty), &live.use_live); }
-    if live.drop_live.is_empty() { return; }
-    let local_span = cx.body.local_decls[local.0 as usize].source_info.span;
-    let first_drop = comp.locations.location(live.drop_locations[0]);
+    if !comp.touched_use.is_empty() {
+        coalesce_points(&mut comp.touched_use, &mut comp.fast_ranges);
+        make_all_regions_live_ranges(cx, GenericArg::Type(local_ty), &comp.fast_ranges);
+    }
+    if comp.touched_drop.is_empty() { return; }
+    let local_span = cx.body.local_decls.source_info(local).span;
+    let first_drop = comp.locations.location(comp.drop_locations_buf[0]);
     let drop_span = super::source_info(cx.body, first_drop).span;
-    let data = dropck_local(cx, drop_data, local_ty, local_span);
+    let data = dropck_local(cx.infcx, drop_data, local_ty, local_span);
     // The destructor's own outlives requirements hold at every drop.
     if let Some(constraints) = &data.region_constraint_data {
-        for &p in &live.drop_locations {
+        for &p in &comp.drop_locations_buf {
             let at = comp.locations.location(p);
             cx.infcx.push_region_constraints(cx.constraints, Locations::Single(at), super::source_info(cx.body, at).span, ConstraintCategory::Boring, constraints);
         }
     }
-    report_overflows(cx, &data, drop_span, local_ty);
+    report_overflows(cx.overflows, data, drop_span, local_ty);
     // All things in the `outlives` array may be touched by the destructor and must be live here.
-    for &kind in &data.kinds { make_all_regions_live(cx, kind, &live.drop_live); }
+    if !data.kinds.is_empty() {
+        coalesce_points(&mut comp.touched_drop, &mut comp.fast_ranges);
+        for &kind in &data.kinds { make_all_regions_live_ranges(cx, kind, &comp.fast_ranges); }
+    }
 }
 
 /// Runs dropck for locals whose liveness isn't relevant. This is necessary to eagerly detect
@@ -273,8 +369,8 @@ fn compute_for_local(cx: &mut LivenessCx<'_>, comp: &mut LivenessComputation<'_>
 /// potentially reference a region local to this body.
 fn dropck_boring_local(cx: &mut LivenessCx<'_>, comp: &mut LivenessComputation<'_>, drop_data: &mut HashMap<TyId, DropckData>,
     local: Local, is_deferred: bool) {
-    let local_ty = cx.body.local_decls[local.0 as usize].ty;
-    let local_span = cx.body.local_decls[local.0 as usize].source_info.span;
+    let local_ty = cx.body.local_decls.ty(local);
+    let local_span = cx.body.local_decls.source_info(local).span;
     // Had this been "relevant", `compute_for_local` would have skipped dropck entirely for a
     // local without drop-liveness; drops are cheap to look for.
     if is_deferred && comp.drops(local).is_empty() {
@@ -283,8 +379,8 @@ fn dropck_boring_local(cx: &mut LivenessCx<'_>, comp: &mut LivenessComputation<'
         return;
     }
     // Dropck runs for *all* boring locals because overflows are reported.
-    let data = dropck_local(cx, drop_data, local_ty, local_span);
-    report_overflows(cx, &data, local_span, local_ty);
+    let data = dropck_local(cx.infcx, drop_data, local_ty, local_span);
+    report_overflows(cx.overflows, data, local_span, local_ty);
     if !is_deferred { return; }
     // A deferred local whose dropck returned constraints registers them only where it is
     // drop-live, which requires its liveness now: it is treated as eager.
@@ -293,7 +389,7 @@ fn dropck_boring_local(cx: &mut LivenessCx<'_>, comp: &mut LivenessComputation<'
         return;
     }
     // Otherwise the local is deferred together with its drop components.
-    let drop_regions = drop_regions_of(cx, &data);
+    let drop_regions = drop_regions_of(cx, data);
     let tcx = cx.tcx;
     cx.polonius.deferred_liveness.defer_local(tcx, cx.universals, local, local_ty, drop_regions);
 }
@@ -309,24 +405,44 @@ fn drop_regions_of(cx: &mut LivenessCx<'_>, data: &DropckData) -> Vec<RegionVid>
     vids
 }
 
-fn dropck_local(cx: &mut LivenessCx<'_>, cache: &mut HashMap<TyId, DropckData>, ty: TyId, span: Span) -> DropckData {
-    cache.entry(ty).or_insert_with(|| cx.infcx.dropck_outlives(ty, span)).clone()
+/// The drop data of `ty`, computed once per type of the body and read in place.
+fn dropck_local<'c>(infcx: &mut dyn LivenessOps, cache: &'c mut HashMap<TyId, DropckData>, ty: TyId, span: Span) -> &'c DropckData {
+    cache.entry(ty).or_insert_with(|| infcx.dropck_outlives(ty, span))
 }
 
 /// `DropckOutlivesResult::report_overflows`.
-fn report_overflows(cx: &mut LivenessCx<'_>, data: &DropckData, span: Span, ty: TyId) {
+fn report_overflows(overflows: &mut Vec<DropckOverflow>, data: &DropckData, span: Span, ty: TyId) {
     if let Some(&overflow_ty) = data.overflows.first() {
         let overflow = DropckOverflow { span, ty, overflow_ty };
-        if !cx.overflows.contains(&overflow) { cx.overflows.push(overflow); }
+        if !overflows.contains(&overflow) { overflows.push(overflow); }
     }
 }
 
-/// Stores the result that all regions in `value` are live for the points `live_at`
-/// (mod.rs:280 `make_all_regions_live`), and their variances for Polonius.
+/// The dense result returned to Polonius also serves as the DFS reference for range emission.
+#[cfg(test)]
 fn make_all_regions_live(cx: &mut LivenessCx<'_>, value: GenericArg, live_at: &BitSet) {
     for r in cx.infcx.free_regions_for_liveness(value) {
         let vid = cx.universals.to_region_vid(&cx.tcx.tys, r);
-        for p in live_at.iter() { cx.constraints.liveness_constraints.add_point(vid, p); }
+        for (lo, hi) in live_at.iter_runs() { cx.constraints.liveness_constraints.add_range(vid, lo, hi); }
+    }
+}
+
+fn coalesce_points(points: &mut [usize], ranges: &mut Vec<(usize, usize)>) {
+    points.sort_unstable();
+    ranges.clear();
+    for &p in points.iter() {
+        if let Some(last) = ranges.last_mut() {
+            if last.1 + 1 == p { last.1 = p; continue; }
+        }
+        ranges.push((p, p));
+    }
+}
+
+fn make_all_regions_live_ranges(cx: &mut LivenessCx<'_>, value: GenericArg, ranges: &[(usize, usize)]) {
+    if ranges.is_empty() { return; }
+    for r in cx.infcx.free_regions_for_liveness(value) {
+        let vid = cx.universals.to_region_vid(&cx.tcx.tys, r);
+        for &(lo, hi) in ranges { cx.constraints.liveness_constraints.add_range(vid, lo, hi); }
     }
 }
 
@@ -335,10 +451,11 @@ fn make_all_regions_live(cx: &mut LivenessCx<'_>, value: GenericArg, live_at: &B
 fn record_regular_live_regions(cx: &mut LivenessCx<'_>) {
     struct Regular<'a> { tcx: &'a Tcx, prog: &'a Program, universals: &'a UniversalRegions,
         liveness: &'a mut crate::borrowck::region_infer::values::LivenessValues, polonius: &'a mut PoloniusContext,
-        map: &'a LocationMap, point: usize }
+        /// Polonius reads the variances (`has_loans`); NLL only the live points.
+        record_polonius: bool, map: &'a LocationMap, point: usize }
     impl Visitor for Regular<'_> {
-        fn visit_statement(&mut self, s: &Statement, at: Location) { self.point = self.map.point(at); self.super_statement(s, at); }
-        fn visit_terminator(&mut self, t: &Terminator, at: Location) { self.point = self.map.point(at); self.super_terminator(t, at); }
+        fn visit_statement(&mut self, projs: &ProjTable, s: &Statement, at: Location) { self.point = self.map.point(at); self.super_statement(projs, s, at); }
+        fn visit_terminator(&mut self, projs: &ProjTable, t: &Terminator, at: Location) { self.point = self.map.point(at); self.super_terminator(projs, t, at); }
         fn visit_ty(&mut self, ty: &TyId) { self.record(*ty, V::Co); }
         fn visit_aggregate_kind(&mut self, kind: &AggregateKind) {
             match kind {
@@ -356,8 +473,8 @@ fn record_regular_live_regions(cx: &mut LivenessCx<'_>) {
             }
         }
         fn visit_region(&mut self, region: &Region) {
-            self.liveness.add_point(region.0 as usize, self.point);
-            polonius::record_region_variance(&mut self.polonius.live_region_variances, region.0 as usize, V::Co);
+            self.liveness.add_point(region.0 as RegionVid, self.point);
+            if self.record_polonius { polonius::record_region_variance(&mut self.polonius.live_region_variances, region.0 as RegionVid, V::Co); }
         }
     }
     impl Regular<'_> {
@@ -368,19 +485,132 @@ fn record_regular_live_regions(cx: &mut LivenessCx<'_>) {
                 GenericArg::Lifetime(r) => {
                     if let Some(r) = polonius::region_vid(self.tcx, self.universals, r) {
                         self.liveness.add_point(r, self.point);
-                        polonius::record_region_variance(&mut self.polonius.live_region_variances, r, V::Inv);
+                        if self.record_polonius { polonius::record_region_variance(&mut self.polonius.live_region_variances, r, V::Inv); }
                     }
                 }
             }
         }
         fn record(&mut self, ty: TyId, variance: V) {
-            for r in polonius::regions_in(self.tcx, self.universals, ty) { self.liveness.add_point(r, self.point); }
-            polonius::record_variance(self.tcx, self.prog, &mut self.polonius.live_region_variances, self.universals, ty, variance);
+            if !self.tcx.tys.flags(ty).intersects(TypeFlags::HAS_FREE_REGIONS) { return; }
+            let (liveness, point) = (&mut *self.liveness, self.point);
+            polonius::for_each_region_in(self.tcx, self.universals, ty, &mut |r| { liveness.add_point(r, point); });
+            if self.record_polonius { polonius::record_variance(self.tcx, self.prog, &mut self.polonius.live_region_variances, self.universals, ty, variance); }
         }
     }
     let (tcx, prog, universals, locations, body) = (cx.tcx, cx.prog, cx.universals, cx.locations, cx.body);
     let mut regular = Regular { tcx, prog, universals, liveness: &mut cx.constraints.liveness_constraints, polonius: &mut *cx.polonius,
-        map: locations, point: 0 };
-    for (b, block) in body.basic_blocks.iter().enumerate() { regular.visit_basic_block_data(BasicBlock(b as u32), block); }
+        record_polonius: cx.has_loans, map: locations, point: 0 };
+    for (b, block) in body.basic_blocks.iter().enumerate() { regular.visit_basic_block_data(&body.projs, BasicBlock(b as u32), block); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::borrowck::check::chk1_tests::{def, load};
+    use crate::borrowck::infer_ctxt::BorrowckInferCtxt;
+    use crate::borrowck::type_check_tests::Fake;
+    use crate::borrowck::universal_regions::RegionClassification;
+    use crate::mir::transform::fixtures::{assign, block, body, copy, drop_, int, local, stmt};
+    use crate::program::DefId;
+    use crate::tcx::TypingEnv;
+    use crate::types::{RegionKind, TyKind};
+
+    #[test]
+    fn liveness_same_block_fast_path_matches_dfs() {
+        let tcx = Tcx::new();
+        let prog = Program::new(&std::sync::Arc::new(crate::Session::default()));
+        let region = tcx.tys.intern_region(RegionKind::ReVar(1));
+        let ty = tcx.tys.intern(TyKind::Ref(false, tcx.tys.u8_, region));
+        let set = |dst, src| assign(local(dst), Rvalue::Use(copy(src)));
+        let start = || stmt(StatementKind::StorageLive(Local(2)));
+        let end = || stmt(StatementKind::StorageDead(Local(2)));
+        let mut mir = body(DefId(0), BodyKind::Fn, tcx.tys.unit, &[ty], &[ty; 6], vec![
+            block(vec![start(), set(2, 1), set(5, 2), set(5, 2), set(2, 2), set(5, 2), end(),
+                set(3, 1), set(5, 4), set(4, 1), set(6, 6)], TerminatorKind::SwitchInt {
+                    discr: int(tcx.tys.u8_, 0), targets: SwitchTargets { values: vec![0], targets: vec![BasicBlock(0)], otherwise: BasicBlock(1) } }),
+            block(vec![start(), set(2, 1), set(5, 2), end(), set(5, 3)], TerminatorKind::Return),
+        ]);
+        let map = LocationMap::new(&mir);
+        let moves = MoveData::gather_moves(&mut mir, &prog, &tcx, TypingEnv::fully_monomorphized(&prog), &|_| true);
+        let universals = UniversalRegions::new(0, None, vec![(0, RegionClassification::Global)]);
+        let mut comp = LivenessComputation::new(&prog, &tcx, &mir, &map, &moves);
+        let mut fake = Fake::new(&tcx, 2);
+        assert!(comp.uses[2].defs.len() >= 3);
+        for (index, fast, expected) in [
+            (2, true, vec![2, 3, 5, 14]),             // independent lifetimes in the two blocks
+            (6, true, vec![]),                        // sole use is itself a def
+            (7, true, vec![]),                        // no uses
+            (4, false, (0..=8).chain(10..=11).collect()), // use before def across the self-loop
+            (3, false, (8..=16).collect()),           // reaches a def in another block
+        ] {
+            let local = Local(index);
+            let dense = comp.compute_full(local);
+            assert_eq!(dense.use_live.iter().collect::<Vec<_>>(), expected, "DFS for {local:?}");
+            let mut reference = MirTypeckRegionConstraints::new(map.num_points());
+            let mut cx = LivenessCx { tcx: &tcx, prog: &prog, infcx: &mut fake, body: &mir, moves: &moves,
+                universals: &universals, locations: &map, has_loans: false, constraints: &mut reference,
+                polonius: &mut Default::default(), overflows: &mut vec![] };
+            make_all_regions_live(&mut cx, GenericArg::Type(ty), &dense.use_live);
+            let mut actual = MirTypeckRegionConstraints::new(map.num_points());
+            cx.constraints = &mut actual;
+            if index == 4 {
+                comp.stamp = u32::MAX;
+                comp.defs_stamp.fill(1);
+                comp.use_stamp.fill(1);
+                comp.drop_stamp.fill(1);
+            }
+            let before = comp.stamp;
+            compute_for_local(&mut cx, &mut comp, &mut HashMap::default(), local);
+            assert_eq!(before == comp.stamp, fast, "DFS selection for {local:?}");
+            if index == 4 {
+                assert_eq!(comp.stamp, 1);
+                assert!(comp.drop_stamp.iter().all(|&s| s == 0));
+            }
+            assert_eq!(actual.liveness_constraints.point_liveness(1), reference.liveness_constraints.point_liveness(1));
+        }
+    }
+
+    #[test]
+    fn liveness_trivial_drop_skips_maybe_init_but_preserves_e0320_and_polonius() {
+        let (prog, tcx, _) = load(r#"
+            #![recursion_limit = "2"]
+            pub struct Wrap<T>(pub T);
+            pub fn drops<'a, T>(_: &'a T, _: Option<&'a T>, _: Wrap<Wrap<Wrap<&'a T>>>) {}
+        "#, None);
+        let f = def(&prog, "drops");
+        let region = tcx.tys.intern_region(RegionKind::ReVar(1));
+        let args: Vec<_> = tcx.fn_item_sig(&prog, f).unwrap().params(&tcx.tys).iter()
+            .map(|&ty| tcx.tys.instantiate_bound_regions(ty, |_| region)).collect();
+        let mut mir = body(f, BodyKind::Fn, tcx.tys.unit, &args, &[], vec![
+            block(vec![], drop_(local(1), 1)), block(vec![], drop_(local(2), 2)),
+            block(vec![], drop_(local(3), 3)), block(vec![], TerminatorKind::Return),
+        ]);
+        let moves = MoveData::gather_moves(&mut mir, &prog, &tcx, TypingEnv::fully_monomorphized(&prog), &|_| true);
+        let map = LocationMap::new(&mir);
+        let mut infcx = BorrowckInferCtxt::new(&tcx, &prog, f, f, &[]);
+        let universals = UniversalRegions::new(0, None, vec![(0, RegionClassification::Global)]);
+        let mut cx = LivenessCx { tcx: &tcx, prog: &prog, infcx: &mut infcx, body: &mir, moves: &moves,
+            universals: &universals, locations: &map, has_loans: false,
+            constraints: &mut MirTypeckRegionConstraints::new(map.num_points()), polonius: &mut Default::default(), overflows: &mut vec![] };
+        let mut comp = LivenessComputation::new(&prog, &tcx, &mir, &map, &moves);
+        let mut cache = HashMap::default();
+        for index in [1, 2] {
+            let local = Local(index);
+            assert_eq!(comp.drops(local), &[index as usize - 1]);
+            compute_for_local(&mut cx, &mut comp, &mut cache, local);
+            assert!(comp.init_states.is_none() && cache.is_empty(), "trivial drop of {local:?}");
+        }
+        compute_for_local(&mut cx, &mut comp, &mut cache, Local(3));
+        assert!(comp.init_states.is_some());
+        assert_eq!(*cx.overflows, [DropckOverflow { span: mir.basic_blocks[2].terminator.as_ref().unwrap().source_info.span,
+            ty: args[2], overflow_ty: args[0] }]);
+        assert!(cx.polonius.live_region_variances.is_empty());
+
+        cx.has_loans = true;
+        compute_for_local(&mut cx, &mut comp, &mut cache, Local(1));
+        assert_eq!(comp.drop_locations_buf, [0]);
+        assert_eq!(cx.polonius.live_region_variances, [None, Some(polonius::ConstraintDirection::Forward)]);
+        assert!(cx.constraints.liveness_constraints.point_liveness(1).is_none());
+    }
 }
 

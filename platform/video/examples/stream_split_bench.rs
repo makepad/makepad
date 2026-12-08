@@ -63,7 +63,7 @@ fn main() {
     for i in 0..tiles {
         let (barrier, pictures) = (barrier.clone(), pictures[i].clone());
         handles.push(std::thread::spawn(move || {
-            let options = VideoStreamEncoderOptions { codec, width: tw, height: th, fps, bitrate_kbps: (kbps / tiles as u32).max(1), keyint: 0, low_latency: true, full_chroma: false };
+            let options = VideoStreamEncoderOptions { codec, width: tw, height: th, fps, bitrate_kbps: (kbps / tiles as u32).max(1), keyint: 0, low_latency: true, full_chroma: false, constrained_baseline: false };
             let mut encoder = VideoStreamEncoder::new_tuned(options, StreamTile { engine: (i % 2) as u32, x0: 0, y0: 0, source_height: th }, tuning).expect("encoder");
             let description = encoder.description();
             let (mut times, mut units, mut bytes) = (Vec::new(), Vec::new(), 0u64);

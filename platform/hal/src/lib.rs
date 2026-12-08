@@ -30,7 +30,7 @@ pub mod android {
     };
 }
 /// The Linux backend's media items the platform crate and the camera example use.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 pub mod linux {
     pub use crate::backend::linux::media::{capture_surface, v4l2_camera, AUDIO_BLOCK_FRAMES};
 }
@@ -42,7 +42,14 @@ pub use backend::apple::media::native_click;
 pub use backend::apple::metal::compile_msl;
 /// The HAL's own integration tests: a lost device, and a texture's byte size.
 pub use backend::exec::{device_lost, texture_bytes};
-#[cfg(target_os = "linux")]
+/// What a backend made outside this crate implements and uses ([`Hal::register_backend`]): the
+/// backend's trait, the executor that walks a session's commands into [`exec::Gpu`] calls, and
+/// the signal that makes one session's pump look. Named only where the backend is outside the
+/// crate (MakepadOS): everywhere else the executor stays the crate's own, as the JIT's
+/// provided-crate check requires of code that reaches the session table and the font service.
+#[cfg(makepad_os)]
+pub use backend::{exec, Backend, Pixels, SessionNotify};
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 pub mod dmabuf;
 /// Shared textures outside any session on Windows (frame rings): a producer's copy or upload
 /// into a slot a host shared, a slot read back.
@@ -51,7 +58,7 @@ pub use backend::windows::d3d11::share_copy as shared_texture;
 pub mod spirv;
 pub mod hlsl;
 pub mod glsl;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 pub mod gl_interop;
 pub mod automation;
 pub mod buffers;
@@ -68,22 +75,22 @@ pub mod drag_promise;
 pub mod direct;
 pub mod display_profiles;
 pub mod user_input;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 pub mod wide_desktop;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 pub mod wm_socket;
 /// Descriptor I/O over Unix sockets: hosted clients and hosts, and frame rings (app_host).
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
 pub mod linux_ipc;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 pub mod hosted_ipc;
 /// The native-layer bridge used by process-hosted Cx; the WM HAL shell uses it directly.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 pub use backend::linux::wm::native as hosted_native;
 /// The WM connection kept across an exec of a WM-hosted process (a restart into a rebuilt
 /// makepad): the next image resumes on it as the same client and window.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 pub use backend::linux::wm::{prepare_exec as wm_prepare_exec, undo_exec as wm_undo_exec};
 pub mod cmds;
 #[cfg(test)]
@@ -100,13 +107,13 @@ pub mod gpu_limits;
 pub mod gpu_prof;
 pub mod gpu_pressure;
 pub mod h264_bits;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
 pub mod stream_encode;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod stream_decode;
 pub mod stream_pack;
 pub mod xr_remote;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
 pub mod frame_tap;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod framecap;
@@ -132,7 +139,7 @@ pub use backend::apple::media::{can_play_type, video_h264_probe};
 /// stacking and its focus (the exec restart).
 #[cfg(target_os = "macos")]
 pub use backend::apple::appkit::restack_handover;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 pub use backend::linux::media::can_play_type;
 #[cfg(target_os = "android")]
 pub use backend::android::media::can_play_type;
@@ -150,7 +157,7 @@ relax_api::option_layouts! {
     (),
     #[cfg(target_os = "android")]
     (*mut core::ffi::c_void, *mut core::ffi::c_void),
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
     (*mut backend::linux::media::gstreamer_sys::GstElement, *mut backend::linux::media::gstreamer_sys::GstElement),
     #[cfg(all(target_os = "ios", target_arch = "aarch64"))]
     (*mut u8, usize),
@@ -171,7 +178,7 @@ relax_api::option_layouts! {
     (makepad_apple_sys::ObjcId, u64),
     #[cfg(target_vendor = "apple")]
     (makepad_apple_sys::ObjcId, usize),
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
     (makepad_vulkan::vk::Buffer, makepad_vulkan::vk::DeviceMemory, *mut u8, u64),
     (types::Id, [f32; 4]),
     #[cfg(target_vendor = "apple")]
@@ -204,7 +211,7 @@ relax_api::option_layouts! {
     (usize, u32),
     (usize, u32, i32),
     (usize, u64),
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
     *mut backend::linux::media::pulse_sys::pa_threaded_mainloop,
     #[cfg(target_os = "android")]
     [f32; 2],
@@ -229,11 +236,11 @@ relax_api::option_layouts! {
     backend::apple::media::ar::Picture,
     #[cfg(all(target_os = "ios", target_arch = "aarch64"))]
     backend::apple::media::ar::Rows,
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
     backend::gl::surface::Display,
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
     backend::vulkan::share::OpaqueMemory,
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
     backend::vulkan::share::copy::Layout,
     lease::Held,
     makepad_a11y::NodeId,
@@ -242,23 +249,23 @@ relax_api::option_layouts! {
     makepad_apple_sys::IOSurfaceRef,
     #[cfg(target_vendor = "apple")]
     makepad_apple_sys::ObjcId,
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
     makepad_studio_protocol::PresentableDraw,
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
     makepad_studio_protocol::shared_framebuf::LinuxVulkanSharedImage,
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
     makepad_vulkan::vk::DisplayPlaneAlphaFlagsKHR,
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
     makepad_vulkan::vk::Extent2D,
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
     makepad_vulkan::vk::Format,
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
     makepad_vulkan::vk::ImageView,
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
     makepad_vulkan::vk::QueryPool,
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
     makepad_vulkan::vk::Sampler,
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
     makepad_vulkan::vk::Semaphore,
     #[cfg(windows)]
     makepad_windows_sys::Win32::Foundation::HANDLE,
@@ -303,16 +310,18 @@ relax_api::option_layouts! {
     #[cfg(target_os = "android")]
     types::XrHeadAt,
     types::XrPose,
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
     wide_desktop::SliceRect,
     window_controls::HostCaption,
     window_controls::HostedAppFrame,
     window_controls::HostedResize,
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
     wm_socket::Versions,
 }
 
-use backend::{headless::Headless, Backend};
+#[cfg(not(makepad_os))]
+use backend::Backend;
+use backend::headless::Headless;
 use relax_api::relax_api;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -521,7 +530,25 @@ pub struct Hal {
     /// the automation runs by session (started by `hal_open` when `MAKEPAD_HAL_SCRIPT` is set)
     runners: Mutex<std::collections::HashMap<u32, automation::Running>>,
     domain_host: Mutex<Option<Arc<dyn DomainHost>>>,
+    /// backends made outside this crate, by the id an open names ([`Hal::register_backend`])
+    registered: Mutex<Vec<(u32, BackendFactory)>>,
 }
+
+/// What a registered backend is made with ([`Hal::register_backend`]): the open's flags and
+/// the HAL's three signals.
+pub struct BackendCtx {
+    /// `OpenReq::flags` of the open that makes the backend
+    pub flags: u32,
+    /// Wakes every session's pump, each with a `Wake` event.
+    pub wake: Arc<dyn Fn() + Send + Sync>,
+    /// Makes every session's pump look, with no event of its own.
+    pub notify: Arc<dyn Fn() + Send + Sync>,
+    /// Makes one session's pump look: a GPU completion's call for the session that owns it.
+    pub sessions: backend::SessionNotify,
+}
+
+/// Makes a registered backend, or says why it cannot ([`Hal::register_backend`]).
+pub type BackendFactory = Box<dyn Fn(&BackendCtx) -> Result<Box<dyn Backend>, String> + Send + Sync>;
 
 /// Lifts this process's soft open-file limit to its hard limit (Linux, Android): every process
 /// that makes a HAL (`Hal::new`), the WM and its hosted apps alike. NVIDIA's Linux driver holds
@@ -530,7 +557,7 @@ pub struct Hal {
 /// arenas, descriptor pools -- failed with OUT_OF_HOST/DEVICE_MEMORY while the GPU had 16 GB free
 /// (a node, an app at ~1 fps). The hard limit is the system's real bound (524288 on a node).
 /// Hosted children inherit the raised limit from their host.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
 pub fn raise_open_file_limit() {
     #[repr(C)]
     struct Rlimit { current: std::ffi::c_ulong, max: std::ffi::c_ulong }
@@ -546,12 +573,12 @@ pub fn raise_open_file_limit() {
         eprintln!("[hal] open-file limit stays at {} (raising it to {} failed: {})", limit.current, limit.max, std::io::Error::last_os_error());
     }
 }
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(any(all(target_os = "linux", not(makepad_os)), target_os = "android")))]
 pub fn raise_open_file_limit() {}
 
 /// The process's open file descriptors and its soft limit, for an out-of-memory report: at the
 /// limit the driver answers every create with out of memory (`raise_open_file_limit`).
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
 pub(crate) fn open_files() -> Option<(usize, u64)> {
     let open = std::fs::read_dir("/proc/self/fd").ok()?.count();
     let limits = std::fs::read_to_string("/proc/self/limits").ok()?;
@@ -560,10 +587,10 @@ pub(crate) fn open_files() -> Option<(usize, u64)> {
 }
 /// Whether `open` descriptors are at the soft limit `soft` for the driver's purposes (a few kept
 /// for the sockets and files a create may open besides its allocation).
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
 pub(crate) fn at_file_limit(open: usize, soft: u64) -> bool { open as u64 + 16 >= soft }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+#[cfg(all(test, any(all(target_os = "linux", not(makepad_os)), target_os = "android")))]
 mod open_file_limit_tests {
     #[test]
     fn a_hal_lifts_the_soft_open_file_limit_to_the_hard_one() {
@@ -611,14 +638,14 @@ static GLOBAL: OnceLock<Arc<Hal>> = OnceLock::new();
 /// process that ends that way stopped the HAL already (a native app's `run_app`), or hosts it
 /// (the JIT, whose own exit work still draws and reads the run's window: stopped first, the runs
 /// of `makepad run` ended with 1).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "macos"))]
 fn before_exit_at_exit() {
     extern "C" { fn atexit(f: extern "C" fn()) -> i32; }
     extern "C" fn at_exit() { if let Some(hal) = GLOBAL.get() { hal.before_exit(); } }
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| { unsafe { atexit(at_exit) }; });
 }
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(all(target_os = "linux", not(makepad_os)), target_os = "macos")))]
 fn before_exit_at_exit() {}
 
 #[relax_api::relax_api(loader = "the loader's HAL: JIT code reaches it through the `hal_*` ops")]
@@ -633,6 +660,7 @@ impl Hal {
             next_req: AtomicU32::new(1),
             runners: Mutex::new(Default::default()),
             domain_host: Mutex::new(None),
+            registered: Mutex::new(Vec::new()),
         })
     }
 
@@ -666,7 +694,7 @@ impl Hal {
     }
 
     fn open_as(&self, req: &OpenReq, caps: Caps, trusted: bool, host_session: bool) -> HalInfo {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(makepad_os)))]
         backend::linux::atspi::start();
         let refused = HalInfo { backend: backend_id::NONE, ..Default::default() };
         let mut guard = lock(&self.state);
@@ -698,12 +726,27 @@ impl Hal {
         });
         let make = |id: u32| -> Option<Box<dyn Backend>> {
             match id {
-                #[cfg(target_os = "linux")]
+                #[cfg(makepad_os)]
+                backend_id::AUTO => {
+                    let registered = lock(&self.registered);
+                    let ctx = BackendCtx { flags: req.flags, wake: wake.clone(), notify: notify.clone(), sessions: sessions.clone() };
+                    for (reg_id, factory) in registered.iter() {
+                        match factory(&ctx) {
+                            Ok(b) => return Some(b),
+                            Err(e) => eprintln!("[hal] backend {reg_id}: {e}"),
+                        }
+                    }
+                    drop(registered);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    { *backend::shell::snapshot() = backend::shell::Snapshot::new("headless", "no registered backend available".into()); }
+                    Some(Box::new(Headless::default()))
+                }
+                #[cfg(all(target_os = "linux", not(makepad_os)))]
                 backend_id::AUTO => match backend::linux::open(req.flags, wake.clone(), sessions.clone(), notify.clone()) {
                     Ok(b) => Some(b),
                     Err(e) => { eprintln!("[hal] {e}"); None }
                 },
-                #[cfg(target_os = "linux")]
+                #[cfg(all(target_os = "linux", not(makepad_os)))]
                 backend_id::GL => match backend::gl::GlBackend::new(req.flags, wake.clone(), notify.clone()) {
                     Ok(gl) => Some(Box::new(gl)),
                     Err(e) => {
@@ -724,7 +767,7 @@ impl Hal {
                     Ok(d) => Some(Box::new(d)),
                     Err(e) => { eprintln!("[hal-d3d11] {e}"); None }
                 },
-                #[cfg(target_os = "linux")]
+                #[cfg(all(target_os = "linux", not(makepad_os)))]
                 backend_id::VULKAN => match backend::vulkan::Vulkan::new(req.flags, sessions.clone(), notify.clone()) {
                     Ok(v) => Some(Box::new(v)),
                     Err(e) => { eprintln!("[hal-vulkan] {e}"); None }
@@ -736,7 +779,16 @@ impl Hal {
                     Ok(b) => Some(b),
                     Err(e) => { eprintln!("[hal-android] {e}"); None }
                 },
-                _ => None,
+                // a backend made outside this crate, by the id it was registered under
+                _ => {
+                    let registered = lock(&self.registered);
+                    let (_, factory) = registered.iter().find(|(known, _)| *known == id)?;
+                    let ctx = BackendCtx { flags: req.flags, wake: wake.clone(), notify: notify.clone(), sessions: sessions.clone() };
+                    match factory(&ctx) {
+                        Ok(b) => Some(b),
+                        Err(e) => { eprintln!("[hal] backend {id}: {e}"); None }
+                    }
+                }
             }
         };
         match &st.backend {
@@ -750,7 +802,7 @@ impl Hal {
                     #[cfg(not(target_arch = "wasm32"))]
                     if b.info().backend != backend_id::HEADLESS {
                         let offscreen = req.flags & open_flags::OFFSCREEN_WINDOWS != 0;
-                        if offscreen || !cfg!(target_os = "linux") {
+                        if offscreen || !cfg!(all(target_os = "linux", not(makepad_os))) {
                             *backend::shell::snapshot() = if offscreen {
                                 backend::shell::Snapshot::new("offscreen", "hidden windows: no shell or WM".into())
                             } else {
@@ -848,7 +900,7 @@ impl Hal {
         drop(guard);
         self.sig.notify(&targets);
         for (id, relaunched) in closed {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", all(target_os = "linux", not(makepad_os)), target_os = "windows"))]
             desktop_capture::session_closed(id);
             if !relaunched {
                 lock(&self.sig.signal).forget(id);
@@ -919,6 +971,17 @@ impl Hal {
     /// Registers the host that starts, stops and relaunches domains' apps.
     pub fn set_domain_host(&self, host: Arc<dyn DomainHost>) {
         *lock(&self.domain_host) = Some(host);
+    }
+
+    /// Registers a backend made outside this crate under `id`: an open that names `id` makes it
+    /// with `make` (once: the Hal keeps one backend), and its `info().backend` answers `id`. A
+    /// platform's own backend ids are never looked up here; registering an id again replaces
+    /// its factory for the opens that follow. The factory runs under the Hal's state lock: it
+    /// must not call [`Hal::open`] or `register_backend`.
+    pub fn register_backend(&self, id: u32, make: BackendFactory) {
+        let mut registered = lock(&self.registered);
+        registered.retain(|(known, _)| *known != id);
+        registered.push((id, make));
     }
 
     /// The host reports a domain's progress (`domain_state::COMPILING` with a phase and percent),
@@ -1029,7 +1092,7 @@ impl Hal {
                 if let Some((_, b)) = st.backend.as_mut() {
                     b.step(&mut st.world, sid);
                     xr_remote::drain_events(sid, &mut st.world);
-                    #[cfg(target_os = "linux")]
+                    #[cfg(all(target_os = "linux", not(makepad_os)))]
                     hosted_native::drain_events(sid, &mut st.world);
                     // glyphs the font workers finished go to the atlas and to the sessions
                     if let Some(gpu) = b.host_gpu() {
@@ -1152,7 +1215,7 @@ impl Hal {
         // a host may end the process without exit handlers after this (`_exit`, TerminateProcess),
         // which would leave the makepad-remote endpoint's socket and discovery file behind
         #[cfg(not(target_arch = "wasm32"))]
-        makepad_remote::carrier::unix::withdraw();
+        makepad_remote_core::carrier::unix::withdraw();
         let backend = {
             let mut guard = lock(&self.state);
             guard.exited = true;
@@ -1459,7 +1522,7 @@ pub fn expect_main_loop() {
 #[cfg(not(target_arch = "wasm32"))]
 #[relax_api::relax_api]
 pub fn end_run() {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", not(makepad_os)), target_os = "windows"))]
     desktop_capture::end_run();
     completion::end_run();
     framecap::end_run();
@@ -1469,9 +1532,9 @@ pub fn end_run() {
     profile::end_run();
     a11y::end_run();
     stream_decode::end_run();
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
     stream_encode::end_run();
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
     frame_tap::end_run();
     backend::end_run();
 }
@@ -1542,7 +1605,7 @@ mod main_loop {
 }
 
 /// The Linux shell owns the display connection and all native window objects.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 mod main_loop {
     pub use super::backend::linux::{expect_main_loop as expect, run_main_loop as run, stop_main_loop as stop};
     pub use super::backend::linux::host_dark;
@@ -1555,7 +1618,7 @@ mod main_loop {
     pub use super::backend::windows::win32::{expect_main_loop as expect, host_dark, run_main_loop as run, screens, stop_main_loop as stop};
 }
 
-#[cfg(not(any(target_vendor = "apple", target_os = "linux", windows)))]
+#[cfg(not(any(target_vendor = "apple", all(target_os = "linux", not(makepad_os)), windows)))]
 mod main_loop {
     use std::sync::{Condvar, Mutex};
 

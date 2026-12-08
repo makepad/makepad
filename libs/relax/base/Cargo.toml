@@ -8,10 +8,15 @@ publish = false
 
 # files outside this crate its build reads
 [package.metadata.commercial]
-include = ["../self_stamp.rs", "../../relax_api/macro_impl/src/hints.rs"]
+include = ["../print_vfs.rs", "../stamp_build.rs", "../self_stamp.rs", "../../relax_api/macro_impl/src/hints.rs"]
 
 [package.metadata.makepad.platform-gaps]
 windows = { "lib" = "3 of 204 fail there: root resolution (2), progenv" }
+
+[features]
+# MakepadOS resident JIT image: pack wait rows from 0 so monotonic TIDs do not
+# demand-page all 64 KiB of static TABLE across uptime.
+makepados = []
 
 [dependencies]
 makepad-thread-local = { path = "../../thread_local", version = "1.0.0" }

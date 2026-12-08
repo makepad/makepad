@@ -1,0 +1,555 @@
+// Hunyuan3D-Paint extras for the CUDA backend, PTX only: the planar <->
+// token transpose, wide-V reference attention, batched self-attention,
+// scaling, 3-axis pose RoPE, head packing and batched GroupNorm. They
+// replace the nvcc kernels of the old paint_extras.cu with the same
+// arithmetic per output; the work split differs:
+//   - the transpose goes through a padded 32 x 33 shared tile;
+//   - attention runs one warp per query with the head dimension across the
+//     lanes (no per-thread accumulator arrays), online softmax in registers;
+//   - GroupNorm statistics sum in double-single f32 (a hi + lo pair, about
+//     48 significant bits) where the C++ kernel used f64.
+//
+// Masks and constants are decimal: Splash has no hex literals.
+
+let Math = {
+    divu: fn(n: u32, m: u32, sh: u32) -> u32 {
+        let t = mul_hi(n, m)
+        return (t + ((n - t) >> (sh & 255u))) >> (sh >> 8)
+    }
+    // expf as nvcc emits it (see train.splash).
+    expf: fn(x: f32) -> f32 {
+        let t = clamp(fma(x, asfloat(1002150045u), 0.5), 0.0, 1.0)
+        let p = t * 252.0
+        var k = floor(p)
+        if k == p && fma(t, 252.0, -p) < 0.0 { k = k - 1.0 }
+        var f = fma(x, asfloat(1069066811u), 126.0 - k)
+        f = fma(x, asfloat(849703008u), f)
+        return exp2(f) * asfloat(u32(k + 1.0) << 23)
+    }
+    // (sin x, cos x) with a three-part Cody-Waite reduction by pi/2.
+    sincosf: fn(x: f32) -> vec2f {
+        let j = round(x * 0.636619747)
+        var r = fma(j, -1.57079601, x)
+        r = fma(j, -3.13916473e-7, r)
+        r = fma(j, -5.39030253e-15, r)
+        let s = r * r
+        var p = fma(2.86567956e-6, s, -1.98559923e-4)
+        p = fma(p, s, 8.33338592e-3)
+        p = fma(p, s, -1.66666672e-1)
+        var sn = fma(p, r * s, r)
+        var q = fma(2.44677067e-5, s, -1.38877297e-3)
+        q = fma(q, s, 4.16666567e-2)
+        q = fma(q, s, -0.5)
+        var cs = fma(q, s, 1.0)
+        let k = u32(i32(j)) & 3u
+        if (k & 1u) != 0u {
+            let t = sn
+            sn = cs
+            cs = t
+        }
+        if (k & 2u) != 0u { sn = -sn }
+        if ((k + 1u) & 2u) != 0u { cs = -cs }
+        return vec2f(sn, cs)
+    }
+}
+
+// [rows, cols] -> [cols, rows] through a 32 x 32 tile (row pitch 33):
+// 32 x 8 threads, four rows each. Tile rows past 65535 * 32 continue in z.
+let Transpose = Math{
+    workgroup_size: 256
+    input: shader.buffer(f32)
+    output: shader.buffer_rw(f32)
+    rows: shader.uniform(u32)
+    cols: shader.uniform(u32)
+    tile: shader.workgroup(f32, 1056)
+    main: fn() {
+        let tx = local_id().x & 31u
+        let ty = local_id().x >> 5
+        let c0 = group_id().x * 32u
+        let r0 = (group_id().z * 65535u + group_id().y) * 32u
+        for m in 0..4 {
+            let lr = ty + u32(m) * 8u
+            let r = r0 + lr
+            let c = c0 + tx
+            if r < self.rows && c < self.cols {
+                self.tile[lr * 33u + tx] = self.input[u64(r) * u64(self.cols) + u64(c)]
+            }
+        }
+        workgroup_barrier()
+        for m in 0..4 {
+            let lc = ty + u32(m) * 8u
+            let c = c0 + lc
+            let r = r0 + tx
+            if c < self.cols && r < self.rows {
+                self.output[u64(c) * u64(self.rows) + u64(r)] = self.tile[tx * 33u + lc]
+            }
+        }
+    }
+}
+
+// output = input * scale, four floats per thread when v4 is 1.
+let Scale = Math{
+    workgroup_size: 256
+    v4: 0
+    input: shader.buffer(f32)
+    output: shader.buffer_rw(f32)
+    input4: shader.buffer(vec4f)
+    output4: shader.buffer_rw(vec4f)
+    n: shader.uniform(u32)
+    scale: shader.uniform(f32)
+    main: fn() {
+        let i = group_id().x * 256u + local_id().x
+        if i >= self.n { return }
+        if self.v4 == 1 {
+            self.output4[i] = self.input4[i] * self.scale
+        } else {
+            self.output[i] = self.input[i] * self.scale
+        }
+    }
+}
+
+// 3D PoseRoPE (libs/pbr_paint apply_pose_rope): per head, pairs split into
+// x, y (head_dim/8*3 dims each) and z (head_dim/8*2) axes, theta 10000.
+// x: one token per workgroup row (y, z grid), threads over heads * pairs.
+let PoseRope = Math{
+    workgroup_size: 128
+    x: shader.buffer(f32)
+    xyz: shader.buffer(u32)
+    out: shader.buffer_rw(f32)
+    seq: shader.uniform(u32)
+    hidden: shader.uniform(u32)
+    head_dim: shader.uniform(u32)
+    pairs: shader.uniform(u32)
+    pairs_m: shader.uniform(u32)
+    pairs_sh: shader.uniform(u32)
+    voxel_res: shader.uniform(u32)
+    main: fn() {
+        let s = group_id().z * 65535u + group_id().y
+        let p = group_id().x * 128u + local_id().x
+        if s >= self.seq || p >= self.hidden >> 1 { return }
+        let h = self.divu(p, self.pairs_m, self.pairs_sh)
+        let pair = p - h * self.pairs
+        let dim_xy = (self.head_dim >> 3) * 3u
+        let dim_z = (self.head_dim >> 3) * 2u
+        let pairs_xy = dim_xy >> 1
+        let pairs_z = dim_z >> 1
+        var axis = 0u
+        var local = pair
+        var axis_dim = dim_xy
+        if pair >= pairs_xy && pair < pairs_xy * 2u {
+            axis = 1u
+            local = pair - pairs_xy
+        }
+        if pair >= pairs_xy * 2u {
+            axis = 2u
+            local = pair - pairs_xy * 2u
+            axis_dim = dim_z
+            if local >= pairs_z { return }
+        }
+        var pos = self.xyz[s * 3u + axis]
+        if self.voxel_res > 0u && pos >= self.voxel_res { pos = self.voxel_res - 1u }
+        // -logf(10000) * (2 local) / axis_dim, then expf.
+        let freq = self.expf(-9.21034049987793 * (2.0 * float(local)) / float(axis_dim))
+        let sc = self.sincosf(float(pos) * freq)
+        let base = u64(s) * u64(self.hidden) + u64(h * self.head_dim + pair * 2u)
+        let re = self.x[base]
+        let im = self.x[base + u64(1)]
+        self.out[base] = re * sc.y - im * sc.x
+        self.out[base + u64(1)] = im * sc.y + re * sc.x
+    }
+}
+
+// [batch * seq, heads * hd] <-> [batch * heads * seq, hd] (pack: token-major
+// to head-major; unpack: back). The flat index runs over the token-major
+// side; with v4 every extent along hd is in vec4 units.
+let Heads = Math{
+    workgroup_size: 256
+    v4: 0
+    unpack: 0
+    input: shader.buffer(f32)
+    output: shader.buffer_rw(f32)
+    input4: shader.buffer(vec4f)
+    output4: shader.buffer_rw(vec4f)
+    n: shader.uniform(u32)
+    hidden_m: shader.uniform(u32)
+    hidden_sh: shader.uniform(u32)
+    hidden: shader.uniform(u32)
+    hd_m: shader.uniform(u32)
+    hd_sh: shader.uniform(u32)
+    hd: shader.uniform(u32)
+    seq_m: shader.uniform(u32)
+    seq_sh: shader.uniform(u32)
+    seq: shader.uniform(u32)
+    heads: shader.uniform(u32)
+    main: fn() {
+        let i = group_id().x * 256u + local_id().x
+        if i >= self.n { return }
+        let row = self.divu(i, self.hidden_m, self.hidden_sh)
+        let col = i - row * self.hidden
+        let h = self.divu(col, self.hd_m, self.hd_sh)
+        let d = col - h * self.hd
+        let b = self.divu(row, self.seq_m, self.seq_sh)
+        let s = row - b * self.seq
+        let hm = ((b * self.heads + h) * self.seq + s) * self.hd + d
+        if self.v4 == 1 {
+            if self.unpack == 1 {
+                self.output4[i] = self.input4[hm]
+            } else {
+                self.output4[hm] = self.input4[i]
+            }
+        } else {
+            if self.unpack == 1 {
+                self.output[i] = self.input[hm]
+            } else {
+                self.output[hm] = self.input[i]
+            }
+        }
+    }
+}
+
+// Independent GroupNorm over N planar images packed as [C, N * H * W]:
+// one workgroup per (group, image) sums x and x^2 in double-single f32,
+// then writes stats [N * G, 2] = (mean, 1 / sqrt(var + eps)).
+let GnStats = Math{
+    workgroup_size: 256
+    precise_math: true
+    v4: 0
+    input: shader.buffer(f32)
+    input4: shader.buffer(vec4f)
+    stats: shader.buffer_rw(f32)
+    plane: shader.uniform(u32)
+    cpg: shader.uniform(u32)
+    groups: shader.uniform(u32)
+    batch: shader.uniform(u32)
+    // cpg * plane as a double-single pair.
+    count_hi: shader.uniform(f32)
+    count_lo: shader.uniform(f32)
+    eps: shader.uniform(f32)
+    hs: shader.workgroup(vec4f, 8)
+    // Error-free sum (s, e) of a and b.
+    two_sum: fn(a: f32, b: f32) -> vec2f {
+        let s = a + b
+        let bb = s - a
+        return vec2f(s, (a - (s - bb)) + (b - bb))
+    }
+    // Double-single a + b.
+    ds_add: fn(a: vec2f, b: vec2f) -> vec2f {
+        let s = self.two_sum(a.x, b.x)
+        let e = s.y + (a.y + b.y)
+        let hi = s.x + e
+        return vec2f(hi, e - (hi - s.x))
+    }
+    // Double-single a + x and a + x^2 for one value.
+    ds_add1: fn(a: vec2f, x: f32) -> vec2f {
+        let s = self.two_sum(a.x, x)
+        let e = s.y + a.y
+        let hi = s.x + e
+        return vec2f(hi, e - (hi - s.x))
+    }
+    ds_add_sq: fn(a: vec2f, x: f32) -> vec2f {
+        let p = x * x
+        let pe = fma(x, x, -p)
+        let s = self.two_sum(a.x, p)
+        let e = s.y + (a.y + pe)
+        let hi = s.x + e
+        return vec2f(hi, e - (hi - s.x))
+    }
+    // Double-single a / b.
+    ds_div: fn(a: vec2f, b: vec2f) -> vec2f {
+        let q1 = a.x / b.x
+        // a - q1 * b, the product exact as a pair.
+        let p = q1 * b.x
+        let pe = fma(q1, b.x, -p)
+        let r = self.ds_add(a, vec2f(-p, -(pe + q1 * b.y)))
+        let q2 = r.x / b.x
+        let hi = q1 + q2
+        return vec2f(hi, q2 - (hi - q1))
+    }
+    ds_sq: fn(a: vec2f) -> vec2f {
+        let p = a.x * a.x
+        let e = fma(a.x, a.x, -p) + 2.0 * a.x * a.y
+        let hi = p + e
+        return vec2f(hi, e - (hi - p))
+    }
+    shuffle: fn(v: vec4f, lane: u32) -> vec4f {
+        return vec4f(subgroup_shuffle_xor(v.x, lane), subgroup_shuffle_xor(v.y, lane),
+            subgroup_shuffle_xor(v.z, lane), subgroup_shuffle_xor(v.w, lane))
+    }
+    combine: fn(a: vec4f, b: vec4f) -> vec4f {
+        let s = self.ds_add(a.xy, b.xy)
+        let q = self.ds_add(a.zw, b.zw)
+        return vec4f(s.x, s.y, q.x, q.y)
+    }
+    main: fn() {
+        let g = group_id().x
+        let b = group_id().y
+        let rows = u64(self.batch) * u64(self.plane)
+        var sum = vec2f(0.0, 0.0)
+        var sq = vec2f(0.0, 0.0)
+        var c = 0u
+        while c < self.cpg {
+            let row = u64(g * self.cpg + c) * rows + u64(b) * u64(self.plane)
+            if self.v4 == 1 {
+                let row4 = row >> u64(2)
+                let n4 = self.plane >> 2
+                var i = local_id().x
+                while i < n4 {
+                    let v = self.input4[row4 + u64(i)]
+                    sum = self.ds_add1(sum, v.x)
+                    sq = self.ds_add_sq(sq, v.x)
+                    sum = self.ds_add1(sum, v.y)
+                    sq = self.ds_add_sq(sq, v.y)
+                    sum = self.ds_add1(sum, v.z)
+                    sq = self.ds_add_sq(sq, v.z)
+                    sum = self.ds_add1(sum, v.w)
+                    sq = self.ds_add_sq(sq, v.w)
+                    i += 256u
+                }
+            } else {
+                var i = local_id().x
+                while i < self.plane {
+                    let v = self.input[row + u64(i)]
+                    sum = self.ds_add1(sum, v)
+                    sq = self.ds_add_sq(sq, v)
+                    i += 256u
+                }
+            }
+            c += 1u
+        }
+        var acc = vec4f(sum.x, sum.y, sq.x, sq.y)
+        acc = self.combine(acc, self.shuffle(acc, 16u))
+        acc = self.combine(acc, self.shuffle(acc, 8u))
+        acc = self.combine(acc, self.shuffle(acc, 4u))
+        acc = self.combine(acc, self.shuffle(acc, 2u))
+        acc = self.combine(acc, self.shuffle(acc, 1u))
+        let lane = local_id().x & 31u
+        let warp = local_id().x >> 5
+        if lane == 0u { self.hs[warp] = acc }
+        workgroup_barrier()
+        if local_id().x == 0u {
+            var t = self.hs[0]
+            for w in 1..8 {
+                t = self.combine(t, self.hs[u32(w)])
+            }
+            let count = vec2f(self.count_hi, self.count_lo)
+            let mean = self.ds_div(t.xy, count)
+            let ex2 = self.ds_div(t.zw, count)
+            let m2 = self.ds_sq(mean)
+            var var_ = self.ds_add(ex2, vec2f(-m2.x, -m2.y))
+            if var_.x < 0.0 || (var_.x == 0.0 && var_.y < 0.0) { var_ = vec2f(0.0, 0.0) }
+            let v = self.ds_add1(var_, self.eps)
+            // 1 / sqrt(v) to float, refined once against the pair.
+            let vf = v.x + v.y
+            let r = 1.0 / sqrt(vf)
+            let rr = r * r
+            let rre = fma(r, r, -rr)
+            let resid = fma(-v.x, rr, 1.0) - (v.x * rre + v.y * rr)
+            let rs = fma(r * 0.5, resid, r)
+            let idx = b * self.groups + g
+            self.stats[idx * 2u] = mean.x + mean.y
+            self.stats[idx * 2u + 1u] = rs
+        }
+    }
+}
+
+// out = (x - mean) * inv * gamma[c] + beta[c]: grid (plane / 256 [/ 4],
+// batch, channels).
+let GnApply = Math{
+    workgroup_size: 256
+    v4: 0
+    input: shader.buffer(f32)
+    input4: shader.buffer(vec4f)
+    gamma: shader.buffer(f32)
+    beta: shader.buffer(f32)
+    stats: shader.buffer(f32)
+    output: shader.buffer_rw(f32)
+    output4: shader.buffer_rw(vec4f)
+    plane: shader.uniform(u32)
+    cpg: shader.uniform(u32)
+    groups: shader.uniform(u32)
+    batch: shader.uniform(u32)
+    main: fn() {
+        let p = group_id().x * 256u + local_id().x
+        let b = group_id().y
+        let c = group_id().z
+        var units = self.plane
+        if self.v4 == 1 { units = self.plane >> 2 }
+        if p >= units { return }
+        let idx = b * self.groups + c / self.cpg
+        let mean = self.stats[idx * 2u]
+        let inv = self.stats[idx * 2u + 1u]
+        let gm = self.gamma[c]
+        let bt = self.beta[c]
+        let at = (u64(c) * u64(self.batch) + u64(b)) * u64(units) + u64(p)
+        if self.v4 == 1 {
+            let x = self.input4[at]
+            self.output4[at] = vec4f((x.x - mean) * inv * gm + bt, (x.y - mean) * inv * gm + bt,
+                (x.z - mean) * inv * gm + bt, (x.w - mean) * inv * gm + bt)
+        } else {
+            self.output[at] = (self.input[at] - mean) * inv * gm + bt
+        }
+    }
+}
+
+// Attention, one warp per query, four queries per workgroup; lane l holds
+// head dims l, l + 32, l + 64, l + 96 of the query and of the output.
+let Attn = Math{
+    workgroup_size: 128
+    q: shader.buffer(f32)
+    k: shader.buffer(f32)
+    hidden: shader.uniform(u32)
+    head_dim: shader.uniform(u32)
+    scale: shader.uniform(f32)
+    // The online softmax step: (m, l, alpha, p) after score s.
+    step: fn(m: f32, l: f32, s: f32) -> vec4f {
+        let m2 = max(m, s)
+        let alpha = exp(m - m2)
+        let p = exp(s - m2)
+        return vec4f(m2, l * alpha + p, alpha, p)
+    }
+    dot: fn(qv: vec4f, krow: u64, lane: u32) -> f32 {
+        var part = 0.0
+        if lane < self.head_dim { part += qv.x * self.k[krow + u64(lane)] }
+        if lane + 32u < self.head_dim { part += qv.y * self.k[krow + u64(lane + 32u)] }
+        if lane + 64u < self.head_dim { part += qv.z * self.k[krow + u64(lane + 64u)] }
+        if lane + 96u < self.head_dim { part += qv.w * self.k[krow + u64(lane + 96u)] }
+        return subgroup_add(part) * self.scale
+    }
+    load_q: fn(qrow: u64, lane: u32) -> vec4f {
+        var qv = vec4f(0.0, 0.0, 0.0, 0.0)
+        if lane < self.head_dim { qv.x = self.q[qrow + u64(lane)] }
+        if lane + 32u < self.head_dim { qv.y = self.q[qrow + u64(lane + 32u)] }
+        if lane + 64u < self.head_dim { qv.z = self.q[qrow + u64(lane + 64u)] }
+        if lane + 96u < self.head_dim { qv.w = self.q[qrow + u64(lane + 96u)] }
+        return qv
+    }
+}
+
+// Official RA: V is cat(v_alb, v_mr) on the last dim viewed as
+// [heads, 2 * head_dim]; lane l accumulates packed dims l + 32 m, m < 8.
+let RefAttnWideV = Attn{
+    v_alb: shader.buffer(f32)
+    v_mr: shader.buffer(f32)
+    o_alb: shader.buffer_rw(f32)
+    o_mr: shader.buffer_rw(f32)
+    q_len: shader.uniform(u32)
+    kv_len: shader.uniform(u32)
+    // The packed V value e of key row ki (e < 2 * head_dim).
+    v_at: fn(row: u64, pack: u32) -> f32 {
+        if pack < self.hidden { return self.v_alb[row + u64(pack)] }
+        return self.v_mr[row + u64(pack - self.hidden)]
+    }
+    main: fn() {
+        let lane = local_id().x & 31u
+        let qi = group_id().x * 4u + (local_id().x >> 5)
+        let h = group_id().y
+        if qi >= self.q_len { return }
+        let hd = self.head_dim
+        let vh = hd * 2u
+        let qv = self.load_q(u64(qi) * u64(self.hidden) + u64(h * hd), lane)
+        let pack0 = h * vh
+        var a0 = 0.0
+        var a1 = 0.0
+        var a2 = 0.0
+        var a3 = 0.0
+        var a4 = 0.0
+        var a5 = 0.0
+        var a6 = 0.0
+        var a7 = 0.0
+        var m = asfloat(4286578688u)
+        var l = 0.0
+        var ki = 0u
+        while ki < self.kv_len {
+            let row = u64(ki) * u64(self.hidden)
+            let s = self.dot(qv, row + u64(h * hd), lane)
+            let st = self.step(m, l, s)
+            m = st.x
+            l = st.y
+            let alpha = st.z
+            let p = st.w
+            if lane < vh { a0 = a0 * alpha + p * self.v_at(row, pack0 + lane) }
+            if lane + 32u < vh { a1 = a1 * alpha + p * self.v_at(row, pack0 + lane + 32u) }
+            if lane + 64u < vh { a2 = a2 * alpha + p * self.v_at(row, pack0 + lane + 64u) }
+            if lane + 96u < vh { a3 = a3 * alpha + p * self.v_at(row, pack0 + lane + 96u) }
+            if lane + 128u < vh { a4 = a4 * alpha + p * self.v_at(row, pack0 + lane + 128u) }
+            if lane + 160u < vh { a5 = a5 * alpha + p * self.v_at(row, pack0 + lane + 160u) }
+            if lane + 192u < vh { a6 = a6 * alpha + p * self.v_at(row, pack0 + lane + 192u) }
+            if lane + 224u < vh { a7 = a7 * alpha + p * self.v_at(row, pack0 + lane + 224u) }
+            ki += 1u
+        }
+        let inv = 1.0 / max(l, 1e-12)
+        let orow = u64(qi) * u64(self.hidden) + u64(h * hd)
+        self.store(orow, lane, a0 * inv)
+        self.store(orow, lane + 32u, a1 * inv)
+        self.store(orow, lane + 64u, a2 * inv)
+        self.store(orow, lane + 96u, a3 * inv)
+        self.store(orow, lane + 128u, a4 * inv)
+        self.store(orow, lane + 160u, a5 * inv)
+        self.store(orow, lane + 192u, a6 * inv)
+        self.store(orow, lane + 224u, a7 * inv)
+    }
+    // Packed output dim e: o_alb below head_dim, o_mr above.
+    store: fn(orow: u64, e: u32, v: f32) {
+        if e < self.head_dim {
+            self.o_alb[orow + u64(e)] = v
+        } else {
+            if e < 2u * self.head_dim { self.o_mr[orow + u64(e - self.head_dim)] = v }
+        }
+    }
+}
+
+// Independent self-attention over `batch` sequences packed as
+// [batch * seq, hidden]: grid (seq / 4, heads, batch).
+let AttnBatchedSelf = Attn{
+    v: shader.buffer(f32)
+    out: shader.buffer_rw(f32)
+    seq: shader.uniform(u32)
+    main: fn() {
+        let lane = local_id().x & 31u
+        let qi = group_id().x * 4u + (local_id().x >> 5)
+        let h = group_id().y
+        let b = group_id().z
+        if qi >= self.seq { return }
+        let hd = self.head_dim
+        let batch_off = u64(b) * u64(self.seq) * u64(self.hidden) + u64(h * hd)
+        let row0 = batch_off + u64(qi) * u64(self.hidden)
+        let qv = self.load_q(row0, lane)
+        var a0 = 0.0
+        var a1 = 0.0
+        var a2 = 0.0
+        var a3 = 0.0
+        var m = asfloat(4286578688u)
+        var l = 0.0
+        var ki = 0u
+        while ki < self.seq {
+            let row = batch_off + u64(ki) * u64(self.hidden)
+            let s = self.dot(qv, row, lane)
+            let st = self.step(m, l, s)
+            m = st.x
+            l = st.y
+            let alpha = st.z
+            let p = st.w
+            if lane < hd { a0 = a0 * alpha + p * self.v[row + u64(lane)] }
+            if lane + 32u < hd { a1 = a1 * alpha + p * self.v[row + u64(lane + 32u)] }
+            if lane + 64u < hd { a2 = a2 * alpha + p * self.v[row + u64(lane + 64u)] }
+            if lane + 96u < hd { a3 = a3 * alpha + p * self.v[row + u64(lane + 96u)] }
+            ki += 1u
+        }
+        let inv = 1.0 / max(l, 1e-12)
+        if lane < hd { self.out[row0 + u64(lane)] = a0 * inv }
+        if lane + 32u < hd { self.out[row0 + u64(lane + 32u)] = a1 * inv }
+        if lane + 64u < hd { self.out[row0 + u64(lane + 64u)] = a2 * inv }
+        if lane + 96u < hd { self.out[row0 + u64(lane + 96u)] = a3 * inv }
+    }
+}
+
+{
+    paint_transpose_f32: Transpose{}
+    paint_scale_f32: Scale{}
+    paint_pose_rope_f32: PoseRope{}
+    paint_heads_f32: Heads{}
+    paint_gn_stats_f32: GnStats{}
+    paint_gn_apply_f32: GnApply{}
+    paint_ref_attn_wide_v_f32: RefAttnWideV{}
+    paint_attn_batched_self_f32: AttnBatchedSelf{}
+}

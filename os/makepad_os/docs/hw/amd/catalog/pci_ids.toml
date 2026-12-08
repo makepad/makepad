@@ -1,0 +1,268 @@
+# Clean-room AMD GPU PCI Device ID Registry (Vendor 0x1002, MIT OR Apache-2.0)
+# Matches `os/makepad_os/amd/src/pci.rs`. Evidence: public PCI IDs & Linux amdgpu_drv.c baseline, 2026-12-06.
+
+# --- GFX9 (Vega APUs and dGPUs) ---
+[[device]]
+vendor = "0x1002"
+device_id = "0x15DD"
+codename = "Raven"
+name = "AMD Radeon Vega (Raven / Ryzen Embedded V1000)"
+family = "Gfx9Vega"
+apu = true
+ip_discovery = false
+
+[[device]]
+vendor = "0x1002"
+device_id = "0x15D8"
+codename = "Picasso"
+name = "AMD Radeon Vega (Picasso / Raven2 / Ryzen Embedded R1000)"
+family = "Gfx9Vega"
+apu = true
+ip_discovery = false
+
+[[device]]
+vendor = "0x1002"
+device_id = "0x1636"
+codename = "Renoir"
+name = "AMD Radeon Vega (Renoir / Ryzen Embedded V2000)"
+family = "Gfx9Vega"
+apu = true
+ip_discovery = false
+
+[[device]]
+vendor = "0x1002"
+device_id = "0x164C"
+codename = "Lucienne"
+name = "AMD Radeon Vega (Lucienne)"
+family = "Gfx9Vega"
+apu = true
+ip_discovery = false
+
+[[device]]
+vendor = "0x1002"
+device_id = "0x1638"
+codename = "Cezanne"
+name = "AMD Radeon Vega (Cezanne / Barcelo / Ryzen Embedded R2000)"
+family = "Gfx9Vega"
+apu = true
+ip_discovery = false
+
+[[device]]
+vendor = "0x1002"
+device_id = "0x687F"
+codename = "Vega10"
+name = "AMD Radeon RX Vega 56/64 (Vega 10)"
+family = "Gfx9Vega"
+apu = false
+ip_discovery = false
+
+[[device]]
+vendor = "0x1002"
+device_id = "0x66AF"
+codename = "Vega20"
+name = "AMD Radeon VII (Vega 20)"
+family = "Gfx9Vega"
+apu = false
+ip_discovery = false
+
+# --- GFX10.3 (RDNA2 APUs and Navi 2x dGPUs) ---
+[[device]]
+vendor = "0x1002"
+device_id = "0x163F"
+codename = "VanGogh"
+name = "AMD Radeon RDNA2 (Van Gogh)"
+family = "Gfx10_3Rdna2"
+apu = true
+ip_discovery = true
+
+[[device]]
+vendor = "0x1002"
+device_id = "0x1435"
+codename = "VanGogh"
+name = "AMD Radeon RDNA2 (Van Gogh Embedded)"
+family = "Gfx10_3Rdna2"
+apu = true
+ip_discovery = true
+
+[[device]]
+vendor = "0x1002"
+device_id = "0x1681"
+codename = "Rembrandt"
+name = "AMD Radeon 680M/660M (Rembrandt / Ryzen Embedded V3000/6000)"
+family = "Gfx10_3Rdna2"
+apu = true
+ip_discovery = true
+
+[[device]]
+vendor = "0x1002"
+device_id = "0x1506"
+codename = "Mendocino"
+name = "AMD Radeon 610M (Mendocino)"
+family = "Gfx10_3Rdna2"
+apu = true
+ip_discovery = true
+
+[[device]]
+vendor = "0x1002"
+device_id = "0x164E"
+codename = "Raphael"
+name = "AMD Radeon Graphics (Raphael IOD)"
+family = "Gfx10_3Rdna2"
+apu = true
+ip_discovery = true
+
+[[device]]
+vendor = "0x1002"
+device_id = "0x13C0"
+codename = "GraniteRidge"
+name = "AMD Radeon Graphics (Granite Ridge IOD)"
+family = "Gfx10_3Rdna2"
+apu = true
+ip_discovery = true
+
+[[device]]
+vendor = "0x1002"
+device_id = "0x73BF"
+codename = "Navi21"
+name = "AMD Radeon RX 6800/6900 XT (Navi 21)"
+family = "Gfx10_3Rdna2"
+apu = false
+ip_discovery = true
+
+[[device]]
+vendor = "0x1002"
+device_id = "0x73AF"
+codename = "Navi21"
+name = "AMD Radeon RX 6900 XTXH (Navi 21)"
+family = "Gfx10_3Rdna2"
+apu = false
+ip_discovery = true
+
+[[device]]
+vendor = "0x1002"
+device_id = "0x73DF"
+codename = "Navi22"
+name = "AMD Radeon RX 6700 XT (Navi 22)"
+family = "Gfx10_3Rdna2"
+apu = false
+ip_discovery = true
+
+[[device]]
+vendor = "0x1002"
+device_id = "0x73FF"
+codename = "Navi23"
+name = "AMD Radeon RX 6600/6650 XT (Navi 23)"
+family = "Gfx10_3Rdna2"
+apu = false
+ip_discovery = true
+
+[[device]]
+vendor = "0x1002"
+device_id = "0x743F"
+codename = "Navi24"
+name = "AMD Radeon RX 6400/6500 XT (Navi 24)"
+family = "Gfx10_3Rdna2"
+apu = false
+ip_discovery = true
+
+# --- GFX11 (RDNA3 APUs and Navi 3x dGPUs) ---
+[[device]]
+vendor = "0x1002"
+device_id = "0x15BF"
+codename = "Phoenix"
+name = "AMD Radeon 780M/760M (Phoenix / Hawk Point / Ryzen Embedded 8000)"
+family = "Gfx11Rdna3"
+apu = true
+ip_discovery = true
+
+[[device]]
+vendor = "0x1002"
+device_id = "0x15C8"
+codename = "Phoenix2"
+name = "AMD Radeon 740M (Phoenix2)"
+family = "Gfx11Rdna3"
+apu = true
+ip_discovery = true
+
+[[device]]
+vendor = "0x1002"
+device_id = "0x1900"
+codename = "HawkPoint"
+name = "AMD Radeon 780M/760M (Hawk Point Embedded)"
+family = "Gfx11Rdna3"
+apu = true
+ip_discovery = true
+
+[[device]]
+vendor = "0x1002"
+device_id = "0x744C"
+codename = "Navi31"
+name = "AMD Radeon RX 7900 XT/XTX (Navi 31)"
+family = "Gfx11Rdna3"
+apu = false
+ip_discovery = true
+
+[[device]]
+vendor = "0x1002"
+device_id = "0x747E"
+codename = "Navi32"
+name = "AMD Radeon RX 7700/7800 XT (Navi 32)"
+family = "Gfx11Rdna3"
+apu = false
+ip_discovery = true
+
+[[device]]
+vendor = "0x1002"
+device_id = "0x7480"
+codename = "Navi33"
+name = "AMD Radeon RX 7600 (Navi 33)"
+family = "Gfx11Rdna3"
+apu = false
+ip_discovery = true
+
+# --- GFX11.5 (RDNA3.5 APUs) ---
+[[device]]
+vendor = "0x1002"
+device_id = "0x150E"
+codename = "StrixPoint"
+name = "AMD Radeon 890M/880M (Strix Point / Ryzen AI Embedded)"
+family = "Gfx11_5Rdna3_5"
+apu = true
+ip_discovery = true
+
+[[device]]
+vendor = "0x1002"
+device_id = "0x1586"
+codename = "StrixHalo"
+name = "AMD Radeon 8060S/8050S (Strix Halo)"
+family = "Gfx11_5Rdna3_5"
+apu = true
+ip_discovery = true
+
+[[device]]
+vendor = "0x1002"
+device_id = "0x1114"
+codename = "KrackanPoint"
+name = "AMD Radeon 860M/840M (Krackan Point)"
+family = "Gfx11_5Rdna3_5"
+apu = true
+ip_discovery = true
+
+# --- GFX12 (RDNA4 dGPUs) ---
+[[device]]
+vendor = "0x1002"
+device_id = "0x7550"
+codename = "Navi48"
+name = "AMD Radeon RX 9070/9070 XT (Navi 48)"
+family = "Gfx12Rdna4"
+apu = false
+ip_discovery = true
+
+[[device]]
+vendor = "0x1002"
+device_id = "0x7590"
+codename = "Navi44"
+name = "AMD Radeon RX 9060 XT (Navi 44)"
+family = "Gfx12Rdna4"
+apu = false
+ip_discovery = true

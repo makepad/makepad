@@ -13,10 +13,15 @@ use {
     std::{cell::RefCell, rc::Rc},
 };
 
+#[cfg(any(target_arch = "wasm32", test))]
+use super::web_fallback::WebFallbackTable;
+
 pub type FontData = HostBuf;
 
 #[derive(Clone, Debug)]
 pub struct Loader {
+    #[cfg(any(target_arch = "wasm32", test))]
+    web_fallback: Rc<RefCell<WebFallbackTable>>,
     shaper: Rc<RefCell<Shaper>>,
     rasterizer: Rc<RefCell<rasterizer::Rasterizer>>,
     pub(crate) font_family_definitions: FxHashMap<FontFamilyId, FontFamilyDefinition>,
@@ -33,18 +38,40 @@ pub struct Loader {
 
 impl Loader {
     pub fn new(settings: Settings) -> Self {
-        let loader = Self {
-            shaper: Rc::new(RefCell::new(Shaper::new(settings.shaper))),
-            rasterizer: Rc::new(RefCell::new(Rasterizer::new(settings.rasterizer))),
+        #[cfg(any(target_arch = "wasm32", test))]
+        { Self::new_with_web_fallback(settings, Rc::new(RefCell::new(WebFallbackTable::new_platform()))) }
+        #[cfg(not(any(target_arch = "wasm32", test)))]
+        { Self::from_parts(Shaper::new(settings.shaper), Rasterizer::new(settings.rasterizer)) }
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub fn new_with_web_fallback(settings: Settings, web_fallback: Rc<RefCell<WebFallbackTable>>) -> Self {
+        let shaper = Shaper::new_with_web_fallback(settings.shaper, web_fallback.clone());
+        #[cfg(target_arch = "wasm32")]
+        let rasterizer = Rasterizer::new_with_web_fallback(settings.rasterizer, web_fallback.clone());
+        #[cfg(not(target_arch = "wasm32"))]
+        let rasterizer = Rasterizer::new(settings.rasterizer);
+        Self::from_parts(shaper, rasterizer, web_fallback)
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub fn web_fallback(&self) -> &Rc<RefCell<WebFallbackTable>> { &self.web_fallback }
+
+    fn from_parts(shaper: Shaper, rasterizer: Rasterizer,
+        #[cfg(any(target_arch = "wasm32", test))] web_fallback: Rc<RefCell<WebFallbackTable>>,
+    ) -> Self {
+        Self {
+            shaper: Rc::new(RefCell::new(shaper)),
+            rasterizer: Rc::new(RefCell::new(rasterizer)),
+            #[cfg(any(target_arch = "wasm32", test))]
+            web_fallback,
             font_family_definitions: FxHashMap::default(),
             loading_font_family_count: 0,
             font_definitions: FxHashMap::default(),
             font_family_cache: FxHashMap::default(),
             font_cache: FxHashMap::default(),
             system_fallbacks: Vec::new(),
-        };
-        //builtins::define(&mut loader);
-        loader
+        }
     }
 
     pub fn rasterizer(&self) -> &Rc<RefCell<Rasterizer>> {
@@ -119,6 +146,26 @@ impl Loader {
             "can't redefine a font that is already known"
         );
         self.font_definitions.insert(id, definition);
+    }
+
+    pub fn undefine_font(&mut self, id: FontId) -> bool {
+        let definition = self.font_definitions.remove(&id);
+        let cached = self.font_cache.remove(&id);
+        if definition.is_none() && cached.is_none() {
+            return false;
+        }
+        self.font_family_definitions.retain(|family, def| {
+            if def.font_ids.contains(&id) {
+                self.loading_font_family_count -= usize::from(def.is_loading());
+                self.font_family_cache.remove(family);
+                return false;
+            }
+            true
+        });
+        self.system_fallbacks.retain(|(font, _)| *font != id);
+        self.font_family_cache.retain(|_, family| !family.fonts().iter().any(|font| font.id() == id));
+        self.shaper.borrow_mut().evict_font(id);
+        true
     }
 
     /// Appends an OS face (already defined with [`Self::define_font`]) to
@@ -277,7 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn get_or_load_font_reuses_cached_instance() {
+    fn font_instances_are_shared_and_released_after_shaping() {
         let mut loader = Loader::new(layouter::Settings::default().loader);
         let font_id: FontId = 0xCAFE_BABE_u64.into();
         let font_data = HostBuf::from_file_mmap_or_read(bundled_font_path())
@@ -298,6 +345,16 @@ mod tests {
         let first = loader.get_or_load_font(font_id).clone();
         let second = loader.get_or_load_font(font_id).clone();
         assert!(std::rc::Rc::ptr_eq(&first, &second));
+        let weak = std::rc::Rc::downgrade(&first);
+        let family_id = 1u64.into();
+        loader.define_font_family(family_id, FontFamilyDefinition {
+            font_ids: vec![font_id], expected_member_count: 1, diagnostics: Default::default(),
+        });
+        let shaped = loader.get_or_load_font_family_rc(family_id).get_or_shape("a".into());
+        assert_eq!(shaped.glyphs[0].font.id(), font_id);
+        drop((first, second, shaped));
+        assert!(loader.undefine_font(font_id));
+        assert!(weak.upgrade().is_none(), "shape cache retained the undefined font");
     }
 
     #[test]

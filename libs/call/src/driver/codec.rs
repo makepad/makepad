@@ -221,7 +221,7 @@ mod platform {
             bitrate_kbps: kbps,
             keyint: 0,
             low_latency: true,
-            full_chroma: false,
+            full_chroma: false, constrained_baseline: false,
         };
         VideoStreamEncoder::new(options).map(|e| Box::new(PlatformEncoder(e)) as Box<dyn Encoder>).map_err(|e| format!("{e:?}"))
     }

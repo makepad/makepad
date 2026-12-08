@@ -278,6 +278,13 @@ pub fn format_pod_type_from_ty(heap: &ScriptHeap, pod_ty: ScriptPodType) -> Stri
     match &pod_type.ty {
         ScriptPodTy::F32 => "f32".to_string(),
         ScriptPodTy::F16 => "f16".to_string(),
+        ScriptPodTy::BF16 => "bf16".to_string(),
+        ScriptPodTy::I8 => "i8".to_string(),
+        ScriptPodTy::U8 => "u8".to_string(),
+        ScriptPodTy::I16 => "i16".to_string(),
+        ScriptPodTy::U16 => "u16".to_string(),
+        ScriptPodTy::I64 => "i64".to_string(),
+        ScriptPodTy::U64 => "u64".to_string(),
         ScriptPodTy::U32 => "u32".to_string(),
         ScriptPodTy::I32 => "i32".to_string(),
         ScriptPodTy::Bool => "bool".to_string(),
@@ -326,6 +333,27 @@ pub fn format_pod_type_from_builtins(
     }
     if pod_ty == builtins.pod_f16 {
         return "f16".to_string();
+    }
+    if pod_ty == builtins.pod_bf16 {
+        return "bf16".to_string();
+    }
+    if pod_ty == builtins.pod_i8 {
+        return "i8".to_string();
+    }
+    if pod_ty == builtins.pod_u8 {
+        return "u8".to_string();
+    }
+    if pod_ty == builtins.pod_i16 {
+        return "i16".to_string();
+    }
+    if pod_ty == builtins.pod_u16 {
+        return "u16".to_string();
+    }
+    if pod_ty == builtins.pod_i64 {
+        return "i64".to_string();
+    }
+    if pod_ty == builtins.pod_u64 {
+        return "u64".to_string();
     }
     if pod_ty == builtins.pod_u32 {
         return "u32".to_string();

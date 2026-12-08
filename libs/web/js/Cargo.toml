@@ -1,0 +1,12 @@
+[package]
+name = "makepad-js"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust ES2023+ JavaScript engine (QuickJS architecture) for the MakepadOS Web Browser"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+
+[[bin]]
+name = "test262"
+path = "src/bin/test262.rs"

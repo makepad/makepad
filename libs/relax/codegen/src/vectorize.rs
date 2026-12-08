@@ -1,9 +1,9 @@
 //! Vectorise stream maps and reductions and pack independent floating-point expressions and recurrences.
 
+use relax_base::fxhash::{HashMap as FxHashMap, HashSet as FxHashSet};
 use crate::loops::{head_pos, U64_TY};
 use relax_backend::regalloc::{for_defs, for_uses};
 use relax_backend::rir::*;
-use std::collections::{HashMap, HashSet};
 
 /// One operation per lane, in the scalar operand order. In particular MinLt and
 /// MinNum are different on unordered inputs. No reassociation or contraction.
@@ -54,22 +54,37 @@ fn float_pack_op(i: &Inst, w: VW, classes: &[Cls]) -> Option<(FloatPackOp, VReg,
     Some((FloatPackOp::Lane(op), dst, [a, b, b]))
 }
 
-fn double_constant(v: VReg, insts: &[Inst], defs: &HashMap<VReg, usize>) -> Option<u64> {
+fn double_constant(v: VReg, insts: &[Inst], defs: &FxHashMap<VReg, usize>) -> Option<u64> {
     match *insts.get(*defs.get(&v)?)? {
         Inst::Fconst(_, bits, true) => Some(bits),
         _ => None,
     }
 }
 
+/// Broadcasts one block's packed trees can share (RELAX_OPT=-vecsplat: only `const64`).
+#[derive(Default)]
+struct SplatCache {
+    /// A repeated 32-bit pattern (`VConst`) -> its vector, for the rest of the block.
+    vconsts: FxHashMap<u32, VReg>,
+    /// A 64-bit constant -> its broadcast, for the rest of the block.
+    const64: FxHashMap<u64, VReg>,
+    /// A scalar register -> its broadcast, until the scalar is defined again.
+    scalars: FxHashMap<VReg, VReg>,
+    /// One entry per tree reading a constant vector made in this block (64-bit pattern, vector,
+    /// whether a `VConst`): how much a loop with registers to spare gains by computing that
+    /// vector once in front of it.
+    hoist_candidates: Vec<(u64, VReg, bool)>,
+}
+
 type Lanes = (VReg, VReg);
 struct DoubleTree {
     // Children precede their parent. Leaves read the original scalar registers.
     nodes: Vec<(Lanes, Option<(FloatPackOp, [usize; 3])>)>,
-    cached: HashMap<Lanes, usize>,
+    cached: FxHashMap<Lanes, usize>,
 }
 
 impl DoubleTree {
-    fn collect(&mut self, pair: Lanes, insts: &[Inst], defs: &HashMap<VReg, usize>, loads: &HashMap<VReg, VReg>, classes: &[Cls]) -> Option<usize> {
+    fn collect(&mut self, pair: Lanes, insts: &[Inst], defs: &FxHashMap<VReg, usize>, loads: &FxHashMap<VReg, VReg>, classes: &[Cls]) -> Option<usize> {
         let pair = (*loads.get(&pair.0).unwrap_or(&pair.0), *loads.get(&pair.1).unwrap_or(&pair.1));
         if let Some(&idx) = self.cached.get(&pair) {
             return Some(idx);
@@ -105,10 +120,10 @@ impl DoubleTree {
     /// Every scalar instruction removed belongs exclusively to this pair of trees.
     /// Shared subexpressions within the same pair are computed once; an outside
     /// consumer or a dependence through a scalar leaf keeps the original trees.
-    fn profitable(&self, uses: &[u32], defs: &HashMap<VReg, usize>, insts: &[Inst]) -> bool {
-        let mut removed = HashSet::new();
-        let mut reads = HashMap::<VReg, u32>::new();
-        let mut inputs = HashSet::new();
+    fn profitable(&self, uses: &[u32], defs: &FxHashMap<VReg, usize>, insts: &[Inst]) -> bool {
+        let mut removed = FxHashSet::default();
+        let mut reads = FxHashMap::<VReg, u32>::default();
+        let mut inputs = FxHashSet::default();
         let mut overhead = 4; // two 64-bit extracts and bit casts
         for &((lo, hi), node) in &self.nodes {
             if node.is_some() {
@@ -132,7 +147,7 @@ impl DoubleTree {
             && removed.iter().all(|&v| v == roots.0 || v == roots.1 || uses[v.0 as usize] == *reads.get(&v).unwrap_or(&0))
     }
 
-    fn emit(&self, f: &mut Func, insts: &[Inst], defs: &HashMap<VReg, usize>, constants: &HashMap<VReg, u64>, splats: &mut HashMap<u64, VReg>) -> Vec<Inst> {
+    fn emit(&self, f: &mut Func, insts: &[Inst], defs: &FxHashMap<VReg, usize>, constants: &FxHashMap<VReg, u64>, cache: &mut SplatCache, share: bool) -> Vec<Inst> {
         let mut out = Vec::new();
         let mut vectors = Vec::new();
         for &((lo, hi), node) in &self.nodes {
@@ -152,16 +167,39 @@ impl DoubleTree {
                 let k = constant(lo);
                 if lo == hi || (k.is_some() && k == constant(hi)) {
                     if let Some(n) = k.filter(|&n| n as u32 == (n >> 32) as u32) {
+                        if share {
+                            if let Some(&prior) = cache.vconsts.get(&(n as u32)) {
+                                cache.hoist_candidates.push((n, prior, true));
+                                vectors.push(prior);
+                                continue;
+                            }
+                            cache.vconsts.insert(n as u32, v);
+                            cache.hoist_candidates.push((n, v, true));
+                        }
                         out.push(Inst::VConst(v, n as u32));
                     } else {
                         // These broadcasts otherwise materialise a 64-bit literal in an
                         // integer register for every independent tree in the same block.
                         if let Some(n) = k {
-                            if let Some(&prior) = splats.get(&n) {
+                            if let Some(&prior) = cache.const64.get(&n) {
+                                if share {
+                                    cache.hoist_candidates.push((n, prior, false));
+                                }
                                 vectors.push(prior);
                                 continue;
                             }
-                            splats.insert(n, v);
+                            cache.const64.insert(n, v);
+                            if share {
+                                cache.hoist_candidates.push((n, v, false));
+                            }
+                        } else if share {
+                            // The same scalar feeds both lanes of several trees (a point's
+                            // coordinate in each gradient): one broadcast while it is unchanged.
+                            if let Some(&prior) = cache.scalars.get(&lo) {
+                                vectors.push(prior);
+                                continue;
+                            }
+                            cache.scalars.insert(lo, v);
                         }
                         let a = bits(f, lo, &mut out);
                         out.push(Inst::VX(VX::Splat(VW::D), v, a, a));
@@ -194,14 +232,16 @@ fn plan_double_region(
     uses: &[u32],
     start: usize,
     removed_at: &mut [bool],
-    insert: &mut HashMap<usize, Vec<Inst>>,
-    constants: &HashMap<VReg, u64>,
-    splats: &mut HashMap<u64, VReg>,
+    insert: &mut FxHashMap<usize, Vec<Inst>>,
+    constants: &FxHashMap<VReg, u64>,
+    cache: &mut SplatCache,
+    // (slot, offset) -> the block's first load of that field still current, when sharing
+    block: Option<(&mut FxHashMap<(u32, i32), VReg>, &FxHashMap<VReg, u32>)>,
 ) {
-    let mut defs = HashMap::new();
-    let mut first_use = HashMap::new();
+    let mut defs = FxHashMap::default();
+    let mut first_use = FxHashMap::default();
     let mut seeds = Vec::new();
-    let mut local_uses = HashMap::<VReg, u32>::new();
+    let mut local_uses = FxHashMap::<VReg, u32>::default();
     // RIR registers are mutable. Within a region we require a single version:
     // no repeated definition and no read of the incoming version before a definition.
     let mut unique = true;
@@ -222,7 +262,7 @@ fn plan_double_region(
     }
     // A common scalar consumer provides a pair; independent live-outs with
     // the same operation (e.g. two returned coordinates) also provide one.
-    let mut live_out = HashMap::new();
+    let mut live_out = FxHashMap::default();
     for inst in region {
         if let Some((op, d, _)) = float_pack_op(inst, VW::D, &f.vregs) {
             if f.vregs[d.0 as usize] != Cls::F64 { continue; }
@@ -235,14 +275,30 @@ fn plan_double_region(
     }
     // Only nontrapping reads of fixed stack fields can enter this store-free region.
     // Two reads of the same field provide one scalar input to every packed tree.
-    let mut fields = HashMap::new();
-    let mut loads = HashMap::new();
+    // A field read in an earlier region of the block is still that value when no store to its
+    // slot came between (the caller drops those) and its register has no other definition.
+    let share = block.is_some();
+    let mut block = block;
+    let mut fields = FxHashMap::default();
+    let mut loads = FxHashMap::default();
     for inst in region {
         if let Inst::Load(Mem::F64, d, base, off) = *inst {
             if let Some((slot, _)) = slots[base.0 as usize] {
+                if let Some((known, _)) = &block {
+                    if let Some(&prior) = known.get(&(slot, off)) {
+                        if prior != d {
+                            loads.insert(d, prior);
+                        }
+                        continue;
+                    }
+                }
                 let first = *fields.entry((slot, off)).or_insert(d);
                 if first != d {
                     loads.insert(d, first);
+                } else if let Some((known, block_defs)) = &mut block {
+                    if block_defs.get(&d) == Some(&1) {
+                        known.insert((slot, off), d);
+                    }
                 }
             }
         }
@@ -262,7 +318,7 @@ fn plan_double_region(
         if x != y {
             continue;
         }
-        let mut tree = DoubleTree { nodes: Vec::new(), cached: HashMap::new() };
+        let mut tree = DoubleTree { nodes: Vec::new(), cached: FxHashMap::default() };
         if tree.collect((lo, hi), region, &defs, &loads, &f.vregs).is_none() || !tree.profitable(uses, &defs, region) {
             continue;
         }
@@ -279,11 +335,12 @@ fn plan_double_region(
     // broadcast in program order can supply a later tree.
     accepted.sort_unstable_by_key(|(at, _)| *at);
     for (at, tree) in accepted {
-        insert.insert(start + at, tree.emit(f, region, &defs, constants, splats));
+        insert.insert(start + at, tree.emit(f, region, &defs, constants, cache, share));
     }
 }
 
-fn pack_double_trees(f: &mut Func) -> bool {
+fn pack_double_trees(options: &relax_session::Options, f: &mut Func) -> bool {
+    let share = !relax_backend::stats::opt_off(options, "-vecsplat");
     // Avoid allocating any per-register tables for ordinary integer or short FP blocks.
     let candidates: Vec<_> = f
         .blocks
@@ -297,7 +354,7 @@ fn pack_double_trees(f: &mut Func) -> bool {
     }
     let mut uses = vec![0u32; f.vregs.len()];
     let mut slots = vec![None; f.vregs.len()];
-    let mut constants = HashMap::new();
+    let mut constants = FxHashMap::default();
     let mut seen = vec![false; f.vregs.len()];
     for &v in &f.params {
         seen[v.0 as usize] = true;
@@ -326,11 +383,21 @@ fn pack_double_trees(f: &mut Func) -> bool {
         }
     }
     let mut changed = false;
+    // per constant vector made, the trees reading it
+    let mut readers: FxHashMap<VReg, u32> = FxHashMap::default();
     for bi in candidates {
         let old = std::mem::take(&mut f.blocks[bi].insts);
         let mut removed_at = vec![false; old.len()];
-        let mut insert = HashMap::new();
-        let mut splats = HashMap::new();
+        let mut insert = FxHashMap::default();
+        // Nothing here outlives the block: registers are mutable across edges.
+        let mut cache = SplatCache::default();
+        let mut block_fields: FxHashMap<(u32, i32), VReg> = FxHashMap::default();
+        let mut block_defs: FxHashMap<VReg, u32> = FxHashMap::default();
+        if share {
+            for i in &old {
+                for_defs(i, |d| *block_defs.entry(d).or_default() += 1);
+            }
+        }
         // Only fixed, in-bounds reads of known stack slots can occur between trees.
         // No stores (including atomics), FP environment operations, calls or traps.
         let barrier = |i: &Inst, classes: &[Cls]| match *i {
@@ -342,10 +409,43 @@ fn pack_double_trees(f: &mut Func) -> bool {
         while start < old.len() {
             let end = start + old[start..].iter().position(|i| barrier(i, &f.vregs)).unwrap_or(old.len() - start);
             let region = &old[start..end];
+            // A scalar defined in this region is read by its trees only after that definition
+            // (plan_double_region requires it): a broadcast of its earlier value ends here.
+            for i in region {
+                for_defs(i, |d| { cache.scalars.remove(&d); });
+            }
             if region.len() >= 12 {
-                plan_double_region(f, region, &slots, &uses, start, &mut removed_at[start..end], &mut insert, &constants, &mut splats);
+                let block = share.then_some((&mut block_fields, &block_defs));
+                plan_double_region(f, region, &slots, &uses, start, &mut removed_at[start..end], &mut insert, &constants, &mut cache, block);
+            }
+            if let Some(stop) = old.get(end) {
+                if matches!(*stop, Inst::Call(..)) {
+                    cache.vconsts.clear();
+                    cache.const64.clear();
+                    cache.scalars.clear();
+                }
+                for_defs(stop, |d| { cache.scalars.remove(&d); });
+                // Regions never join across it, but a field read before it is the same value
+                // after it unless it may have written that field: an in-bounds store to a
+                // stack slot writes that slot only, other effects may write any.
+                let slot_of = |base: VReg, off: i32, bytes: u64| slots[base.0 as usize]
+                    .filter(|&(_, size)| off >= 0 && off as u64 + bytes <= size as u64).map(|(s, _)| s);
+                let written = match *stop {
+                    Inst::Store(m, base, off, _) => Some(slot_of(base, off, relax_backend::passes::mem_size(m) as u64)),
+                    Inst::VStore(base, off, v) => Some(slot_of(base, off, if f.vregs[v.0 as usize] == Cls::V256 { 32 } else { 16 })),
+                    ref other if relax_backend::passes::is_pure(other) => None,
+                    _ => Some(None),
+                };
+                match written {
+                    Some(Some(slot)) => block_fields.retain(|&(s, _), _| s != slot),
+                    Some(None) => block_fields.clear(),
+                    None => {}
+                }
             }
             start = end + 1;
+        }
+        for &(_, v, _) in &cache.hoist_candidates {
+            *readers.entry(v).or_default() += 1;
         }
         if insert.is_empty() {
             f.blocks[bi].insts = old;
@@ -372,7 +472,135 @@ fn pack_double_trees(f: &mut Func) -> bool {
             }
         }
     }
+    if changed && share {
+        hoist_constant_splats(options, f, &readers);
+    }
     changed
+}
+
+/// Constant vectors made inside an innermost loop (a `VConst`, or a 64-bit literal and its
+/// broadcast) are computed once in front of it instead of every iteration, but only while the
+/// loop leaves float registers free: each one holds a register across the whole loop, and in a
+/// loop that already fills them it costs a spill per iteration (measured: more than the
+/// broadcast it saves). The loop needs a single block entering it that ends in a plain jump;
+/// the patterns with the most readers go first (`readers`: the packed trees per vector made
+/// here; other vectors count once), at most four. A constant has no inputs and its register no
+/// other definition, so its place in front of the loop reaches every reader.
+fn hoist_constant_splats(options: &relax_session::Options, f: &mut Func, readers: &FxHashMap<VReg, u32>) {
+    let recipe = |i: &Inst| matches!(i, Inst::VConst(..) | Inst::VX(VX::Splat(VW::D), ..));
+    if !f.blocks.iter().any(|b| b.insts.iter().any(recipe)) {
+        return;
+    }
+    // float registers a loop may name before one more is likely a spill, and the most to add
+    let (room, most) = if options.target.starts_with("aarch64-") {
+        (16usize, 4usize)
+    } else if options.cpu.avx512 {
+        (14, 4)
+    } else {
+        (8, 4)
+    };
+    let (preds, loops) = relax_backend::passes::natural_loops(f);
+    let has_positions = f.blocks.iter().any(|b| !b.pos.is_empty());
+    // definitions and reads per register, on the first loop that can take a vector
+    let mut counts: Option<(Vec<u32>, Vec<u32>)> = None;
+    for (h, body) in &loops {
+        let inside = |b: usize| body.get(b).copied().unwrap_or(false);
+        if *h == 0 || loops.iter().any(|(other, _)| other != h && inside(*other as usize)) {
+            continue;
+        }
+        let members: Vec<usize> = (0..f.blocks.len()).filter(|&b| inside(b)).collect();
+        if !members.iter().any(|&b| f.blocks[b].insts.iter().any(recipe))
+            || members.iter().any(|&b| f.blocks[b].insts.iter().any(|i| matches!(i, Inst::Call(..)))) {
+            continue;
+        }
+        let mut entries = preds[*h as usize].iter().copied().filter(|&p| !inside(p as usize));
+        let (Some(pre), None) = (entries.next(), entries.next()) else { continue };
+        if !matches!(f.blocks[pre as usize].term, Term::Jump(t) if t == *h) {
+            continue;
+        }
+        let mut floats = FxHashSet::default();
+        for &b in &members {
+            for i in &f.blocks[b].insts {
+                let mut note = |v: VReg| if matches!(f.vregs[v.0 as usize], Cls::F32 | Cls::F64 | Cls::V128 | Cls::V256) { floats.insert(v); };
+                for_defs(i, &mut note);
+                for_uses(i, &mut note);
+            }
+        }
+        let budget = room.saturating_sub(floats.len()).min(most);
+        if budget == 0 {
+            continue;
+        }
+        let (ndef, nuse) = counts.get_or_insert_with(|| {
+            let (mut ndef, mut nuse) = (vec![0u32; f.vregs.len()], vec![0u32; f.vregs.len()]);
+            for p in &f.params {
+                ndef[p.0 as usize] += 1;
+            }
+            let mut regs = Vec::new();
+            for b in &f.blocks {
+                for i in &b.insts {
+                    for_defs(i, |d| ndef[d.0 as usize] += 1);
+                    for_uses(i, |u| nuse[u.0 as usize] += 1);
+                }
+                // (a register a terminator reads stays where it is)
+                regs.clear();
+                relax_backend::regalloc::term_uses(&b.term, &mut regs);
+                for v in &regs {
+                    ndef[v.0 as usize] += 1;
+                }
+            }
+            (ndef, nuse)
+        });
+        // per 64-bit pattern: its vectors in program order (block, vector), and their readers
+        let mut groups: Vec<(u64, Vec<(usize, VReg)>, u32)> = Vec::new();
+        for &b in &members {
+            let insts = &f.blocks[b].insts;
+            for (k, i) in insts.iter().enumerate() {
+                let (bits, v) = match *i {
+                    Inst::VConst(v, n) => (u64::from(n) << 32 | u64::from(n), v),
+                    Inst::VX(VX::Splat(VW::D), v, r, r2) if r == r2 && k > 0 && ndef[r.0 as usize] == 1 && nuse[r.0 as usize] == 1 => match insts[k - 1] {
+                        Inst::Iconst(d, n) if d == r => (n as u64, v),
+                        _ => continue,
+                    },
+                    _ => continue,
+                };
+                if ndef[v.0 as usize] != 1 {
+                    continue;
+                }
+                let weight = readers.get(&v).copied().unwrap_or(1);
+                match groups.iter_mut().find(|g| g.0 == bits) {
+                    Some(g) => { g.1.push((b, v)); g.2 += weight; }
+                    None => groups.push((bits, vec![(b, v)], weight)),
+                }
+            }
+        }
+        // most readers first; then a 64-bit literal (two instructions) before a `VConst`
+        let mut order: Vec<usize> = (0..groups.len()).collect();
+        order.sort_by_key(|&g| (std::cmp::Reverse(groups[g].2), groups[g].0 as u32 == (groups[g].0 >> 32) as u32, g));
+        for &g in order.iter().take(budget) {
+            let keep = groups[g].1[0].1;
+            for (n, &(b, v)) in groups[g].1.iter().enumerate() {
+                let block = &mut f.blocks[b];
+                let Some(at) = block.insts.iter().position(|i| matches!(*i, Inst::VConst(d, _) | Inst::VX(VX::Splat(VW::D), d, ..) if d == v)) else { continue };
+                let from = if matches!(block.insts[at], Inst::VConst(..)) { at } else { at - 1 };
+                let made: Vec<Inst> = block.insts.drain(from..=at).collect();
+                let positions = (block.pos.len() > at).then(|| block.pos.drain(from..=at).collect::<Vec<_>>());
+                if n == 0 {
+                    let front = &mut f.blocks[pre as usize];
+                    if has_positions && front.pos.len() == front.insts.len() {
+                        if let Some(positions) = positions { front.pos.extend(positions); }
+                        else { front.pos.resize(front.insts.len() + made.len(), front.term_pos); }
+                    }
+                    front.insts.extend(made);
+                } else {
+                    for block in &mut f.blocks {
+                        for i in &mut block.insts {
+                            i.vregs_mut(|x| if *x == v { *x = keep; });
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A pack ends at adjacent field stores. Keep every input read at its original
@@ -387,10 +615,10 @@ enum FieldNode {
 struct FieldTree<'a> {
     insts: &'a [Inst],
     classes: &'a [Cls],
-    defs: &'a HashMap<VReg, usize>,
-    previous: &'a HashMap<VReg, (VReg, usize, usize)>,
+    defs: &'a FxHashMap<VReg, usize>,
+    previous: &'a FxHashMap<VReg, (VReg, usize, usize)>,
     nodes: Vec<(Vec<VReg>, FieldNode)>,
-    indices: HashMap<Vec<VReg>, usize>,
+    indices: FxHashMap<Vec<VReg>, usize>,
     width: VW,
 }
 
@@ -537,8 +765,8 @@ fn pack_field_stores(f: &mut Func) -> bool {
             block.insts.iter().filter(|i| matches!(i, Inst::Store(Mem::F32 | Mem::F64, ..))).take(2).count() < 2 { continue; }
         let old = std::mem::take(&mut f.blocks[bi].insts);
         let mut edits = vec![None; old.len()];
-        let mut previous = HashMap::new();
-        let mut defs = HashMap::new();
+        let mut previous = FxHashMap::default();
+        let mut defs = FxHashMap::default();
         let mut at = 0;
         while at < old.len() {
             if let Inst::Store(m @ (Mem::F32 | Mem::F64), base, off, r) = old[at] {
@@ -566,11 +794,11 @@ fn pack_field_stores(f: &mut Func) -> bool {
                 let last = *stores.last().unwrap();
                 if regs.len() > 1 {
                     let mut tree = FieldTree { insts: &old, classes: &f.vregs, defs: &defs, previous: &previous,
-                        nodes: Vec::new(), indices: HashMap::new(), width };
+                        nodes: Vec::new(), indices: FxHashMap::default(), width };
                     if tree.collect(regs.clone(), at).is_some() && tree.profitable() {
                         // Different nodes may share a scalar load but must not replace the
                         // same memory instruction twice with overlapping packed reads.
-                        let mut reads = HashSet::new();
+                        let mut reads = FxHashSet::default();
                         if tree.nodes.iter().all(|(lanes, n)| match n {
                             FieldNode::Load(i, ..) => (*i..*i + lanes.len()).all(|j| reads.insert(j)),
                             _ => true,
@@ -957,7 +1185,7 @@ pub(crate) fn vectorize_stream_maps(options: &relax_session::Options, f: &mut Fu
     if options.target.starts_with("aarch64-") || options.target.starts_with("x86_64-") {
         changed |= pack_field_stores(f);
         if !relax_backend::stats::opt_off(options, "-f64slp") {
-            changed |= pack_double_trees(f);
+            changed |= pack_double_trees(options, f);
         }
     }
     changed
@@ -2374,7 +2602,7 @@ enum LNode {
 struct LaneBlock<'a> {
     b: &'a Block,
     double: bool,
-    constants: &'a HashMap<VReg, u64>,
+    constants: &'a FxHashMap<VReg, u64>,
     ndef: &'a [u32],
     nuse: &'a [u32],
 }
@@ -2562,7 +2790,7 @@ fn lane_accumulators_once(f: &mut Func) -> bool {
     let reach = relax_backend::regalloc::reachable(f);
     let mut ndef = vec![0u32; nv];
     let mut nuse = vec![0u32; nv];
-    let mut constants = HashMap::new();
+    let mut constants = FxHashMap::default();
     let mut any_recurrence = false;
     for p in &f.params {
         ndef[p.0 as usize] += 1;
@@ -2593,7 +2821,7 @@ fn lane_accumulators_once(f: &mut Func) -> bool {
         if *head == 0 || chain.iter().any(|&b| f.blocks[b as usize].insts.iter().any(crate::opt::is_mem_effect_pub)) { continue; }
         if preds[*head as usize].iter().any(|&p| !members[p as usize]
             && matches!(f.blocks[p as usize].term, Term::Invoke(_, unwind) if unwind == *head)) { continue; }
-        let mut loop_defs = HashSet::new();
+        let mut loop_defs = FxHashSet::default();
         for &bi in &chain {
             for i in &f.blocks[bi as usize].insts { for_defs(i, |x| { loop_defs.insert(x); }); }
         }
@@ -2619,7 +2847,7 @@ struct LaneGroup {
     gone: Vec<usize>,
 }
 
-fn lane_group(f: &Func, bi: usize, ndef: &[u32], nuse: &[u32], members: &[bool], loop_defs: &HashSet<VReg>, constants: &HashMap<VReg, u64>) -> Option<LaneGroup> {
+fn lane_group(f: &Func, bi: usize, ndef: &[u32], nuse: &[u32], members: &[bool], loop_defs: &FxHashSet<VReg>, constants: &FxHashMap<VReg, u64>) -> Option<LaneGroup> {
     let b = &f.blocks[bi];
     // candidates: acc = acc op expr (through a temporary and a move, or directly)
     struct Cand {
@@ -2655,7 +2883,7 @@ fn lane_group(f: &Func, bi: usize, ndef: &[u32], nuse: &[u32], members: &[bool],
             // Invariant leaves are splatted on entry, including a value with
             // multiple definitions outside the loop. A loop-defined leaf is a
             // dependency on another lane, or an expression we could not pack.
-            fn invariant_leaves(n: &LNode, defs: &HashSet<VReg>) -> bool {
+            fn invariant_leaves(n: &LNode, defs: &FxHashSet<VReg>) -> bool {
                 match n {
                     LNode::Inv(v) => !defs.contains(v),
                     LNode::Bin(_, a, b) => invariant_leaves(a, defs) && invariant_leaves(b, defs),
@@ -3131,7 +3359,7 @@ mod double_tree_tests {
             f.rets.push(Cls::F64);
             f.blocks[0].pos = vec![0; f.blocks[0].insts.len()];
             f.verify().unwrap();
-            assert_eq!(pack_double_trees(&mut f), !write);
+            assert_eq!(pack_double_trees(&relax_session::Options::default(), &mut f), !write);
             f.verify().unwrap();
             assert_eq!(f.blocks[0].insts.iter().any(|i| matches!(i, Inst::VX(VX::Splat(VW::D), ..))), off == 0 && !write);
         }
@@ -3257,7 +3485,7 @@ mod double_tree_tests {
             f.blocks[0].insts.push(Inst::FBin(FOp::Sub, true, d, result[0], result[1]));
             f.blocks[0].term = Term::Ret(vec![d]);
             f.rets.push(Cls::F64);
-            assert_eq!(pack_double_trees(&mut f), !dependent && !store);
+            assert_eq!(pack_double_trees(&relax_session::Options::default(), &mut f), !dependent && !store);
             let packed = f.blocks[0].insts.iter().filter(|i| matches!(i, Inst::VX(VX::FSqrt(VW::D, NanBits::Host), ..))).count();
             assert_eq!(packed, if dependent || store { 0 } else { 6 });
             assert_eq!(f.blocks[0].insts.iter().any(|i| matches!(i, Inst::VSel(..))), !dependent && !store);

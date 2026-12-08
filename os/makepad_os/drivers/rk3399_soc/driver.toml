@@ -1,0 +1,30 @@
+# MakepadOS source driver manifest: the kernel matches it against the device tree and
+# compiles `src/` ahead of time at load.
+[driver]
+name = "rk3399_soc"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+crate = "makepad_os_rk3399_soc"
+entry = "src/lib.rs"
+dtb_compatible = "rockchip,rk3399"
+allow_unsafe = false
+capabilities = ["mmio", "irq", "storage"]
+load_stage = "boot"
+
+# The register blocks this driver touches, by physical base (the device tree confirms them).
+[driver.mmio]
+cru = 0xff760000
+pmucru = 0xff750000
+grf = 0xff770000
+pmugrf = 0xff320000
+pmu = 0xff310000
+gpio = [0xff720000, 0xff730000, 0xff780000, 0xff788000, 0xff790000]
+i2c0 = 0xff3c0000
+i2c2 = 0xff120000
+spi1 = 0xff1d0000
+uart0 = 0xff180000
+uart2 = 0xff1a0000
+sdmmc = 0xfe320000
+tsadc = 0xff260000
+pwm = 0xff420000
+wdt = 0xff848000

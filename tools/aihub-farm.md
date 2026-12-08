@@ -6,16 +6,16 @@ SHA256 of `target/release/makepad-app-ai-hub.exe`; the HTTP package version alon
 cannot distinguish two builds of the same version. Preserve the node's
 existing CUDA environment and model cache.
 
-CUDA kernels target the build host GPU by default. Build separate artifacts
-with `MAKEPAD_GGML_CUDA_ARCH=89` for GPU-A and `120a` for GPU-B/GPU-C,
-and set `MAKEPAD_GGML_REQUIRE_CUDA=1` so a missing toolkit fails the build.
-The build only uses the toolkit named by `MAKEPAD_CUDA_ROOT` (on the Ada
-boxes `C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4`); it never
-probes `CUDA_PATH`. `makepad-app-ai-hub` enables the kernels by default (its `cuda`
-feature, makepad-ai-cuda's `cuda`); no other app builds them.
-Use the node's compatible CUDA runtime: the current Ada machines have CUDA 12,
-while Blackwell uses CUDA 13. A successful HTTP health check alone does not
-prove an artifact contains compatible GPU kernels; run generation below.
+CUDA kernels are compiled for the device by its driver when they load, so an
+artifact is not built per GPU architecture. The build runs no CUDA compiler and
+links no CUDA library: it needs no CUDA file on the machine that builds it, and
+an artifact belongs to no CUDA version. `makepad-app-ai-hub` enables the kernels
+by default (its `cuda` feature, makepad-ai-cuda's `cuda`); no other app builds
+them. The hub loads cuBLAS and cuBLASLt when it runs, major 13 and then 12: from
+beside its executable, then under `MAKEPAD_CUDA_ROOT`, `CUDA_PATH` and
+`CUDA_HOME` (`bin\x64`, `bin`), then by the system's DLL search. A node keeps
+the CUDA runtime it has, 12 or 13. A successful HTTP health check alone does
+not prove an artifact runs its GPU kernels on the node; run generation below.
 
 Stage that binary with `cargo-makepad tunnel <host>:8384 push <binary>
 <relative-payload-path>`, then run:

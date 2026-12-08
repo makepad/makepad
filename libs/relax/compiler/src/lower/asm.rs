@@ -12,52 +12,34 @@
 //! backend only moves inputs in and outputs out.
 
 use super::*;
-use relax_backend::asm::{self as rasm, Arch, Arg, PReg, Piece};
+use relax_backend::asm::{self as rasm, TargetArch as Arch, Arg, PReg, Piece};
 use relax_backend::rir::{AsmBlock, ASM_NORETURN as R_NORETURN, ASM_NOMEM as R_NOMEM, ASM_NOSTACK as R_NOSTACK, ASM_PRESERVES_FLAGS as R_PF, ASM_PURE as R_PURE, ASM_READONLY as R_READONLY};
 
 /// A register class of the host's architecture (rustc_target asm/{x86,aarch64}.rs `def_reg_class!`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Class {
-    #[cfg(not(target_arch = "aarch64"))]
     X86Reg,
-    #[cfg(not(target_arch = "aarch64"))]
     X86RegAbcd,
-    #[cfg(not(target_arch = "aarch64"))]
     X86RegByte,
-    #[cfg(not(target_arch = "aarch64"))]
     X86Xmm,
-    #[cfg(not(target_arch = "aarch64"))]
     X86Ymm,
-    #[cfg(target_arch = "aarch64")]
     A64Reg,
-    #[cfg(target_arch = "aarch64")]
     A64Vreg,
-    #[cfg(target_arch = "aarch64")]
     A64VregLow16,
 }
 
 impl Class {
     fn parse(arch: Arch, name: &str) -> Result<Class, String> {
         Ok(match (arch, name) {
-            #[cfg(not(target_arch = "aarch64"))]
             (Arch::X64, "reg") => Class::X86Reg,
-            #[cfg(not(target_arch = "aarch64"))]
             (Arch::X64, "reg_abcd") => Class::X86RegAbcd,
-            #[cfg(not(target_arch = "aarch64"))]
             (Arch::X64, "reg_byte") => Class::X86RegByte,
-            #[cfg(not(target_arch = "aarch64"))]
             (Arch::X64, "xmm_reg") => Class::X86Xmm,
-            #[cfg(not(target_arch = "aarch64"))]
             (Arch::X64, "ymm_reg") => Class::X86Ymm,
-            #[cfg(not(target_arch = "aarch64"))]
             (Arch::X64, "zmm_reg" | "kreg" | "kreg0" | "mmx_reg" | "x87_reg" | "tmm_reg") => return Err(format!("register class `{}` is not supported by Relax's assembler yet", name)),
-            #[cfg(target_arch = "aarch64")]
             (Arch::Arm64, "reg") => Class::A64Reg,
-            #[cfg(target_arch = "aarch64")]
             (Arch::Arm64, "vreg") => Class::A64Vreg,
-            #[cfg(target_arch = "aarch64")]
             (Arch::Arm64, "vreg_low16") => Class::A64VregLow16,
-            #[cfg(target_arch = "aarch64")]
             (Arch::Arm64, "preg") => return Err("register class `preg` can only be used as a clobber, not as an input or output".to_string()),
             _ => return Err(format!("invalid register class `{}`: unknown register class", name)),
         })
@@ -68,34 +50,22 @@ impl Class {
     /// name, `vreg` the v name.
     fn default_modifier(self) -> char {
         match self {
-            #[cfg(not(target_arch = "aarch64"))]
             Class::X86Reg | Class::X86RegAbcd => 'r',
-            #[cfg(not(target_arch = "aarch64"))]
             Class::X86RegByte => 'l',
-            #[cfg(not(target_arch = "aarch64"))]
             Class::X86Xmm => 'x',
-            #[cfg(not(target_arch = "aarch64"))]
             Class::X86Ymm => 'y',
-            #[cfg(target_arch = "aarch64")]
             Class::A64Reg => 'x',
-            #[cfg(target_arch = "aarch64")]
             Class::A64Vreg | Class::A64VregLow16 => 'v',
         }
     }
     /// The modifiers the class takes (rustc_target asm `valid_modifiers`).
     fn modifiers(self) -> &'static [char] {
         match self {
-            #[cfg(not(target_arch = "aarch64"))]
             Class::X86Reg => &['l', 'x', 'e', 'r'],
-            #[cfg(not(target_arch = "aarch64"))]
             Class::X86RegAbcd => &['l', 'h', 'x', 'e', 'r'],
-            #[cfg(not(target_arch = "aarch64"))]
             Class::X86RegByte => &[],
-            #[cfg(not(target_arch = "aarch64"))]
             Class::X86Xmm | Class::X86Ymm => &['x', 'y', 'z'],
-            #[cfg(target_arch = "aarch64")]
             Class::A64Reg => &['w', 'x'],
-            #[cfg(target_arch = "aarch64")]
             Class::A64Vreg | Class::A64VregLow16 => &['b', 'h', 's', 'd', 'q', 'v'],
         }
     }
@@ -106,19 +76,13 @@ impl Class {
         match self {
             // rax rcx rdx rsi rdi r8 r9, r10 r11 (backend scratch), r12..r15 (callee-saved);
             // rbx, rbp, rsp are not operands
-            #[cfg(not(target_arch = "aarch64"))]
             Class::X86Reg | Class::X86RegByte => ints(&[0, 1, 2, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]),
-            #[cfg(not(target_arch = "aarch64"))]
             Class::X86RegAbcd => ints(&[0, 1, 2]),
-            #[cfg(not(target_arch = "aarch64"))]
             Class::X86Xmm | Class::X86Ymm => vecs(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]),
             // x0..x13 x15 (caller-saved; x14 / x15 / x16 / x17 are backend scratch, last), x20..x28
             // (callee-saved); x18 (platform), x19 (LLVM), x29 (fp), x30 (lr) are not taken
-            #[cfg(target_arch = "aarch64")]
             Class::A64Reg => ints(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 20, 21, 22, 23, 24, 25, 26, 27, 28]),
-            #[cfg(target_arch = "aarch64")]
             Class::A64Vreg => vecs(&[0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 8, 9, 10, 11, 12, 13, 14, 15]),
-            #[cfg(target_arch = "aarch64")]
             Class::A64VregLow16 => vecs(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]),
         }
     }
@@ -126,10 +90,9 @@ impl Class {
 
 /// An explicit register operand (`in("rdi")`): the register, or rustc's error for the names no
 /// operand may use.
-fn explicit_reg(arch: Arch, name: &str) -> Result<PReg, String> {
+fn explicit_reg(arch: Arch, name: &str, reserved_x18: bool) -> Result<PReg, String> {
     let l = name.to_ascii_lowercase();
     match arch {
-        #[cfg(not(target_arch = "aarch64"))]
         Arch::X64 => {
             match l.as_str() {
                 "bp" | "bpl" | "ebp" | "rbp" => return Err("invalid register `rbp`: the frame pointer cannot be used as an operand for inline asm".to_string()),
@@ -143,14 +106,13 @@ fn explicit_reg(arch: Arch, name: &str) -> Result<PReg, String> {
                 None => Err(format!("invalid register `{}`: unknown register", name)),
             }
         }
-        #[cfg(target_arch = "aarch64")]
         Arch::Arm64 => {
             match l.as_str() {
                 "x19" | "w19" => return Err(format!("invalid register `{}`: x19 is used internally by LLVM and cannot be used as an operand for inline asm", name)),
                 "x29" | "w29" | "fp" | "wfp" => return Err(format!("invalid register `{}`: the frame pointer cannot be used as an operand for inline asm", name)),
                 "sp" | "wsp" => return Err(format!("invalid register `{}`: the stack pointer cannot be used as an operand for inline asm", name)),
                 "xzr" | "wzr" => return Err(format!("invalid register `{}`: the zero register cannot be used as an operand for inline asm", name)),
-                "x18" | "w18" if reserves_x18() => return Err(format!("invalid register `{}`: x18 is a reserved register on this target", name)),
+                "x18" | "w18" if reserved_x18 => return Err(format!("invalid register `{}`: x18 is a reserved register on this target", name)),
                 _ => {}
             }
             match rasm::arm64::parse_reg(&l) {
@@ -161,25 +123,18 @@ fn explicit_reg(arch: Arch, name: &str) -> Result<PReg, String> {
     }
 }
 
-/// rustc_target asm/aarch64.rs target_reserves_x18: Darwin, Android, Windows (and Fuchsia, OHOS).
-#[cfg(target_arch = "aarch64")]
-fn reserves_x18() -> bool {
-    cfg!(any(target_vendor = "apple", target_os = "android", windows))
-}
-
 /// The registers `clobber_abi(abi)` clobbers (rustc_target asm/mod.rs InlineAsmClobberAbi
 /// clobbered_regs) as a mask (PReg::bit).
-fn clobber_abi_mask(arch: Arch, bits: u32) -> u64 {
+fn clobber_abi_mask(arch: Arch, bits: u32, format: rasm::Format, reserved_x18: bool) -> u64 {
     let mut m = 0u64;
     let int = |l: &[u8]| l.iter().fold(0u64, |a, &n| a | 1 << n);
     let all_vec = 0xffff_ffffu64 << 32;
     match arch {
-        #[cfg(not(target_arch = "aarch64"))]
         Arch::X64 => {
             let sysv = int(&[0, 1, 2, 6, 7, 8, 9, 10, 11]) | all_vec;
             let win = int(&[0, 1, 2, 8, 9, 10, 11]) | all_vec;
             if bits & ASM_CLOBBER_C != 0 {
-                m |= if cfg!(windows) { win } else { sysv };
+                m |= if format == rasm::Format::Coff { win } else { sysv };
             }
             if bits & ASM_CLOBBER_SYSV64 != 0 {
                 m |= sysv;
@@ -188,11 +143,10 @@ fn clobber_abi_mask(arch: Arch, bits: u32) -> u64 {
                 m |= win;
             }
         }
-        #[cfg(target_arch = "aarch64")]
         Arch::Arm64 => {
             if bits & (ASM_CLOBBER_C | ASM_CLOBBER_SYSV64 | ASM_CLOBBER_WIN64) != 0 {
                 m |= int(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 30]) | all_vec;
-                if !reserves_x18() {
+                if !reserved_x18 {
                     m |= 1 << 18;
                 }
             }
@@ -270,33 +224,19 @@ impl<'a> Lcx<'a> {
     /// rustc_target `supported_types` per class, as far as the representation tells.
     fn asm_type_ok(&self, c: Class, r: Rep) -> bool {
         match (c, r) {
-            #[cfg(not(target_arch = "aarch64"))]
             (Class::X86RegByte, Rep::Int(8, _)) => true,
-            #[cfg(not(target_arch = "aarch64"))]
             (Class::X86RegByte, _) => false,
-            #[cfg(not(target_arch = "aarch64"))]
             (Class::X86Reg | Class::X86RegAbcd, Rep::Int(b, _)) => b >= 16,
-            #[cfg(not(target_arch = "aarch64"))]
             (Class::X86Reg | Class::X86RegAbcd, Rep::Float(_)) => true,
-            #[cfg(not(target_arch = "aarch64"))]
             (Class::X86Reg | Class::X86RegAbcd, _) => false,
-            #[cfg(not(target_arch = "aarch64"))]
             (Class::X86Xmm, Rep::Int(b, _)) => b >= 32,
-            #[cfg(not(target_arch = "aarch64"))]
             (Class::X86Xmm, Rep::Float(_) | Rep::V128) => true,
-            #[cfg(not(target_arch = "aarch64"))]
             (Class::X86Xmm, Rep::V64) => false,
-            #[cfg(not(target_arch = "aarch64"))]
             (Class::X86Ymm, Rep::Int(b, _)) => b >= 32,
-            #[cfg(not(target_arch = "aarch64"))]
             (Class::X86Ymm, Rep::Float(_) | Rep::V128) => true,
-            #[cfg(not(target_arch = "aarch64"))]
             (Class::X86Ymm, _) => false,
-            #[cfg(target_arch = "aarch64")]
             (Class::A64Reg, Rep::Int(..) | Rep::Float(_)) => true,
-            #[cfg(target_arch = "aarch64")]
             (Class::A64Reg, _) => false,
-            #[cfg(target_arch = "aarch64")]
             (Class::A64Vreg | Class::A64VregLow16, _) => true,
         }
     }
@@ -379,7 +319,7 @@ impl<'a> Lcx<'a> {
                     self.emit(Inst::Conv(Conv::IntToInt(IntTy { bits, signed }), d, v));
                     v = d;
                 }
-                self.write_place(p, *t, Val::L(vec![v]));
+                self.write_place(p, *t, Val::L(SmallVRegs::single(v)));
             }
             Rep::Float(f64_) => {
                 let mut v = x;
@@ -388,7 +328,7 @@ impl<'a> Lcx<'a> {
                     self.emit(Inst::Conv(Conv::BitsToF(f64_), d, v));
                     v = d;
                 }
-                self.write_place(p, *t, Val::L(vec![v]));
+                self.write_place(p, *t, Val::L(SmallVRegs::single(v)));
             }
         }
     }
@@ -399,7 +339,7 @@ impl<'a> Lcx<'a> {
         let t = self.body_ty(x);
         if let TyKind::FnDef(d, args, _) = self.kind(t) {
             if self.u.prog.def(d).kind == DefKind::ForeignFn {
-                return self.u.foreign_sym(d).ok_or_else(|| format!("sym operand: `{}` has no address on this host", self.u.prog.name(d)));
+                return self.asm_foreign_sym(d);
             }
             let args = self.u.tcx.tys.list(args).to_vec();
             let instance = Instance::resolve_for_fn_ptr(&self.u.tcx, &self.u.prog, d, &args).map_err(|_| "sym operand: the function has no instance".to_string())?;
@@ -407,8 +347,8 @@ impl<'a> Lcx<'a> {
             return Ok(self.u.syms.intern(crate::syms::SymKind::Thunk(id), self.u.entry(id)));
         }
         if let Some(Res::Def(d)) = self.b.res.get(&x.0).copied() {
-            if self.u.prog.def(d).kind == DefKind::ForeignStatic && !self.u.is_section_bound(d) {
-                return self.u.foreign_sym(d).ok_or_else(|| format!("sym operand: `{}` has no address on this host", self.u.prog.name(d)));
+            if self.u.prog.def(d).kind == DefKind::ForeignStatic && (self.asm_target.is_some() || !self.u.is_section_bound(d)) {
+                return self.asm_foreign_sym(d);
             }
             // a static, or a section bound (the end of the program's laid-out section)
             if matches!(self.u.prog.def(d).kind, DefKind::Static | DefKind::ForeignStatic) {
@@ -418,6 +358,14 @@ impl<'a> Lcx<'a> {
             }
         }
         Err("invalid `sym` operand: the path must refer to a function or a static".to_string())
+    }
+
+    fn asm_foreign_sym(&self, d: DefId) -> Result<relax_backend::rir::Sym, String> {
+        if self.asm_target.is_some() {
+            let name = crate::global_asm::foreign_link_name(&self.u.prog, d);
+            return Ok(self.u.syms.intern(crate::syms::SymKind::Foreign(name), 0));
+        }
+        self.u.foreign_sym(d).ok_or_else(|| format!("sym operand: `{}` has no address on this host", self.u.prog.name(d)))
     }
 
     /// `const expr`: the integer the expression is (an `Iconst` lowering made).
@@ -454,7 +402,7 @@ impl<'a> Lcx<'a> {
             let b = body.ok_or("a naked fn needs a body")?;
             let stmts = ast.list(ast.block(b).stmts());
             let [Stmt::Expr(_, e)] = stmts else { return Err("the body of a naked function must be a single `naked_asm!` invocation".to_string()) };
-            let ExprKind::Mac(m) = &ast.expr(*e).kind else { return Err("the body of a naked function must be a single `naked_asm!` invocation".to_string()) };
+            let ExprKind::Mac(m) = &ast.expr(*e).kind() else { return Err("the body of a naked function must be a single `naked_asm!` invocation".to_string()) };
             let m = ast.row(*m);
             let name = ast.segs(m.path.segs).last().map(|s| self.ident_text(ast.seg_name(*s))).unwrap_or("");
             if name != "naked_asm" || m.args == NO_MAC_ARGS {
@@ -487,22 +435,24 @@ impl<'a> Lcx<'a> {
             return Err(relax_session::options::asm_blocked(&self.u.prog.file_crate_name(self.b.file)));
         }
         let spec = margs.asm.get().ok_or("asm! without operands")?;
-        let arch = Arch::host();
+        let (arch, format) = self.asm_target.unwrap_or_else(|| (rasm::Arch::host().into(), rasm::Format::host()));
+        // Android reserves x18 even though it also uses ELF.
+        let reserved_x18 = self.asm_target.is_none() && cfg!(any(target_vendor = "apple", target_os = "android", windows));
         let mexprs = ast.list(margs.exprs);
         let templates: Vec<String> = mexprs[..spec.templates as usize]
             .iter()
             .map(|&e| {
-                let ex = ast.expr(e);
-                crate::lit::unescape_str(&self.src_text(ex.lo, ex.hi))
+                let (lo, hi) = ast.expr_span(e);
+                crate::lit::unescape_str(&self.src_text(lo, hi))
             })
             .collect();
         if spec.options & ASM_CLOBBER_UNKNOWN != 0 {
-            return Err(format!("invalid ABI for `clobber_abi`: valid ABIs are {}", if cfg!(not(target_arch = "aarch64")) { "`C`, `system`, `efiapi`, `win64`, `sysv64`" } else { "`C`, `system`, `efiapi`" }));
+            return Err(format!("invalid ABI for `clobber_abi`: valid ABIs are {}", if arch == Arch::X64 { "`C`, `system`, `efiapi`, `win64`, `sysv64`" } else { "`C`, `system`, `efiapi`" }));
         }
         if spec.options & ASM_MAY_UNWIND != 0 {
             return Err("asm! with `options(may_unwind)` is not supported by Relax".to_string());
         }
-        if spec.options & ASM_ATT_SYNTAX != 0 && cfg!(target_arch = "aarch64") {
+        if spec.options & ASM_ATT_SYNTAX != 0 && arch == Arch::Arm64 {
             return Err("the `att_syntax` option is only supported on x86".to_string());
         }
         let ops: Vec<AsmOp> = ast.list(spec.ops).to_vec();
@@ -514,7 +464,7 @@ impl<'a> Lcx<'a> {
                 continue;
             }
             let name = crate::lit::unescape_str(&self.src_text(op.reg.lo, op.reg.hi));
-            let r = explicit_reg(arch, &name)?;
+            let r = explicit_reg(arch, &name, reserved_x18)?;
             if used & (1 << r.bit()) != 0 {
                 return Err(format!("register `{}` conflicts with another operand's register", name));
             }
@@ -534,7 +484,7 @@ impl<'a> Lcx<'a> {
         let mut ins: Vec<VReg> = Vec::new();
         let mut in_regs: Vec<PReg> = Vec::new();
         let mut outs: Vec<(VReg, (Place, TyId), Rep, bool)> = Vec::new();
-        let mut writes: u64 = clobber_abi_mask(arch, spec.options);
+        let mut writes: u64 = clobber_abi_mask(arch, spec.options, format, reserved_x18);
         let mut args: Vec<Arg> = Vec::with_capacity(ops.len());
         let mut labels: Vec<(String, ExprId)> = Vec::new();
         for (k, op) in ops.iter().enumerate() {
@@ -640,18 +590,14 @@ impl<'a> Lcx<'a> {
             writes |= 1 << r.bit();
             let at = args.len() as u32;
             args.push(Arg::Reg(r));
-            #[cfg(not(target_arch = "aarch64"))]
             let att = spec.options & ASM_ATT_SYNTAX != 0;
             let set = |pieces: &mut Vec<Piece>, value: usize| {
                 match arch {
-                    #[cfg(not(target_arch = "aarch64"))]
                     Arch::X64 if att => { pieces.push(Piece::Text(format!("\nmov ${value}, "))); pieces.push(Piece::Op(at, Some(c.default_modifier()))); }
-                    #[cfg(not(target_arch = "aarch64"))]
                     Arch::X64 => { pieces.push(Piece::Text("\nmov ".to_string())); pieces.push(Piece::Op(at, Some(c.default_modifier()))); pieces.push(Piece::Text(format!(", {value}"))); }
-                    #[cfg(target_arch = "aarch64")]
                     Arch::Arm64 => { pieces.push(Piece::Text("\nmov ".to_string())); pieces.push(Piece::Op(at, Some(c.default_modifier()))); pieces.push(Piece::Text(format!(", #{value}"))); }
                 }
-                let jump = if cfg!(not(target_arch = "aarch64")) { "jmp" } else { "b" };
+                let jump = if arch == Arch::X64 { "jmp" } else { "b" };
                 pieces.push(Piece::Text(format!("\n{jump} .Lrelax_asm_goto_end\n")));
             };
             set(&mut pieces, 0);
@@ -662,12 +608,12 @@ impl<'a> Lcx<'a> {
             pieces.push(Piece::Text(".Lrelax_asm_goto_end:\n".to_string()));
             Some((r, self.f.vreg(Cls::I)))
         };
-        let out = rasm::assemble(arch, rasm::Format::host(), rasm::Kind::Inline, &pieces, &args, spec.options & ASM_ATT_SYNTAX != 0).map_err(|e| format!("asm!: {}", e))?;
+        let out = rasm::assemble(arch, format, rasm::Kind::Inline, &pieces, &args, spec.options & ASM_ATT_SYNTAX != 0).map_err(|e| format!("asm!: {}", e))?;
         if out.sections.len() != 1 {
             return Err("asm!: an inline block has one section".to_string());
         }
         let code = out.sections[0].bytes.clone();
-        if cfg!(target_arch = "aarch64") && code.len() % 4 != 0 {
+        if arch == Arch::Arm64 && code.len() % 4 != 0 {
             return Err("asm!: the block's size is not a multiple of 4 bytes".to_string());
         }
         let mut fixups = Vec::new();
@@ -678,9 +624,7 @@ impl<'a> Lcx<'a> {
                 _ => return Err("asm!: a label of this block used as an address".to_string()),
             };
             let ok = match arch {
-                #[cfg(not(target_arch = "aarch64"))]
                 Arch::X64 => matches!(f.kind, rasm::FixKind::X64Branch32 | rasm::FixKind::X64Rel32 { .. } | rasm::FixKind::Abs64 | rasm::FixKind::Abs32),
-                #[cfg(target_arch = "aarch64")]
                 Arch::Arm64 => matches!(f.kind, rasm::FixKind::A64Branch26 | rasm::FixKind::A64Page21 | rasm::FixKind::A64Lo12 { scale: 0 | 3 } | rasm::FixKind::Abs64 | rasm::FixKind::Abs32),
             };
             if !ok {

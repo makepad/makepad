@@ -1,0 +1,16 @@
+[package]
+name = "makepad-os-driver-rk3399-net-usb"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS source driver: RK3399 GMAC Ethernet (RMII) and DWC3 USB 3 controllers in xHCI host mode"
+publish = false
+
+[lib]
+name = "rk3399_net_usb"
+path = "src/lib.rs"
+
+# Zero external crates, by rule: the same sources are shipped to the device as a source driver
+# (see driver.toml) and compiled there against MakepadOS's core only.
+[dependencies]
+makepad-os-core = { path = "../../core" }

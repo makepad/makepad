@@ -23,11 +23,11 @@ pub(crate) fn by_name_params(u: &crate::jit::Unit, probe: crate::program::DefId)
             _ => "_".into(),
         })
         .collect();
-    if names.len() != sig.params.len() || names.is_empty() {
+    if names.len() != sig.params(&u.tcx.tys).len() || names.is_empty() {
         return None;
     }
     let mut out = Vec::new();
-    for (n, t) in names.iter().zip(sig.params.iter()) {
+    for (n, t) in names.iter().zip(sig.params(&u.tcx.tys).iter()) {
         match u.tcx.tys.kind(u.tcx.tys.erase_all_regions(*t)) {
             TyKind::Ref(false, inner, _) => out.push((n.clone(), *inner)),
             _ => return None,
@@ -51,8 +51,8 @@ pub(crate) fn check_params(u: &crate::jit::Unit, hooked: u32, probe: crate::prog
     // `&'a [u8]`), aliases normalized: the same values in the same registers
     let env = crate::tcx::TypingEnv::fully_monomorphized(&u.prog);
     let key = |t: crate::types::TyId| u.tcx.tys.erase_all_regions(u.tcx.normalize_erasing_late_bound_regions(&u.prog, env, t));
-    let hp: Vec<crate::types::TyId> = hs.params.iter().map(|t| key(u.tcx.tys.subst(*t, gargs))).collect();
-    let pp: Vec<crate::types::TyId> = ps.params.iter().map(|t| key(*t)).collect();
+    let hp: Vec<crate::types::TyId> = hs.params(&u.tcx.tys).iter().map(|t| key(u.tcx.tys.subst(*t, gargs))).collect();
+    let pp: Vec<crate::types::TyId> = ps.params(&u.tcx.tys).iter().map(|t| key(*t)).collect();
     let show = |t: crate::types::TyId| crate::typeck::ty_to_string(false, &u.prog, &u.tcx, t);
     // two types that print the same: where they differ (another crate revision of the same item,
     // ...), with crate and definition ids

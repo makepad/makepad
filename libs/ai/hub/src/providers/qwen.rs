@@ -1193,7 +1193,7 @@ enum HomeTier {
     NoLanes,
 }
 
-fn preferred_rank(id: &str) -> usize {
+pub(crate) fn preferred_rank(id: &str) -> usize {
     PREFERRED
         .iter()
         .position(|w| *w == id)
@@ -1242,6 +1242,28 @@ pub fn chat_offers<T: FleetTransport>(transport: &mut T, base: &str) -> Result<V
 }
 
 pub(crate) fn chat_offers_for<T: FleetTransport>(transport: &mut T, base: &str, reach: ChatReach) -> Result<Vec<ChatOffer>, String> {
+    let probe = probe_node_chat_offers(transport, base, reach)?;
+    Ok(probe.offers.into_iter().map(|o| ChatOffer { model: o.model, backend: o.backend }).collect())
+}
+
+/// One eligible model advertised by a specific hub.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NodeModelOffer {
+    pub model: String,
+    pub backend: String,
+    pub state: String,
+}
+
+/// Node identity and telemetry from the same probe as the model inventory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NodeChatProbe {
+    pub node_identity: String,
+    pub gpu: Option<String>,
+    pub lanes: Option<(u32, u32)>,
+    pub offers: Vec<NodeModelOffer>,
+}
+
+pub(crate) fn probe_node_chat_offers<T: FleetTransport>(transport: &mut T, base: &str, reach: ChatReach) -> Result<NodeChatProbe, String> {
     if !crate::fleet::role_allows(base, "chat") {
         return Err(format!("{base}: role excludes chat"));
     }
@@ -1265,16 +1287,22 @@ pub(crate) fn chat_offers_for<T: FleetTransport>(transport: &mut T, base: &str, 
         if !eligible || !crate::fleet::role_allows(base, domain) || row.get("available").and_then(Value::as_bool) != Some(true) {
             continue;
         }
-        if row.get("state").and_then(Value::as_str).is_some_and(|state| !matches!(state, "loaded" | "ready")) {
+        // Older hubs omit state on available models. Only an explicit "loaded" confirms residency.
+        let state = row.get("state").and_then(Value::as_str).unwrap_or("ready");
+        if !matches!(state, "loaded" | "ready") {
             continue;
         }
         let backend = row.get("backend").and_then(Value::as_str).unwrap_or("");
-        if !reach.allows_backend(backend) || offers.iter().any(|o: &ChatOffer| o.model == id) {
+        if !reach.allows_backend(backend) || offers.iter().any(|o: &NodeModelOffer| o.model == id) {
             continue;
         }
-        offers.push(ChatOffer { model: id.to_string(), backend: backend.to_string() });
+        offers.push(NodeModelOffer { model: id.to_string(), backend: backend.to_string(), state: state.into() });
     }
-    Ok(offers)
+    let health_text = |field| health.get(field).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let node_identity = health_text("node_key").map(|key| format!("key:{key}"))
+        .or_else(|| health.get("node_id").and_then(Value::as_u64).map(|id| format!("id:{id}")))
+        .unwrap_or_else(|| format!("url:{}", base.trim_end_matches('/')));
+    Ok(NodeChatProbe { node_identity, gpu: health_text("gpu").map(str::to_string), lanes: parse_lanes(&health), offers })
 }
 
 fn legacy_chat_cache(health: &Value) -> bool {
@@ -1667,7 +1695,7 @@ impl<T: FleetTransport> ChatProvider for FleetQwenChatProvider<T> {
             Some("error") => {
                 let msg =
                     status.get("error").and_then(Value::as_str).unwrap_or("fleet job failed");
-                if let Some((_, max)) = crate::talk::overflow_counts(msg).filter(|&(_, max)| max > 0) {
+                if let Some((_, max)) = crate::llm_context::overflow_counts(msg).filter(|&(_, max)| max > 0) {
                     self.contexts.insert(active.base.clone(), max as u64);
                 }
                 events.push(ProviderEvent::Error(msg.to_string()));
@@ -2095,6 +2123,7 @@ mod wire_transcript_tests {
         }
     }
 
+    #[cfg(all(test, feature = "server"))]
     #[test]
     fn overflow_refusal_updates_known_context_window() {
         let node = Scripted::default();

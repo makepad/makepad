@@ -870,7 +870,7 @@ fn run(desktop: &mut dyn Desktop, settings_now: &dyn Fn() -> HostSettings, statu
                 bitrate_kbps: if settings.kbps > 0 { settings.kbps } else { default_kbps(size, fps) },
                 keyint: 0,
                 low_latency: true,
-                full_chroma: false,
+                full_chroma: false, constrained_baseline: false,
             };
             match VideoStreamEncoder::new(options) {
                 Ok(e) => {

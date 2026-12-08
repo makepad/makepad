@@ -4,7 +4,7 @@
 //! Nothing here knows about Makepad either — the whole workbook can be driven
 //! and asserted from tests.
 
-use crate::formula::{self, CellRef, ErrKind, Expr, Value};
+use crate::formula::{self, CellRef, ErrKind, Expr, Value, ValueCache};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
@@ -18,7 +18,7 @@ const DEP_CAP: usize = 20_000;
 // formatting
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
 pub enum NumFormat {
     #[default]
     General,
@@ -28,9 +28,13 @@ pub enum NumFormat {
     Thousands,
     /// `0.0%`
     Percent,
+    CurrencyUsd,
+    CurrencyEur,
+    CurrencyGbp,
+    IsoDate,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
 pub enum HAlign {
     /// Numbers right, text left — the spreadsheet default.
     #[default]
@@ -58,7 +62,7 @@ impl HAlign {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct CellFormat {
     pub bold: bool,
     pub italic: bool,
@@ -97,10 +101,20 @@ pub fn display_value(v: &Value, fmt: NumFormat) -> String {
     match fmt {
         NumFormat::General => formula::format_general(*n),
         NumFormat::Fixed2 => format!("{:.2}", n),
-        NumFormat::Thousands => {
+        NumFormat::IsoDate => makepad_civil_time::format_iso(excel_day(*n)),
+        NumFormat::Thousands
+        | NumFormat::CurrencyUsd
+        | NumFormat::CurrencyEur
+        | NumFormat::CurrencyGbp => {
             let s = format!("{:.2}", n);
             let (i, f) = s.split_once('.').unwrap_or((s.as_str(), "00"));
-            format!("{}.{}", group_thousands(i), f)
+            let symbol = match fmt {
+                NumFormat::CurrencyUsd => "$",
+                NumFormat::CurrencyEur => "€",
+                NumFormat::CurrencyGbp => "£",
+                _ => "",
+            };
+            format!("{symbol}{}.{}", group_thousands(i), f)
         }
         NumFormat::Percent => format!("{:.1}%", n * 100.0),
     }
@@ -110,15 +124,26 @@ pub fn display_value(v: &Value, fmt: NumFormat) -> String {
 // cells
 // ---------------------------------------------------------------------------
 
+pub(crate) fn excel_day(serial: f64) -> makepad_civil_time::Day {
+    (serial.floor() - if serial >= 60.0 { 25569.0 } else { 25568.0 }) as i32
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CellHyperlink {
+    pub target: String,
+    pub tooltip: Option<String>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Cell {
     /// Exactly what the user typed, `=` and all.
     pub input: String,
     /// Parsed formula, if the input started with `=`.
     pub ast: Option<Rc<Expr>>,
-    /// For non-formula cells: the typed literal, already coerced.
+    /// Typed literal, or an imported cached result for a formula the engine cannot evaluate.
     pub literal: Value,
     pub format: CellFormat,
+    pub hyperlink: Option<CellHyperlink>,
 }
 
 impl Cell {
@@ -172,12 +197,17 @@ fn coerce_literal(input: &str) -> Value {
 #[derive(Default)]
 pub struct Sheet {
     pub name: String,
+    pub hidden: bool,
+    bounds: std::cell::Cell<Option<(Pos, Pos)>>,
+    bounds_dirty: std::cell::Cell<bool>,
     cells: HashMap<Pos, Cell>,
-    values: HashMap<Pos, Value>,
+    values: ValueCache,
     /// cell -> the cells it reads
     precedents: HashMap<Pos, HashSet<Pos>>,
     /// cell -> the cells that read it
     dependents: HashMap<Pos, HashSet<Pos>>,
+    /// Positions with qualified references, independent of the referenced range sizes.
+    qualified: HashSet<Pos>,
     /// display column -> width in points, when the user resized it
     pub col_widths: HashMap<usize, f64>,
     /// The file (or storage key) this sheet was opened from or last saved
@@ -200,7 +230,7 @@ impl Sheet {
     }
 
     pub fn value(&self, pos: Pos) -> Value {
-        self.values.get(&pos).cloned().unwrap_or(Value::Empty)
+        self.values.get(pos).cloned().unwrap_or(Value::Empty)
     }
 
     pub fn format(&self, pos: Pos) -> CellFormat {
@@ -222,11 +252,15 @@ impl Sheet {
     /// How many cells hold a formula. CSV stores what cells show, so Save
     /// reports this many formulas written as their values.
     pub fn formula_count(&self) -> usize {
-        self.cells.values().filter(|c| c.input.starts_with('=')).count()
+        self.cells.values().filter(|c| c.ast.is_some()).count()
     }
 
     /// Bounding box of every non-empty cell, or None when the sheet is blank.
     pub fn used_range(&self) -> Option<(Pos, Pos)> {
+        if !self.bounds_dirty.replace(false) {
+            return self.bounds.get();
+        }
+        self.bounds.set(None);
         let mut it = self
             .cells
             .iter()
@@ -240,7 +274,78 @@ impl Sheet {
             r1 = r1.max(r);
             c1 = c1.max(c);
         }
-        Some(((r0, c0), (r1, c1)))
+        self.bounds.set(Some(((r0, c0), (r1, c1))));
+        self.bounds.get()
+    }
+
+    pub fn cells_iter(&self) -> impl Iterator<Item = (Pos, &Cell)> {
+        self.cells.iter().map(|(pos, cell)| (*pos, cell))
+    }
+
+    pub fn hyperlink(&self, pos: Pos) -> Option<&CellHyperlink> {
+        self.cells.get(&pos)?.hyperlink.as_ref()
+    }
+
+    pub fn set_hyperlink(&mut self, pos: Pos, link: Option<CellHyperlink>) {
+        self.cells.entry(pos).or_default().hyperlink = link;
+        self.write_format(pos, |_| {});
+    }
+
+    pub fn set_cell_raw(
+        &mut self,
+        pos: Pos,
+        input: &str,
+        format: CellFormat,
+        hyperlink: Option<CellHyperlink>,
+    ) {
+        self.write(pos, input);
+        self.cells.entry(pos).or_default().hyperlink = hyperlink;
+        self.write_format(pos, |f| *f = format);
+    }
+
+    // Imported OOXML distinguishes explicit text, booleans and errors even when
+    // their spelling could be parsed as a formula or a number in the editor.
+    pub(crate) fn set_literal_raw(
+        &mut self,
+        pos: Pos,
+        input: String,
+        value: Value,
+        format: CellFormat,
+    ) {
+        self.write(pos, "");
+        self.update_bounds(pos, !input.is_empty());
+        self.cells.insert(
+            pos,
+            Cell {
+                input,
+                literal: value,
+                format,
+                ..Default::default()
+            },
+        );
+    }
+
+    pub(crate) fn set_formula_cache(&mut self, pos: Pos, value: Value) {
+        if let Some(cell) = self.cells.get_mut(&pos) {
+            cell.literal = value;
+        }
+    }
+
+    fn update_bounds(&mut self, pos: Pos, present: bool) {
+        match (self.bounds.get(), present) {
+            (Some((a, b)), true) => self.bounds.set(Some((
+                (a.0.min(pos.0), a.1.min(pos.1)),
+                (b.0.max(pos.0), b.1.max(pos.1)),
+            ))),
+            (None, true) => self.bounds.set(Some((pos, pos))),
+            (Some((a, b)), false)
+                if self.cells.get(&pos).is_some_and(|c| !c.input.is_empty())
+                    && (a.0 == pos.0 || b.0 == pos.0 || a.1 == pos.1 || b.1 == pos.1) =>
+            {
+                self.bounds_dirty.set(true)
+            }
+            _ => {}
+        }
     }
 
     // -- mutation ---------------------------------------------------------
@@ -248,7 +353,35 @@ impl Sheet {
     /// Set a cell's text and rewire its dependencies. Does **not** recalculate;
     /// callers batch a set of writes and then call [`Sheet::recalc`].
     fn write(&mut self, pos: Pos, input: &str) {
-        // drop the old edges
+        self.update_bounds(pos, !input.is_empty());
+        self.remove_precedents(pos);
+        self.qualified.remove(&pos);
+        if input.is_empty() {
+            // Keep a cell that still carries formatting.
+            match self.cells.get_mut(&pos) {
+                Some(c) if !c.format.is_default() || c.hyperlink.is_some() => {
+                    c.set_input("");
+                }
+                _ => {
+                    self.cells.remove(&pos);
+                }
+            }
+            self.values.set(pos, Value::Empty);
+            return;
+        }
+        let cell = self.cells.entry(pos).or_default();
+        cell.set_input(input);
+        if let Some(ast) = cell.ast.clone() {
+            let mut qualified = false;
+            ast.each_sheet_ref(&mut |_| qualified = true);
+            if qualified {
+                self.qualified.insert(pos);
+            }
+            self.add_precedents(pos, &ast);
+        }
+    }
+
+    fn remove_precedents(&mut self, pos: Pos) {
         if let Some(old) = self.precedents.remove(&pos) {
             for p in old {
                 if let Some(set) = self.dependents.get_mut(&p) {
@@ -259,37 +392,32 @@ impl Sheet {
                 }
             }
         }
-        if input.is_empty() {
-            // Keep a cell that still carries formatting.
-            match self.cells.get_mut(&pos) {
-                Some(c) if !c.format.is_default() => {
-                    c.set_input("");
-                }
-                _ => {
-                    self.cells.remove(&pos);
-                }
-            }
-            self.values.remove(&pos);
-            return;
+    }
+
+    fn add_precedents(&mut self, pos: Pos, ast: &Expr) {
+        let mut set = HashSet::new();
+        let mut add = |r, c| {
+            set.insert((r, c));
+        };
+        if self.qualified.contains(&pos) {
+            ast.each_ref_on(Some(&self.name), DEP_CAP, &mut add);
+        } else {
+            ast.each_ref(DEP_CAP, &mut add);
         }
-        let cell = self.cells.entry(pos).or_default();
-        cell.set_input(input);
-        if let Some(ast) = cell.ast.clone() {
-            let mut set = HashSet::new();
-            ast.each_ref(DEP_CAP, &mut |r, c| {
-                set.insert((r, c));
-            });
-            for p in &set {
-                self.dependents.entry(*p).or_default().insert(pos);
-            }
-            self.precedents.insert(pos, set);
+        for p in &set {
+            self.dependents.entry(*p).or_default().insert(pos);
         }
+        self.precedents.insert(pos, set);
     }
 
     fn write_format(&mut self, pos: Pos, f: impl FnOnce(&mut CellFormat)) {
         let cell = self.cells.entry(pos).or_default();
         f(&mut cell.format);
-        if cell.input.is_empty() && cell.format.is_default() {
+        if cell.input.is_empty()
+            && cell.literal == Value::Empty
+            && cell.format.is_default()
+            && cell.hyperlink.is_none()
+        {
             self.cells.remove(&pos);
         }
     }
@@ -297,6 +425,15 @@ impl Sheet {
     /// Recompute `seeds` and everything downstream of them, in dependency
     /// order. Cells that take part in a cycle (or read one) get `#CIRC!`.
     pub fn recalc(&mut self, seeds: &[Pos]) {
+        self.recalc_with(seeds, |_| None, &HashSet::new());
+    }
+
+    fn recalc_with<'a>(
+        &mut self,
+        seeds: &[Pos],
+        lookup: impl Fn(&str) -> Option<&'a Sheet>,
+        circular: &HashSet<Pos>,
+    ) {
         // 1. dirty set = seeds + transitive dependents
         let mut dirty: HashSet<Pos> = HashSet::new();
         let mut queue: VecDeque<Pos> = seeds.iter().copied().collect();
@@ -333,11 +470,11 @@ impl Sheet {
         while let Some(p) = ready.pop_front() {
             order.push(p);
             if let Some(deps) = self.dependents.get(&p) {
-                for d in deps.clone() {
-                    if let Some(n) = indegree.get_mut(&d) {
+                for d in deps {
+                    if let Some(n) = indegree.get_mut(d) {
                         *n -= 1;
                         if *n == 0 {
-                            ready.push_back(d);
+                            ready.push_back(*d);
                         }
                     }
                 }
@@ -346,36 +483,39 @@ impl Sheet {
 
         // 3. evaluate in order
         for pos in &order {
-            let v = self.eval_one(*pos);
-            match v {
-                Value::Empty => {
-                    self.values.remove(pos);
-                }
-                v => {
-                    self.values.insert(*pos, v);
-                }
-            }
+            let v = if circular.contains(pos) {
+                Value::Err(ErrKind::Circ)
+            } else {
+                self.eval_one(*pos, &lookup)
+            };
+            self.values.set(*pos, v);
         }
 
         // 4. anything left never became ready: it is in, or downstream of, a cycle
-        for pos in dirty {
-            if !order.contains(&pos) {
-                self.values.insert(pos, Value::Err(ErrKind::Circ));
+        for (pos, degree) in indegree {
+            if degree != 0 {
+                self.values.set(pos, Value::Err(ErrKind::Circ));
             }
         }
     }
 
-    fn eval_one(&self, pos: Pos) -> Value {
+    fn eval_one<'a>(&self, pos: Pos, lookup: &impl Fn(&str) -> Option<&'a Sheet>) -> Value {
         let Some(cell) = self.cells.get(&pos) else {
             return Value::Empty;
         };
         match &cell.ast {
             None => cell.literal.clone(),
             Some(ast) => {
-                let values = &self.values;
-                let mut src =
-                    |r: usize, c: usize| values.get(&(r, c)).cloned().unwrap_or(Value::Empty);
-                formula::eval(ast, &mut src)
+                let mut src = WorkbookCellSource {
+                    local: self,
+                    lookup,
+                };
+                match formula::eval(ast, &mut src) {
+                    Value::Err(ErrKind::Name | ErrKind::Parse) if cell.literal != Value::Empty => {
+                        cell.literal.clone()
+                    }
+                    result => result,
+                }
             }
         }
     }
@@ -385,6 +525,26 @@ impl Sheet {
         let all: Vec<Pos> = self.cells.keys().copied().collect();
         self.values.clear();
         self.recalc(&all);
+    }
+
+    fn write_cell(&mut self, pos: Pos, cell: &Cell) {
+        if cell.ast.is_some() {
+            self.set_cell_raw(
+                pos,
+                &cell.input,
+                cell.format.clone(),
+                cell.hyperlink.clone(),
+            );
+            self.set_formula_cache(pos, cell.literal.clone());
+        } else {
+            self.set_literal_raw(
+                pos,
+                cell.input.clone(),
+                cell.literal.clone(),
+                cell.format.clone(),
+            );
+            self.set_hyperlink(pos, cell.hyperlink.clone());
+        }
     }
 
     // -- snapshots for undo ------------------------------------------------
@@ -397,21 +557,15 @@ impl Sheet {
     }
 
     fn restore(&mut self, snap: &[(Pos, Option<Cell>)]) {
-        let mut touched = Vec::with_capacity(snap.len());
         for (pos, cell) in snap {
             match cell {
-                Some(c) => {
-                    self.write(*pos, &c.input);
-                    self.write_format(*pos, |f| *f = c.format.clone());
-                }
+                Some(c) => self.write_cell(*pos, c),
                 None => {
                     self.write(*pos, "");
                     self.cells.remove(pos);
                 }
             }
-            touched.push(*pos);
         }
-        self.recalc(&touched);
     }
 
     // -- statistics --------------------------------------------------------
@@ -458,7 +612,42 @@ impl SelectionStats {
 // undo
 // ---------------------------------------------------------------------------
 
+struct WorkbookCellSource<'a, F> {
+    local: &'a Sheet,
+    lookup: &'a F,
+}
+
+impl<'a, 's: 'a, F: Fn(&str) -> Option<&'s Sheet>> formula::CellSource
+    for WorkbookCellSource<'a, F>
+{
+    fn cell_value(&mut self, row: usize, col: usize) -> Value {
+        self.local.value((row, col))
+    }
+
+    fn sheet_cell_value(&mut self, sheet: &str, row: usize, col: usize) -> Value {
+        match self.cached_values(Some(sheet)) {
+            Ok(Some(values)) => values.get((row, col)).cloned().unwrap_or_default(),
+            _ => Value::Err(ErrKind::Ref),
+        }
+    }
+
+    fn cached_values(&self, sheet: Option<&str>) -> Result<Option<&ValueCache>, ErrKind> {
+        let sheet = match sheet {
+            Some(name) if !formula::eq_ignore_case(name, &self.local.name) => {
+                (self.lookup)(name).ok_or(ErrKind::Ref)?
+            }
+            _ => self.local,
+        };
+        Ok(Some(&sheet.values))
+    }
+}
+
 struct UndoEntry {
+    active_sheet: usize,
+    slices: Vec<SheetUndoSlice>,
+}
+
+struct SheetUndoSlice {
     sheet: usize,
     before: Vec<(Pos, Option<Cell>)>,
     after: Vec<(Pos, Option<Cell>)>,
@@ -487,6 +676,180 @@ impl Default for Workbook {
 }
 
 impl Workbook {
+    pub fn sheet_index(&self, name: &str) -> Option<usize> {
+        self.sheets
+            .iter()
+            .position(|s| formula::eq_ignore_case(&s.name, name))
+    }
+    pub fn select_sheet_by_name(&mut self, name: &str) -> bool {
+        if let Some(index) = self.sheet_index(name) {
+            self.active = index;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn sheet_by_name(&self, name: &str) -> Option<&Sheet> {
+        self.sheets.get(self.sheet_index(name)?)
+    }
+    pub fn sheet_by_name_mut(&mut self, name: &str) -> Option<&mut Sheet> {
+        let i = self.sheet_index(name)?;
+        self.sheets.get_mut(i)
+    }
+    pub fn ensure_hidden_sheet(&mut self, name: &str) -> usize {
+        let index = self.sheet_index(name).unwrap_or_else(|| {
+            self.sheets.push(Sheet::new(name));
+            self.recalc_all();
+            self.sheets.len() - 1
+        });
+        self.sheets[index].hidden = true;
+        index
+    }
+    pub fn recalc_all(&mut self) {
+        let mut seeds = Vec::with_capacity(self.sheets.len());
+        for sheet in &mut self.sheets {
+            // Names and sheets can also be supplied directly by importers.
+            // Rebind references that gained or lost a current-sheet qualifier.
+            for pos in sheet.qualified.iter().copied().collect::<Vec<_>>() {
+                let ast = sheet.cells[&pos].ast.clone().unwrap();
+                sheet.remove_precedents(pos);
+                sheet.add_precedents(pos, &ast);
+            }
+            sheet.values.clear();
+            seeds.push(sheet.cells.keys().copied().collect());
+        }
+        self.recalc_workbook(seeds);
+    }
+
+    fn recalc_workbook(&mut self, mut seeds: Vec<Vec<Pos>>) {
+        let count = self.sheets.len();
+        let mut names = HashMap::with_capacity(count);
+        for (i, sheet) in self.sheets.iter().enumerate() {
+            names.entry(sheet.name.to_lowercase()).or_insert(i);
+        }
+        let mut downstream = vec![HashSet::new(); count];
+        let mut upstream = vec![HashSet::new(); count];
+        for (i, sheet) in self.sheets.iter().enumerate() {
+            for pos in &sheet.qualified {
+                sheet.cells[pos]
+                    .ast
+                    .as_ref()
+                    .unwrap()
+                    .each_sheet_ref(&mut |name| {
+                        if let Some(&j) = names.get(&name.to_lowercase()) {
+                            if i != j {
+                                downstream[j].insert(i);
+                                upstream[i].insert(j);
+                            }
+                        }
+                    });
+            }
+        }
+
+        // Finish a DFS from the edited sheets. Walking its reverse finish
+        // order on the transposed graph gives the reachable strongly connected
+        // components in dependency order, including diamonds and cycles.
+        let mut reached = vec![false; count];
+        let mut finish = Vec::new();
+        let mut stack: Vec<_> = (0..count)
+            .filter(|&i| !seeds[i].is_empty())
+            .map(|i| (i, false))
+            .collect();
+        while let Some((i, leaving)) = stack.pop() {
+            if leaving {
+                finish.push(i);
+            } else if !reached[i] {
+                reached[i] = true;
+                stack.push((i, true));
+                stack.extend(downstream[i].iter().map(|&j| (j, false)));
+            }
+        }
+
+        let mut component = vec![None; count];
+        for root in finish.into_iter().rev() {
+            if component[root].is_some() {
+                continue;
+            }
+            component[root] = Some(root);
+            let mut members = vec![root];
+            let mut cursor = 0;
+            while cursor < members.len() {
+                let i = members[cursor];
+                cursor += 1;
+                for &j in &upstream[i] {
+                    if reached[j] && component[j].is_none() {
+                        component[j] = Some(root);
+                        members.push(j);
+                    }
+                }
+            }
+            for &i in &members {
+                let mut circular = HashSet::new();
+                if upstream[i].iter().any(|&j| reached[j]) {
+                    for &pos in &self.sheets[i].qualified {
+                        seeds[i].push(pos);
+                        if members.len() > 1 {
+                            self.sheets[i].cells[&pos]
+                                .ast
+                                .as_ref()
+                                .unwrap()
+                                .each_sheet_ref(&mut |name| {
+                                    if names
+                                        .get(&name.to_lowercase())
+                                        .is_some_and(|&j| j != i && component[j] == Some(root))
+                                    {
+                                        circular.insert(pos);
+                                    }
+                                });
+                        }
+                    }
+                }
+                self.recalc_sheet_with_workbook(i, &seeds[i], &names, &circular);
+            }
+        }
+    }
+
+    fn recalc_sheet_with_workbook(
+        &mut self,
+        i: usize,
+        seeds: &[Pos],
+        names: &HashMap<String, usize>,
+        circular: &HashSet<Pos>,
+    ) {
+        let (left, rest) = self.sheets.split_at_mut(i);
+        let (sheet, right) = rest.split_first_mut().unwrap();
+        sheet.recalc_with(
+            seeds,
+            |name| {
+                let &j = names.get(&name.to_lowercase())?;
+                if j < i {
+                    left.get(j)
+                } else {
+                    right.get(j.checked_sub(i + 1)?)
+                }
+            },
+            circular,
+        );
+    }
+
+    pub fn set_cell_with_link(
+        &mut self,
+        pos: Pos,
+        input: &str,
+        format: Option<CellFormat>,
+        hyperlink: Option<CellHyperlink>,
+    ) {
+        self.transact(&[pos], |s, p| {
+            s.set_cell_raw(
+                p,
+                input,
+                format.clone().unwrap_or_else(|| s.format(p)),
+                hyperlink.clone(),
+            );
+        });
+    }
+
     /// A workbook holding the worked example, so a fresh window shows a real
     /// sheet rather than an empty void.
     pub fn with_demo() -> Self {
@@ -507,11 +870,12 @@ impl Workbook {
 
     pub fn add_sheet(&mut self) -> usize {
         let mut n = self.sheets.len() + 1;
-        while self.sheets.iter().any(|s| s.name == format!("Sheet{n}")) {
+        while self.sheet_index(&format!("Sheet{n}")).is_some() {
             n += 1;
         }
         self.sheets.push(Sheet::new(format!("Sheet{n}")));
         self.active = self.sheets.len() - 1;
+        self.recalc_all();
         self.active
     }
 
@@ -522,6 +886,7 @@ impl Workbook {
         }
         if let Some(s) = self.sheets.get_mut(index) {
             s.name = name.to_string();
+            self.recalc_all();
         }
     }
 
@@ -534,6 +899,7 @@ impl Workbook {
         // Undo history refers to sheet indices, which just shifted.
         self.undo.clear();
         self.redo.clear();
+        self.recalc_all();
     }
 
     pub fn open_loaded_sheet(&mut self, sheet: Sheet) {
@@ -541,35 +907,64 @@ impl Workbook {
         self.active = self.sheets.len() - 1;
         self.undo.clear();
         self.redo.clear();
+        self.recalc_all();
     }
 
     /// The one funnel every cell mutation goes through: snapshot, apply,
     /// recalculate, record undo.
     fn transact(&mut self, positions: &[Pos], mut f: impl FnMut(&mut Sheet, Pos)) {
-        if positions.is_empty() {
+        let active = self.active;
+        self.transact_multi(&[(active, positions.to_vec())], |sheets| {
+            for &pos in positions {
+                f(&mut sheets[active], pos);
+            }
+        });
+    }
+
+    /// Apply cell edits across sheets as one undo step. Declare every edited
+    /// position in `targets`; the closure uses the sheets' raw cell setters.
+    pub fn transact_multi(
+        &mut self,
+        targets: &[(usize, Vec<Pos>)],
+        apply: impl FnOnce(&mut [Sheet]),
+    ) {
+        let mut positions = vec![Vec::new(); self.sheets.len()];
+        for (i, cells) in targets {
+            positions[*i].extend_from_slice(cells);
+        }
+        let mut slices = Vec::new();
+        for (i, cells) in positions.iter_mut().enumerate() {
+            if !cells.is_empty() {
+                cells.sort_unstable();
+                cells.dedup();
+                slices.push(SheetUndoSlice {
+                    sheet: i,
+                    before: self.sheets[i].snapshot(cells),
+                    after: Vec::new(),
+                });
+            }
+        }
+        if slices.is_empty() {
             return;
         }
-        let sheet_idx = self.active;
-        let before = self.sheet().snapshot(positions);
-        {
-            let sheet = self.sheet_mut();
-            for p in positions {
-                f(sheet, *p);
-            }
-            sheet.recalc(positions);
+        apply(&mut self.sheets);
+        for slice in &mut slices {
+            slice.after = self.sheets[slice.sheet].snapshot(&positions[slice.sheet]);
         }
-        let after = self.sheet().snapshot(positions);
-        if before
-            .iter()
-            .zip(after.iter())
-            .all(|(b, a)| cells_equal(&b.1, &a.1))
-        {
-            return; // nothing actually changed; do not pollute the undo stack
+        self.recalc_workbook(positions);
+        slices.retain(|slice| {
+            slice
+                .before
+                .iter()
+                .zip(&slice.after)
+                .any(|(b, a)| !cells_equal(&b.1, &a.1))
+        });
+        if slices.is_empty() {
+            return;
         }
         self.undo.push(UndoEntry {
-            sheet: sheet_idx,
-            before,
-            after,
+            active_sheet: self.active,
+            slices,
         });
         self.redo.clear();
         if self.undo.len() > 500 {
@@ -583,7 +978,10 @@ impl Workbook {
     }
 
     pub fn clear_cells(&mut self, positions: &[Pos]) {
-        self.transact(positions, |s, p| s.write(p, ""));
+        self.transact(positions, |s, p| {
+            s.write(p, "");
+            s.set_hyperlink(p, None);
+        });
     }
 
     pub fn set_format(&mut self, positions: &[Pos], f: impl Fn(&mut CellFormat) + Copy) {
@@ -615,16 +1013,15 @@ impl Workbook {
         let src_cols = s1.1 - s0.1 + 1;
 
         // Read the source block once, before anything is written.
-        let mut template: Vec<(String, CellFormat)> = Vec::new();
+        let mut template = Vec::new();
         for r in s0.0..=s1.0 {
             for c in s0.1..=s1.1 {
-                let sheet = self.sheet();
-                template.push((sheet.input((r, c)).to_string(), sheet.format((r, c))));
+                template.push(self.sheet().cells.get(&(r, c)).cloned().unwrap_or_default());
             }
         }
 
         let mut positions = Vec::new();
-        let mut plan: HashMap<Pos, (String, CellFormat)> = HashMap::new();
+        let mut plan = HashMap::new();
         for r in d0.0..=d1.0 {
             for c in d0.1..=d1.1 {
                 // Cells inside the source block keep what they have.
@@ -636,18 +1033,20 @@ impl Workbook {
                 // or right.
                 let sr = (r as isize - s0.0 as isize).rem_euclid(src_rows as isize) as usize;
                 let sc = (c as isize - s0.1 as isize).rem_euclid(src_cols as isize) as usize;
-                let (input, fmt) = &template[sr * src_cols + sc];
+                let mut cell = template[sr * src_cols + sc].clone();
                 let drow = r as isize - (s0.0 + sr) as isize;
                 let dcol = c as isize - (s0.1 + sc) as isize;
-                let new_input = translate_input(input, drow, dcol);
+                if cell.ast.is_some() {
+                    cell.input = translate_input(&cell.input, drow, dcol);
+                    cell.literal = Value::Empty;
+                }
                 positions.push((r, c));
-                plan.insert((r, c), (new_input, fmt.clone()));
+                plan.insert((r, c), cell);
             }
         }
         self.transact(&positions, move |s, p| {
-            if let Some((input, fmt)) = plan.get(&p) {
-                s.write(p, input);
-                s.write_format(p, |f| *f = fmt.clone());
+            if let Some(cell) = plan.get(&p) {
+                s.write_cell(p, cell);
             }
         });
     }
@@ -660,12 +1059,22 @@ impl Workbook {
         !self.redo.is_empty()
     }
 
+    fn restore_entry(&mut self, entry: &UndoEntry, redo: bool) {
+        let mut seeds = vec![Vec::new(); self.sheets.len()];
+        for slice in &entry.slices {
+            let snap = if redo { &slice.after } else { &slice.before };
+            self.sheets[slice.sheet].restore(snap);
+            seeds[slice.sheet].extend(snap.iter().map(|(pos, _)| pos));
+        }
+        self.active = entry.active_sheet;
+        self.recalc_workbook(seeds);
+    }
+
     pub fn undo(&mut self) -> bool {
         let Some(entry) = self.undo.pop() else {
             return false;
         };
-        self.active = entry.sheet.min(self.sheets.len() - 1);
-        self.sheets[self.active].restore(&entry.before);
+        self.restore_entry(&entry, false);
         self.redo.push(entry);
         true
     }
@@ -674,8 +1083,7 @@ impl Workbook {
         let Some(entry) = self.redo.pop() else {
             return false;
         };
-        self.active = entry.sheet.min(self.sheets.len() - 1);
-        self.sheets[self.active].restore(&entry.after);
+        self.restore_entry(&entry, true);
         self.undo.push(entry);
         true
     }
@@ -684,7 +1092,13 @@ impl Workbook {
 fn cells_equal(a: &Option<Cell>, b: &Option<Cell>) -> bool {
     match (a, b) {
         (None, None) => true,
-        (Some(x), Some(y)) => x.input == y.input && x.format == y.format,
+        (Some(x), Some(y)) => {
+            x.input == y.input
+                && x.format == y.format
+                && x.hyperlink == y.hyperlink
+                && x.literal == y.literal
+                && x.ast.is_some() == y.ast.is_some()
+        }
         _ => false,
     }
 }
@@ -913,6 +1327,120 @@ mod tests {
     }
 
     // -- recalculation -----------------------------------------------------
+
+    #[test]
+    fn workbook_cross_sheet_recalc_and_multi_sheet_atomic_undo() {
+        let mut wb = Workbook::default();
+        wb.rename_sheet(0, "Quarterly VAT Summary");
+        let bank = wb.add_sheet();
+        wb.rename_sheet(bank, "Bank Transactions");
+        let expenses = wb.add_sheet();
+        wb.rename_sheet(expenses, "Money Out (Expenses)");
+        let link = |id: &str| {
+            Some(CellHyperlink {
+                target: id.to_owned(),
+                tooltip: Some(id.to_owned()),
+            })
+        };
+        let p = at("A1");
+        wb.set_cell_with_link(p, "2", None, link("old expense"));
+        assert!(wb.select_sheet_by_name("bank transactions"));
+        wb.set_cell_with_link(p, "1", None, link("old bank"));
+        wb.set_input(at("B1"), "VAT");
+        assert!(wb.select_sheet_by_name("Quarterly VAT Summary"));
+        wb.set_input(p, r#"=SUMIFS('Bank Transactions'!A1:A2,'Bank Transactions'!B1:B2,"VAT")+'Money Out (Expenses)'!A1"#);
+        wb.set_input(at("B1"), "=A1*2");
+        let summary = |wb: &Workbook| wb.sheets[0].value(at("B1"));
+        assert_eq!(summary(&wb), Value::Num(6.0));
+
+        wb.transact_multi(
+            &[(expenses, vec![p]), (bank, vec![p]), (bank, vec![p])],
+            |sheets| {
+                sheets[bank].set_cell_raw(p, "7", Default::default(), link("new bank"));
+                sheets[expenses].set_cell_raw(p, "5", Default::default(), link("new expense"));
+            },
+        );
+        assert_eq!(summary(&wb), Value::Num(24.0));
+        assert!(wb.select_sheet_by_name("Money Out (Expenses)"));
+        assert!(wb.undo());
+        assert_eq!(wb.active, 0);
+        for (i, input, target) in [(bank, "1", "old bank"), (expenses, "2", "old expense")] {
+            assert_eq!(wb.sheets[i].input(p), input);
+            assert_eq!(wb.sheets[i].hyperlink(p), link(target).as_ref());
+        }
+        assert_eq!(summary(&wb), Value::Num(6.0));
+        assert!(wb.redo());
+        assert_eq!(wb.active, 0);
+        for (i, input, target) in [(bank, "7", "new bank"), (expenses, "5", "new expense")] {
+            assert_eq!(wb.sheets[i].input(p), input);
+            assert_eq!(wb.sheets[i].hyperlink(p), link(target).as_ref());
+        }
+        assert_eq!(summary(&wb), Value::Num(24.0));
+
+        // A link-only edit is independently undoable.
+        wb.transact_multi(&[(bank, vec![p])], |sheets| {
+            sheets[bank].set_hyperlink(p, None)
+        });
+        assert!(wb.undo());
+        assert_eq!(wb.sheets[bank].hyperlink(p), link("new bank").as_ref());
+        assert!(!wb.select_sheet_by_name("missing"));
+    }
+
+    #[test]
+    fn workbook_orders_diamonds_and_recovers_from_sheet_cycles() {
+        let mut wb = Workbook::default();
+        for name in ["Left", "Right", "Source"] {
+            let i = wb.add_sheet();
+            wb.rename_sheet(i, name);
+        }
+        let p = at("A1");
+        wb.sheets[0].write(p, "=Left!A1+Right!A1");
+        wb.sheets[0].write(at("B1"), "=IFERROR(Left!A1,42)");
+        wb.sheets[1].write(p, "=Source!A1");
+        wb.sheets[1].write(at("B1"), "=Left!A1*2");
+        wb.sheets[2].write(p, "=Source!A1*3");
+        wb.sheets[3].write(p, "5");
+        wb.recalc_all();
+        assert_eq!(wb.sheets[0].value(p), Value::Num(20.0));
+        assert_eq!(wb.sheets[1].value(at("B1")), Value::Num(10.0));
+        wb.set_input(p, "=Left!A1");
+        assert_eq!(wb.sheets[1].value(p), Value::Err(ErrKind::Circ));
+        assert_eq!(wb.sheets[3].value(p), Value::Err(ErrKind::Circ));
+        assert_eq!(wb.sheets[0].value(p), Value::Err(ErrKind::Circ));
+        assert_eq!(wb.sheets[0].value(at("B1")), Value::Num(42.0));
+        wb.set_input(p, "6");
+        assert_eq!(wb.sheets[0].value(p), Value::Num(24.0));
+        assert_eq!(wb.sheets[1].value(at("B1")), Value::Num(12.0));
+    }
+
+    #[test]
+    fn conditional_ranges_follow_sparse_edits_across_rows_and_columns() {
+        let mut wb = Workbook::default();
+        let data = wb.add_sheet();
+        wb.rename_sheet(data, "Data");
+        // Populate both sides of the column-block boundary out of order.
+        for (addr, input) in [
+            ("B66", "VAT"),
+            ("D66", "12"),
+            ("A64", "VAT"),
+            ("C64", "7"),
+            ("A65", "Private"),
+            ("C65", "100"),
+            ("A66", "VAT"),
+            ("C66", "3"),
+        ] {
+            wb.sheets[data].write(at(addr), input);
+        }
+        wb.sheets[0].write(at("A1"), r#"=SUMIFS(Data!D70:C60,Data!B70:A60,"v?t")"#);
+        wb.sheets[0].write(at("A2"), r#"=COUNTIFS(Missing!A1:A2,"*")"#);
+        wb.recalc_all();
+        assert_eq!(wb.sheets[0].value(at("A1")), Value::Num(22.0));
+        assert_eq!(wb.sheets[0].value(at("A2")), Value::Err(ErrKind::Ref));
+        wb.clear_cells(&[at("B66"), at("A65"), at("A64")]);
+        assert_eq!(wb.sheets[0].value(at("A1")), Value::Num(3.0));
+        assert!(wb.undo());
+        assert_eq!(wb.sheets[0].value(at("A1")), Value::Num(22.0));
+    }
 
     #[test]
     fn editing_an_input_updates_dependents() {

@@ -143,7 +143,7 @@ fn open_streams(size: [u32; 2], fps: u32, kbps: u32, shape: Shape, done: &Sender
         // whole rate at their share of the pictures
         let share = if tiles { (w as f64 * h as f64) / (size[0] as f64 * size[1] as f64).max(1.0) } else { 1.0 / n as f64 };
         let codec = if hevc { StreamVideoCodec::Hevc } else { StreamVideoCodec::H264 };
-        let options = VideoStreamEncoderOptions { codec, width: w, height: h, fps: stream_fps, bitrate_kbps: share_kbps(kbps, share), keyint: 0, low_latency: true, full_chroma };
+        let options = VideoStreamEncoderOptions { codec, width: w, height: h, fps: stream_fps, bitrate_kbps: share_kbps(kbps, share), keyint: 0, low_latency: true, full_chroma, constrained_baseline: false };
         let tile = StreamTile { engine: i as u32 % engines, x0, y0, source_height: size[1] };
         specs.push(TileSpec { options, tile, tuning: StreamTuning { sharp, ..StreamTuning::default() } });
         list.push(Stream { share, x0, y0 });

@@ -1,0 +1,11 @@
+[package]
+name = "makepad-web-paint"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust stacking context painter, hit-tester, and software Canvas2D for the MakepadOS Web Browser"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+makepad-web-types = { path = "../types" }
+makepad-web-css = { path = "../css" }
+makepad-web-layout = { path = "../layout" }

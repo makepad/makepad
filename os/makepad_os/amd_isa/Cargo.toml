@@ -1,0 +1,28 @@
+# Standalone workspace: clean-room pure-Rust Makepad ShaderIR -> AMD GCN5 / RDNA2 / RDNA3
+# shader compiler and `MKPAMD1` binary container. Zero external crates, `#![forbid(unsafe_code)]`.
+[workspace]
+
+[package]
+name = "makepad-os-amd-isa"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Clean-room pure-Rust ShaderIR -> AMD GCN5/RDNA2/RDNA3 shader compiler"
+publish = false
+
+[lib]
+name = "makepad_os_amd_isa"
+path = "src/lib.rs"
+
+[dependencies]
+makepad-shader = { path = "../../../platform/shader" }
+makepad-os-core = { path = "../core" }
+makepad-os-amd = { path = "../amd" }
+
+[dev-dependencies]
+makepad-script = { path = "../../../platform/script" }
+makepad-hal = { path = "../../../platform/hal" }
+makepad-os-amd = { path = "../amd", features = ["mock-hw"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }

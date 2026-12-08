@@ -1617,6 +1617,37 @@ fn build_tree(tree: &mut DynamicTree, leaf_count: i32) -> i32 {
     stack[0].node_index
 }
 
+/// Ensure median-rebuild scratch (`leaf_indices`, `leaf_centers`) holds at
+/// least `min_proxies` entries so a deferred `dynamic_tree_rebuild` never
+/// allocates when `proxy_count` has not grown.
+pub(crate) fn dynamic_tree_ensure_rebuild_capacity(tree: &mut DynamicTree, min_proxies: i32) {
+    if min_proxies > tree.rebuild_capacity {
+        let new_capacity = max_int(min_proxies + min_proxies / 2, 16);
+        tree.leaf_indices.resize(new_capacity as usize, 0);
+        tree.leaf_centers.resize(new_capacity as usize, Vec3::ZERO);
+        tree.rebuild_capacity = new_capacity;
+    }
+}
+
+/// Ensure bottom-up refit scratch (`refit_stack`, `refit_order`) can hold the
+/// worst-case DFS frontier (`proxy_count`) and all internal nodes
+/// (`proxy_count - 1`) without allocating in `refit_and_clear_enlarged`, even
+/// if the tree deepens at constant `proxy_count`.
+pub(crate) fn dynamic_tree_ensure_refit_capacity(tree: &mut DynamicTree, min_proxies: i32) {
+    let min = min_proxies.max(0) as usize;
+    if min == 0 {
+        return;
+    }
+    if min > tree.refit_stack.capacity() {
+        let cap = (min + min / 2).max(16);
+        tree.refit_stack.reserve(cap.saturating_sub(tree.refit_stack.len()));
+    }
+    if min > tree.refit_order.capacity() {
+        let cap = (min + min / 2).max(16);
+        tree.refit_order.reserve(cap.saturating_sub(tree.refit_order.len()));
+    }
+}
+
 /// Rebuild the tree while retaining subtrees that haven't changed. Returns the
 /// number of boxes sorted. Not safe to access the tree during this operation
 /// because it may grow.
@@ -1627,13 +1658,7 @@ pub fn dynamic_tree_rebuild(tree: &mut DynamicTree, full_build: bool) -> i32 {
     }
 
     // Ensure capacity for rebuild space
-    if proxy_count > tree.rebuild_capacity {
-        let new_capacity = proxy_count + proxy_count / 2;
-
-        tree.leaf_indices = vec![0; new_capacity as usize];
-        tree.leaf_centers = vec![Vec3::ZERO; new_capacity as usize];
-        tree.rebuild_capacity = new_capacity;
-    }
+    dynamic_tree_ensure_rebuild_capacity(tree, proxy_count);
 
     let mut leaf_count = 0i32;
     let mut stack = [0i32; TREE_STACK_SIZE];
@@ -1720,6 +1745,8 @@ pub fn refit_and_clear_enlarged(tree: &mut DynamicTree) {
     if tree.root == NULL_INDEX || tree.node_count == 0 {
         return;
     }
+    let proxy_count = tree.proxy_count;
+    dynamic_tree_ensure_refit_capacity(tree, proxy_count);
 
     let mut stack = std::mem::take(&mut tree.refit_stack);
     let mut order = std::mem::take(&mut tree.refit_order);

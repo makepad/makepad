@@ -177,63 +177,23 @@ fn widget_node_impl(
         }
 
         if let Some(wrap_field) = &wrap_field {
-            tb.add("    fn walk(&mut self, cx:&mut Cx) -> Walk { self.")
+            tb.add("    fn delegate_wrap(&self) -> Option<&WidgetRef> { Some(&self.")
                 .ident(wrap_field)
-                .add(".walk(cx)}");
-            tb.add("    fn redraw(&mut self, cx:&mut Cx) { self.")
-                .ident(wrap_field)
-                .add(".redraw(cx)}");
-            tb.add("    fn set_scroll_pos(&mut self, cx:&mut Cx, v:Vec2d) { self.")
-                .ident(wrap_field)
-                .add(".set_scroll_pos(cx, v)}");
-            tb.add("    fn visible(&self)->bool{ self.")
-                .ident(wrap_field)
-                .add(".visible()}");
-            tb.add("    fn set_visible(&mut self, cx:&mut Cx, visible:bool){ self.")
-                .ident(wrap_field)
-                .add(".set_visible(cx, visible)}");
-            tb.add("    fn area(&self)->Area{ self.")
-                .ident(wrap_field)
-                .add(".area()}");
-            tb.add("   fn children(&self, visit:&mut dyn FnMut(LiveId, WidgetRef)){");
-            tb.add("       self.")
-                .ident(wrap_field)
-                .add(".children(visit)");
-            tb.add("   }");
-            tb.add("   fn cancel_children_impl(&self, visit:&mut dyn FnMut(LiveId, WidgetRef))->bool{");
-            tb.add("       self.visible() && self.")
-                .ident(wrap_field)
-                .add(".visit_cancel(visit)");
-            tb.add("   }");
-            tb.add("   fn search_scope(&self)->bool{");
-            tb.add("       self.")
-                .ident(wrap_field)
-                .add(".search_scope()");
-            tb.add("   }");
-            tb.add("   fn find_widgets_from_point(&self, cx:&Cx, point:DVec2, found:&mut dyn FnMut(&WidgetRef)){");
-            tb.add("       self.")
-                .ident(wrap_field)
-                .add(".find_widgets_from_point(cx, point, found)");
-            tb.add("   }");
-            // Selection API delegation through wrap field
-            tb.add("    fn selection_text_len(&self) -> usize { self.")
-                .ident(wrap_field)
-                .add(".selection_text_len() }");
-            tb.add("    fn selection_point_to_char_index(&self, cx: &Cx, abs: DVec2) -> Option<usize> { self.").ident(wrap_field).add(".selection_point_to_char_index(cx, abs) }");
-            tb.add("    fn selection_set(&mut self, anchor: usize, cursor: usize) { self.")
-                .ident(wrap_field)
-                .add(".selection_set(anchor, cursor) }");
-            tb.add("    fn selection_clear(&mut self) { self.")
-                .ident(wrap_field)
-                .add(".selection_clear() }");
-            tb.add("    fn selection_select_all(&mut self) { self.")
-                .ident(wrap_field)
-                .add(".selection_select_all() }");
-            tb.add("    fn selection_get_text_for_range(&self, start: usize, end: usize) -> String { self.").ident(wrap_field).add(".selection_get_text_for_range(start, end) }");
-            tb.add("    fn selection_get_full_text(&self) -> String { self.")
-                .ident(wrap_field)
-                .add(".selection_get_full_text() }");
+                .add(") }");
         } else {
+            if redraw_fields.is_empty() && deref_field.is_none() {
+                return Err(error(
+                    "Need either a field marked redraw or deref or wrap to find redraw method",
+                ));
+            }
+            if let Some(deref_field) = &deref_field {
+                tb.add("    fn delegate_node(&self) -> Option<&dyn Widget> { Some(&self.")
+                    .ident(deref_field)
+                    .add(") }");
+                tb.add("    fn delegate_node_mut(&mut self) -> Option<&mut dyn Widget> { Some(&mut self.")
+                    .ident(deref_field)
+                    .add(") }");
+            }
             if let Some(visible_field) = &visible_field {
                 tb.add("    fn visible(&self)->bool{ self.")
                     .ident(visible_field)
@@ -243,24 +203,13 @@ fn widget_node_impl(
                     .add(" != visible{self.")
                     .ident(visible_field)
                     .add(" = visible; self.redraw(cx);}}");
-            } else if let Some(deref_field) = &deref_field {
-                tb.add("    fn visible(&self)->bool{ self.")
-                    .ident(deref_field)
-                    .add(".visible()}");
-                tb.add("    fn set_visible(&mut self, cx:&mut Cx, visible:bool){ self.")
-                    .ident(deref_field)
-                    .add(".set_visible(cx, visible)}");
             }
 
             if let Some(area_field) = &area_field {
                 tb.add("    fn area(&self)->Area{ self.")
                     .ident(area_field)
                     .add(".area()}");
-            } else if let Some(deref_field) = &deref_field {
-                tb.add("    fn area(&self)->Area{ self.")
-                    .ident(deref_field)
-                    .add(".area()}");
-            } else if !redraw_fields.is_empty() {
+            } else if deref_field.is_none() && !redraw_fields.is_empty() {
                 tb.add("    fn area(&self)->Area{ self.")
                     .ident(&redraw_fields[0])
                     .add(".area()}");
@@ -270,12 +219,6 @@ fn widget_node_impl(
                 tb.add("    fn walk(&mut self, _cx:&mut Cx) -> Walk { self.")
                     .ident(walk_field)
                     .add("}");
-            } else if let Some(deref_field) = &deref_field {
-                tb.add("    fn walk(&mut self, cx:&mut Cx) -> Walk { self.")
-                    .ident(deref_field)
-                    .add(".walk(cx)}");
-            } else {
-                tb.add("    fn walk(&mut self, cx:&mut Cx) -> Walk { Walk::default()}");
             }
             if !redraw_fields.is_empty() {
                 tb.add("    fn redraw(&mut self, cx:&mut Cx) {");
@@ -283,14 +226,6 @@ fn widget_node_impl(
                     tb.add("    self.").ident(&redraw_field).add(".redraw(cx);");
                 }
                 tb.add("    }");
-            } else if let Some(deref_field) = &deref_field {
-                tb.add("    fn redraw(&mut self, cx:&mut Cx) { self.")
-                    .ident(deref_field)
-                    .add(".redraw(cx)}");
-            } else {
-                return Err(error(
-                    "Need either a field marked redraw or deref or wrap to find redraw method",
-                ));
             }
             if !layer_fields.is_empty() {
                 tb.add("    fn layer_areas(&self) -> Vec<(&'static str, Area)> { vec![");
@@ -298,11 +233,6 @@ fn widget_node_impl(
                     tb.add(&format!("(\"{0}\", self.{0}.area()),", layer_field));
                 }
                 tb.add("    ] }");
-            }
-            if let Some(deref_field) = &deref_field {
-                tb.add("    fn set_scroll_pos(&mut self, cx:&mut Cx, v:Vec2d) { self.")
-                    .ident(deref_field)
-                    .add(".set_scroll_pos(cx, v)}");
             }
             if !find_fields.is_empty() {
                 // A field's own widget (a `WidgetRef`) is a child, unnamed (a path skips it): it
@@ -392,44 +322,6 @@ fn widget_node_impl(
                     }
                     tb.add("    }");
                 }
-            } else if let Some(deref_field) = &deref_field {
-                tb.add("   fn children(&self, visit:&mut dyn FnMut(LiveId, WidgetRef)){");
-                tb.add("       self.")
-                    .ident(deref_field)
-                    .add(".children(visit)");
-                tb.add("   }");
-                tb.add("   fn cancel_children_impl(&self, visit:&mut dyn FnMut(LiveId, WidgetRef))->bool{");
-                tb.add("       self.visible() && self.")
-                    .ident(deref_field).add(".visit_cancel(visit)");
-                tb.add("   }");
-                tb.add("   fn search_scope(&self)->bool{");
-                tb.add("       self.")
-                    .ident(deref_field)
-                    .add(".search_scope()");
-                tb.add("   }");
-                tb.add("   fn find_widgets_from_point(&self, cx:&Cx, point:DVec2, found:&mut dyn FnMut(&WidgetRef)){");
-                tb.add("       self.")
-                    .ident(deref_field)
-                    .add(".find_widgets_from_point(cx, point, found)");
-                tb.add("   }");
-                // Selection API delegation through deref field
-                tb.add("    fn selection_text_len(&self) -> usize { self.")
-                    .ident(deref_field)
-                    .add(".selection_text_len() }");
-                tb.add("    fn selection_point_to_char_index(&self, cx: &Cx, abs: DVec2) -> Option<usize> { self.").ident(deref_field).add(".selection_point_to_char_index(cx, abs) }");
-                tb.add("    fn selection_set(&mut self, anchor: usize, cursor: usize) { self.")
-                    .ident(deref_field)
-                    .add(".selection_set(anchor, cursor) }");
-                tb.add("    fn selection_clear(&mut self) { self.")
-                    .ident(deref_field)
-                    .add(".selection_clear() }");
-                tb.add("    fn selection_select_all(&mut self) { self.")
-                    .ident(deref_field)
-                    .add(".selection_select_all() }");
-                tb.add("    fn selection_get_text_for_range(&self, start: usize, end: usize) -> String { self.").ident(deref_field).add(".selection_get_text_for_range(start, end) }");
-                tb.add("    fn selection_get_full_text(&self) -> String { self.")
-                    .ident(deref_field)
-                    .add(".selection_get_full_text() }");
             }
         }
         tb.add("}");
@@ -468,11 +360,7 @@ fn widget_register_impl(
         .add("{");
     tb.add("    fn register_widget(vm: &mut ScriptVm)->ScriptValue{");
     tb.add("        register_widget!(vm.cx_mut(), ").ident(struct_name).add(");");
-    tb.add("        let value = Self::script_proto(vm);");
-    tb.add("        ScriptValue::script_proto(vm);");
-    tb.add("        vm.heap_mut().define_type_property(value.into(), live_id!(a11y), ScriptValue::script_type_id_static());");
-    tb.add("        vm.heap_mut().freeze_component(value.into());");
-    tb.add("        value");
+    tb.add("        register_widget!(").punct("@").add("finish vm, Self::script_proto)");
     tb.add("    }");
     tb.add("}");
 }

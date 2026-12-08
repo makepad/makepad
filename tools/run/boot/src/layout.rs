@@ -4,7 +4,7 @@
 //! repeated errors folded into groups. Logical points (dp on Android).
 use crate::{
     document::{Line, Role},
-    caption::Caption, groups, Action, Card, Environment, Layout, Mode, Renderer, State, TextLine,
+    caption::Caption, groups, Action, Card, Environment, HostUpdate, HostUpdatePhase, Layout, Mode, Renderer, State, TextLine,
 };
 
 use makepad_script::{id, LiveId};
@@ -71,6 +71,60 @@ pub(crate) fn choice_text(choice: &str, main: bool, keeps_state: bool) -> (&'sta
     }
 }
 
+fn cut(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(n.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// The loader's own update in one line: the update view's subtitle and the boot field's status.
+pub fn format_host_update(u: &HostUpdate) -> String {
+    match u.phase {
+        HostUpdatePhase::Building if !u.waiting.is_empty() => format!("Waiting for {} · {} s", u.waiting, u.elapsed_secs),
+        HostUpdatePhase::Building if u.total > 0 && !u.building.is_empty() => {
+            format!("Building new JIT {}/{}: {} · {} s", u.done, u.total, cut(&u.building, 32), u.elapsed_secs)
+        }
+        HostUpdatePhase::Building if u.total > 0 => format!("Building new JIT {}/{} · {} s", u.done, u.total, u.elapsed_secs),
+        HostUpdatePhase::Building => format!("Building new JIT · {} s", u.elapsed_secs),
+        HostUpdatePhase::Restarting => "New JIT built · restarting…".into(),
+        HostUpdatePhase::Failed => "Rebuild failed · fix the error below and retry".into(),
+        HostUpdatePhase::CannotBuild => u.detail.clone(),
+        HostUpdatePhase::Offered => "Press R or click Restart to rebuild and relaunch".into(),
+    }
+}
+
+/// The update view's phase (`Offered` when the run gave none).
+fn update_phase(state: &State) -> HostUpdatePhase {
+    state.host_update.as_ref().map_or(HostUpdatePhase::Offered, |u| u.phase)
+}
+
+/// The update view's subtitle: where the loader's update is, ahead of the errors' summary
+/// (`errors`, empty without any), so a retry's progress replaces the failure it answers.
+fn update_sub(state: &State, errors: String) -> String {
+    match &state.host_update {
+        Some(update) if errors.is_empty() => format_host_update(update),
+        Some(update) => format!("{} · {errors}", format_host_update(update)),
+        None => errors,
+    }
+}
+
+/// The update view's footer: its restart button's label (none while the update builds or
+/// restarts, a click then could start nothing; none where this loader cannot build itself), and
+/// the status line that stands where the button was.
+fn update_footer(state: &State) -> (Option<&'static str>, Option<String>) {
+    match update_phase(state) {
+        HostUpdatePhase::Offered => (state.can_restart.then_some("Restart to update"), None),
+        HostUpdatePhase::Failed => (state.can_restart.then_some("Retry update"), None),
+        HostUpdatePhase::Building => (None, state.host_update.as_ref().map(format_host_update)),
+        HostUpdatePhase::Restarting => (None, Some("Restarting…".into())),
+        HostUpdatePhase::CannotBuild => (None, None),
+    }
+}
+
 /// The Esc choice of the view over the app.
 pub(crate) const DISMISS_TEXT: (&str, &str) = ("Dismiss", "hides this view; a paused thread stays paused until you choose");
 
@@ -108,7 +162,13 @@ impl Renderer {
         let error_style = program.line(Role::Errors);
         let panic_style = program.line(Role::Panic);
         let hint_style = program.line(Role::Hints);
-        let hints = program.hints(state, self.input.as_deref());
+        let update = state.mode == Mode::Update;
+        // (no restart among the key hints while the update view offers none)
+        let hints = if update && update_footer(state).0.is_none() {
+            program.hints(&State { can_retry: false, can_restart: false, ..state.clone() }, self.input.as_deref())
+        } else {
+            program.hints(state, self.input.as_deref())
+        };
         let labels = [
             id!(tap_restart),
             id!(tap_copy),
@@ -216,7 +276,7 @@ impl Renderer {
         let rows = line.run.rows.min(2);
         y += rows as f32 * headline_style.height;
         layout.fixed_text.push(line);
-        let sub = if let Some(panic) = &state.parked {
+        let mut sub = if let Some(panic) = &state.parked {
             let mut parts = Vec::new();
             if !panic.location.is_empty() {
                 parts.push(format!("in {}", short_path(&panic.location)));
@@ -244,6 +304,9 @@ impl Renderer {
         } else {
             String::new()
         };
+        if update && state.parked.is_none() {
+            sub = update_sub(state, sub);
+        }
         if !sub.is_empty() && !tiny {
             let s = style(location_style, 11.0, if state.parked.is_some() { location_style.color } else { SOFT });
             let line = self.label(&sub, s, [x0, y + 2.0, width, 0.0], true);
@@ -254,14 +317,21 @@ impl Renderer {
 
         // ---- footer (fixed): key hints on desktop, buttons on touch
         let mut buttons = Vec::new();
-        if env.touch || state.mode == Mode::Update {
+        // the update view while it builds or restarts: its status, where the button was
+        let mut footer_status = None;
+        if env.touch || update {
             if self.input.is_some() {
                 buttons.push((Action::Submit, labels[4].clone()));
                 buttons.push((Action::Cancel, labels[5].clone()));
             } else {
-                if state.can_retry || state.can_restart {
-                    let label = if state.mode == Mode::Update { "Restart to update".into() } else { labels[0].clone() };
-                    buttons.push((Action::Restart, label));
+                if update {
+                    let (restart, status) = update_footer(state);
+                    if let Some(label) = restart {
+                        buttons.push((Action::Restart, label.to_string()));
+                    }
+                    footer_status = status;
+                } else if state.can_retry || state.can_restart {
+                    buttons.push((Action::Restart, labels[0].clone()));
                 }
                 if errors > 0 || state.parked.is_some() {
                     buttons.push((Action::Copy, labels[1].clone()));
@@ -282,8 +352,8 @@ impl Renderer {
         let button_rows = buttons.len().div_ceil(columns);
         let footer_height = if !buttons.is_empty() {
             button_rows as f32 * (sizes.action_height + gap)
-        } else if !env.touch {
-            let hint = self.label(&hints.to_uppercase(), hint_style, [x0, 0.0, width, 0.0], true);
+        } else if !env.touch || footer_status.is_some() {
+            let hint = self.label(&footer_status.as_deref().unwrap_or(&hints).to_uppercase(), hint_style, [x0, 0.0, width, 0.0], true);
             let h = hint.run.rows as f32 * hint_style.height + 10.0;
             let mut hint = hint;
             hint.position[1] = y_end - h + 6.0;
@@ -525,4 +595,105 @@ impl Renderer {
 
 fn style_size(base: Line, size: f32) -> Line {
     style(base, size, base.color)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Diagnostic;
+
+    /// The update view's layout of `state` on a desktop window: its cards.
+    fn cards(state: &State) -> Vec<Action> {
+        let mut writer = makepad_hal::CmdWriter::new(makepad_hal::session::HOST);
+        let dialect = makepad_hal::dialect::MSL;
+        let program = crate::Program::compile(&crate::Document::bundled(), dialect, 0, 1)
+            .unwrap_or_else(|e| panic!("{:?}", e.iter().map(|d| d.message.clone()).collect::<Vec<_>>()));
+        let mut renderer = Renderer {
+            active: Some(program),
+            pending: None,
+            generation: 1,
+            text: crate::text::Text::new(&mut writer).unwrap(),
+            layout: Layout::default(),
+            dirty: true,
+            redraw: true,
+            began: std::time::Instant::now(),
+            input: None,
+            selected: 0,
+            reveal_selection: false,
+            scroll: 0.0,
+            dialect,
+            bundled: true,
+            clear_errors_on_install: false,
+            icon_aspect: None,
+            pressed: None,
+            hovered: None,
+            layout_revision: 0,
+            presented_revision: 0,
+            presented_scroll: 0.0,
+            field: crate::field::Field::new(),
+            layer: crate::layer::Layer::new(),
+            instances: crate::InstanceBuffers::new(),
+        };
+        let env = Environment { touch: false, ..Environment::default() };
+        renderer.layout(state, [900.0, 600.0], env, &Caption::default());
+        renderer.layout.cards.iter().map(|c| c.action).collect()
+    }
+
+    fn update(phase: HostUpdatePhase) -> State {
+        State {
+            mode: Mode::Update,
+            domain: "The JIT itself changed (makepad_script_std) -- Restart to update".into(),
+            can_restart: true,
+            host_update: Some(HostUpdate { phase, ..HostUpdate::default() }),
+            ..State::default()
+        }
+    }
+
+    #[test]
+    fn update_mode_building_hides_restart_button_and_shows_progress() {
+        let mut state = update(HostUpdatePhase::Building);
+        state.host_update = Some(HostUpdate { phase: HostUpdatePhase::Building, done: 14, total: 42, building: "makepad-run".into(), elapsed_secs: 8, ..HostUpdate::default() });
+        assert!(!cards(&state).contains(&Action::Restart), "a build on its way still offers a restart to click");
+        let sub = update_sub(&state, String::new());
+        assert!(sub.contains("14/42: makepad-run") && sub.contains("8 s"), "{sub}");
+        assert_eq!(update_footer(&state), (None, Some(sub)), "the footer says the build where the button was");
+        // every state of a build has its own line, and a long unit name is cut
+        let says = |change: fn(&mut HostUpdate)| {
+            let mut u = state.host_update.clone().unwrap();
+            change(&mut u);
+            format_host_update(&u)
+        };
+        assert_eq!(says(|u| u.waiting = "another restart's build".into()), "Waiting for another restart's build · 8 s");
+        assert_eq!(says(|u| u.building.clear()), "Building new JIT 14/42 · 8 s");
+        assert_eq!(says(|u| u.total = 0), "Building new JIT · 8 s");
+        assert_eq!(says(|u| u.building = "x".repeat(40)), format!("Building new JIT 14/42: {}… · 8 s", "x".repeat(31)));
+        assert_eq!(says(|u| u.phase = HostUpdatePhase::Restarting), "New JIT built · restarting…");
+        // a retry's progress stands ahead of the failure it answers
+        assert!(update_sub(&state, "1 root cause".into()).starts_with("Building new JIT 14/42: makepad-run · 8 s · 1 root cause"));
+        // the offer, as before any of this: its button
+        let offered = update(HostUpdatePhase::Offered);
+        assert!(cards(&offered).contains(&Action::Restart), "the offer lost its button");
+        assert_eq!(update_footer(&offered), (Some("Restart to update"), None));
+        assert_eq!(update_footer(&State { host_update: None, ..offered }).0, Some("Restart to update"), "a run that says no phase offers the update");
+    }
+
+    #[test]
+    fn update_mode_cannot_build_hides_restart_button() {
+        let mut state = update(HostUpdatePhase::CannotBuild);
+        let detail = "This JIT cannot rebuild itself · rebuild it by hand: cargo run --profile host -p makepad-run --bin makepad -- run x";
+        state.host_update.as_mut().unwrap().detail = detail.into();
+        assert!(!cards(&state).contains(&Action::Restart), "a loader that cannot build itself shows a button that cannot work");
+        assert_eq!(update_sub(&state, String::new()), detail, "the view says how to rebuild by hand");
+        assert_eq!(update_footer(&state), (None, None));
+    }
+
+    #[test]
+    fn update_mode_failed_shows_retry_button() {
+        let mut state = update(HostUpdatePhase::Failed);
+        state.diagnostics = vec![Diagnostic::new("host rebuild", "", 0, 0, "rebuilding makepad FAILED")].into();
+        let cards = cards(&state);
+        assert!(cards.contains(&Action::Restart), "a failed rebuild cannot be retried: {cards:?}");
+        assert_eq!(update_footer(&state).0.map(str::to_uppercase).as_deref(), Some("RETRY UPDATE"));
+        assert!(update_sub(&state, "1 root cause".into()).starts_with("Rebuild failed"));
+    }
 }

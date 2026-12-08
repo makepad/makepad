@@ -353,6 +353,12 @@ pub fn derive_failures() -> Vec<String> {
     DERIVE_FAILED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or_else(Vec::new, |x| x.1.clone())
 }
 
+/// Forgets every derive failure and its dedup key, the registry stays: a check that loads its
+/// crates again in the same process (run.rs cmd_run_inner's retry) reports that load's alone.
+pub fn clear_all_derive_failures() {
+    *DERIVE_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// A warm check replaces failures belonging to reparsed files, including their dedup keys.
 pub fn clear_derive_failures(paths: &[String]) {
     if let Some((seen, msgs)) = DERIVE_FAILED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {

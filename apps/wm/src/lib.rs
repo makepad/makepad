@@ -4332,7 +4332,7 @@ impl App {
         let mobile = self.state_mut().style.target.mobile();
         let plain = mobile || std::env::var("MAKEPAD_WM_BACKDROP").is_ok_and(|n| n == "plain");
         let choice = backdrop::env_kind()
-            .filter(|_| index == 0 && !classic)
+            .filter(|_| index == 0)
             .or_else(|| (index == 0 && !classic && !plain).then_some(backdrop::Kind::WarpGrid))
             .map(backdrop::Choice::Procedural)
             .unwrap_or_else(|| if plain && index == 0 { backdrop::Choice::Plain } else { choices[index % choices.len()].clone() });

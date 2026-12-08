@@ -1,5 +1,6 @@
 // ported from N:rustc_infer/src/infer/unify_key.rs @8d1a764
 // ported from N:rustc_type_ir/src/ty_kind.rs @8d1a764
+use crate::next_solver::scratch::recycle_vec;
 use crate::consts::{Const};
 use crate::program::Prim;
 use crate::types::UniverseIndex;
@@ -43,9 +44,17 @@ impl FloatVarValue {
 #[derive(Clone, Copy)]
 pub(crate) struct ConstVar { parent: u32, rank: u32, value: ConstVariableValue }
 #[derive(Default)]
-pub struct ConstUnificationStorage { values: Vec<ConstVar> }
+pub struct ConstUnificationStorage {
+    mutations: u64,
+    values: Vec<ConstVar>,
+}
 pub struct ConstUnificationTable<'a> { storage: &'a mut ConstUnificationStorage, undo_log: &'a mut InferCtxtUndoLogs }
 impl ConstUnificationStorage {
+    pub(crate) fn reset_for_pool(&mut self) {
+        self.mutations = 0;
+        recycle_vec(&mut self.values, 64);
+    }
+
     pub(crate) fn with_log<'a>(&'a mut self, undo_log: &'a mut InferCtxtUndoLogs) -> ConstUnificationTable<'a> {
         ConstUnificationTable { storage: self, undo_log }
     }
@@ -54,8 +63,10 @@ impl ConstUnificationStorage {
     }
 }
 impl ConstUnificationTable<'_> {
+    pub fn mutations(&self) -> u64 { self.storage.mutations }
     pub fn len(&self) -> usize { self.storage.values.len() }
     pub fn new_key(&mut self, value: ConstVariableValue) -> u32 {
+        self.storage.mutations += 1;
         let vid = self.storage.values.len() as u32;
         self.storage.values.push(ConstVar { parent: vid, rank: 0, value });
         self.undo_log.push(UndoLog::ConstUnificationTable(vid, None));
@@ -76,6 +87,7 @@ impl ConstUnificationTable<'_> {
         self.storage.values[root as usize].value
     }
     pub fn union(&mut self, a: u32, b: u32) {
+        self.storage.mutations += 1;
         let mut a = self.find(a);
         let mut b = self.find(b);
         if a == b { return; }
@@ -88,6 +100,7 @@ impl ConstUnificationTable<'_> {
         if self.storage.values[a as usize].rank == self.storage.values[b as usize].rank { self.storage.values[a as usize].rank += 1; }
     }
     pub fn union_value(&mut self, vid: u32, value: ConstVariableValue) {
+        self.storage.mutations += 1;
         let root = self.find(vid);
         let value = self.storage.values[root as usize].value.unify_values(value);
         self.undo_log.push(UndoLog::ConstUnificationTable(root, Some(self.storage.values[root as usize])));
@@ -100,7 +113,12 @@ pub(crate) struct IntVar { parent: u32, rank: u32, value: IntVarValue }
 #[derive(Default)]
 pub struct IntUnificationStorage { values: Vec<IntVar> }
 pub struct IntUnificationTable<'a> { storage: &'a mut IntUnificationStorage, undo_log: &'a mut InferCtxtUndoLogs }
+
 impl IntUnificationStorage {
+    pub(crate) fn reset_for_pool(&mut self) {
+        recycle_vec(&mut self.values, 64);
+    }
+
     pub(crate) fn with_log<'a>(&'a mut self, undo_log: &'a mut InferCtxtUndoLogs) -> IntUnificationTable<'a> {
         IntUnificationTable { storage: self, undo_log }
     }
@@ -155,7 +173,12 @@ pub(crate) struct FloatVar { parent: u32, rank: u32, value: FloatVarValue }
 #[derive(Default)]
 pub struct FloatUnificationStorage { values: Vec<FloatVar> }
 pub struct FloatUnificationTable<'a> { storage: &'a mut FloatUnificationStorage, undo_log: &'a mut InferCtxtUndoLogs }
+
 impl FloatUnificationStorage {
+    pub(crate) fn reset_for_pool(&mut self) {
+        recycle_vec(&mut self.values, 64);
+    }
+
     pub(crate) fn with_log<'a>(&'a mut self, undo_log: &'a mut InferCtxtUndoLogs) -> FloatUnificationTable<'a> {
         FloatUnificationTable { storage: self, undo_log }
     }

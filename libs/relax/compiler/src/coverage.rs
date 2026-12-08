@@ -142,6 +142,7 @@ pub fn instrument(up: *const Unit, slot: u32, f: &mut Func) {
     }
     drop(record);
     retire(f);
+    f.digest = None;
 }
 
 /// Initializer slots are an implementation detail of evaluation, not Rust

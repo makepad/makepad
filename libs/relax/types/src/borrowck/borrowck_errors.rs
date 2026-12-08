@@ -1,5 +1,5 @@
 // ported from N:rustc_borrowck/src/{borrowck_errors,session_diagnostics}.rs @8d1a764
-use crate::mir::{BorrowKind, Location, Place, Region, Span};
+use crate::mir::{BorrowKind, Location, OwnedPlace, Place, Region, Span};
 
 /// Only error kinds, primary spans and short notes. Rendering belongs to C-NLL6.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,7 +125,7 @@ pub enum FvNote {
     Disjoint { proven: bool },
 }
 #[derive(Clone, Debug)]
-pub struct FvWho { pub callee: Option<crate::program::DefId>, pub is_closure: bool, pub parts: Vec<(Place, bool)> }
+pub struct FvWho { pub callee: Option<crate::program::DefId>, pub is_closure: bool, pub parts: Vec<(OwnedPlace, bool)> }
 
 /// Equality is the error's identity for de-duplication: kind and primary span.
 #[derive(Clone, Debug)]

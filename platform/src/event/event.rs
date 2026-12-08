@@ -397,9 +397,21 @@ pub enum Event {
     TrayClick(crate::tray::TrayClickEvent),
     /// The person clicked one of the app's notifications (see [`crate::notification`]).
     NotificationClick(crate::notification::NotificationClickEvent),
+    /// Bytes from the page that hosts this web app, on one of its channels (see
+    /// [`WebHostBytesEvent`]). Web only: a peer-shipped app's `hostBridge`.
+    WebHostBytes(WebHostBytesEvent),
 
     #[cfg(target_arch = "wasm32")]
     ToWasmMsg(ToWasmMsgEvent),
+}
+
+/// Bytes the page that hosts a web app sent it (its `hostBridge`, a MessagePort), on
+/// `channel`. Which channels exist and what they carry is between the app and that page;
+/// the app answers with `Cx::send_web_host_bytes`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WebHostBytesEvent {
+    pub channel: u32,
+    pub bytes: Vec<u8>,
 }
 
 /// The device's free memory fell under the UI's reserve, or a GPU allocation failed for
@@ -533,6 +545,7 @@ impl Event {
             91 => "TrayMenu",
             92 => "TrayClick",
             98 => "NotificationClick",
+            103 => "WebHostBytes",
             99 => "ArFrame",
             100 => "ArState",
             93 => "NativeLayer",
@@ -644,6 +657,7 @@ impl Event {
             Self::TrayMenu(_) => 91,
             Self::TrayClick(_) => 92,
             Self::NotificationClick(_) => 98,
+            Self::WebHostBytes(_) => 103,
             Self::ArFrame(_) => 99,
             Self::ArState(_) => 100,
             Self::NativeLayer(_) => 93,

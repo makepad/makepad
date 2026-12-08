@@ -467,15 +467,21 @@ impl Widget for Label {
         let text = node.text.get_or_insert_with(Default::default);
         makepad_platform::a11y::set_string(&mut text.content, self.text.as_ref());
         text.selection = self.selection.map_or((0, 0), |(a, b)| (a as u32, b as u32));
-        if let Some((rect, layout)) = &self.laid {
-            crate::semantics::text_layout(
-                text,
-                layout,
-                rect.pos + self.shift(cx),
-                self.draw_text.font_scale,
-                false,
-            );
+        if cx.a11y.wants_text_geometry() {
+            if let Some((rect, layout)) = &self.laid {
+                crate::semantics::text_layout(
+                    text,
+                    layout,
+                    rect.pos + self.shift(cx),
+                    self.draw_text.font_scale,
+                    false,
+                );
+                return;
+            }
         }
+        // The builder reuses nodes, including geometry from an earlier lookup.
+        text.lines.clear();
+        text.glyph_x.clear();
     }
 
     fn semantics_parts(&self, cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
@@ -1218,6 +1224,47 @@ mod pointer_capture_tests {
             _ => None,
         }).expect("the dispatched link press completed");
         (result, cx.global::<Option<usize>>().take())
+    }
+
+    #[test]
+    fn a11y_label_skips_text_geometry_when_disabled_and_restores_on_lookup() {
+        use makepad_platform::a11y::LookupSource;
+        use a11y_tree::consumer::{HOST, OS, REMOTE};
+
+        let (mut cx, root, note, mut target) = link_press_fixture();
+        let id = a11y_tree::NodeId::widget(note.widget_uid().0);
+        note.borrow_mut().unwrap().selection = Some((4, 7));
+        let mut check = |cx: &mut Cx, geometry| {
+            let tree = draw_link_tree(cx, &mut target, &root);
+            let node = tree.node(id).unwrap();
+            let text = node.text.as_ref().unwrap();
+            assert_eq!(node.name, "See #12 and #34");
+            assert_eq!(text.content, node.name);
+            assert_eq!(text.selection, (4, 7));
+            if geometry {
+                assert_eq!(text.lines.len(), 1);
+                assert!(text.glyph_x.is_empty());
+            } else {
+                assert!(text.lines.is_empty() && text.glyph_x.is_empty());
+            }
+        };
+        cx.a11y.set_consumers(OS);
+        check(&mut cx, true);
+        cx.a11y.set_text_geometry_enabled(false);
+        check(&mut cx, false);
+        for (source, query) in [
+            (LookupSource::Native(1), "name=See"),
+            (LookupSource::Native(2), ""),
+            (LookupSource::Host(3), ""),
+        ] {
+            assert!(cx.a11y.request_lookup(source, query));
+            check(&mut cx, true);
+            check(&mut cx, false);
+        }
+        for consumer in [REMOTE, HOST] {
+            cx.a11y.set_consumers(OS | consumer);
+            check(&mut cx, true);
+        }
     }
 
     #[test]

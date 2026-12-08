@@ -1,0 +1,21 @@
+# agent_vm_proto: the framed binary protocol between the agent micro-VM's guest
+# init and the Makepad host supervisor. It runs over virtio-vsock in a real VM
+# and over a loopback stream in host tests.
+#
+# No dependencies and no unsafe code: `core` and `alloc` only, so the MakepadOS
+# hypervisor can use the same codec. The `std` feature adds blocking
+# `Read`/`Write` helpers.
+
+[package]
+name = "makepad-agent-vm-proto"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "makepad_agent_vm_proto"
+path = "src/lib.rs"
+
+[features]
+default = ["std"]
+std = []

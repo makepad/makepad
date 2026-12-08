@@ -44,18 +44,21 @@ pub const SINGLE_USE_LIFETIMES: Lint = lint::lint("single_use_lifetimes");
 pub const UNUSED_VISIBILITIES: Lint = lint::lint("unused_visibilities");
 
 /// Item-level passes over the definitions of the checked crates marked in `own`.
-pub(crate) fn check_items(prog: &Program, tcx: &Tcx, own: &[bool], defs: &[DefId]) {
+/// `check_items` of the definitions `defs` the files `files` hold (lint_pass.rs
+/// `check_items_files`), the token lints only when `run_tokens`.
+pub(crate) fn check_items_in(prog: &Program, tcx: &Tcx, own: &[bool], defs: &[DefId], files: Option<&std::collections::HashSet<u32>>, run_tokens: bool) {
     if !lint::enabled() { return; }
     // the definitions on the pool (each one's lints are its own), the crates' module and token
     // passes beside them
     let items = || { lint::par_each(defs, |&d| check_item(prog, tcx, d)); };
     let modules = || {
         for (k, o) in own.iter().enumerate() {
-            if *o { special_module_name(prog, k as u32); }
+            let root_file = prog.mods[prog.crates[k].root_mod as usize].file;
+            if *o && lint::in_files(files, root_file) { special_module_name(prog, k as u32); }
         }
-        check_module_items(prog, own);
+        check_module_items_in(prog, own, files);
     };
-    let tokens = || token_lints(prog, own);
+    let tokens = || if run_tokens { token_lints(prog, own) };
     let passes: [(&'static str, &(dyn Fn() + Sync)); 3] = [("items", &items), ("modules", &modules), ("token_lints", &tokens)];
     let mut pt = crate::lint_dead::PartTimes::new("lint_early::check_items");
     for t in lint::par_each(&passes, |(name, pass)| {
@@ -65,6 +68,16 @@ pub(crate) fn check_items(prog: &Program, tcx: &Tcx, own: &[bool], defs: &[DefId
         pt
     }) { pt.add(t); }
     pt.report(own.iter().filter(|&&o| o).count());
+}
+
+/// `check_items_in`'s pass over the definitions `defs`, each one's reports and met expectations
+/// apart (a resident check keeps them by definition, check.rs).
+pub fn check_item_defs(prog: &Program, tcx: &Tcx, defs: &[DefId]) -> Vec<(DefId, Vec<lint::Reported>, Vec<(lint::AttrKey, u32)>)> {
+    if !lint::enabled() { return Vec::new(); }
+    lint::par_each(defs, |&d| {
+        let ((), reported, fulfilled) = lint::capture_scoped(|| check_item(prog, tcx, d));
+        (d, reported, fulfilled)
+    })
 }
 
 /// check_items of one definition.
@@ -83,7 +96,7 @@ fn check_item(prog: &Program, tcx: &Tcx, d: DefId) {
         | DefKind::Enum | DefKind::TypeAlias | DefKind::AssocTy | DefKind::ForeignTy | DefKind::Trait | DefKind::Impl
         | DefKind::Const | DefKind::Static | DefKind::AssocConst | DefKind::ForeignStatic) { return; }
     let mut w = W::new(prog, def.file, d);
-    w.names = Some(names(prog, tcx, d));
+    w.names_from = Some((tcx, d));
     w.item(def.item, def.kind);
     item_lints(prog, d);
 }
@@ -98,7 +111,7 @@ pub fn check_def(prog: &Program, tcx: &Tcx, def: DefId) {
     let d = prog.def(def);
     let ast = &prog.files[d.file as usize].ast;
     let mut w = W::new(prog, d.file, def);
-    w.names = Some(names(prog, tcx, def));
+    w.names_from = Some((tcx, def));
     match ast.item(d.item).kind {
         ItemKind::Fn(..) => {
             let Ok(Some(block)) = prog.fn_body(d.file, d.item) else { return };
@@ -209,12 +222,16 @@ fn attr_lints(prog: &Program, d: DefId) {
     let pf = &prog.files[def.file as usize];
     let ast = &pf.ast;
     // the node's attributes: the item's outer ones, then the inner ones of an out-of-line module's file
-    let mut all: Vec<(u32, Attr)> = Vec::new();
-    if !is_root { all.extend(ast.list(ast.item(def.item).attrs).iter().map(|a| (def.file, *a))); }
-    if is_root || named_mod {
+    let outer: &[Attr] = if is_root { &[] } else { ast.list(ast.item(def.item).attrs) };
+    let inner: Option<(u32, &[Attr])> = if is_root || named_mod {
         let m = &prog.mods[def.sub as usize];
-        if is_root || m.file != def.file { all.extend(prog.files[m.file as usize].ast.root_attrs.iter().map(|a| (m.file, *a))); }
-    }
+        (is_root || m.file != def.file).then(|| (m.file, &prog.files[m.file as usize].ast.root_attrs[..]))
+    } else { None };
+    // (most items carry no attribute: nothing below reads anything else)
+    if outer.is_empty() && inner.is_none_or(|(_, attrs)| attrs.is_empty()) { return; }
+    let mut all: Vec<(u32, Attr)> = Vec::new();
+    all.extend(outer.iter().map(|a| (def.file, *a)));
+    if let Some((file, attrs)) = inner { all.extend(attrs.iter().map(|a| (file, *a))); }
     let item = if is_root { None } else { Some(*ast.item(def.item)) };
     for &(file, a) in &all {
         let pf = &prog.files[file as usize];
@@ -284,11 +301,49 @@ fn special_module_name(prog: &Program, krate: u32) {
 /// token of the checked files' own text (the lint sees the identifiers of the tree and the
 /// tokens of macro definitions and calls: all of them are tokens of the source).
 fn token_lints(prog: &Program, own: &[bool]) {
-    use crate::lexer::T;
-    let mut seen_non_ascii: std::collections::HashSet<(u32, Vec<u8>)> = std::collections::HashSet::new();
-    for (f, pf) in prog.files.iter().enumerate() {
+    // the checked files, scanned on the pool; their findings are reported here in file and token
+    // order (the first file that writes a non-ASCII identifier of a crate reports it), as one
+    // thread scanning the files in turn reports them
+    let own_files: Vec<(usize, u32)> = (0..prog.files.len()).filter_map(|f| {
+        if !prog.is_current_version(f as u32) { return None; }
         let krate = prog.file_crate.get(f).copied().unwrap_or(u32::MAX);
-        if !own.get(krate as usize).copied().unwrap_or(false) { continue; }
+        own.get(krate as usize).copied().unwrap_or(false).then_some((f, krate))
+    }).collect();
+    let found = lint::par_each(&own_files, |&(f, krate)| token_lints_of_file(prog, f, krate));
+    emit_token_hits(prog, own_files.iter().zip(&found).map(|(&(f, krate), hits)| (f as u32, krate, &hits[..])));
+}
+
+/// The token lints' reports of `hits` ((file, its crate, what `token_lints_of_file` found there)),
+/// in the order given: file order, as `token_lints` reports them (each crate's first non-ASCII
+/// identifier is reported, the others are not).
+pub fn emit_token_hits<'h>(prog: &Program, hits: impl Iterator<Item = (u32, u32, &'h [TokenHit])>) {
+    let mut seen_non_ascii: std::collections::HashSet<(u32, &[u8])> = std::collections::HashSet::new();
+    for (f, krate, hits) in hits {
+        for hit in hits {
+            match hit {
+                TokenHit::Keyword { def, lint, pos, msg } => emit(prog, *def, lint, f, *pos, msg),
+                TokenHit::NonAscii { root, pos, raw } => {
+                    if seen_non_ascii.insert((krate, &raw[..])) { emit(prog, *root, &NON_ASCII_IDENTS, f, *pos, "identifier contains non-ASCII characters"); }
+                }
+            }
+        }
+    }
+}
+
+/// What `token_lints` finds in one file, in token order.
+#[derive(Clone)]
+pub enum TokenHit {
+    /// an identifier that is a keyword of a later edition, in `def`
+    Keyword { def: DefId, lint: &'static Lint, pos: u32, msg: String },
+    /// an identifier with non-ASCII characters (reported once per crate, at its root)
+    NonAscii { root: DefId, pos: u32, raw: Vec<u8> },
+}
+
+pub fn token_lints_of_file(prog: &Program, f: usize, krate: u32) -> Vec<TokenHit> {
+    use crate::lexer::T;
+    let mut hits = Vec::new();
+    let pf = &prog.files[f];
+    {
         let edition = pf.edition;
         // For sparse/compact mapped token tables, re-lex only this own file's authored prefix
         // into a temporary Vec (dropped at loop end) so we never materialize the full token table.
@@ -346,11 +401,9 @@ fn token_lints(prog: &Program, own: &[bool]) {
                         }
                         if let (Some((l, ed)), false) = (kw, after_dollar) {
                             let kwname = String::from_utf8_lossy(name);
-                            emit(prog, def, l, f as u32, t.lo, &format!("`{}{}` is a keyword in the {} edition", prefix, kwname, ed));
+                            hits.push(TokenHit::Keyword { def, lint: l, pos: t.lo, msg: format!("`{}{}` is a keyword in the {} edition", prefix, kwname, ed) });
                         }
-                        if non_ascii && seen_non_ascii.insert((krate, raw.to_vec())) {
-                            emit(prog, rt, &NON_ASCII_IDENTS, f as u32, t.lo, "identifier contains non-ASCII characters");
-                        }
+                        if non_ascii { hits.push(TokenHit::NonAscii { root: rt, pos: t.lo, raw: raw.to_vec() }); }
                     }
                 }
                 _ => {}
@@ -358,6 +411,7 @@ fn token_lints(prog: &Program, own: &[bool]) {
             prev = t.kind;
         }
     }
+    hits
 }
 
 fn tk(pf: &ParsedFile, i: usize) -> crate::lexer::Tok {
@@ -386,7 +440,7 @@ fn def_spans(prog: &Program, file: u32) -> Vec<(u32, u32, DefId)> {
     let mut out = Vec::new();
     for i in 0..prog.defs.len() {
         let d = prog.defs[i];
-        if d.file != file { continue; }
+        if d.file != file || !prog.is_live_def(DefId(i as u32)) { continue; }
         let named_mod = d.kind == DefKind::Mod && d.parent != crate::program::NO_DEF && prog.block_owner.get(&d.sub).is_none();
         if !(named_mod || matches!(d.kind, DefKind::Fn | DefKind::AssocFn | DefKind::ForeignFn | DefKind::Struct | DefKind::Union | DefKind::Enum
             | DefKind::TypeAlias | DefKind::AssocTy | DefKind::Trait | DefKind::Impl | DefKind::Const | DefKind::Static | DefKind::AssocConst | DefKind::ForeignStatic)) { continue; }
@@ -511,8 +565,10 @@ pub(crate) struct W<'a> {
     ellipsis_off: bool,
     /// the lifetime use analysis (unused_lifetimes / single_use_lifetimes), when it runs
     lt: Option<LtCx>,
-    /// the lifetime resolution of the definition (hidden lifetimes of paths)
-    names: Option<std::sync::Arc<crate::tcx::lifetime_resolve::LifetimeResolution>>,
+    /// whose lifetime resolution `names` holds (hidden lifetimes of paths); None: the walk reports none
+    names_from: Option<(&'a Tcx, DefId)>,
+    /// the lifetime resolution of that definition, asked for by the first type path that reads it
+    names: std::cell::OnceCell<std::sync::Arc<crate::tcx::lifetime_resolve::LifetimeResolution>>,
     /// the type a bound under walk constrains (`T` in `T: Drop`), for the `drop_bounds` text
     bound_self: String,
     /// inside `dyn ..` bounds / the return type (an opaque `impl Drop` is allowed)
@@ -525,7 +581,7 @@ fn is_lazy(op: BinOp) -> bool { matches!(op, BinOp::And | BinOp::Or) }
 impl<'a> W<'a> {
     pub(crate) fn new(prog: &'a Program, file: u32, def: DefId) -> W<'a> {
         let pf: &'a ParsedFile = &prog.files[file as usize];
-        W { prog, pf, ast: &pf.ast, file, def, stack: Vec::new(), cast_lt: Vec::new(), nb: HashMap::new(), self_ty_parens: false, labels: Vec::new(), cur: 0, ellipsis_off: false, lt: None, names: None, bound_self: String::new(), in_dyn: false, in_ret: false }
+        W { prog, pf, ast: &pf.ast, file, def, stack: Vec::new(), cast_lt: Vec::new(), nb: HashMap::new(), self_ty_parens: false, labels: Vec::new(), cur: 0, ellipsis_off: false, lt: None, names_from: None, names: std::cell::OnceCell::new(), bound_self: String::new(), in_dyn: false, in_ret: false }
     }
 
     fn emit(&self, l: &Lint, pos: u32, msg: &str) {
@@ -541,7 +597,7 @@ impl<'a> W<'a> {
     /// `Span::from_expansion` of the node starting at `pos`.
     fn from_exp(&self, pos: u32) -> bool { self.pf.expansion_kind(pos) != ExpnKind::Root }
 
-    fn kind(&self, e: ExprId) -> ExprKind { self.ast.expr(e).kind }
+    fn kind(&self, e: ExprId) -> ExprKind { self.ast.expr(e).kind() }
 
     fn peel_parens(&self, mut e: ExprId) -> ExprId {
         while let ExprKind::Paren(x) = self.kind(e) { e = x; }
@@ -798,7 +854,7 @@ impl<'a> W<'a> {
         }
         let v = *self.ast.expr(value);
         if parens {
-            match v.kind {
+            match v.kind() {
                 ExprKind::Paren(inner) => {
                     if !self.necessary(inner, ctx, followed_by_block)
                         && !self.from_exp(v.lo)
@@ -812,7 +868,7 @@ impl<'a> W<'a> {
                 _ => {}
             }
         } else {
-            match v.kind {
+            match v.kind() {
                 ExprKind::Block(b, label) if label.is_none() => {
                     let blk = *self.ast.block(b);
                     let stmts = self.ast.stmts(b);
@@ -828,9 +884,9 @@ impl<'a> W<'a> {
                     };
                     let ex = self.ast.expr(expr);
                     if !self.necessary(expr, ctx, followed_by_block)
-                        && (ctx != Ctx::AnonConst || (matches!(ex.kind, ExprKind::Lit(_)) && !self.from_exp(ex.lo)))
+                        && (ctx != Ctx::AnonConst || (matches!(ex.kind(), ExprKind::Lit(_)) && !self.from_exp(ex.lo)))
                         && ctx != Ctx::ClosureBody
-                        && !self.pf.bytes(v.lo, v.hi).contains(&b'\n')
+                        && !self.pf.bytes(v.lo, self.ast.expr_hi(value)).contains(&b'\n')
                         && !self.from_exp(v.lo)
                         && !self.from_exp(blk.lo)
                         // braces substituted into a macro_rules body (`Ok($b)` with `$b:block`) are the
@@ -919,7 +975,7 @@ impl<'a> W<'a> {
         let ast = self.ast;
         let ex = *ast.expr(e);
         self.cur = ex.lo;
-        if let ExprKind::Unary(UnOp::Neg, operand) = ex.kind { self.ambiguous_negative_literal(e, ex, operand); }
+        if let ExprKind::Unary(UnOp::Neg, operand) = ex.kind() { self.ambiguous_negative_literal(e, ex, operand); }
         let cast_lt = self.cast_followed_by_lt(e);
         if let Some(t) = cast_lt { self.cast_lt.push(t); }
         self.expr_pre(e, ex);
@@ -932,7 +988,7 @@ impl<'a> W<'a> {
     fn expr_pre(&mut self, e: ExprId, ex: Expr) {
         let ast = self.ast;
         // while_true
-        if let ExprKind::While(r) = ex.kind {
+        if let ExprKind::While(r) = ex.kind() {
             let w = *ast.row(r);
             let c = self.peel_parens(w.cond);
             if matches!(self.kind(c), ExprKind::Lit(LitKind::Bool(true))) && !self.from_exp(ast.expr(w.cond).lo) {
@@ -941,7 +997,7 @@ impl<'a> W<'a> {
         }
         // UnusedParens::check_expr (own part)
         let mut skip_generic_parens = false;
-        match ex.kind {
+        match ex.kind() {
             ExprKind::Let(pat, _) => self.pat_parens_in(pat, ex.lo),
             ExprKind::For(r) => self.pat_parens_in(ast.row(r).pat, ex.lo),
             ExprKind::If(cond, _, _) if matches!(self.kind(self.peel_parens(cond)), ExprKind::Let(..)) => {
@@ -957,7 +1013,7 @@ impl<'a> W<'a> {
         for parens in [true, false] {
             if parens && skip_generic_parens { continue; }
             let pat_ctx = parens;
-            let (value, ctx, fbb) = match ex.kind {
+            let (value, ctx, fbb) = match ex.kind() {
                 ExprKind::If(cond, _, _) if !matches!(self.kind(cond), ExprKind::Let(..)) || pat_ctx => (cond, Ctx::IfCond, true),
                 ExprKind::While(r) if !matches!(self.kind(ast.row(r).cond), ExprKind::Let(..)) || pat_ctx => (ast.row(r).cond, Ctx::WhileCond, true),
                 ExprKind::For(r) => (ast.row(r).iter, Ctx::ForIterExpr, true),
@@ -991,7 +1047,7 @@ impl<'a> W<'a> {
             self.delims(parens, value, ctx, fbb);
         }
         // UnusedBraces: `[x; { 3 }]`
-        if let ExprKind::Repeat(_, len) = ex.kind { self.delims(false, len, Ctx::AnonConst, false); }
+        if let ExprKind::Repeat(_, len) = ex.kind() { self.delims(false, len, Ctx::AnonConst, false); }
         let _ = e;
     }
 
@@ -1005,7 +1061,7 @@ impl<'a> W<'a> {
 
     fn expr_children(&mut self, _e: ExprId, ex: Expr) {
         let ast = self.ast;
-        match ex.kind {
+        match ex.kind() {
             ExprKind::Lit(_) | ExprKind::Underscore => {}
             ExprKind::Path(p) => self.path(&p),
             ExprKind::Continue(l) => self.use_label(l),
@@ -1288,13 +1344,13 @@ impl<'a> W<'a> {
     fn stmt_end(&self, s: &Stmt) -> Option<u32> {
         let ast = self.ast;
         match *s {
-            Stmt::Expr(_, e) => Some(ast.expr(e).hi),
-            Stmt::Attrs(r) => Some(ast.expr(ast.row(r).expr).hi),
+            Stmt::Expr(_, e) => Some(ast.expr_hi(e)),
+            Stmt::Attrs(r) => Some(ast.expr_hi(ast.row(r).expr)),
             Stmt::Item(i) => Some(ast.item(i).hi),
             Stmt::Let(r) => {
                 let l = *ast.row(r);
                 if let Some(e) = l.else_.get() { return Some(ast.block(e).hi); }
-                if let Some(x) = l.init.get() { return Some(ast.expr(x).hi); }
+                if let Some(x) = l.init.get() { return Some(ast.expr_hi(x)); }
                 self.pat_start(l.pat)
             }
             Stmt::Empty => None,
@@ -1315,7 +1371,7 @@ impl<'a> W<'a> {
         let Pat::Range(a, b, true) = range else { return false };
         let Some(b) = b.get() else { return false };
         // the tree keeps no mark of the spelling: the text between the endpoints
-        let from = match a.get() { Some(a) => ast.expr(a).hi, None => self.pat_start(p).unwrap_or(fallback) };
+        let from = match a.get() { Some(a) => ast.expr_hi(a), None => self.pat_start(p).unwrap_or(fallback) };
         let to = ast.expr(b).lo;
         if to <= from { return false; }
         let text = self.pf.bytes(from, to);
@@ -1537,7 +1593,10 @@ impl<'a> W<'a> {
     /// paths of expressions and patterns infer them).
     fn hidden_lifetimes(&self, p: &Path) {
         use crate::tcx::lifetime_resolve::LifetimeRes;
-        let Some(names) = &self.names else { return };
+        let Some((tcx, owner)) = self.names_from else { return };
+        // (`emit` reports nothing then: the resolution would be read for no report)
+        if self.lt.is_some() || !lint::enabled() { return; }
+        let names = self.names.get_or_init(|| names(self.prog, tcx, owner));
         let ast = self.ast;
         for (i, seg) in ast.segs(p.segs).iter().enumerate() {
             match names.path(p.segs.lo + i as u32, 0) {
@@ -1910,7 +1969,8 @@ pub const MISMATCHED_LIFETIME_SYNTAXES: Lint = lint::lint("mismatched_lifetime_s
 pub const ELIDED_LIFETIMES_IN_PATHS: Lint = lint::lint("elided_lifetimes_in_paths");
 
 /// The lifetime resolution of a definition's signature and body.
-pub(crate) fn names(prog: &Program, tcx: &Tcx, d: DefId) -> Arc<LifetimeResolution> { tcx.resolve_lifetime_names(prog, d) }
+/// (with a lazily parsed fn body's own: the lints read the body's lifetimes)
+pub(crate) fn names(prog: &Program, tcx: &Tcx, d: DefId) -> Arc<LifetimeResolution> { tcx.resolve_lifetime_names_with_body(prog, d) }
 
 /// Reports `lint` at the token at `pos`, where rustc puts the lint: a token of a `macro_rules!`
 /// body defined in the same file at its place in the definition.
@@ -2243,7 +2303,7 @@ fn impl_trait_redundant_captures(prog: &Program, tcx: &Tcx, d: DefId) {
                 GenericArgKind::Type(ty) => if let Ty::Path(p) = *ast.ty(ty) {
                     if let Some(sg) = ast.segs(p.segs).last() { named.push(pf.seg_text(*sg).to_string()); }
                 },
-                GenericArgKind::Const(e) => if let ExprKind::Path(p) = ast.expr(e).kind {
+                GenericArgKind::Const(e) => if let ExprKind::Path(p) = ast.expr(e).kind() {
                     if let Some(sg) = ast.segs(p.segs).last() { named.push(pf.seg_text(*sg).to_string()); }
                 },
                 _ => {}
@@ -2301,7 +2361,7 @@ fn sig_lifetime_variances(prog: &Program, tcx: &Tcx, d: DefId, nm: &LifetimeReso
                 Ty::Path(p) => self.path(p, ctx),
                 Ty::ImplTrait(b) => {
                     // an opaque type captures its lifetimes invariantly
-                    if let Some(ids) = self.prog.node_id_to_def_id.get(&(self.pf_index(), relax_front::def_collector::NodeId::OpaqueTy(t))).and_then(|o| self.captured.get(&o.0)) {
+                    if let Some(ids) = self.prog.node_def_in_owner(None, self.pf_index(), relax_front::def_collector::NodeId::OpaqueTy(t)).and_then(|o| self.captured.get(&o.0)) {
                         for &id in ids.clone().iter() { self.record(Some(LifetimeRes::Param(id)), V::Inv); }
                     }
                     self.bounds(b, ctx);
@@ -2358,7 +2418,7 @@ fn sig_lifetime_variances(prog: &Program, tcx: &Tcx, d: DefId, nm: &LifetimeReso
                     if matches!(adef.kind, DefKind::Struct | DefKind::Enum | DefKind::Union) {
                         if let Some(adt) = self.tcx.adts.get(&a) {
                             let variances = self.tcx.variances_of(self.prog, a);
-                            let idx = adt.generic_indices.clone();
+                            let idx = adt.generic_indices().clone();
                             let (mut li, mut ti) = (0usize, 0usize);
                             let mut k = 0;
                             // hidden lifetime arguments (`Foo` for `Foo<'a>`)
@@ -2556,7 +2616,7 @@ fn impl_trait_overcaptures(prog: &Program, tcx: &Tcx, d: DefId) {
     for (t, binders) in found {
         let Ty::ImplTrait(b) = *ast.ty(t) else { continue };
         if ast.list(b).iter().any(|x| matches!(x, Bound::Use(_))) { continue; }
-        let Some(&opaque) = prog.node_id_to_def_id.get(&(def.file, relax_front::def_collector::NodeId::OpaqueTy(t))) else { continue };
+        let Some(opaque) = prog.node_def_in_owner(None, def.file, relax_front::def_collector::NodeId::OpaqueTy(t)) else { continue };
         let caps: &[crate::types::LifetimeId] = captured.get(&opaque.0).map_or(&[], |v| &v[..]);
         // the lifetimes in scope: the item's, and those of the binders around the opaque
         let mut uncaptured: Vec<(crate::types::LifetimeId, bool)> = in_scope.iter().filter(|id| !caps.contains(id)).map(|&id| (id, false)).collect();
@@ -2748,9 +2808,16 @@ fn redundant_lifetimes(prog: &Program, tcx: &Tcx, d: DefId) {
         DefKind::Struct | DefKind::Union | DefKind::Enum | DefKind::Trait | DefKind::Fn | DefKind::Const | DefKind::Impl => {}
         DefKind::AssocFn | DefKind::AssocTy | DefKind::AssocConst => {
             let p = prog.def(def.parent);
-            if p.kind == DefKind::Impl && tcx.impl_trait.contains_key(&def.parent) { return; }
+            if p.kind == DefKind::Impl && tcx.impl_trait(prog, def.parent).is_some() { return; }
         }
         _ => return,
+    }
+    // only a named lifetime the item itself declares can be redundant (`named_in_scope`'s own ones
+    // are the lifetime parameters of its generics): without one the resolution is not asked for.
+    // (A trait method's synthesized `impl Trait` type resolves as its fn: left to the resolution.)
+    if !prog.impl_trait_in_trait_data.contains_key(&d) {
+        let generics = crate::tcx::resolve_bound_vars::owner_generics(prog, d);
+        if !prog.files[def.file as usize].ast.list(generics.params).iter().any(|p| matches!(p.kind, GenericParamKind::Lifetime(_))) { return; }
     }
     let nm = names(prog, tcx, d);
     let scope = nm.named_in_scope();
@@ -2770,7 +2837,7 @@ fn redundant_lifetimes(prog: &Program, tcx: &Tcx, d: DefId) {
     // a built-in derive's impl copies the type's generics with their spans (rustc deriving/generic):
     // its parameter is reported where the type declares it
     let derived_from = if def.kind == DefKind::Impl && lint::derived(prog, d) {
-        tcx.impl_self.get(&d).and_then(|t| match tcx.tys.kind(*t) { crate::types::TyKind::Adt(a, ..) => Some(*a), _ => None })
+        tcx.impl_self(prog, d).and_then(|t| match tcx.tys.kind(t) { crate::types::TyKind::Adt(a, ..) => Some(*a), _ => None })
             .map(|a| (prog.def(a).file, names(prog, tcx, a).named_in_scope()))
     } else { None };
     let mut shadowed = vec![false; n];
@@ -3278,10 +3345,13 @@ fn doc_attr(prog: &Program, n: &AttrNode, file: u32, apos: u32, args: &Args, emi
 
 /// The attribute checks of the `use` and `extern crate` items of every module of the checked
 /// crates (they own no definition: the module's scope gives their lint levels).
-pub fn check_module_items(prog: &Program, own: &[bool]) {
+pub fn check_module_items(prog: &Program, own: &[bool]) { check_module_items_in(prog, own, None) }
+
+/// `check_module_items` of the modules whose items the files `files` hold (None: all).
+fn check_module_items_in(prog: &Program, own: &[bool], files: Option<&std::collections::HashSet<u32>>) {
     for i in 0..prog.defs.len() {
         let def = prog.defs[i];
-        if def.kind != DefKind::Mod || !own.get(def.krate as usize).copied().unwrap_or(false) { continue; }
+        if def.kind != DefKind::Mod || !prog.is_live_def(DefId(i as u32)) || !own.get(def.krate as usize).copied().unwrap_or(false) { continue; }
         if prog.block_owner.get(&def.sub).is_some() { continue; }
         let d = DefId(i as u32);
         let m = &prog.mods[def.sub as usize];
@@ -3295,6 +3365,7 @@ pub fn check_module_items(prog: &Program, own: &[bool]) {
                 _ => continue,
             }
         };
+        if !lint::in_files(files, file) { continue; }
         let ast = &prog.files[file as usize].ast;
         for it in items {
             let item = ast.item(it);
@@ -3564,7 +3635,7 @@ pub const MISSING_DOCS: Lint = lint::lint("missing_docs");
 /// `#[cfg_attr(pred,)]` (the parser records it under `makepad check`): rustc_expand config.rs.
 fn cfg_attr_empties(prog: &Program, own: &[bool]) {
     for (path, pos) in crate::macros::uses::take_cfg_attr_empty() {
-        let Some(file) = prog.file_paths.iter().position(|p| *p == path) else { continue };
+        let Some(file) = prog.current_file_by_path(&path, None) else { continue };
         let krate = prog.file_crate.get(file).copied().unwrap_or(u32::MAX);
         if !own.get(krate as usize).copied().unwrap_or(false) { continue; }
         let def = enclosing_def(prog, file as u32, pos, krate);
@@ -3579,7 +3650,7 @@ pub const VARARGS_WITHOUT_PATTERN: Lint = lint::lint("varargs_without_pattern");
 fn varargs_without_patterns(prog: &Program, own: &[bool]) {
     let mut seen = std::collections::HashSet::new();
     for (path, pos) in crate::macros::uses::take_varargs_without_pattern() {
-        let Some(file) = prog.file_paths.iter().position(|p| *p == path) else { continue };
+        let Some(file) = prog.current_file_by_path(&path, None) else { continue };
         let krate = prog.file_crate.get(file).copied().unwrap_or(u32::MAX);
         if !own.get(krate as usize).copied().unwrap_or(false) || !seen.insert((file, pos)) { continue; }
         emit(prog, crate_root(prog, krate), &VARARGS_WITHOUT_PATTERN, file as u32, pos, "missing pattern for `...` argument");
@@ -3590,7 +3661,7 @@ pub const NAMED_ARGUMENTS_USED_POSITIONALLY: Lint = lint::lint("named_arguments_
 
 fn named_args_positional(prog: &Program, own: &[bool]) {
     for (path, pos, name) in crate::macros::uses::take_named_arg_positional() {
-        let Some(file) = prog.file_paths.iter().position(|p| *p == path) else { continue };
+        let Some(file) = prog.current_file_by_path(&path, None) else { continue };
         let krate = prog.file_crate.get(file).copied().unwrap_or(u32::MAX);
         if !own.get(krate as usize).copied().unwrap_or(false) { continue; }
         if lint::external(prog, file as u32, pos) { continue; }
@@ -3636,7 +3707,7 @@ fn macro_expanded_macro_exports(prog: &Program, own: &[bool]) {
         let krate = prog.mods[im.module as usize].krate;
         let root = prog.crates[krate as usize].root_mod;
         let Some(&(SegKind::Ident, last)) = im.segs.last() else { continue };
-        let Some(&mac) = prog.mods[root as usize].macros.get(&last) else { continue };
+        let Some(&mac) = prog.mods[root as usize].macros().get(&last) else { continue };
         let edition = prog.crates[krate as usize].edition;
         let Some(parent) = prog.resolve_mod_path(im.module, im.global, &im.segs[..im.segs.len() - 1], edition < 2018, true) else { continue };
         if parent != prog.mods[root as usize].def { continue; }
@@ -3648,8 +3719,8 @@ fn macro_expanded_macro_exports(prog: &Program, own: &[bool]) {
     }
     // macro calls through a module path (the parser records them under `makepad check`)
     for (path, pos, def_path, def_pos) in crate::macros::uses::take_abs_path_macro_calls() {
-        let Some(file) = prog.file_paths.iter().position(|p| *p == path) else { continue };
-        let Some(def_file) = prog.file_paths.iter().position(|p| *p == def_path) else { continue };
+        let Some(file) = prog.current_file_by_path(&path, None) else { continue };
+        let Some(def_file) = prog.current_file_by_path(&def_path, None) else { continue };
         let krate = prog.file_crate.get(file).copied().unwrap_or(u32::MAX);
         if !own.get(krate as usize).copied().unwrap_or(false) || !expanded_def(def_file as u32, def_pos) || !seen.insert((file as u32, pos)) { continue; }
         let def = enclosing_def(prog, file as u32, prog.files[file].lint_pos(pos), krate);
@@ -3697,11 +3768,11 @@ pub const SEMICOLON_IN_EXPRESSIONS_FROM_MACROS: Lint = lint::lint("semicolon_in_
 fn trailing_semis(prog: &Program, own: &[bool]) {
     let mut seen = std::collections::HashSet::new();
     for t in crate::macros::uses::take_trailing_semis() {
-        let Some(file) = prog.file_paths.iter().position(|p| *p == t.file) else { continue };
+        let Some(file) = prog.current_file_by_path(&t.file, None) else { continue };
         let krate = prog.file_crate.get(file).copied().unwrap_or(u32::MAX);
         if !own.get(krate as usize).copied().unwrap_or(false) { continue; }
         // `is_local`: the macro is defined in the crate that calls it
-        let local = prog.file_paths.iter().position(|p| *p == t.def_file).is_some_and(|f| prog.file_crate.get(f).copied() == Some(krate));
+        let local = prog.current_file_by_path(&t.def_file, None).is_some_and(|f| prog.file_crate.get(f).copied() == Some(krate));
         if !local { continue; }
         if !seen.insert((file, t.semi, t.call)) { continue; }
         let pf = &prog.files[file];
@@ -3720,7 +3791,7 @@ pub const INCOMPLETE_INCLUDE: Lint = lint::lint("incomplete_include");
 fn incomplete_includes(prog: &Program, own: &[bool]) {
     let mut seen = std::collections::HashSet::new();
     for (path, call) in crate::macros::uses::take_incomplete_include() {
-        let Some(file) = prog.file_paths.iter().position(|p| *p == path) else { continue };
+        let Some(file) = prog.current_file_by_path(&path, None) else { continue };
         let krate = prog.file_crate.get(file).copied().unwrap_or(u32::MAX);
         if !own.get(krate as usize).copied().unwrap_or(false) || !seen.insert((file, call)) { continue; }
         let pf = &prog.files[file];
@@ -3741,7 +3812,7 @@ fn meta_variable_misuse(prog: &Program, own: &[bool]) {
     for (_, defs) in prog.macros.defs.iter() {
         for d in defs {
             if d.builtin != 0 || d.def_file.is_empty() { continue; }
-            let Some(file) = prog.file_paths.iter().position(|p| *p == d.def_file) else { continue };
+            let Some(file) = prog.current_file_by_path(&d.def_file, None) else { continue };
             let krate = prog.file_crate.get(file).copied().unwrap_or(u32::MAX);
             if !own.get(krate as usize).copied().unwrap_or(false) || d.def_pos >= prog.files[file].src_len || !seen.insert((file, d.def_pos)) { continue; }
             let Some(found) = relax_front::macro_check::check_meta_variables(d) else { continue };
@@ -3783,7 +3854,7 @@ pub fn finish(prog: &Program, own: &[bool]) {
 fn unused_macros(prog: &Program, own: &[bool]) {
     let (defs, used) = crate::macros::uses::take();
     if defs.is_empty() { return; }
-    let own_file = |i: usize| own.get(prog.file_crate.get(i).copied().unwrap_or(u32::MAX) as usize).copied().unwrap_or(false);
+    let own_file = |i: usize| prog.is_current_version(i as u32) && own.get(prog.file_crate.get(i).copied().unwrap_or(u32::MAX) as usize).copied().unwrap_or(false);
     // Bodies nothing demanded are never expanded, so an invocation inside one leaves no record:
     // a macro whose `name!` is written anywhere in the checked crates counts as used: its name
     // after no word byte, then spaces and a `!` that is not `!=`.
@@ -3829,11 +3900,13 @@ fn unused_macros(prog: &Program, own: &[bool]) {
     };
     // the files of each path, and the `macro_rules!` definitions by (file, name position)
     let mut files_of: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (i, p) in prog.file_paths.iter().enumerate() { files_of.entry(p.as_str()).or_default().push(i); }
+    for (i, p) in prog.file_paths.iter().enumerate() {
+        if prog.is_current_version(i as u32) { files_of.entry(p.as_str()).or_default().push(i); }
+    }
     let mut rules_def: HashMap<(u32, u32), DefId> = HashMap::new();
     for i in 0..prog.defs.len() {
         let x = prog.def(DefId(i as u32));
-        if x.kind != DefKind::MacroRules { continue; }
+        if x.kind != DefKind::MacroRules || !prog.is_current_version(x.file) { continue; }
         let Some(pf) = prog.files.get(x.file as usize).filter(|_| x.item.0 != u32::MAX) else { continue };
         rules_def.entry((x.file, pf.ast.item(x.item).name.lo)).or_insert(DefId(i as u32));
     }
@@ -4006,5 +4079,64 @@ pub(crate) fn absolute_use_paths(prog: &Program, d: DefId, file: u32, item: &Ite
         for _ in 0..count {
             if !lint::external(prog, file, at) { emit_in(prog, d, attrs, &ABSOLUTE_PATHS_NOT_STARTING_WITH_CRATE, file, at, ABSOLUTE_PATHS_MSG); }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(text: &str) -> (Program, Tcx) {
+        let path = std::env::temp_dir().join(format!("relax-chk3-early-{}-{}.rs", std::process::id(), crate::conc::thread_id()));
+        std::fs::write(&path, text).unwrap();
+        let mut prog = Program::new(&std::sync::Arc::new(crate::Session::default()));
+        let cfg = crate::cfg::CfgSet::host(&prog.session, &[]);
+        prog.load_crate("probe", path.to_str().unwrap(), 2021, cfg, vec![]).unwrap();
+        let mut tcx = Tcx::new(); tcx.collect(&prog); tcx.publish_collected();
+        std::fs::remove_file(path).unwrap();
+        (prog, tcx)
+    }
+    fn named(prog: &Program, name: &str) -> DefId {
+        (0..prog.defs.len()).map(|i| DefId(i as u32)).find(|d| prog.name(*d) == name).unwrap()
+    }
+
+    /// The walk asks for an item's lifetime resolution when its first type path reads it, and
+    /// `elided_lifetimes_in_paths` is reported from it as before: where the crate warns, at the
+    /// path that hides a lifetime; where the lint is allowed (the default), nowhere.
+    #[test]
+    fn chk3_lint_early_lazy_names_triggers_elided_lifetimes_when_warned() {
+        let items = "pub struct Foo<'a>(&'a u8); pub struct Plain; pub fn f(x: Foo) { loop {} } pub fn none() { loop {} } pub fn plain(x: Plain, y: u8) { loop {} } pub fn tied<'a, 'b: 'a>(x: &'a u8, y: &'b u8) { loop {} }";
+        lint::enable();
+        let reports = |prog: &Program, tcx: &Tcx, name: &str| -> Vec<String> {
+            let d = named(prog, name);
+            lint::capture(|| check_item(prog, tcx, d)).1.into_iter().filter(|r| r.lint == ELIDED_LIFETIMES_IN_PATHS.name).map(|r| r.line).collect()
+        };
+        let (prog, tcx) = source(&format!("#![no_std] #![warn(elided_lifetimes_in_paths)] {items}"));
+        let got = reports(&prog, &tcx, "f");
+        assert_eq!(got.len(), 1, "`x: Foo` hides a lifetime: {got:?}");
+        assert!(got[0].contains("hidden lifetime parameters in types are deprecated"), "{got:?}");
+        for name in ["none", "plain", "tied"] { assert!(reports(&prog, &tcx, name).is_empty(), "{name} hides no lifetime"); }
+        // the resolution is read by the first type path, and by no item without one
+        let asked = |name: &str| {
+            let d = named(&prog, name);
+            let def = *prog.def(d);
+            let mut w = W::new(&prog, def.file, d);
+            w.names_from = Some((&tcx, d));
+            lint::capture(|| w.item(def.item, def.kind));
+            w.names.get().is_some()
+        };
+        assert!(asked("f"), "f's parameter type reads the resolution");
+        assert!(!asked("none"), "an item without a type path never asks for it");
+        // allowed (the default): the same items report nothing
+        let (prog, tcx) = source(&format!("#![no_std] {items}"));
+        for name in ["f", "none", "plain", "tied"] { assert!(reports(&prog, &tcx, name).is_empty(), "{name}: the lint is allowed by default"); }
+        // a lifetime parameter that equals another is still found behind the syntax guard
+        let (prog, tcx) = source("#![no_std] #![warn(redundant_lifetimes)] pub fn same<'a, 'b: 'a>(x: &'a u8, y: &'b u8) where 'a: 'b { loop {} } pub fn free(x: u8) { loop {} }");
+        let redundant = |name: &str| -> usize {
+            let d = named(&prog, name);
+            lint::capture(|| redundant_lifetimes(&prog, &tcx, d)).1.into_iter().filter(|r| r.lint == REDUNDANT_LIFETIMES.name).count()
+        };
+        assert_eq!(redundant("same"), 1, "`'b` equals `'a`");
+        assert_eq!(redundant("free"), 0, "no lifetime parameter");
     }
 }

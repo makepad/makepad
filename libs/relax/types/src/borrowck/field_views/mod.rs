@@ -239,14 +239,14 @@ fn compute(env: &FvEnv<'_>, d: DefId, args: &[TyId], depth: u32) -> Vec<Summary>
 pub fn from_body(env: &FvEnv<'_>, body: &Body, depth: u32) -> Vec<Summary> {
     let n = body.arg_count as usize;
     let init: Vec<Summary> = (1..=n)
-        .map(|a| match body.local_decls.get(a).map(|l| env.tcx.tys.kind(l.ty)) {
+        .map(|a| match body.local_decls.get_ty(a).map(|ty| env.tcx.tys.kind(ty)) {
             Some(TyKind::Ref(..)) => Summary::Parts(Vec::new()),
             _ => Summary::Whole,
         })
         .collect();
     // a parameter local: the reference itself is `_a`, what it points to `*_a`
-    let root = |p: &Place| -> Option<(usize, usize)> {
-        let l = p.local.0 as usize;
+    let root = |local: Local, _: &[PlaceElem]| -> Option<(usize, usize)> {
+        let l = local.0 as usize;
         if l >= 1 && l <= n { Some((l - 1, 0)) } else { None }
     };
     scan(env, body, depth, init, &root)
@@ -255,7 +255,7 @@ pub fn from_body(env: &FvEnv<'_>, body: &Body, depth: u32) -> Vec<Summary> {
 /// The summaries of a closure body's by-reference captures (`*(*env).k`): what the closure
 /// does through each captured reference.
 pub fn closure_captures(env: &FvEnv<'_>, body: &Body) -> Vec<Summary> {
-    let Some(env_ty) = body.local_decls.get(1).map(|l| l.ty) else { return Vec::new() };
+    let Some(env_ty) = body.local_decls.get_ty(1) else { return Vec::new() };
     let tys = &env.tcx.tys;
     let by_ref_env = matches!(tys.kind(env_ty), TyKind::Ref(..));
     let closure_ty = match tys.kind(env_ty) { TyKind::Ref(_, t, _) => *t, _ => env_ty };
@@ -266,13 +266,13 @@ pub fn closure_captures(env: &FvEnv<'_>, body: &Body) -> Vec<Summary> {
         },
         _ => Vec::new(),
     };
-    let root = |p: &Place| -> Option<(usize, usize)> {
-        if p.local != Local(1) { return None; }
+    let root = |local: Local, elems: &[PlaceElem]| -> Option<(usize, usize)> {
+        if local != Local(1) { return None; }
         let i = if by_ref_env {
-            if p.projection.first() != Some(&PlaceElem::Deref) { return None; }
+            if elems.first() != Some(&PlaceElem::Deref) { return None; }
             1
         } else { 0 };
-        match p.projection.get(i) {
+        match elems.get(i) {
             Some(PlaceElem::Field(k, _)) => Some((k.0 as usize, i + 1)),
             _ => None,
         }
@@ -322,7 +322,7 @@ pub fn find_feeds(body: &Body) -> HashMap<Local, Feed> {
     }
     let mut uses = Uses(HashMap::default());
     for (b, block) in body.basic_blocks.iter().enumerate() {
-        uses.visit_basic_block_data(BasicBlock(b as u32), block);
+        uses.visit_basic_block_data(&body.projs, BasicBlock(b as u32), block);
     }
     let mut cand: HashMap<Local, Feed> = HashMap::default();
     for (bi, block) in body.basic_blocks.iter().enumerate() {
@@ -331,7 +331,7 @@ pub fn find_feeds(body: &Body) -> HashMap<Local, Feed> {
                 if let AggregateKind::Closure(id, _) = &**kind {
                     for (k, o) in ops.iter().enumerate() {
                         if let Operand::Move(p) = o {
-                            if p.projection.is_empty() { cand.insert(p.local, Feed::Closure(id.expr, k)); }
+                            if p.proj.is_empty() { cand.insert(p.local, Feed::Closure(id.expr, k)); }
                         }
                     }
                 }
@@ -340,22 +340,21 @@ pub fn find_feeds(body: &Body) -> HashMap<Local, Feed> {
         if let Some(Terminator { kind: TerminatorKind::Call { args, .. }, .. }) = &block.terminator {
             for (ai, o) in args.iter().enumerate() {
                 if let Operand::Move(p) = o {
-                    if p.projection.is_empty() { cand.insert(p.local, Feed::Call(bi, ai)); }
+                    if p.proj.is_empty() { cand.insert(p.local, Feed::Call(bi, ai)); }
                 }
             }
         }
     }
     cand.into_iter()
-        .filter(|(l, _)| uses.0.get(l).copied() == Some(1) && body.local_decls[l.0 as usize].kind == LocalKind::Temp)
+        .filter(|(l, _)| uses.0.get(l).copied() == Some(1) && body.local_decls.kind(*l) == LocalKind::Temp)
         .collect()
 }
 
 fn is_mut_borrow(bk: BorrowKind) -> bool { matches!(bk, BorrowKind::Mut { .. }) }
 
-/// `root(p)` = Some((index, n)): p.projection[n..] continue from the reference `index`
-/// (p.projection[n] must be its Deref to reach the pointee; anything else uses the reference
-/// itself).
-fn scan(env: &FvEnv<'_>, body: &Body, depth: u32, init: Vec<Summary>, root: &dyn Fn(&Place) -> Option<(usize, usize)>) -> Vec<Summary> {
+/// `root(local, elems)` = Some((index, n)): elems[n..] continue from the reference `index`
+/// (elems[n] must be its Deref to reach the pointee; anything else uses the reference itself).
+fn scan(env: &FvEnv<'_>, body: &Body, depth: u32, init: Vec<Summary>, root: &dyn Fn(Local, &[PlaceElem]) -> Option<(usize, usize)>) -> Vec<Summary> {
     let types = FvTypes::new(env.tcx, env.prog, env.cx);
     let mut out = init;
     let mut use_count: HashMap<Local, u32> = HashMap::default();
@@ -373,7 +372,7 @@ fn scan(env: &FvEnv<'_>, body: &Body, depth: u32, init: Vec<Summary>, root: &dyn
         let mut uses = Uses(&mut use_count);
         for (b, block) in body.basic_blocks.iter().enumerate() {
             crate::preempt::point();
-            uses.visit_basic_block_data(BasicBlock(b as u32), block);
+            uses.visit_basic_block_data(&body.projs, BasicBlock(b as u32), block);
         }
     }
     // temps holding a reference that only feeds one call argument
@@ -383,16 +382,17 @@ fn scan(env: &FvEnv<'_>, body: &Body, depth: u32, init: Vec<Summary>, root: &dyn
         let (d, a) = callee_of(env, func)?;
         summaries(env, d, &a, depth + 1).get(ai).cloned()
     };
-    let note = |out: &mut Vec<Summary>, p: &Place, m: bool| {
-        let (ai, n0) = match root(p) { Some(x) => x, None => return };
+    // a place given as its elements: summary paths extend body places past what the body interned
+    let note = |out: &mut Vec<Summary>, local: Local, elems: &[PlaceElem], m: bool| {
+        let (ai, n0) = match root(local, elems) { Some(x) => x, None => return };
         if ai >= out.len() { return; }
-        if p.projection.get(n0) != Some(&PlaceElem::Deref) {
+        if elems.get(n0) != Some(&PlaceElem::Deref) {
             // the reference itself used as a value (or reborrowed whole elsewhere): it escapes
             out[ai] = Summary::Whole;
             return;
         }
         let mut path = Vec::new();
-        for pr in &p.projection[n0 + 1..] {
+        for pr in &elems[n0 + 1..] {
             match pr {
                 PlaceElem::Field(_, ft) => {
                     if types.holds_raw_ptr(*ft) {
@@ -429,40 +429,42 @@ fn scan(env: &FvEnv<'_>, body: &Body, depth: u32, init: Vec<Summary>, root: &dyn
         }
         out[ai].add(path, m);
     };
+    let notep = |out: &mut Vec<Summary>, p: &Place, m: bool| note(out, p.local, body.projs.elems(p.proj), m);
     // the pointee of a root reference exactly (`*param`)?
     let is_root_pointee = |p: &Place| -> bool {
-        match root(p) { Some((_, n0)) => p.projection.len() == n0 + 1 && p.projection[n0] == PlaceElem::Deref, None => false }
+        let elems = body.projs.elems(p.proj);
+        match root(p.local, elems) { Some((_, n0)) => elems.len() == n0 + 1 && elems[n0] == PlaceElem::Deref, None => false }
     };
-    let is_root_ref = |p: &Place| -> bool { match root(p) { Some((_, n0)) => p.projection.len() == n0, None => false } };
+    let is_root_ref = |p: &Place| -> bool { match root(p.local, body.projs.elems(p.proj)) { Some((_, n0)) => body.projs.len(p.proj) == n0, None => false } };
     for block in &body.basic_blocks {
         crate::preempt::point();
         for s in &block.statements {
             crate::preempt::point();
             if let StatementKind::Assign(dp, rv) = &s.kind {
-                note(&mut out, dp, true);
+                notep(&mut out, dp, true);
                 match rv {
                     Rvalue::Ref(_, bk, p) => {
                         // a reborrow of the whole pointee that only feeds a call: the callee's
                         // summary under it
-                        let fed = if is_root_pointee(p) && dp.projection.is_empty() && use_count.get(&dp.local).copied() == Some(1) { feeds.get(&dp.local).copied() } else { None };
+                        let fed = if is_root_pointee(p) && dp.proj.is_empty() && use_count.get(&dp.local).copied() == Some(1) { feeds.get(&dp.local).copied() } else { None };
                         match fed.and_then(|(bi, ai)| callee_summary(bi, ai)) {
                             Some(Summary::Parts(v)) => {
                                 for (sub, m) in v {
-                                    let mut q = p.clone();
-                                    q.projection.extend(sub);
-                                    note(&mut out, &q, m && is_mut_borrow(*bk));
+                                    let mut q = body.projs.elems(p.proj).to_vec();
+                                    q.extend(sub);
+                                    note(&mut out, p.local, &q, m && is_mut_borrow(*bk));
                                 }
                             }
-                            _ => note(&mut out, p, is_mut_borrow(*bk)),
+                            _ => notep(&mut out, p, is_mut_borrow(*bk)),
                         }
                     }
                     Rvalue::RawPtr(_, p) => {
-                        if let Some((ai, _)) = root(p) { if ai < out.len() { out[ai] = Summary::Whole; } }
+                        if let Some((ai, _)) = root(p.local, body.projs.elems(p.proj)) { if ai < out.len() { out[ai] = Summary::Whole; } }
                     }
-                    Rvalue::Use(o) | Rvalue::Cast(_, o, _) | Rvalue::Repeat(o, _) | Rvalue::UnaryOp(_, o) => op_note(&note, &mut out, o),
-                    Rvalue::Aggregate(_, ops) => for o in ops { op_note(&note, &mut out, o); },
-                    Rvalue::BinaryOp(_, ops) => { op_note(&note, &mut out, &ops.0); op_note(&note, &mut out, &ops.1); }
-                    Rvalue::Discriminant(p) | Rvalue::CopyForDeref(p) => note(&mut out, p, false),
+                    Rvalue::Use(o) | Rvalue::Cast(_, o, _) | Rvalue::Repeat(o, _) | Rvalue::UnaryOp(_, o) => op_note(&notep, &mut out, o),
+                    Rvalue::Aggregate(_, ops) => for o in ops { op_note(&notep, &mut out, o); },
+                    Rvalue::BinaryOp(_, ops) => { op_note(&notep, &mut out, &ops.0); op_note(&notep, &mut out, &ops.1); }
+                    Rvalue::Discriminant(p) | Rvalue::CopyForDeref(p) => notep(&mut out, p, false),
                     Rvalue::ThreadLocalRef(_) => {}
                 }
             }
@@ -470,7 +472,7 @@ fn scan(env: &FvEnv<'_>, body: &Body, depth: u32, init: Vec<Summary>, root: &dyn
         if let Some(t) = &block.terminator {
             match &t.kind {
                 TerminatorKind::Call { func, args, destination, .. } => {
-                    note(&mut out, destination, true);
+                    notep(&mut out, destination, true);
                     let callee = callee_of(env, func);
                     for (ai, o) in args.iter().enumerate() {
                         // a root reference passed on as it is (a `&self` param handed to a
@@ -481,21 +483,21 @@ fn scan(env: &FvEnv<'_>, body: &Body, depth: u32, init: Vec<Summary>, root: &dyn
                                 match cs {
                                     Some(Summary::Parts(v)) => {
                                         for (sub, m) in v {
-                                            let mut q = Place { local: p.local, projection: p.projection.clone() };
-                                            q.projection.push(PlaceElem::Deref);
-                                            q.projection.extend(sub);
-                                            note(&mut out, &q, m);
+                                            let mut q = body.projs.elems(p.proj).to_vec();
+                                            q.push(PlaceElem::Deref);
+                                            q.extend(sub);
+                                            note(&mut out, p.local, &q, m);
                                         }
                                     }
-                                    _ => note(&mut out, p, true),
+                                    _ => notep(&mut out, p, true),
                                 }
                                 continue;
                             }
                         }
-                        op_note(&note, &mut out, o);
+                        op_note(&notep, &mut out, o);
                     }
                 }
-                TerminatorKind::SwitchInt { discr, .. } => op_note(&note, &mut out, discr),
+                TerminatorKind::SwitchInt { discr, .. } => op_note(&notep, &mut out, discr),
                 _ => {}
             }
         }
@@ -531,8 +533,8 @@ pub fn summaries_with(prog: &Program, tcx: &Tcx, bodies: &dyn FvBodies, insts: &
 
 /// "mut {self.n}, ref {self.items}" for a summary of param `k` of `d`.
 pub fn describe_summary(prog: &Program, tcx: &Tcx, d: DefId, k: usize, s: &Summary) -> String {
-    let pname = if k == 0 && tcx.fn_sig(prog, d).map_or(false, |x| x.self_kind != 0) { "self".to_string() } else { format!("arg{}", k) };
-    let pt = tcx.fn_sig(prog, d).and_then(|x| x.params.get(k).copied());
+    let pname = if k == 0 && tcx.fn_sig(prog, d).map_or(false, |x| x.self_kind() != 0) { "self".to_string() } else { format!("arg{}", k) };
+    let pt = tcx.fn_sig(prog, d).and_then(|x| x.params(&tcx.tys).get(k).copied());
     let state = crate::tcx::EvalState::new();
     let cx = EvalCx::new(prog, tcx, TypingEnv::fully_monomorphized(prog), &state);
     let types = FvTypes::new(tcx, prog, &cx);
@@ -558,7 +560,7 @@ pub struct FvRecordRaw {
     /// the field-level borrow (or access) that is moved out / borrowed again
     pub span: Span,
     /// its place (None for extended two-phase borrows)
-    pub place: Option<Place>,
+    pub place: Option<OwnedPlace>,
     /// its type implements Default
     pub default: bool,
     /// the conflicting access
@@ -635,13 +637,15 @@ pub struct FieldViews<'a> {
     closure_bodies: Vec<(u32, &'a Body)>,
     /// what each closure does through its captured references, by closure expr (closure_summaries)
     closure_fv: std::cell::OnceCell<HashMap<u32, Vec<Summary>>>,
-    pub default_trait: Option<DefId>,
+    /// `core::default::Default`, looked up at the first accepted field view that asks.
+    pub default_trait: std::cell::OnceCell<Option<DefId>>,
 }
 impl<'a> FieldViews<'a> {
     pub fn new(prog: &'a Program, typing_env: TypingEnv, state: &'a crate::tcx::EvalState, cache: &'a SummaryCx, bodies: &'a dyn FvBodies,
         relaxed: bool, closure_bodies: Vec<(u32, &'a Body)>) -> Self {
-        Self { prog, typing_env, state, cache, bodies, relaxed, closure_bodies, closure_fv: std::cell::OnceCell::new(), default_trait: lang_path(prog, "default::Default") }
+        Self { prog, typing_env, state, cache, bodies, relaxed, closure_bodies, closure_fv: std::cell::OnceCell::new(), default_trait: std::cell::OnceCell::new() }
     }
+    pub fn default_trait(&self) -> Option<DefId> { *self.default_trait.get_or_init(|| lang_path(self.prog, "default::Default")) }
     /// The closures' capture summaries, made at the group's first field-view question (a
     /// conflict: a body without one asks none): every closure, in check order, before any callee
     /// summary, so the summary cache fills in the order it did when they were made up front.

@@ -71,7 +71,7 @@ impl TypeFolder for SignatureCollector<'_> {
                 if let Some(sig) = tcx.fn_item_sig(self.prog, *def) {
                     let args = tcx.complete_args(self.prog, *def, tys.list(*args), *regions);
                     let mut collector = SignatureRegions { callable: Callable::FnItem(*def), out: self.out, visited: HashSet::new() };
-                    for &t in sig.params.iter().chain(std::iter::once(&sig.ret)) {
+                    for &t in sig.params(&tys).iter().chain(std::iter::once(&sig.ret)) {
                         let t = tcx.instantiate_ty(self.prog, *def, &args, t);
                         collector.fold_ty(tys, t, depth);
                     }

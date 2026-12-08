@@ -98,7 +98,7 @@ fn combined_nested_commit_rolls_back_with_outer_snapshot() {
     let tcx = Tcx::new();
     let infcx = InferCtxt::new(&tcx, TypingMode::PostAnalysis, Default::default());
     let a = infcx.inner.borrow_mut().type_variables().new_var(UniverseIndex(2));
-    let key = OpaqueTypeKey { def_id: DefId(0), args: [].into() };
+    let key = OpaqueTypeKey { def_id: DefId(0), args: crate::types::List::EMPTY };
     let original = ProvisionalHiddenType::new(tcx.tys.bool_);
     infcx.inner.borrow_mut().opaque_types().register(key.clone(), original);
     infcx.probe(|outer| {
@@ -140,7 +140,7 @@ fn failed_commit_restores_new_variables_and_opaque_keys() {
         infcx.next_ty_var();
         infcx.next_region_var();
         infcx.create_next_universe();
-        infcx.inner.borrow_mut().opaque_types().register(OpaqueTypeKey { def_id: DefId(1), args: [].into() }, ProvisionalHiddenType::new(tcx.tys.bool_));
+        infcx.inner.borrow_mut().opaque_types().register(OpaqueTypeKey { def_id: DefId(1), args: crate::types::List::EMPTY }, ProvisionalHiddenType::new(tcx.tys.bool_));
         Err::<(), _>(7)
     });
     assert_eq!(result, Err(7));
@@ -377,7 +377,7 @@ fn const_relation_defers_nonrigid_aliases_but_checks_rigid_occurs_cycles() {
     let tcx = Tcx::new();
     let infcx = InferCtxt::new(&tcx, TypingMode::PostAnalysis, Default::default());
     let var = infcx.next_const_var();
-    let alias = AliasConst { kind: AliasConstKind::Anon { def_id: DefId(1) }, args: vec![GenericArg::Const(var)].into() };
+    let alias = AliasConst { kind: AliasConstKind::Anon { def_id: DefId(1) }, args: tcx.tys.mk_list(&[GenericArg::Const(var)]) };
     let normalizable = tcx.tys.intern_const(ConstKind::Alias(IsRigid::No, alias.clone()));
     let rigid = tcx.tys.intern_const(ConstKind::Alias(IsRigid::Yes, alias));
     let mut relation = SolverRelating::new(&infcx, &prog, V::Inv, Default::default());
@@ -420,7 +420,7 @@ fn native_array_lengths_preserve_const_occurs_and_alias_goals() {
     let infcx = InferCtxt::new(&tcx, TypingMode::PostAnalysis, Default::default());
     let length = infcx.next_const_var();
     let nested = tys.mk_array(tys.u8_, length);
-    let alias = AliasConst { kind: AliasConstKind::Anon { def_id: DefId(1) }, args: vec![GenericArg::Type(nested)].into() };
+    let alias = AliasConst { kind: AliasConstKind::Anon { def_id: DefId(1) }, args: tys.mk_list(&[GenericArg::Type(nested)]) };
     let rigid = tys.intern_const(ConstKind::Alias(IsRigid::Yes, alias.clone()));
     assert!(infcx.at(&prog, Default::default()).eq(nested, tys.mk_array(tys.u8_, rigid)).is_err());
     assert_eq!(infcx.shallow_resolve_const(length), length);

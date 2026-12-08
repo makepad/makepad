@@ -8,6 +8,9 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/makepad/makepad/"
 metadata.makepad-auto-version = "B5GwTEaMIZlein6K-VyZDRiCKek="
 
+[package.metadata.relax]
+app-scope = false
+
 [dependencies]
 makepad-widgets-core = { path = "../widgets/core", version = "2.0.0" }
 makepad-code-language = { path = "../libs/code_language" }

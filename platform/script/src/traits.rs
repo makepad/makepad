@@ -486,10 +486,14 @@ pub fn script_type_check_inner(
     }
 }
 
-// Helpers called by the `#[derive(Script)]` expansion. Each derived field is
-// one call here instead of an inline block, so the per-field work is compiled
-// once per field TYPE (or not generic at all) rather than once per struct and
-// field. Not meant to be called by hand.
+#[doc(hidden)]
+pub type ScriptProtoFieldDesc = (
+    &'static str,
+    fn(&mut ScriptVm) -> ScriptValue,
+    fn() -> ScriptTypeId,
+);
+
+// Helpers called by the `#[derive(Script)]` expansion.
 #[relax_api(run)]
 impl ScriptVm<'_> {
     /// The `#[live]` / `#[apply_default]` fields of one derived `script_apply`, resolved in one
@@ -542,23 +546,22 @@ impl ScriptVm<'_> {
         <T as ScriptApply>::script_apply(field, self, apply, scope, v);
     }
 
-    /// Like [`Self::script_derive_apply_slot`], but for a `#[live(expr)]`
-    /// field: when a reload falls back to a default, the field gets its own
-    /// `declared_default` back (the same as a new one gets), not the type's.
+    /// Applies `slot` if present; otherwise returns `true` iff this is a reload
+    /// that should reset the field to its declared default.
     #[doc(hidden)]
     #[inline(never)]
-    pub fn script_derive_apply_slot_or_default<T: ScriptNew>(
+    pub fn script_derive_apply_slot_needs_default<T: ScriptNew>(
         &mut self,
         apply: &Apply,
         scope: &mut Scope,
         slot: ScriptValue,
         field: &mut T,
-        declared_default: fn() -> T,
-    ) {
+    ) -> bool {
         if slot != ScriptValue::NOT_FOUND {
             <T as ScriptApply>::script_apply(field, self, apply, scope, slot);
-        } else if apply.is_reload() && !<T as ScriptNew>::script_reload_default(self).is_nil() {
-            *field = declared_default();
+            false
+        } else {
+            apply.is_reload() && !<T as ScriptNew>::script_reload_default(self).is_nil()
         }
     }
 
@@ -594,7 +597,7 @@ impl ScriptVm<'_> {
         self.set_value_trap_of(obj, ScriptValue::from_id(LiveId::from_str_with_lut(name).unwrap()), value);
     }
 
-    /// A `#[live]` / `#[apply_default]` field of `script_proto_props`.
+    /// Legacy single-field derive helper kept for pre-batching host binaries.
     #[doc(hidden)]
     #[inline(never)]
     #[track_caller]
@@ -608,6 +611,23 @@ impl ScriptVm<'_> {
             LiveId::from_str_with_lut(name).unwrap(),
             <T as ScriptNew>::script_type_id_static(),
         );
+    }
+
+    /// Registers a run of `#[live]` / `#[apply_default]` fields in declaration order.
+    #[doc(hidden)]
+    #[inline(never)]
+    pub fn script_derive_proto_fields(
+        &mut self,
+        props: &mut ScriptTypeProps,
+        fields: &[ScriptProtoFieldDesc],
+    ) {
+        for &(name, proto, type_id) in fields {
+            proto(self);
+            let id = LiveId::from_str_with_lut(name).unwrap_or_else(|other| {
+                panic!("LiveId collision for script field `{name}` with `{other}`")
+            });
+            props.insert(id, type_id());
+        }
     }
 
     /// A bare variant of a derived enum's `script_proto_build`.

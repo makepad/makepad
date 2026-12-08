@@ -1,7 +1,7 @@
 //! VM-owned values built from borrowed network fields. Collection traversal
 //! stays with the network owner; no Rust String, Vec, map or Arc crosses here.
 use relax_api::relax_api;
-use crate::makepad_network::runtime_handle::{
+use crate::makepad_network_api::runtime_handle::{
     HttpServerHeadersView, HttpServerResponseBuffers, NetworkResponseView,
 };
 use crate::net_types::{HttpError, HttpResponse, HttpServerHeaders, HttpServerResponse};
@@ -197,7 +197,7 @@ pub fn http_server_response_buffers(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::makepad_network::runtime_handle::NetworkResponseKind;
+    use crate::makepad_network_api::runtime_handle::NetworkResponseKind;
 
     #[test]
     fn net_values_builder_stops_cleanly_on_refusal() {

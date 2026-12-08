@@ -9,7 +9,7 @@ impl Counter {
     /// Read the count.
     pub fn read(&self) -> i32 { self.value }
 }
-fn broken(_: Missing) {}
+#[allow(dead_code)] fn broken(_: Missing) {}
 fn helper(n: i32) -> i32 { n + 1 }
 fn main() {
     let local = Counter { value: 3 };

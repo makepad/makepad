@@ -10,10 +10,30 @@ use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 pub fn write_stl_binary(mesh: &TriMesh, path: &str) -> io::Result<()> {
     let f = File::create(path)?;
     let mut w = BufWriter::new(f);
+    write_stl_binary_with_header(mesh, "", &mut w)?;
+    w.flush()?;
+    Ok(())
+}
 
+/// The 80-byte header of a binary STL for `header`: its bytes, cut or zero-padded to 80.
+///
+/// A binary STL whose header starts with `solid` (in any ASCII case) is taken for an ASCII STL
+/// by many readers, so such a header is written after a `Makepad ` prefix.
+pub fn sanitize_stl_header(header: &str) -> [u8; 80] {
+    let text = header.as_bytes();
+    let solid = text.trim_ascii_start().get(..5).is_some_and(|head| head.eq_ignore_ascii_case(b"solid"));
+    let mut out = [0u8; 80];
+    let prefix: &[u8] = if solid { b"Makepad " } else { b"" };
+    for (slot, byte) in out.iter_mut().zip(prefix.iter().chain(text)) {
+        *slot = *byte;
+    }
+    out
+}
+
+/// Write a mesh as binary STL to `out`, under `header` as [`sanitize_stl_header`] makes it.
+pub fn write_stl_binary_with_header(mesh: &TriMesh, header: &str, w: &mut impl Write) -> io::Result<()> {
     // 80-byte header
-    let header = [0u8; 80];
-    w.write_all(&header)?;
+    w.write_all(&sanitize_stl_header(header))?;
 
     // Number of triangles
     let num_tris = mesh.triangle_count() as u32;
@@ -24,28 +44,26 @@ pub fn write_stl_binary(mesh: &TriMesh, path: &str) -> io::Result<()> {
         let (va, vb, vc) = mesh.triangle_vertices(i);
 
         // Normal (3 floats)
-        write_f32(&mut w, normal.x as f32)?;
-        write_f32(&mut w, normal.y as f32)?;
-        write_f32(&mut w, normal.z as f32)?;
+        write_f32(w, normal.x as f32)?;
+        write_f32(w, normal.y as f32)?;
+        write_f32(w, normal.z as f32)?;
 
         // Vertex 1
-        write_f32(&mut w, va.x as f32)?;
-        write_f32(&mut w, va.y as f32)?;
-        write_f32(&mut w, va.z as f32)?;
+        write_f32(w, va.x as f32)?;
+        write_f32(w, va.y as f32)?;
+        write_f32(w, va.z as f32)?;
         // Vertex 2
-        write_f32(&mut w, vb.x as f32)?;
-        write_f32(&mut w, vb.y as f32)?;
-        write_f32(&mut w, vb.z as f32)?;
+        write_f32(w, vb.x as f32)?;
+        write_f32(w, vb.y as f32)?;
+        write_f32(w, vb.z as f32)?;
         // Vertex 3
-        write_f32(&mut w, vc.x as f32)?;
-        write_f32(&mut w, vc.y as f32)?;
-        write_f32(&mut w, vc.z as f32)?;
+        write_f32(w, vc.x as f32)?;
+        write_f32(w, vc.y as f32)?;
+        write_f32(w, vc.z as f32)?;
 
         // Attribute byte count
         w.write_all(&0u16.to_le_bytes())?;
     }
-
-    w.flush()?;
     Ok(())
 }
 
@@ -222,6 +240,27 @@ mod tests {
         assert_eq!(welded.triangle_count(), 12);
 
         fs::remove_file(path).ok();
+    }
+
+    /// A binary STL's header never starts with `solid` in any case, and the file reads back.
+    #[test]
+    fn binary_stl_never_starts_with_solid_magic() {
+        let cube = make_unit_cube();
+        for (i, header) in ["solid bad", "SOLID bad", "  solid bad", "\tSOLID", "solidsolid", "Solid", "", "a plain header", &"solid".repeat(40)].into_iter().enumerate() {
+            let head = sanitize_stl_header(header);
+            assert!(!head.trim_ascii_start()[..5].eq_ignore_ascii_case(b"solid"), "header {header:?} still reads as ASCII: {:?}", &head[..12]);
+            let mut bytes = Vec::new();
+            write_stl_binary_with_header(&cube, header, &mut bytes).unwrap();
+            assert_eq!(bytes.len(), 84 + 50 * 12, "header {header:?}: an 80-byte header, a count and 12 facets");
+            assert_eq!(&bytes[..80], &head[..], "header {header:?}: the file starts with the sanitized header");
+            let path = format!("{}/csg_test_solid_magic_{}_{i}.stl", std::env::temp_dir().display(), std::process::id());
+            fs::write(&path, &bytes).unwrap();
+            let loaded = read_stl_binary(&path).unwrap();
+            fs::remove_file(&path).ok();
+            assert_eq!(loaded.triangle_count(), 12, "header {header:?}: the cube reads back");
+        }
+        assert_eq!(&sanitize_stl_header("solid bad")[..17], b"Makepad solid bad", "the text is kept after the prefix");
+        assert_eq!(&sanitize_stl_header("plain")[..6], b"plain\0", "a safe header is written as it is");
     }
 
     #[test]

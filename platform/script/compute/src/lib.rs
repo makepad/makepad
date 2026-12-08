@@ -43,7 +43,7 @@ relax_api::option_layouts! {
     (),
     (f32, f32),
     (ir::Val, ir::Val),
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(all(feature = "native-jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
     (ir::Val, relax_backend::rir::VReg),
     (ir::Var, i32),
     #[cfg(feature = "vm")]
@@ -56,7 +56,7 @@ relax_api::option_layouts! {
     i64,
     ir::Val,
     parse::Span,
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(all(feature = "native-jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
     relax_backend::rir::VReg,
     u128,
     u16,
@@ -79,7 +79,7 @@ pub fn end_run() {
 }
 pub mod host;
 /// The store of native kernel code between runs (the native back ends only).
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(all(feature = "native-jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub mod kcache;
 pub mod ir;
 pub mod js;
@@ -104,10 +104,10 @@ pub mod vm_kernel;
 pub mod wasm;
 
 /// Native code through Relax's shared back end (relax-backend): AIR -> RIR -> x64 / arm64.
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(all(feature = "native-jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub mod native;
 /// Four elements per iteration through the shared back end (SSE4.1/AVX2, NEON).
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(all(feature = "native-jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub mod native_vec;
 
 /// Classification preserved by the compiler's diagnostic views.

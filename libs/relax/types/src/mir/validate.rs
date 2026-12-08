@@ -63,13 +63,14 @@ impl Checker<'_> {
         if self.body.arg_count as usize >= self.body.local_decls.len() {
             self.fail("argument count exceeds locals");
         }
-        for (i, decl) in self.body.local_decls.iter().enumerate() {
+        for i in 0..self.body.local_decls.len() {
+            let kind = self.body.local_decls.flags_at(i).kind();
             let valid = if i == 0 {
-                decl.kind == LocalKind::Return
+                kind == LocalKind::Return
             } else if i <= self.body.arg_count as usize {
-                decl.kind == LocalKind::Arg
+                kind == LocalKind::Arg
             } else {
-                matches!(decl.kind, LocalKind::UserVar | LocalKind::Temp)
+                matches!(kind, LocalKind::UserVar | LocalKind::Temp)
             };
             if !valid {
                 self.fail("local kind disagrees with argument/return position");
@@ -105,7 +106,7 @@ impl Checker<'_> {
         // The upvar list names exactly the fields of the closure's tupled upvar type (the
         // environment is the closure itself or a reference to it).
         if matches!(self.body.source.kind, BodyKind::Closure(_)) && self.body.arg_count >= 1 {
-            let mut env = self.body.local_decls.get(1).map(|d| d.ty);
+            let mut env = self.body.local_decls.get_ty(1);
             while let Some(ty) = env.filter(|t| self.tcx.tys.contains(*t)) {
                 match self.tcx.tys.kind(ty) {
                     TyKind::Ref(_, inner, _) => env = Some(*inner),
@@ -164,14 +165,14 @@ impl Visitor for Checker<'_> {
             self.errors.push(error);
         }
     }
-    fn visit_basic_block_data(&mut self, bb: BasicBlock, data: &BasicBlockData) {
+    fn visit_basic_block_data(&mut self, projs: &ProjTable, bb: BasicBlock, data: &BasicBlockData) {
         for (i, stmt) in data.statements.iter().enumerate() {
-            self.visit_statement(stmt, Location { block: bb, statement_index: i });
+            self.visit_statement(projs, stmt, Location { block: bb, statement_index: i });
         }
         let at = Location { block: bb, statement_index: data.statements.len() };
         self.at = Some(at);
         match &data.terminator {
-            Some(term) => self.visit_terminator(term, at),
+            Some(term) => self.visit_terminator(projs, term, at),
             None => self.fail("block has no terminator"),
         }
         self.at = None;
@@ -229,7 +230,7 @@ impl Visitor for Checker<'_> {
             _ => {}
         }
     }
-    fn visit_statement(&mut self, stmt: &Statement, at: Location) {
+    fn visit_statement(&mut self, projs: &ProjTable, stmt: &Statement, at: Location) {
         self.at = Some(at);
         match &stmt.kind {
             // PlaceMention remains legal at runtime (rustc_mir_transform/src/validate.rs:333).
@@ -245,15 +246,15 @@ impl Visitor for Checker<'_> {
             }
             _ => {}
         }
-        self.super_statement(stmt, at);
+        self.super_statement(projs, stmt, at);
     }
-    fn visit_rvalue(&mut self, rv: &Rvalue, at: Location) {
+    fn visit_rvalue(&mut self, projs: &ProjTable, rv: &Rvalue, at: Location) {
         if self.runtime() && matches!(rv, Rvalue::Ref(_, BorrowKind::Fake(_), _)) {
             self.fail("fake borrow in runtime MIR");
         }
-        self.super_rvalue(rv, at);
+        self.super_rvalue(projs, rv, at);
     }
-    fn visit_terminator(&mut self, term: &Terminator, at: Location) {
+    fn visit_terminator(&mut self, projs: &ProjTable, term: &Terminator, at: Location) {
         self.at = Some(at);
         let cleanup = self.body.basic_blocks[at.block.0 as usize].is_cleanup;
         match &term.kind {
@@ -293,6 +294,6 @@ impl Visitor for Checker<'_> {
             // Post-elaboration it executes unconditional glue (or is a nop for no-glue types).
             _ => {}
         }
-        self.super_terminator(term, at);
+        self.super_terminator(projs, term, at);
     }
 }

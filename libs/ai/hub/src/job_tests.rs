@@ -7,6 +7,24 @@ use crate::protocol::{ArtifactRefJson, ModelInfoJson};
 use makepad_micro_serde::{DeJson, SerJson};
 use std::collections::BTreeMap;
 
+#[test]
+fn supports_lease_protocol_matches_version_and_service_gate() {
+    assert!(!supports_lease_protocol(None));
+    for (service, version, supported) in [
+        ("makepad-ai-hub", "0.3.0", false),
+        ("other-service", "0.3.0", false),
+        (crate::SERVICE_NAME, "0.2.9", false),
+        (crate::SERVICE_NAME, "0.3.0-rc1", false),
+        (crate::SERVICE_NAME, "0.3.0", true),
+        (crate::SERVICE_NAME, "0.4.0", true),
+    ] {
+        let health = HealthJson::deserialize_json(&format!(
+            r#"{{"service":"{service}","version":"{version}","models_loaded":[]}}"#
+        )).unwrap();
+        assert_eq!(supports_lease_protocol(Some(&health)), supported, "{service} {version}");
+    }
+}
+
 mod queued {
 use super::*;
 
@@ -215,6 +233,31 @@ fn start_pause(executor: &mut GenJob, now: Instant) {
     assert!(
         matches!(executor.poll_at(now), JobPoll::Progress { permille: 0, stage } if stage == PAUSED)
     );
+}
+
+#[test]
+fn fail_fast_admission_tries_alternates_then_returns_refusal_without_backoff() {
+    let farm = Farm::default();
+    let quiet = AssetAiError::Unavailable("local-use: quiet".into());
+    farm.0.lock().unwrap().hubs[0].submit_error = Some(quiet.clone());
+    let job = || GenJob::new(Arc::new(farm.clone()), ("test".into(), 1)).with_fail_fast_admission(true);
+    let request = image(Some("a lake"), None);
+    let mut accepted = job();
+    accepted.start(Domain::Image, request.clone(), Want::All).unwrap();
+    assert_eq!(accepted.provider_url(), Some("http://hub-1"));
+    accepted.cancel();
+
+    for refusal in [quiet, AssetAiError::Busy] {
+        for hub in &mut farm.0.lock().unwrap().hubs {
+            hub.submit_error = Some(refusal.clone());
+            hub.attempts.clear();
+        }
+        let mut refused = job();
+        let error = refused.start(Domain::Image, request.clone(), Want::All).unwrap_err();
+        assert!(error.contains(&refusal.to_string()), "{error}");
+        assert!(farm.0.lock().unwrap().hubs.iter().all(|hub| hub.attempts.len() == 1));
+        assert!(refused.admission_retry.is_none(), "a lower model can be tried immediately");
+    }
 }
 
 #[test]

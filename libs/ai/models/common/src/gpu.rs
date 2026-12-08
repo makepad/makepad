@@ -1,7 +1,7 @@
 //! Device-resident `gpu_*` surface.
 //!
 //! On linux/windows with compiled kernels this is `makepad-ai-cuda::launch`.
-//! Elsewhere (macOS, or a host without nvcc) the same names resolve to the
+//! Elsewhere (macOS, or a build without cuBLAS) the same names resolve to the
 //! Metal-backed fallback so family crates can keep a single import path.
 
 #[cfg(all(any(target_os = "linux", target_os = "windows"), makepad_ai_cuda_kernels))]
@@ -4393,7 +4393,7 @@ mod imp {
         Err(GPU_UNAVAILABLE.to_string())
     }
 
-    // -- Practical-RIFE v4.26 (libs/ai/cuda/kernels/rife.cu) --
+    // -- Practical-RIFE v4.26 (libs/ai/cuda/kernels/splash/model_ops.splash) --
 
     pub fn gpu_rife_warp(
         _x: &GpuTensor,

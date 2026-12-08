@@ -9,11 +9,13 @@
 
 use crate::crates::{CrateUnit, HostUnit};
 pub use crate::resolve::{GraphUnit, Unified, Unify, Units};
-use relax_session::sync::Mutex;
+use relax_session::sync::{Condvar, Mutex};
+use std::sync::Arc;
 
 #[path = "unitgraph_noop.rs"]
 mod noop;
 
+#[derive(Clone)]
 pub struct BuildScript {
     /// crate index (into `Graph::crates`) of the lib the script belongs to
     pub krate: usize,
@@ -106,6 +108,21 @@ pub struct Graph {
     pub bins: Vec<usize>,
 }
 
+impl Graph {
+    /// An independent owner for script execution while the loader consumes crate outputs.
+    fn script_snapshot(&self) -> Self {
+        let crates = self.crates.iter().map(|c| CrateUnit { name: c.name.clone(), src_path: c.src_path.clone(),
+            edition: c.edition, features: c.features.clone(), deps: c.deps.clone(), proc_macro: c.proc_macro,
+            bin: c.bin, harness: c.harness, build_script: c.build_script, version: c.version.clone(),
+            registry: c.registry, host_only: c.host_only, host: c.host.as_ref().map(|h| HostUnit {
+                features: h.features.clone(), deps: h.deps.clone(), build_outputs: h.build_outputs.clone() }) }).collect();
+        Self { crates, root: self.root, build_scripts: self.build_scripts.clone(), build_units: self.build_units.clone(),
+            pkg: self.pkg.clone(), cfgs: self.cfgs.clone(), env: self.env.clone(), link_libs: self.link_libs.clone(),
+            link_search: self.link_search.clone(), workspace_root: self.workspace_root.clone(), native: self.native.clone(),
+            raw: self.raw.clone(), bins: self.bins.clone() }
+    }
+}
+
 /// "path+file:///a/b/platform#makepad-platform@2.0.0" -> ("/a/b/platform", "makepad-platform", "2.0.0");
 /// "path+file:///a/b/counter#1.0.0" -> name = last path component.
 /// The directory holding the Cargo.toml nearest above `src` ("" if none).
@@ -154,13 +171,23 @@ pub(crate) fn parse_pkg_id(id: &str) -> (String, String, String) {
 }
 
 /// The package's unit graph from Relax's own resolution (resolve.rs): the manifests and
-/// Cargo.lock, no cargo. Read on every launch (13-43 ms for the apps); nothing to cache. `check`:
+/// Cargo.lock, no cargo. Live graph comparisons always resolve against the current VFS. `check`:
 /// `makepad check`'s graph, whose target flags are cargo check's (resolve.rs parse_check_flags),
 /// `--tests` the lib's and bins' unit tests and the integration tests, `--lib` the plain lib.
 /// `unify`: the provided crates' closures as the loader's build resolved them (resolve.rs Unify),
 /// whose features the graph's copies get; empty for a graph that binds none.
 pub fn unit_graph(sess: &std::sync::Arc<crate::Session>, workspace: &str, package: &str, cargo_flags: &[String], check: bool, unify: &[Unify]) -> Result<Units, String> {
     crate::resolve::unit_graph_for(sess, workspace, package, cargo_flags, check, unify)
+}
+
+/// Boot may reuse a stat-validated disk graph. A running domain reads the live VFS,
+/// including any files held at their pre-landing contents.
+pub fn unit_graph_cached(sess: &std::sync::Arc<crate::Session>, workspace: &str, package: &str, cargo_flags: &[String], check: bool,
+                         unify: &[Unify], cache: Option<crate::unit_cache::UnitGraphCache>) -> Result<Units, String> {
+    match cache {
+        Some(cache) => cache.unit_graph(sess, workspace, package, cargo_flags, check, unify, test_profile().unwrap_or(if check { "dev" } else { "release" })),
+        None => unit_graph(sess, workspace, package, cargo_flags, check, unify),
+    }
 }
 
 pub fn load(g: &Units, check_all_bins: bool, allow_c: bool) -> Result<Graph, String> {
@@ -544,6 +571,8 @@ pub enum ScriptRole {
     SelfStamp,
     /// The compiler's source stamp, codegen parts, std digest and JIT provenance.
     RelaxCompiler,
+    /// The pinned upstream Rust field-list generator.
+    SolidcoreFixes,
     /// to be removed from the source
     ToRemove,
 }
@@ -558,6 +587,9 @@ pub fn script_role(pkg: &str, bs: &BuildScript) -> ScriptRole {
         // code reaches relax-backend): their script only writes the source stamp
         "relax-base" | "relax-lex" | "relax-session" | "relax-types" | "relax-backend" | "relax-codegen" | "relax-front" => ScriptRole::SelfStamp,
         "relax-compiler" => ScriptRole::RelaxCompiler,
+        "makepad-csg-brep" if crate::vfs::read(&bs.src_path)
+            .is_ok_and(|bytes| is_solidcore_fixes_script(pkg, &bytes)) => ScriptRole::SolidcoreFixes,
+        "makepad-csg-brep" => ScriptRole::ToRemove,
         _ if bs.kept => ScriptRole::Artefact,
         // pkg-config probes: the libraries of the enabled features (none with dlopen)
         "wayland-sys" => {
@@ -637,6 +669,13 @@ pub fn presents(dir: &str) -> bool {
 /// compiles that crate.
 pub fn export_opt_level(dir: &str) -> Option<u8> {
     relax_meta(dir, "export-opt-level")?.parse().ok()
+}
+
+/// `[package.metadata.relax] app-scope = false`: crate is synced/library-like and excluded
+/// from downstream apps' default Gandalf / `makepad check` app scope (checking the package
+/// itself still checks it in full via `run.rs` own-dir inclusion).
+pub fn app_scope_excluded(dir: &str) -> bool {
+    relax_meta(dir, "app-scope").as_deref() == Some("false")
 }
 
 /// A host's own answer to a package's build script: what the script prints (`cargo:` lines) and
@@ -722,6 +761,17 @@ pub type ScriptsDone<'a> = dyn Fn(&Graph, &[usize], &[Vec<String>], &[Vec<(Strin
 /// run of this program again (run.rs, `RELAX_RUN_NATIVE`).
 pub fn run_build_scripts(sess: &std::sync::Arc<crate::Session>, g: &mut Graph, target_dir: &str, tool: u128, native: Option<crate::native::Mode<'_>>, check_only: bool,
     native_receipt: Option<Inherit<'_>>, scripts_done: Option<&ScriptsDone<'_>>) -> Result<Option<String>, String> {
+    start_build_scripts_streaming(sess, g, target_dir, tool, native, check_only, native_receipt, scripts_done, None)
+        .map(|(receipt, _)| receipt)
+}
+
+pub type MacroClosureDone = Box<dyn FnOnce(&Graph) -> Result<(), String> + Send>;
+
+/// Runs synchronously unless the caller proved a cold boot and the cache probe
+/// finds an outstanding script. The native receipt has the same meaning in both paths.
+pub fn start_build_scripts_streaming(sess: &Arc<crate::Session>, g: &mut Graph, target_dir: &str, tool: u128,
+    native: Option<crate::native::Mode<'_>>, check_only: bool, native_receipt: Option<Inherit<'_>>,
+    scripts_done: Option<&ScriptsDone<'_>>, stream_world: Option<MacroClosureDone>) -> Result<(Option<String>, Option<ScriptStream>), String> {
     // the packages whose scripts compile or link C (native.rs): built by cargo with `--allow-c`,
     // an error naming the flag without it; Relax runs the other scripts. A check without the flag
     // reads the cfgs, env and OUT_DIR a native build already in the cache produced, so it needs
@@ -857,7 +907,7 @@ pub fn run_build_scripts(sess: &std::sync::Arc<crate::Session>, g: &mut Graph, t
     if sess.options.no_codegen {
         for bs in &g.build_scripts {
             let (_, pname, _) = &g.pkg[bs.krate];
-            if !matches!(script_role(pname, bs), ScriptRole::Native(_) | ScriptRole::SelfStamp | ScriptRole::RelaxCompiler) && !noop::script(bs, &g.raw) {
+            if !matches!(script_role(pname, bs), ScriptRole::Native(_) | ScriptRole::SelfStamp | ScriptRole::RelaxCompiler | ScriptRole::SolidcoreFixes) && !noop::script(bs, &g.raw) {
                 return Err(format!("build scripts are not supported in no-codegen mode: {} ({})", pname, bs.src_path));
             }
         }
@@ -874,10 +924,40 @@ pub fn run_build_scripts(sess: &std::sync::Arc<crate::Session>, g: &mut Graph, t
         }
         Ok(path)
     }).transpose()?;
-    let units_path = units_path.as_deref();
-    let meta: LinksMeta = Default::default();
+    let batch = ScriptBatch::new(gr);
     let root = BuildRoot::new(sess, gr, target_dir, check_only, tool);
-    let (native_built, results) = std::thread::scope(|scope| {
+    let native_job = matches!(native, Some(crate::native::Mode::Build(_))) && !native_seeds.is_empty() && !prebuilt;
+    if let Some(world) = stream_world.filter(|_| !native_job && !reach.contains(&true) && !sess.options.no_codegen) {
+        let had_cache = root.build.is_dir();
+        let jobs = prepare_scripts(sess, gr, &root, &native_krates, &check_skipped, &batch, |_| true);
+        let levels = script_levels(gr, &jobs);
+        let receipts = vec![None; gr.build_scripts.len()];
+        if had_cache || !check_skipped.is_empty() {
+            execute_scripts(sess, gr, target_dir, &root, &receipts, units_path.as_deref(), &batch, &jobs, &levels, true, &|_, _| {});
+        }
+        let run_count = jobs.len();
+        let missing: Vec<_> = {
+            let runs = batch.runs.lock().unwrap();
+            jobs.into_iter().filter(|&i| runs[i].is_none()).collect()
+        };
+        if sess.options.verbose {
+            eprintln!("relax build scripts: {} answered or skipped, {} cache hits, {} pending",
+                g.build_scripts.len() - run_count, run_count - missing.len(), missing.len());
+        }
+        if let Some((scripts, lib)) = cached { apply_cached(g, &native_krates, scripts, lib); }
+        if missing.is_empty() {
+            root.finish();
+            apply_script_results(g, batch.outputs(), check_only)?;
+            return Ok((None, None));
+        }
+        let base = g.script_snapshot();
+        apply_script_results(g, batch.outputs(), check_only)?;
+        let stream = ScriptStream::start(sess.clone(), base, target_dir.to_owned(), root, units_path, batch,
+            missing, levels, check_only, world)?;
+        return Ok((None, Some(stream)));
+    }
+    let units_path = units_path.as_deref();
+    let native_built = std::thread::scope(|scope| {
         let native_job = match (native, native_seeds.is_empty()) {
             (Some(crate::native::Mode::Build(req)), false) if !prebuilt => Some(scope.spawn(|| {
                 let _z = crate::zone_alloc::compiler_thread();
@@ -895,14 +975,18 @@ pub fn run_build_scripts(sess: &std::sync::Arc<crate::Session>, g: &mut Graph, t
             _ => Vec::new(),
         };
         let receipts: Vec<Option<&str>> = reach.iter().map(|&r| if r { receipt.as_deref() } else { None }).collect();
-        let mut results = relax_scripts(sess, gr, target_dir, &root, &native_krates, &check_skipped, &receipts, units_path, &meta, &|k| world.is_empty() || world[k]);
+        let run = |first: bool| {
+            let jobs = prepare_scripts(sess, gr, &root, &native_krates, &check_skipped, &batch, |k| world.is_empty() || world[k] == first);
+            execute_scripts(sess, gr, target_dir, &root, &receipts, units_path, &batch, &jobs, &script_levels(gr, &jobs), false, &|_, _| {});
+        };
+        run(true);
         let mut _kept = None;
         if let (Some(job), Some(done)) = (&native_job, scripts_done) {
             if !job.is_finished() {
                 let (mut cfgs, mut env, mut libs) = (gr.cfgs.clone(), gr.env.clone(), gr.link_libs.clone());
                 let mut search = gr.link_search.clone();
                 let mut ok = true;
-                for (krates, r, out_dir, confined, host) in &results {
+                for (krates, r, out_dir, confined, host) in &batch.outputs() {
                     // a host side's run: its output is the macro world's own (apply_host_output),
                     // which these tables do not carry; the world starts once the scripts are done
                     let (Ok(stdout), false) = (r, *host) else { ok = false; break };
@@ -914,9 +998,9 @@ pub fn run_build_scripts(sess: &std::sync::Arc<crate::Session>, g: &mut Graph, t
             }
         }
         if !world.is_empty() {
-            results.extend(relax_scripts(sess, gr, target_dir, &root, &native_krates, &check_skipped, &receipts, units_path, &meta, &|k| !world[k]));
+            run(false);
         }
-        (native_job.map(|j| j.join().unwrap_or_else(|_| Err("--allow-c: the native build panicked".to_string()))), results)
+        native_job.map(|j| j.join().unwrap_or_else(|_| Err("--allow-c: the native build panicked".to_string())))
     });
     root.finish();
     // the package's binaries its integration tests start, and a run of this program again,
@@ -933,15 +1017,198 @@ pub fn run_build_scripts(sess: &std::sync::Arc<crate::Session>, g: &mut Graph, t
         // a check's cached build (no lib), or a child run's receipt: the same outputs cargo
         // would have produced, no cargo. A receipt's library can hold packages this program does
         // not link (a build script's run takes its parent's): their C's callbacks are not its own.
-        let own: Vec<String> = native_krates.iter().map(|&k| format!("{} {}", g.pkg[k].1, g.pkg[k].2)).collect();
-        g.native = lib.map(|mut l| {
-            l.partial = l.crates.iter().any(|c| !own.contains(c));
-            l
-        });
-        apply_native_scripts(g, scripts);
+        apply_cached(g, &native_krates, scripts, lib);
     }
-    apply_script_results(g, results, check_only)?;
-    Ok(for_bins)
+    apply_script_results(g, batch.runs.into_inner().unwrap().into_iter().flatten().collect(), check_only)?;
+    Ok((for_bins, None))
+}
+
+fn apply_cached(g: &mut Graph, native_krates: &[usize], scripts: Vec<crate::native::ScriptOut>, lib: Option<crate::native::NativeLib>) {
+    let own: Vec<String> = native_krates.iter().map(|&k| format!("{} {}", g.pkg[k].1, g.pkg[k].2)).collect();
+    g.native = lib.map(|mut l| {
+        l.partial = l.crates.iter().any(|c| !own.contains(c));
+        l
+    });
+    apply_native_scripts(g, scripts);
+}
+
+#[derive(Clone, Default)]
+pub struct CrateScriptDelta {
+    pub cfgs: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub link_libs: Vec<(String, bool, bool)>,
+    pub link_search: Vec<String>,
+}
+
+type CrateReady = Arc<dyn Fn(usize, &CrateScriptDelta) + Send + Sync>;
+type MacroReady = Box<dyn FnOnce(Result<(), String>) + Send>;
+type ScriptFailed = Arc<dyn Fn(&str) + Send + Sync>;
+
+struct StreamProgress {
+    remaining: Vec<usize>,
+    deltas: Vec<CrateScriptDelta>,
+    applied: Vec<bool>,
+    macro_done: bool,
+    error: Option<String>,
+    callbacks: Option<(CrateReady, ScriptFailed)>,
+    on_macro: Option<MacroReady>,
+}
+
+struct StreamState {
+    progress: Mutex<StreamProgress>,
+    wake: Condvar,
+}
+
+impl StreamState {
+    fn fail(&self, msg: &str) {
+        let (callback, on_macro) = {
+            let mut p = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+            if p.error.is_some() { return; }
+            p.error = Some(msg.to_owned());
+            self.wake.notify_all();
+            (p.callbacks.as_ref().map(|(_, fail)| fail.clone()), p.on_macro.take())
+        };
+        if let Some(done) = on_macro { done(Err(msg.to_owned())); }
+        if let Some(fail) = callback { fail(msg); }
+    }
+
+    fn completed(&self, g: &Graph, run: &ScriptRun, check: bool) -> Result<(), String> {
+        let (krates, stdout, out, confined, host) = run;
+        let stdout = stdout.as_ref().map_err(Clone::clone)?;
+        for &ci in krates {
+            let mut delta = CrateScriptDelta::default();
+            script_output_into(std::slice::from_mut(&mut delta.cfgs), std::slice::from_mut(&mut delta.env),
+                &mut delta.link_libs, &mut delta.link_search, rustc_dir(g, ci),
+                std::slice::from_ref(&g.pkg[ci]), 0, stdout, out.clone(), check, *confined)?;
+            let ready = {
+                let mut p = self.progress.lock().unwrap();
+                // There is one target run per crate (and optionally a separate host run).
+                if !*host { p.deltas[ci] = delta; }
+                p.remaining[ci] -= 1;
+                self.wake.notify_all();
+                (p.remaining[ci] == 0).then(|| p.callbacks.as_ref().map(|(cb, _)| (cb.clone(), p.deltas[ci].clone()))).flatten()
+            };
+            if let Some((cb, delta)) = ready { cb(ci, &delta); }
+        }
+        Ok(())
+    }
+}
+
+pub struct ScriptStream {
+    state: Arc<StreamState>,
+    pending: Vec<bool>,
+    handle: Option<std::thread::JoinHandle<Result<Graph, String>>>,
+}
+
+impl ScriptStream {
+    fn start(sess: Arc<crate::Session>, mut base: Graph, target_dir: String, root: BuildRoot,
+        units_path: Option<String>, batch: ScriptBatch, missing: Vec<usize>, levels: Vec<usize>,
+        check: bool, world: MacroClosureDone) -> Result<Self, String> {
+        let names = crate::macro_reg::macro_closure_names();
+        let mut priority = vec![false; base.build_scripts.len()];
+        let mut stack: Vec<_> = missing.iter().copied().filter(|&i| {
+            let bs = &base.build_scripts[i];
+            bs.host || bs.krates().iter().any(|&ci| names.contains(&base.crates[ci].name))
+        }).collect();
+        while let Some(i) = stack.pop() {
+            if !std::mem::replace(&mut priority[i], true) { stack.extend(&base.build_scripts[i].links_deps); }
+        }
+        let n = base.crates.len();
+        let mut remaining = vec![0; n];
+        for &i in &missing { for ci in base.build_scripts[i].krates() { remaining[ci] += 1; } }
+        let pending = remaining.iter().map(|&n| n != 0).collect();
+        let state = Arc::new(StreamState { progress: Mutex::new(StreamProgress { remaining,
+            deltas: vec![Default::default(); n], applied: vec![false; n], callbacks: None, on_macro: None, macro_done: false, error: None }), wake: Condvar::new() });
+        let worker = state.clone();
+        let handle = relax_base::run_threads::spawn("run-build-scripts-stream", move || {
+            let _z = crate::zone_alloc::compiler_thread();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let (first, rest): (Vec<_>, Vec<_>) = missing.into_iter().partition(|&i| priority[i]);
+                let receipts = vec![None; levels.len()];
+                let execute = |graph: &Graph, jobs: &[usize]| {
+                    execute_scripts(&sess, graph, &target_dir, &root, &receipts, units_path.as_deref(), &batch, jobs, &levels, false,
+                        &|_, run| if let Err(e) = worker.completed(graph, run, check) { worker.fail(&e); });
+                };
+                execute(&base, &first);
+                // The rest of the scripts receive the original Cargo environment,
+                // even if this crate also has a host run in the priority group.
+                // Keep only the output tables while installing the macro closure.
+                let tables = (base.cfgs.clone(), base.env.clone(), base.link_libs.clone(), base.link_search.clone());
+                apply_script_results(&mut base, batch.outputs(), check)?;
+                world(&base)?;
+                (base.cfgs, base.env, base.link_libs, base.link_search) = tables;
+                let on_macro = {
+                    let mut p = worker.progress.lock().unwrap();
+                    p.macro_done = true;
+                    worker.wake.notify_all();
+                    p.on_macro.take()
+                };
+                if let Some(done) = on_macro { done(Ok(())); }
+                execute(&base, &rest);
+                apply_script_results(&mut base, batch.runs.into_inner().unwrap().into_iter().flatten().collect(), check)?;
+                Ok(base)
+            })).unwrap_or_else(|_| Err("build-script coordinator panicked".to_owned()));
+            if let Err(e) = &result { worker.fail(e); }
+            root.finish();
+            result
+        }).map_err(|e| format!("starting build scripts: {e}"))?;
+        Ok(Self { state, pending, handle: Some(handle) })
+    }
+
+    pub fn pending_crates(&self) -> &[bool] { &self.pending }
+
+    pub fn error(&self) -> Option<String> { self.state.progress.lock().unwrap().error.clone() }
+
+    /// Replay completions that raced preload setup. A completion sees either
+    /// the installed callbacks or the snapshot taken under this same lock.
+    pub fn set_callbacks(&self, ready: CrateReady, on_macro: Option<MacroReady>, fail: ScriptFailed) {
+        let (finished, error, on_macro) = {
+            let mut p = self.state.progress.lock().unwrap();
+            p.callbacks = Some((ready.clone(), fail.clone()));
+            let finished: Vec<_> = self.pending.iter().enumerate().filter(|&(ci, pending)| *pending && p.remaining[ci] == 0)
+                .map(|(ci, _)| (ci, p.deltas[ci].clone())).collect();
+            let done = if p.macro_done || p.error.is_some() { on_macro } else { p.on_macro = on_macro; None };
+            (finished, p.error.clone(), done)
+        };
+        if let Some(done) = on_macro { done(error.clone().map_or(Ok(()), Err)); }
+        if let Some(error) = error { fail(&error); return; }
+        for (ci, delta) in finished { ready(ci, &delta); }
+    }
+
+    pub fn wait_crate(&self, g: &mut Graph, ci: usize) -> Result<(), String> {
+        let mut p = self.state.progress.lock().unwrap();
+        while p.remaining[ci] != 0 && p.error.is_none() { p = self.state.wake.wait(p).unwrap(); }
+        if let Some(e) = &p.error { return Err(e.clone()); }
+        if !std::mem::replace(&mut p.applied[ci], true) {
+            g.cfgs[ci].extend_from_slice(&p.deltas[ci].cfgs);
+            g.env[ci].extend_from_slice(&p.deltas[ci].env);
+        }
+        Ok(())
+    }
+
+    pub fn wait_macro_closure(&self) -> Result<(), String> {
+        let mut p = self.state.progress.lock().unwrap();
+        while !p.macro_done && p.error.is_none() { p = self.state.wake.wait(p).unwrap(); }
+        p.error.clone().map_or(Ok(()), Err)
+    }
+
+    pub fn finish(mut self, g: &mut Graph) -> Result<(), String> {
+        let done = self.handle.take().unwrap().join().map_err(|_| "build-script coordinator panicked".to_owned())?;
+        if let Some(e) = &self.state.progress.lock().unwrap().error { return Err(e.clone()); }
+        let done = done?;
+        g.cfgs = done.cfgs;
+        g.env = done.env;
+        g.link_libs = done.link_libs;
+        g.link_search = done.link_search;
+        for (unit, finished) in g.crates.iter_mut().zip(done.crates) { unit.host = finished.host; }
+        Ok(())
+    }
+}
+
+impl Drop for ScriptStream {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() { let _ = handle.join(); }
+    }
 }
 
 /// The native build a run takes from the run that started it, by the receipt that run wrote
@@ -1054,29 +1321,46 @@ const C_NOT_RUN: &str = "its build script compiles C, which is not run without `
 const C_CALL_NOT_RUN: &str = "its build script can run C (a build-dependency of it compiles C), which is not run without `--allow-c`";
 const C_DEP_NOT_RUN: &str = "its build script was not run, for a C build script's metadata it reads";
 
-/// One table for both calls of `relax_scripts` (the macro world's scripts first).
+/// One table for all levels, including the macro world's priority scripts.
 type LinksMeta = Mutex<std::collections::HashMap<usize, Result<Vec<(String, String)>, String>>>;
 
-/// The scripts Relax runs itself (every one but the native packages' and a check's skipped
-/// ones), on the pool: (crates, stdout or error, OUT_DIR, confined) per script. A script whose package
-/// depends on `links` packages runs after their scripts, given their metadata (cargo orders the
-/// runs the same way); most graphs have no such pair and run every script at once.
-fn relax_scripts(sess: &std::sync::Arc<crate::Session>, g: &Graph, target_dir: &str, root: &BuildRoot, native_krates: &[usize], check_skipped: &[(usize, &'static str)],
-    receipts: &[Option<&str>], units_path: Option<&str>, meta: &LinksMeta,
-    only: &(dyn Fn(usize) -> bool + Sync)) -> Vec<ScriptRun> {
-    let results: Mutex<Vec<ScriptRun>> = Mutex::new(Vec::new());
-    let done = |i: usize, r: Result<String, String>, out_dir: String, confined: bool| {
-        meta.lock().unwrap().insert(i, match &r {
-            Ok(stdout) => Ok(script_metadata(stdout)),
-            Err(_) => Err("its build script failed".to_string()),
-        });
-        results.lock().unwrap().push((g.build_scripts[i].krates(), r, out_dir, confined, g.build_scripts[i].host));
-    };
-    let unbuilt = |bs: &BuildScript| {
-        let build_dir = root.take(&format!("{}-unbuilt", script_name(g, bs)));
-        let out_dir = format!("{}/out", build_dir);
-        let _ = std::fs::create_dir_all(&out_dir);
-        out_dir
+struct ScriptBatch {
+    meta: LinksMeta,
+    runs: Mutex<Vec<Option<ScriptRun>>>,
+}
+
+impl ScriptBatch {
+    fn new(g: &Graph) -> Self {
+        Self { meta: Default::default(), runs: Mutex::new(vec![None; g.build_scripts.len()]) }
+    }
+
+    fn record(&self, i: usize, run: ScriptRun, skipped: Option<&str>) {
+        let metadata = match (&run.1, skipped) {
+            (_, Some(why)) => Err(why.to_owned()),
+            (Ok(stdout), _) => Ok(script_metadata(stdout)),
+            (Err(_), _) => Err("its build script failed".to_owned()),
+        };
+        self.meta.lock().unwrap().insert(i, metadata);
+        self.runs.lock().unwrap()[i] = Some(run);
+    }
+
+    fn outputs(&self) -> Vec<ScriptRun> {
+        self.runs.lock().unwrap().iter().flatten().cloned().collect()
+    }
+}
+
+fn unbuilt(g: &Graph, root: &BuildRoot, bs: &BuildScript) -> String {
+    let build_dir = root.take(&format!("{}-unbuilt", script_name(g, bs)));
+    let out_dir = format!("{}/out", build_dir);
+    let _ = std::fs::create_dir_all(&out_dir);
+    out_dir
+}
+
+fn prepare_scripts(sess: &Arc<crate::Session>, g: &Graph, root: &BuildRoot, native_krates: &[usize],
+    check_skipped: &[(usize, &'static str)], batch: &ScriptBatch, only: impl Fn(usize) -> bool) -> Vec<usize> {
+    let done = |i: usize, r, out_dir, confined| {
+        let bs = &g.build_scripts[i];
+        batch.record(i, (bs.krates(), r, out_dir, confined, bs.host), None);
     };
     let mut to_run: Vec<usize> = Vec::new();
     for (i, bs) in g.build_scripts.iter().enumerate() {
@@ -1084,9 +1368,7 @@ fn relax_scripts(sess: &std::sync::Arc<crate::Session>, g: &Graph, target_dir: &
             continue;
         }
         if let Some(&(_, why)) = check_skipped.iter().find(|s| s.0 == bs.krate) {
-            let out_dir = unbuilt(bs);
-            results.lock().unwrap().push((bs.krates(), Ok(String::new()), out_dir, false, bs.host));
-            meta.lock().unwrap().insert(i, Err(why.to_string()));
+            batch.record(i, (bs.krates(), Ok(String::new()), unbuilt(g, root, bs), false, bs.host), Some(why));
             continue;
         }
         let (dir, pname, ver) = &g.pkg[bs.krate];
@@ -1139,6 +1421,27 @@ fn relax_scripts(sess: &std::sync::Arc<crate::Session>, g: &Graph, target_dir: &
                 }
                 continue;
             }
+            ScriptRole::SolidcoreFixes => {
+                match render_solidcore_fixes(std::path::Path::new(dir)) {
+                    Ok((src, lines)) => {
+                        let build_dir = if crate::vfs::in_folder(dir) {
+                            root.take(&format!("{name}-answered-{:016x}", crate::sip::hash_bytes(src.as_bytes()) as u64))
+                        } else {
+                            root.take(&format!("{name}-answered"))
+                        };
+                        let out_dir = format!("{build_dir}/out");
+                        let r = write_solidcore_fixes_file(std::path::Path::new(&out_dir), &src)
+                            .map(|()| lines.join("\n"));
+                        done(i, r, out_dir, false);
+                        continue;
+                    }
+                    Err(e) if sess.options.no_codegen => {
+                        done(i, Err(e), String::new(), false);
+                        continue;
+                    }
+                    Err(_) => {} // Let the upstream script diagnose the invalid input.
+                }
+            }
             ScriptRole::Native(a) => {
                 let out_dir = format!("{}/out", root.take(&format!("{}-answered", name)));
                 let env = answer_env(sess, bs, dir, pname, ver);
@@ -1151,16 +1454,20 @@ fn relax_scripts(sess: &std::sync::Arc<crate::Session>, g: &Graph, target_dir: &
         }
         to_run.push(i);
     }
+    to_run
+}
+
+fn script_levels(g: &Graph, to_run: &[usize]) -> Vec<usize> {
     // the level of each script to run: one past the deepest `links` script of this call it takes
     // metadata from (cargo refuses a dependency cycle; the rounds end one anyway)
     let mut level = vec![0usize; g.build_scripts.len()];
     let mut in_call = vec![false; g.build_scripts.len()];
-    for &i in &to_run {
+    for &i in to_run {
         in_call[i] = true;
     }
     for _ in 0..to_run.len() {
         let mut changed = false;
-        for &i in &to_run {
+        for &i in to_run {
             let l = g.build_scripts[i].links_deps.iter().filter(|&&d| in_call[d]).map(|&d| level[d] + 1).max().unwrap_or(0);
             if l != level[i] {
                 level[i] = l;
@@ -1171,25 +1478,36 @@ fn relax_scripts(sess: &std::sync::Arc<crate::Session>, g: &Graph, target_dir: &
             break;
         }
     }
+    level
+}
+
+/// Probe mode stops at the same cache lookup a real run uses. A dependent whose
+/// metadata is still outstanding cannot be probed until its predecessor runs.
+fn execute_scripts(sess: &Arc<crate::Session>, g: &Graph, target_dir: &str, root: &BuildRoot,
+    receipts: &[Option<&str>], units_path: Option<&str>, batch: &ScriptBatch,
+    to_run: &[usize], level: &[usize], probe: bool, on_done: &(dyn Fn(usize, &ScriptRun) + Sync)) {
+    let done = |i: usize, r, out_dir, confined, skipped| {
+        let bs = &g.build_scripts[i];
+        let run = (bs.krates(), r, out_dir, confined, bs.host);
+        on_done(i, &run);
+        batch.record(i, run, skipped);
+    };
     let levels = to_run.iter().map(|&i| level[i]).max().map_or(0, |l| l + 1);
     for l in 0..levels {
         crate::pool::scope(|s| {
             for &i in to_run.iter().filter(|&&i| level[i] == l) {
                 let bs = &g.build_scripts[i];
+                if probe && bs.links_deps.iter().any(|d| to_run.contains(d) && !batch.meta.lock().unwrap().contains_key(d)) { continue; }
                 let mut cenv = g.env[bs.krate].clone();
-                match links_env(g, bs, meta) {
+                match links_env(g, bs, &batch.meta) {
                     Ok(dep_env) => cenv.extend(dep_env),
-                    // a check without `--allow-c`: a script that needed a skipped C package (aws-lc-rs
-                    // reads aws-lc-sys's DEP_ metadata) leaves its crate unconfigured, said once, not fatal
                     Err((e, true)) => {
                         eprintln!("relax check: {} (its crate is checked without the script's cfgs)", e.lines().next().unwrap_or(""));
-                        results.lock().unwrap().push((bs.krates(), Ok(String::new()), unbuilt(bs), false, bs.host));
-                        meta.lock().unwrap().insert(i, Err(C_DEP_NOT_RUN.to_string()));
+                        done(i, Ok(String::new()), unbuilt(g, root, bs), false, Some(C_DEP_NOT_RUN));
                         continue;
                     }
                     Err((e, false)) => {
-                        let out_dir = unbuilt(bs);
-                        done(i, Err(e), out_dir, false);
+                        done(i, Err(e), unbuilt(g, root, bs), false, None);
                         continue;
                     }
                 }
@@ -1208,13 +1526,13 @@ fn relax_scripts(sess: &std::sync::Arc<crate::Session>, g: &Graph, target_dir: &
                 let done = &done;
                 let receipt = receipts[i];
                 s.spawn(move || {
-                    let r = run_one(sess, bs, raw, &cenv, &dir, &link_bases, workspace_root, &pname, &ver, &name, target_dir, root, receipt, units_path);
-                    done(i, r.0, r.1, r.2);
+                    if let Some((r, out, confined)) = run_one(sess, bs, raw, &cenv, &dir, &link_bases, workspace_root, &pname, &ver, &name, target_dir, root, receipt, units_path, probe) {
+                        done(i, r, out, confined, None);
+                    }
                 });
             }
         });
     }
-    results.into_inner().unwrap()
 }
 
 /// The `DEP_<LINKS>_<KEY>` variables cargo gives a script (custom_build.rs build_work): the
@@ -1800,9 +2118,9 @@ fn self_exe() -> std::io::Result<std::path::PathBuf> {
 /// itself is the only process it starts. A script of a git run reads its package through the
 /// VFS (RELAX_VFS / RELAX_WORKSPACE for the child), and writes only OUT_DIR (on disk).
 #[allow(clippy::too_many_arguments)]
-fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUnit], cenv: &[(String, String)], dir: &str, link_bases: &[String], workspace_root: &str, pname: &str, ver: &str, name: &str, target_dir: &str, root: &BuildRoot, receipt: Option<&str>, build_units: Option<&str>) -> (Result<String, String>, String, bool) {
+fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUnit], cenv: &[(String, String)], dir: &str, link_bases: &[String], workspace_root: &str, pname: &str, ver: &str, name: &str, target_dir: &str, root: &BuildRoot, receipt: Option<&str>, build_units: Option<&str>, probe: bool) -> Option<(Result<String, String>, String, bool)> {
     if let Err(e) = crate::vfs::read(&bs.src_path) {
-        return (Err(format!("{}: {}", bs.src_path, e)), String::new(), false);
+        return Some((Err(format!("{}: {}", bs.src_path, e)), String::new(), false));
     }
     let rewrite = noop::rewrite(bs, raw);
     if sess.runtime.profile {
@@ -1853,7 +2171,7 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
                 let _ = std::fs::create_dir_all(&unit_dir);
                 let tmp = format!("{}.tmp{}-{}", path, std::process::id(), TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
                 if std::fs::write(&tmp, content).and_then(|_| std::fs::rename(&tmp, path)).is_err() {
-                    return (Err(format!("{}: cannot write", path)), out_dir, confined);
+                    return Some((Err(format!("{}: cannot write", path)), out_dir, confined));
                 }
             }
         }
@@ -1861,7 +2179,7 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
     let _ = std::fs::create_dir_all(&base_dir);
     let exe = match self_exe() {
         Ok(e) => e,
-        Err(e) => return (Err(format!("this executable: {e}")), out_dir, confined),
+        Err(e) => return Some((Err(format!("this executable: {e}")), out_dir, confined)),
     };
     // nesting: a build-dependency's own script runs inside a script's run, and its
     // build-dependencies' scripts inside that, as deep as the graph goes (cargo refuses a cyclic
@@ -1872,7 +2190,7 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
     let chain = std::env::var("RELAX_SCRIPT_CHAIN").unwrap_or_default();
     let me = format!("{pname}@{ver}");
     if chain.split('>').any(|p| p == me) {
-        return (Err(format!("{}: the build script of `{}` runs again inside its own run (build-dependency cycle: {} -> {}); refused", bs.src_path, me, chain.replace('>', " -> "), me)), out_dir, confined);
+        return Some((Err(format!("{}: the build script of `{}` runs again inside its own run (build-dependency cycle: {} -> {}); refused", bs.src_path, me, chain.replace('>', " -> "), me)), out_dir, confined));
     }
     let chain = if chain.is_empty() { me } else { format!("{chain}>{me}") };
     let mut cmd = std::process::Command::new(&exe);
@@ -1923,7 +2241,7 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
     // consumes `build-script` on entry, then marks tool calls.
     cmd.env("RUSTC", &exe).env("CARGO", &exe);
     if let Err(e) = set_unit_graph(&mut cmd, bs.wants_units, pname, build_units) {
-        return (Err(e), out_dir, confined);
+        return Some((Err(e), out_dir, confined));
     }
     // and no compiler wrapper: a person's RUSTC_WRAPPER wraps their rustc for cargo, while a
     // script's RUSTC here is Relax, which answers its probes itself (a caching wrapper refuses
@@ -2010,10 +2328,11 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
     let mut why = match standing {
         Ok(old) => {
             if sess.runtime.profile { eprintln!("relax build-script: {} cached", pname); }
-            return (Ok(old), format!("{}/out", build_dir), confined);
+            return Some((Ok(old), format!("{}/out", build_dir), confined));
         }
         Err(why) => why,
     };
+    if probe { return None; }
     // One run at a time makes a reusable output. The claim covers all placements of this
     // script: a holder's new declarations may move a waiter to a different build dir.
     // The script slot (this process's) comes first: a run holding the claim and waiting for a slot
@@ -2049,7 +2368,7 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
                 match standing {
                     Ok(old) => {
                         if sess.runtime.profile { eprintln!("relax build-script: {} made by another run", pname); }
-                        return (Ok(old), format!("{}/out", build_dir), confined);
+                        return Some((Ok(old), format!("{}/out", build_dir), confined));
                     }
                     Err(now) => why = now,
                 }
@@ -2059,7 +2378,7 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
         ClaimAcquire::Fallback(_slot, elapsed) => {
             build_dir = match own_script_dir(root, &build_dir) {
                 Ok(own) => own,
-                Err(e) => return (Err(format!("build script of {pname}: cannot reserve a private output directory: {e}")), out_dir, confined),
+                Err(e) => return Some((Err(format!("build script of {pname}: cannot reserve a private output directory: {e}")), out_dir, confined)),
             };
             let line = format!("relax build-script: {pname} claim {claim_path} still held after {elapsed:.2?} ({}); running in isolated OUT_DIR {build_dir}/out", claim_holder(&claim_path));
             keep_noted(&format!("{base_dir}/relax-claim-waits"), &line);
@@ -2084,7 +2403,7 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
     if sess.runtime.profile {
         eprintln!("relax build-script: {} executed {:.3} ms", pname, started.elapsed().as_secs_f64() * 1000.0);
     }
-    match output {
+    Some(match output {
         Ok(o) if o.status.success() => {
             let stdout = String::from_utf8_lossy(&o.stdout).into_owned();
             let refused = refusals(&stdout, &out_dir);
@@ -2094,14 +2413,14 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
                     let _ = std::fs::remove_file(&key_path);
                     let _ = std::fs::remove_file(&output_path);
                 }
-                return (Err(format!("{}: the build script of `{}` ran confined and printed what a confined build script may not:\n  {}", bs.src_path, pname, refused.join("\n  "))), out_dir, confined);
+                return Some((Err(format!("{}: the build script of `{}` ran confined and printed what a confined build script may not:\n  {}", bs.src_path, pname, refused.join("\n  "))), out_dir, confined));
             }
             let stdout = if shared.is_some() { shared_output(&stdout) } else { stdout };
             if let Some(given) = &given {
                 say_withheld(pname, &stdout, given);
             }
             if !publish {
-                return (Ok(stdout), out_dir, confined);
+                return Some((Ok(stdout), out_dir, confined));
             }
             // an output that names its checkout stands for that checkout alone (`names_checkout`),
             // one that names the program that ran it for that program alone (`names_program`)
@@ -2149,7 +2468,7 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
             }
         }
         Err(e) => (Err(format!("{} (build script of {}): {}", exe.display(), name, e)), out_dir, confined),
-    }
+    })
 }
 
 /// The variables confined scripts declared (`rerun-if-env-changed`) that this environment sets and
@@ -2926,11 +3245,13 @@ fn own_script_dir(root: &BuildRoot, build_dir: &str) -> std::io::Result<String> 
     }
 }
 
-fn write_atomic_text(path: &str, text: &str) -> std::io::Result<()> {
+fn write_atomic_text(path: impl AsRef<std::path::Path>, text: &str) -> std::io::Result<()> {
     use std::io::Write;
+    let path = path.as_ref();
     loop {
         let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = format!("{path}.tmp-{}-{seq}", std::process::id());
+        let mut tmp = path.as_os_str().to_os_string();
+        tmp.push(format!(".tmp-{}-{seq}", std::process::id()));
         let mut file = match std::fs::File::create_new(&tmp) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -3098,6 +3419,144 @@ fn relax_compiler_answer(g: &Graph, bs: &BuildScript, root: &BuildRoot) -> Resul
         }
     }
     Ok((out_dir, vec![format!("cargo:rustc-env=RELAX_STD_DIGEST={digest}"), "cargo:rustc-env=RELAX_PROVENANCE=makepad jit-run jit jit-run".to_string()]))
+}
+
+const SOLIDCORE_FIXES_BUILD_RS_SHA256: &str =
+    "03d5f435fc971cd42b3917bfba3aa7df82d0249380c25eec014fca6699911949";
+
+fn is_solidcore_fixes_script(pkg: &str, src_bytes: &[u8]) -> bool {
+    pkg == "makepad-csg-brep" && crate::sha256::sha256_hex(src_bytes) == SOLIDCORE_FIXES_BUILD_RS_SHA256
+}
+
+// Keep these file rules and the generated text in sync with the pinned script.
+mod solidcore {
+    use std::path::Path;
+
+    /// Rust's strict and reserved keywords: a field may not be named after one.
+    const KEYWORDS: &[&str] = &[
+        "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "crate",
+        "do", "dyn", "else", "enum", "extern", "false", "final", "fn", "for", "gen", "if", "impl",
+        "in", "let", "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub", "ref",
+        "return", "self", "static", "struct", "super", "trait", "true", "try", "type", "typeof",
+        "unsafe", "unsized", "use", "virtual", "where", "while", "yield",
+    ];
+
+    /// Entries of the flag directory that are not flag files and are skipped: hidden files
+    /// (`.DS_Store`, vim's `.<file>.swp`) and editor backups (`<file>~`, `<file>.swp`). Any other
+    /// entry must be a flag file, so a mistyped name still fails the build.
+    pub(super) fn is_ignored(path: &Path) -> bool {
+        let hidden_or_backup = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with('.') || n.ends_with('~'));
+        hidden_or_backup || path.extension().is_some_and(|e| e == "swp")
+    }
+
+    /// The flag `path` declares: its file name less `.md`, which must be a lower-case Rust
+    /// identifier (`[a-z_][a-z0-9_]*`, not `_` and not a keyword).
+    pub(super) fn flag_name(path: &Path) -> Result<&str, String> {
+        let file = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("{}: not a UTF-8 file name", path.display()))?;
+        let name = file.strip_suffix(".md").ok_or_else(|| {
+            format!(
+                "{}: every file here declares one UpstreamFixes flag and is named `<flag>.md`",
+                path.display()
+            )
+        })?;
+        let mut chars = name.chars();
+        let first_ok = chars
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c == '_');
+        let rest_ok = chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        if !first_ok || !rest_ok || name == "_" || KEYWORDS.contains(&name) {
+            return Err(format!(
+                "{}: `{name}` is not a valid flag name (a lower-case Rust identifier: \
+                 [a-z_][a-z0-9_]*, not `_` and not a keyword)",
+                path.display()
+            ));
+        }
+        Ok(name)
+    }
+
+    /// The doc lines of a flag file: its lines, ending in one newline. A doc is required (every
+    /// public field has one). CRLF line ends (a Windows checkout without the `.gitattributes`
+    /// rule, or an unpacked archive) read as LF, so the doc is the same on every checkout; a lone
+    /// carriage return is refused.
+    pub(super) fn doc_lines(path: &Path, text: &str) -> Result<Vec<String>, String> {
+        let text = text.replace("\r\n", "\n");
+        if text.contains('\r') {
+            return Err(format!(
+                "{}: a lone carriage return in a flag's doc",
+                path.display()
+            ));
+        }
+        let body = text
+            .strip_suffix('\n')
+            .ok_or_else(|| format!("{}: a flag's doc ends in one newline", path.display()))?;
+        if body.trim().is_empty() {
+            return Err(format!("{}: a flag needs its doc", path.display()));
+        }
+        Ok(body.split('\n').map(str::to_owned).collect())
+    }
+}
+
+fn render_solidcore_fixes(manifest_dir: &std::path::Path) -> Result<(String, Vec<String>), String> {
+    use std::fmt::Write as _;
+    let dir = manifest_dir.join("src/kernel/fixes");
+    let mut lines = vec!["cargo:rerun-if-changed=build.rs".into(), format!("cargo:rerun-if-changed={}", dir.display())];
+    let entries = crate::vfs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut paths: Vec<_> = entries.into_iter().map(|(name, _)| dir.join(name)).collect();
+    paths.sort();
+
+    let mut fields = String::new();
+    for path in &paths {
+        if solidcore::is_ignored(path) {
+            continue;
+        }
+        lines.push(format!("cargo:rerun-if-changed={}", path.display()));
+        let name = solidcore::flag_name(path)?;
+        let text = crate::vfs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        for line in solidcore::doc_lines(path, &text)? {
+            let doc = if line.is_empty() {
+                String::new()
+            } else {
+                format!(" {line}")
+            };
+            writeln!(fields, "                #[doc = {doc:?}]").map_err(|e| e.to_string())?;
+        }
+        writeln!(fields, "                pub {name}: bool,").map_err(|e| e.to_string())?;
+    }
+    if fields.is_empty() {
+        return Err(format!("{}: no flag files", dir.display()));
+    }
+
+    let src = format!(
+        "// @generated by solidcore's build.rs from src/kernel/fixes/ (one file per flag, sorted by name).\n\
+         macro_rules! upstream_fix_fields {{\n    \
+             ($($head:tt)*) => {{\n        \
+                 upstream_fixes! {{\n            \
+                     $($head)*\n            {{\n{fields}            }}\n        \
+                 }}\n    \
+             }};\n\
+         }}\n"
+    );
+    Ok((src, lines))
+}
+
+fn write_solidcore_fixes_file(out_dir: &std::path::Path, src: &str) -> Result<(), String> {
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
+    let path = out_dir.join("upstream_fixes.rs");
+    if std::fs::read_to_string(&path).ok().as_deref() == Some(src) { return Ok(()); }
+    write_atomic_text(&path, src).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(test)]
+fn run_solidcore_fixes_native(manifest_dir: &std::path::Path, out_dir: &std::path::Path) -> Result<Vec<String>, String> {
+    let (src, lines) = render_solidcore_fixes(manifest_dir)?;
+    write_solidcore_fixes_file(out_dir, &src)?;
+    Ok(lines)
 }
 
 static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3361,6 +3820,80 @@ mod shared_script_tests {
         std::fs::write(ws.join("relax/compiler/std/core/lib.rs"), "core").unwrap();
         std::fs::write(ws.join("relax/compiler/std/table"), [0, 255]).unwrap();
         BuildRoot::at(ws.join("build"), ws.display().to_string(), &["compiler"])
+    }
+
+    fn solidcore_manifest() -> Option<std::path::PathBuf> {
+        if let Some(path) = std::env::var_os("RELAX_SOLIDCORE_TEST_MANIFEST") { return Some(path.into()); }
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../apps/apps/fab/brep/upstream/kernel");
+        dir.join("build.rs").is_file().then_some(dir)
+    }
+
+    #[test]
+    fn chk2_solidcore_fixes_native_byte_identical() {
+        let ws = scratch("solidcore");
+        let fixture = ws.join("fixture");
+        let flags = fixture.join("src/kernel/fixes");
+        std::fs::create_dir_all(&flags).unwrap();
+        std::fs::write(flags.join("z_2.md"), "Last.\n").unwrap();
+        std::fs::write(flags.join("a.md"), "First \"flag\".\r\n\r\nBack\\slash.\r\n").unwrap();
+        for name in [".hidden", "a.md~", "a.md.swp"] { std::fs::write(flags.join(name), "").unwrap(); }
+        let out = ws.join("out");
+        for manifest in std::iter::once(fixture.clone()).chain(solidcore_manifest()) {
+            if manifest != fixture {
+                let script = std::fs::read(manifest.join("build.rs")).unwrap();
+                assert!(is_solidcore_fixes_script("makepad-csg-brep", &script), "upstream script changed");
+            }
+            let flags = manifest.join("src/kernel/fixes");
+            let mut paths: Vec<_> = std::fs::read_dir(&flags).unwrap().map(|e| e.unwrap().path())
+                .filter(|p| p.extension().is_some_and(|s| s == "md") && !p.file_name().unwrap().to_string_lossy().starts_with('.')).collect();
+            paths.sort();
+            let mut expected = vec![
+                "// @generated by solidcore's build.rs from src/kernel/fixes/ (one file per flag, sorted by name).".to_owned(),
+                "macro_rules! upstream_fix_fields {".into(), "    ($($head:tt)*) => {".into(),
+                "        upstream_fixes! {".into(), "            $($head)*".into(), "            {".into(),
+            ];
+            let mut lines = vec!["cargo:rerun-if-changed=build.rs".into(), format!("cargo:rerun-if-changed={}", flags.display())];
+            for path in paths {
+                lines.push(format!("cargo:rerun-if-changed={}", path.display()));
+                for line in std::fs::read_to_string(&path).unwrap().lines() {
+                    let doc = if line.is_empty() { String::new() } else { format!(" {line}") };
+                    expected.push(format!("                #[doc = {doc:?}]"));
+                }
+                expected.push(format!("                pub {}: bool,", path.file_stem().unwrap().to_str().unwrap()));
+            }
+            expected.extend(["            }", "        }", "    };", "}", ""].map(str::to_string));
+            assert_eq!(run_solidcore_fixes_native(&manifest, &out).unwrap(), lines);
+            let path = out.join("upstream_fixes.rs");
+            assert_eq!(std::fs::read(&path).unwrap(), expected.join("\n").as_bytes());
+            let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
+            run_solidcore_fixes_native(&manifest, &out).unwrap();
+            assert_eq!(std::fs::metadata(path).unwrap().modified().unwrap(), stamp);
+        }
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[test]
+    fn chk2_solidcore_fixes_hash_mismatch_falls_back() {
+        let ws = scratch("solidcore-role");
+        let mut g = compiler_graph(&ws);
+        let bs = &mut g.build_scripts[0];
+        let path = ws.join("build.rs");
+        bs.src_path = path.to_str().unwrap().into();
+        bs.kept = false;
+        let mut bytes = if let Some(manifest) = solidcore_manifest() {
+            let bytes = std::fs::read(manifest.join("build.rs")).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(matches!(script_role("makepad-csg-brep", bs), ScriptRole::SolidcoreFixes));
+            bytes
+        } else { b"fn main() {}".to_vec() };
+        bytes[0] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        assert!(matches!(script_role("makepad-csg-brep", bs), ScriptRole::ToRemove));
+        bs.kept = true;
+        assert!(matches!(script_role("makepad-csg-brep", bs), ScriptRole::ToRemove));
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(script_role("makepad-csg-brep", bs), ScriptRole::ToRemove));
+        std::fs::remove_dir_all(ws).unwrap();
     }
 
     #[test]

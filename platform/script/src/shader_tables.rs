@@ -18,7 +18,7 @@ fn type_word(ty: &ShaderType, b: &ScriptPodBuiltins) -> String {
 /// Whether a shader type holds integers (the kind a float never mixes with).
 fn is_int_kind(ty: &ShaderType, b: &ScriptPodBuiltins) -> bool {
     match ty {
-        ShaderType::Pod(x) => [b.pod_i32, b.pod_u32, b.pod_vec2i, b.pod_vec3i, b.pod_vec4i, b.pod_vec2u, b.pod_vec3u, b.pod_vec4u].contains(x),
+        ShaderType::Pod(x) => [b.pod_i8, b.pod_u8, b.pod_i16, b.pod_u16, b.pod_i64, b.pod_u64, b.pod_i32, b.pod_u32, b.pod_vec2i, b.pod_vec3i, b.pod_vec4i, b.pod_vec2u, b.pod_vec3u, b.pod_vec4u].contains(x),
         _ => false,
     }
 }
@@ -42,12 +42,31 @@ fn no_conversion(trap: ScriptTrap, lhs: &ShaderType, rhs: &ShaderType, b: &Scrip
     script_err_shader!(trap, "{l} and {r} do not combine with this operator{hint}");
 }
 
+/// New compute scalar types combine with the same scalar or an abstract
+/// literal. Keep integer and floating families distinct.
+fn compute_scalar_pair(a: &ShaderType, b: &ShaderType, p: &ScriptPodBuiltins) -> Option<ScriptPodType> {
+    let (t, other) = match (a, b) {
+        (ShaderType::Pod(t), other) | (other, ShaderType::Pod(t)) => (*t, other),
+        _ => return None,
+    };
+    if ![p.pod_bf16, p.pod_i8, p.pod_u8, p.pod_i16, p.pod_u16, p.pod_i64, p.pod_u64].contains(&t) {
+        return None;
+    }
+    match other {
+        ShaderType::Pod(u) if *u == t => Some(t),
+        ShaderType::AbstractInt => Some(t),
+        ShaderType::AbstractFloat if t == p.pod_bf16 => Some(t),
+        _ => None,
+    }
+}
+
 pub fn type_table_neg(
     val: &ShaderType,
     trap: ScriptTrap,
     builtins: &ScriptPodBuiltins,
 ) -> ShaderType {
     let r = match val {
+        ShaderType::Pod(t) if [builtins.pod_bf16, builtins.pod_i8, builtins.pod_i16, builtins.pod_i64].contains(t) => val.clone(),
         ShaderType::AbstractInt => ShaderType::AbstractInt,
         ShaderType::AbstractFloat => ShaderType::AbstractFloat,
         ShaderType::Pod(x) if *x == builtins.pod_f32 => ShaderType::Pod(builtins.pod_f32),
@@ -78,6 +97,9 @@ pub fn type_table_float_arithmetic(
     trap: ScriptTrap,
     builtins: &ScriptPodBuiltins,
 ) -> ShaderType {
+    if let Some(t) = compute_scalar_pair(lhs, rhs, builtins) {
+        return ShaderType::Pod(t);
+    }
     let r = match lhs {
         ShaderType::AbstractFloat => match rhs {
             ShaderType::AbstractFloat => ShaderType::AbstractFloat,
@@ -419,6 +441,9 @@ pub fn type_table_int_arithmetic(
     trap: ScriptTrap,
     builtins: &ScriptPodBuiltins,
 ) -> ShaderType {
+    if let Some(t) = compute_scalar_pair(lhs, rhs, builtins).filter(|t| *t != builtins.pod_bf16) {
+        return ShaderType::Pod(t);
+    }
     let r = match lhs {
         ShaderType::AbstractFloat => match rhs {
             _ => ShaderType::Error(NIL),
@@ -499,6 +524,9 @@ pub fn type_table_eq(
     trap: ScriptTrap,
     builtins: &ScriptPodBuiltins,
 ) -> ShaderType {
+    if compute_scalar_pair(lhs, rhs, builtins).is_some() {
+        return ShaderType::Pod(builtins.pod_bool);
+    }
     let bool_ty = ShaderType::Pod(builtins.pod_bool);
     let vec2b_ty = ShaderType::Pod(builtins.pod_vec2b);
     let vec3b_ty = ShaderType::Pod(builtins.pod_vec3b);
@@ -606,6 +634,9 @@ pub fn type_table_if_else(
     trap: ScriptTrap,
     builtins: &ScriptPodBuiltins,
 ) -> ShaderType {
+    if let Some(t) = compute_scalar_pair(lhs, rhs, builtins) {
+        return ShaderType::Pod(t);
+    }
     let r = match lhs {
         ShaderType::AbstractFloat => match rhs {
             ShaderType::AbstractFloat => ShaderType::AbstractFloat,

@@ -77,6 +77,9 @@ pub(crate) fn intern_lazy_rt(u: &mut Unit, name: &str) -> Option<relax_backend::
     let (kind, addr) = match name {
         "web_memory_base" => ("web_memory_base", crate::web::BASE),
         "made_late" => ("made_late", made_late_addr()),
+        // a SPEC-V twin's indirect calls go through the alias entry (lower/call.rs interns it
+        // while lowering a twin): a warm start links cached twins before any is lowered
+        "alias_entry" => ("alias_entry", crate::syms::relax_alias_entry as *const () as usize as u64),
         "divrem128" => { let f: rt_fn_ty!(fn(u64, u64, u64, u64, u64) -> WideRet) = rt_divrem128; ("divrem128", f as usize as u64) }
         // the loop counters' helper (a trampoline in the code area)
         "loop_hot" => return Some(crate::jit::loop_hot_sym(u)),

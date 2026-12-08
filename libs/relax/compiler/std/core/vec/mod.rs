@@ -378,15 +378,14 @@ impl<T, A: Allocator> Vec<T, A> {
     }
 
     pub fn truncate(&mut self, len: usize) {
-        if !crate::mem::needs_drop::<T>() {
-            if len < self.len {
-                self.len = len;
+        if len < self.len {
+            let remaining = self.len - len;
+            // The slice owns the whole tail, including when an element's destructor unwinds.
+            self.len = len;
+            unsafe {
+                let tail = crate::ptr::slice_from_raw_parts_mut(self.as_mut_ptr().add(len), remaining);
+                crate::ptr::drop_in_place(tail);
             }
-            return;
-        }
-        while self.len > len {
-            self.len -= 1;
-            unsafe { im::drop_in_place(im::ptr_add_mut(self.ptr.as_ptr(), self.len)) };
         }
     }
 

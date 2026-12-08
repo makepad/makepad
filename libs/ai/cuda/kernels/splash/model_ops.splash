@@ -1,0 +1,1262 @@
+// Whisper encoder, Kokoro, RIFE, TripoSplat and Pixal3D kernels for the CUDA
+// backend. Each kernel keeps the arithmetic order of the CUDA C++ kernels it
+// replaced; only the work split and the memory access width differ.
+let Math = {
+    warp_sum: fn(v: f32) -> f32 {
+        var s = v + subgroup_shuffle_down(v, 16)
+        s = s + subgroup_shuffle_down(s, 8)
+        s = s + subgroup_shuffle_down(s, 4)
+        s = s + subgroup_shuffle_down(s, 2)
+        return s + subgroup_shuffle_down(s, 1)
+    }
+    warp_max: fn(v: f32) -> f32 {
+        var s = max(v, subgroup_shuffle_down(v, 16))
+        s = max(s, subgroup_shuffle_down(s, 8))
+        s = max(s, subgroup_shuffle_down(s, 4))
+        s = max(s, subgroup_shuffle_down(s, 2))
+        return max(s, subgroup_shuffle_down(s, 1))
+    }
+    // expf as nvcc emits it: an exact power-of-two split of x*log2(e) with
+    // a two-term log2(e), so the approximate exp2 sees a reduced argument.
+    expf: fn(x: f32) -> f32 {
+        let t = clamp(fma(x, asfloat(1002150045u), 0.5), 0.0, 1.0)
+        let p = t * 252.0
+        var k = floor(p)
+        if k == p && fma(t, 252.0, -p) < 0.0 { k = k - 1.0 }
+        var f = fma(x, asfloat(1069066811u), 126.0 - k)
+        f = fma(x, asfloat(849703008u), f)
+        return exp2(f) * asfloat(u32(k + 1.0) << 23)
+    }
+    // tanh to a few ulp: an odd series near zero, 1 - 2/(e^2x + 1) above.
+    tanhf: fn(x: f32) -> f32 {
+        let a = abs(x)
+        var r = 0.0
+        if a >= 0.55 {
+            r = 1.0 - 2.0 / (self.expf(2.0 * a) + 1.0)
+        } else {
+            let s = a * a
+            var p = fma(-0.0014558344, s, 0.0035921280)
+            p = fma(p, s, -0.0088632355)
+            p = fma(p, s, 0.021869488)
+            p = fma(p, s, -0.053968254)
+            p = fma(p, s, 0.13333334)
+            p = fma(p, s, -0.33333334)
+            r = fma(a * s, p, a)
+        }
+        if isnan(x) { return x }
+        if x < 0.0 { return -r }
+        return r
+    }
+    // sinf/cosf with a three-part Cody-Waite reduction by pi/2.
+    sincosf: fn(x: f32) -> vec2f {
+        let j = round(x * 0.636619747)
+        var r = fma(j, -1.57079601, x)
+        r = fma(j, -3.13916473e-7, r)
+        r = fma(j, -5.39030253e-15, r)
+        let s = r * r
+        var p = fma(2.86567956e-6, s, -1.98559923e-4)
+        p = fma(p, s, 8.33338592e-3)
+        p = fma(p, s, -1.66666672e-1)
+        var sn = fma(p, r * s, r)
+        var q = fma(2.44677067e-5, s, -1.38877297e-3)
+        q = fma(q, s, 4.16666567e-2)
+        q = fma(q, s, -0.5)
+        var cs = fma(q, s, 1.0)
+        let k = u32(i32(j)) & 3u
+        if (k & 1u) != 0u {
+            let t = sn
+            sn = cs
+            cs = t
+        }
+        if (k & 2u) != 0u { sn = -sn }
+        if ((k + 1u) & 2u) != 0u { cs = -cs }
+        return vec2f(sn, cs)
+    }
+    // roundf(clamp(v, 0, 1) * 255) without branches: with c in [0, 255],
+    // c + (0.5 - 2^-25) reaches the next integer exactly when c's fraction
+    // is at least 0.5 (needs unfused mul and add: precise_math).
+    to_byte: fn(v: f32) -> u32 {
+        let c = min(max(v, 0.0), 1.0) * 255.0
+        return u32(trunc(c + asfloat(1056964607u)))
+    }
+}
+
+// Whisper encoder rows: 256 threads (eight warps) per row.
+let Mkwe = Math{
+    workgroup_size: 256
+    precise_math: true
+    partial: shader.workgroup(f32, 8)
+    scalar: shader.workgroup(f32, 2)
+    cols: shader.uniform(u32)
+    block_sum: fn(v: f32) -> f32 {
+        let lane = local_id().x & 31u
+        let warp = local_id().x >> 5
+        let s = self.warp_sum(v)
+        if lane == 0u { self.partial[warp] = s }
+        workgroup_barrier()
+        var t = 0.0
+        if local_id().x < 8u { t = self.partial[lane] }
+        if warp == 0u { t = self.warp_sum(t) }
+        return t
+    }
+    block_max: fn(v: f32) -> f32 {
+        let lane = local_id().x & 31u
+        let warp = local_id().x >> 5
+        let s = self.warp_max(v)
+        if lane == 0u { self.partial[warp] = s }
+        workgroup_barrier()
+        var t = asfloat(4286578688u)
+        if local_id().x < 8u { t = self.partial[lane] }
+        if warp == 0u { t = self.warp_max(t) }
+        return t
+    }
+}
+let MkweBias = Mkwe{
+    gelu: 0
+    y: shader.buffer_rw(f32)
+    y4: shader.buffer_rw(vec4f)
+    bias: shader.buffer(f32)
+    bias4: shader.buffer(vec4f)
+    aligned4: shader.uniform(u32)
+    apply: fn(v: f32) -> f32 {
+        if self.gelu == 0 { return v }
+        // The CPU's left-associated 0.044715 * x * x * x.
+        let cubic = 0.044715 * v * v * v
+        let t = self.tanhf(0.7978845608 * (v + cubic))
+        return 0.5 * v * (1.0 + t)
+    }
+    main: fn() {
+        let base = u64(group_id().x) * u64(self.cols)
+        if self.aligned4 != 0u {
+            let n4 = self.cols >> 2
+            let b4 = base >> u64(2)
+            var c = local_id().x
+            while c < n4 {
+                let at = b4 + u64(c)
+                let v = self.y4[at] + self.bias4[c]
+                self.y4[at] = vec4f(self.apply(v.x), self.apply(v.y), self.apply(v.z), self.apply(v.w))
+                c += 256u
+            }
+        } else {
+            var c = local_id().x
+            while c < self.cols {
+                let at = base + u64(c)
+                self.y[at] = self.apply(self.y[at] + self.bias[c])
+                c += 256u
+            }
+        }
+    }
+}
+
+// Kokoro: f32 convolution and LSTM with the CPU's operation order.
+let Kokoro = Math{
+    precise_math: true
+    // acc[j] += tap * x[j] where both the tap and input position are live.
+    mac: fn(acc: vec4f, tap: f32, xv: vec4f, live: vec4u) -> vec4f {
+        var r = acc
+        if tap != 0.0 {
+            if live.x != 0u { r.x = r.x + tap * xv.x }
+            if live.y != 0u { r.y = r.y + tap * xv.y }
+            if live.z != 0u { r.z = r.z + tap * xv.z }
+            if live.w != 0u { r.w = r.w + tap * xv.w }
+        }
+        return r
+    }
+    store4: fn(row: u32, rows: u32, col: u32, cols: u32, v: vec4f) {
+        if row >= rows { return }
+        let at = u64(row) * u64(cols) + u64(col)
+        if self.aligned4 != 0u && col + 4u <= cols {
+            self.y4[at >> u64(2)] = v
+        } else {
+            if col < cols { self.y[at] = v.x }
+            if col + 1u < cols { self.y[at + u64(1)] = v.y }
+            if col + 2u < cols { self.y[at + u64(2)] = v.z }
+            if col + 3u < cols { self.y[at + u64(3)] = v.w }
+        }
+    }
+    sigmoid: fn(x: f32) -> f32 { return 1.0 / (1.0 + self.expf(-x)) }
+    // acc + p of lanes c..c+3, in lane order.
+    shfl_add4: fn(acc: vec4f, p: vec4f, c: u32) -> vec4f {
+        var s = acc + subgroup_shuffle(p, c)
+        s = s + subgroup_shuffle(p, c + 1u)
+        s = s + subgroup_shuffle(p, c + 2u)
+        return s + subgroup_shuffle(p, c + 3u)
+    }
+}
+
+// Gather RIFE, Splat and Pixal tiles: (x tile, y tile) with large y extents
+// walked in steps of the launched grid height.
+let Tile = Math{
+    workgroup_size: 32
+    workgroup_size_y: 8
+}
+
+// RePo3D phase tables: angle = delta[axis(p)] * freqs[p] * pi.
+let SplatTables = Math{
+    delta: shader.buffer(f32)
+    freqs: shader.buffer(f32)
+    cos_out: shader.buffer_rw(f32)
+    sin_out: shader.buffer_rw(f32)
+    head_count: shader.uniform(u32)
+    pairs: shader.uniform(u32)
+    dim0: shader.uniform(u32)
+    dim1: shader.uniform(u32)
+    main: fn() {
+        let th = u64(group_id().x) * u64(self.head_count) + u64(group_id().y)
+        let d0 = self.delta[th * u64(3)]
+        let d1 = self.delta[th * u64(3) + u64(1)]
+        let d2 = self.delta[th * u64(3) + u64(2)]
+        let out = th * u64(self.pairs)
+        var p = local_id().x
+        while p < self.pairs {
+            var value = d2
+            if p < self.dim0 { value = d0 } else if p < self.dim0 + self.dim1 { value = d1 }
+            let sc = self.sincosf(value * self.freqs[p] * 3.14159265358979323846)
+            self.cos_out[out + u64(p)] = sc.y
+            self.sin_out[out + u64(p)] = sc.x
+            p += u32(self.workgroup_size)
+        }
+    }
+}
+// Interleaved-pair rope with a per-head phase table.
+let SplatRope = Math{
+    input2: shader.buffer(vec2f)
+    cos_table: shader.buffer(f32)
+    sin_table: shader.buffer(f32)
+    output2: shader.buffer_rw(vec2f)
+    head_count: shader.uniform(u32)
+    pairs: shader.uniform(u32)
+    main: fn() {
+        let th = u64(group_id().x) * u64(self.head_count) + u64(group_id().y)
+        let table = th * u64(self.pairs)
+        var p = local_id().x
+        while p < self.pairs {
+            let c = self.cos_table[table + u64(p)]
+            let s = self.sin_table[table + u64(p)]
+            let v = self.input2[table + u64(p)]
+            self.output2[table + u64(p)] = vec2f(fma(v.x, c, -(v.y * s)), fma(v.x, s, v.y * c))
+            p += u32(self.workgroup_size)
+        }
+    }
+}
+
+
+// Pixal3D NAF sampling: one CTA per (voxel, head), four bilinear corner
+// pixels, each attending to a kernel x kernel low-resolution window.
+let PixalNaf = Math{
+    // Each variant declares `scores` and `indices`, four kernel x kernel
+    // windows (an export cannot resize a prototype's table). The host
+    // passes the per-head widths, kk = kernel^2, the cell sizes and their
+    // shifts (32 when not a power of two); `aligned4` reads Q and K as vec4,
+    // `small_v` keeps premultiplied V offsets in the index table.
+    workgroup_size: 256
+    q: shader.buffer(f32)
+    q4: shader.buffer(vec4f)
+    k: shader.buffer(f32)
+    k4: shader.buffer(vec4f)
+    v: shader.buffer(f32)
+    uv: shader.buffer(f32)
+    out: shader.buffer_rw(f32)
+    width: shader.uniform(u32)
+    height: shader.uniform(u32)
+    low_width: shader.uniform(u32)
+    low_height: shader.uniform(u32)
+    qc: shader.uniform(u32)
+    vc: shader.uniform(u32)
+    qd: shader.uniform(u32)
+    vd: shader.uniform(u32)
+    kernel: shader.uniform(u32)
+    kk: shader.uniform(u32)
+    dx: shader.uniform(u32)
+    dy: shader.uniform(u32)
+    dx_shift: shader.uniform(u32)
+    dy_shift: shader.uniform(u32)
+    aligned4: shader.uniform(u32)
+    small_v: shader.uniform(u32)
+    main: fn() {
+        let tid = local_id().x
+        let token = group_id().x
+        let head = group_id().y
+        let qd = self.qd
+        let vd = self.vd
+        let kk = self.kk
+        let dx = i32(self.dx)
+        let dy = i32(self.dy)
+        let radius = i32(self.kernel >> 1u)
+        let w = i32(self.width)
+        let h = i32(self.height)
+        let x = min(max(fma(self.uv[u64(token) * u64(2)], float(self.width), -0.5), 0.0), float(self.width - 1u))
+        let y = min(max(fma(self.uv[u64(token) * u64(2) + u64(1)], float(self.height), -0.5), 0.0), float(self.height - 1u))
+        let x0 = i32(floor(x))
+        let y0 = i32(floor(y))
+        let tx = x - float(x0)
+        let ty = y - float(y0)
+        let qscale = inverseSqrt(float(qd))
+        // The corners' columns and rows and their low-resolution cells. A tap
+        // whole cells away keeps the offset within its cell, so an in-range
+        // nx = px + odx * dx has nx / dx = px / dx + odx (px >= 0).
+        let x1 = min(x0 + 1, w - 1)
+        let y1 = min(y0 + 1, h - 1)
+        var bx0 = 0
+        var bx1 = 0
+        if self.dx_shift < 32u {
+            bx0 = i32(u32(x0) >> self.dx_shift)
+            bx1 = i32(u32(x1) >> self.dx_shift)
+        } else {
+            bx0 = x0 / dx
+            bx1 = x1 / dx
+        }
+        var by0 = 0
+        var by1 = 0
+        if self.dy_shift < 32u {
+            by0 = i32(u32(y0) >> self.dy_shift)
+            by1 = i32(u32(y1) >> self.dy_shift)
+        } else {
+            by0 = y0 / dy
+            by1 = y1 / dy
+        }
+        let hq = u64(head * qd)
+        let qc4 = u64(self.qc >> 2u)
+        let qd4 = qd >> 2u
+        let hq4 = u64(head * qd4)
+        let hv_u32 = head * vd
+        let n = 4u * kk
+        var i = tid
+        while i < n {
+            var corner = 0u
+            var tap = i
+            if tap >= kk {
+                tap = tap - kk
+                corner = 1u
+            }
+            if tap >= kk {
+                tap = tap - kk
+                corner = 2u
+            }
+            if tap >= kk {
+                tap = tap - kk
+                corner = 3u
+            }
+            var px = x0
+            var bx = bx0
+            if (corner & 1u) != 0u {
+                px = x1
+                bx = bx1
+            }
+            var py = y0
+            var by = by0
+            if corner >= 2u {
+                py = y1
+                by = by1
+            }
+            // tap / 7 as a multiply-shift, exact for tap < 225.
+            var ty_tap = 0u
+            if self.kernel == 7u {
+                ty_tap = (tap * 9363u) >> 16u
+            } else {
+                ty_tap = tap / self.kernel
+            }
+            let odx = i32(tap - ty_tap * self.kernel) - radius
+            let ody = i32(ty_tap) - radius
+            let nx = px + odx * dx
+            let ny = py + ody * dy
+            var idx_out = -1
+            var sum = 0.0
+            if nx >= 0 && ny >= 0 && nx < w && ny < h {
+                let p = (by + ody) * i32(self.low_width) + bx + odx
+                idx_out = p
+                if self.small_v != 0u { idx_out = p * i32(self.vc) + i32(hv_u32) }
+                if self.aligned4 != 0u {
+                    var qa4 = (u64(u32(py)) * u64(self.width) + u64(u32(px))) * qc4 + hq4
+                    var ka4 = u64(u32(p)) * qc4 + hq4
+                    var c4 = 0u
+                    while c4 < qd4 {
+                        let qv = self.q4[qa4]
+                        let kv = self.k4[ka4]
+                        sum = fma(qv.x, kv.x, sum)
+                        sum = fma(qv.y, kv.y, sum)
+                        sum = fma(qv.z, kv.z, sum)
+                        sum = fma(qv.w, kv.w, sum)
+                        qa4 += u64(1)
+                        ka4 += u64(1)
+                        c4 += 1u
+                    }
+                } else {
+                    let qi = (u64(u32(py)) * u64(self.width) + u64(u32(px))) * u64(self.qc) + hq
+                    let ki = u64(u32(p)) * u64(self.qc) + hq
+                    var c = 0u
+                    while c < qd {
+                        sum = fma(self.q[qi + u64(c)], self.k[ki + u64(c)], sum)
+                        c += 1u
+                    }
+                }
+            }
+            self.indices[i] = idx_out
+            self.scores[i] = sum * qscale
+            i += 256u
+        }
+        workgroup_barrier()
+        // Softmax of each corner's window by one warp.
+        let warp = tid >> 5u
+        let lane = tid & 31u
+        if warp < 4u && kk > 0u {
+            let s = warp * kk
+            var wx = 1.0 - tx
+            if (warp & 1u) != 0u { wx = tx }
+            var wy = 1.0 - ty
+            if (warp & 2u) != 0u { wy = ty }
+            let wgt = wx * wy
+            if kk <= 64u {
+                var s0 = asfloat(4286578687u)
+                var s1 = asfloat(4286578687u)
+                if lane < kk { s0 = self.scores[s + lane] }
+                if lane + 32u < kk { s1 = self.scores[s + lane + 32u] }
+                let maximum = subgroup_max(max(s0, s1))
+                var e0 = 0.0
+                var e1 = 0.0
+                if lane < kk { e0 = self.expf(s0 - maximum) }
+                if lane + 32u < kk { e1 = self.expf(s1 - maximum) }
+                let scale = wgt / subgroup_add(e0 + e1)
+                if lane < kk { self.scores[s + lane] = e0 * scale }
+                if lane + 32u < kk { self.scores[s + lane + 32u] = e1 * scale }
+            } else {
+                var m = asfloat(4286578687u)
+                var t = lane
+                while t < kk {
+                    m = max(m, self.scores[s + t])
+                    t += 32u
+                }
+                let maximum = subgroup_max(m)
+                var sum_part = 0.0
+                t = lane
+                while t < kk {
+                    let e = self.expf(self.scores[s + t] - maximum)
+                    self.scores[s + t] = e
+                    sum_part = sum_part + e
+                    t += 32u
+                }
+                let scale = wgt / subgroup_add(sum_part)
+                t = lane
+                while t < kk {
+                    self.scores[s + t] = self.scores[s + t] * scale
+                    t += 32u
+                }
+            }
+        }
+        workgroup_barrier()
+        if vd <= 16u && self.small_v != 0u {
+            // Sixteen half-warps each take every 16th tap; half-warp pairs
+            // add by shuffle, the eight warp partials through `scores`.
+            let grp = tid >> 4u
+            let lane16 = tid & 15u
+            var acc = 0.0
+            if lane16 < vd {
+                var t = grp
+                while t + 16u < n {
+                    let off0 = self.indices[t]
+                    let off1 = self.indices[t + 16u]
+                    let w0 = self.scores[t]
+                    let w1 = self.scores[t + 16u]
+                    if off0 >= 0 && off1 >= 0 {
+                        let v0 = self.v[u32(off0) + lane16]
+                        let v1 = self.v[u32(off1) + lane16]
+                        acc = fma(w0, v0, acc)
+                        acc = fma(w1, v1, acc)
+                    } else {
+                        if off0 >= 0 { acc = fma(w0, self.v[u32(off0) + lane16], acc) }
+                        if off1 >= 0 { acc = fma(w1, self.v[u32(off1) + lane16], acc) }
+                    }
+                    t += 32u
+                }
+                if t < n {
+                    let off0 = self.indices[t]
+                    if off0 >= 0 { acc = fma(self.scores[t], self.v[u32(off0) + lane16], acc) }
+                }
+            }
+            acc = acc + subgroup_shuffle_xor(acc, 16u)
+            workgroup_barrier()
+            if lane < vd { self.scores[warp * 16u + lane] = acc }
+            workgroup_barrier()
+            if tid < vd {
+                var total = self.scores[tid]
+                total = total + self.scores[16u + tid]
+                total = total + self.scores[32u + tid]
+                total = total + self.scores[48u + tid]
+                total = total + self.scores[64u + tid]
+                total = total + self.scores[80u + tid]
+                total = total + self.scores[96u + tid]
+                total = total + self.scores[112u + tid]
+                self.out[u64(token) * u64(self.vc) + u64(hv_u32 + tid)] = total
+            }
+        } else {
+            let vc64 = u64(self.vc)
+            var c = tid
+            while c < vd {
+                let vcol = u64(hv_u32 + c)
+                var value = 0.0
+                var t = 0u
+                while t < n {
+                    let p0 = self.indices[t]
+                    let p1 = self.indices[t + 1u]
+                    let p2 = self.indices[t + 2u]
+                    let p3 = self.indices[t + 3u]
+                    let w0 = self.scores[t]
+                    let w1 = self.scores[t + 1u]
+                    let w2 = self.scores[t + 2u]
+                    let w3 = self.scores[t + 3u]
+                    if self.small_v != 0u {
+                        if p0 >= 0 { value = fma(w0, self.v[u32(p0) + c], value) }
+                        if p1 >= 0 { value = fma(w1, self.v[u32(p1) + c], value) }
+                        if p2 >= 0 { value = fma(w2, self.v[u32(p2) + c], value) }
+                        if p3 >= 0 { value = fma(w3, self.v[u32(p3) + c], value) }
+                    } else {
+                        if p0 >= 0 { value = fma(w0, self.v[u64(u32(p0)) * vc64 + vcol], value) }
+                        if p1 >= 0 { value = fma(w1, self.v[u64(u32(p1)) * vc64 + vcol], value) }
+                        if p2 >= 0 { value = fma(w2, self.v[u64(u32(p2)) * vc64 + vcol], value) }
+                        if p3 >= 0 { value = fma(w3, self.v[u64(u32(p3)) * vc64 + vcol], value) }
+                    }
+                    t += 4u
+                }
+                self.out[u64(token) * vc64 + vcol] = value
+                c += 256u
+            }
+        }
+    }
+}
+
+{
+    mkwe_layer_norm: Mkwe{
+        x: shader.buffer(f32)
+        weight: shader.buffer(f32)
+        bias: shader.buffer(f32)
+        y: shader.buffer_rw(f32)
+        main: fn() {
+            let base = u64(group_id().x) * u64(self.cols)
+            let tid = local_id().x
+            var sum = 0.0
+            var c = tid
+            while c < self.cols {
+                sum = sum + self.x[base + u64(c)]
+                c += 256u
+            }
+            sum = self.block_sum(sum)
+            if tid == 0u { self.scalar[0] = sum / float(self.cols) }
+            workgroup_barrier()
+            let mean = self.scalar[0]
+            // CPU semantics: E[(x - mean)^2], not E[x^2] - mean^2.
+            var variance = 0.0
+            c = tid
+            while c < self.cols {
+                let d = self.x[base + u64(c)] - mean
+                variance = variance + d * d
+                c += 256u
+            }
+            variance = self.block_sum(variance)
+            if tid == 0u { self.scalar[1] = 1.0 / sqrt(variance / float(self.cols) + 0.00001) }
+            workgroup_barrier()
+            let inv = self.scalar[1]
+            c = tid
+            while c < self.cols {
+                let at = base + u64(c)
+                self.y[at] = (self.x[at] - mean) * inv * self.weight[c] + self.bias[c]
+                c += 256u
+            }
+        }
+    }
+    mkwe_bias: MkweBias{}
+    mkwe_bias_gelu: MkweBias{gelu: 1}
+    mkwe_residual_add: Mkwe{
+        y: shader.buffer_rw(f32)
+        y4: shader.buffer_rw(vec4f)
+        x: shader.buffer(f32)
+        x4: shader.buffer(vec4f)
+        aligned4: shader.uniform(u32)
+        main: fn() {
+            let base = u64(group_id().x) * u64(self.cols)
+            if self.aligned4 != 0u {
+                let n4 = self.cols >> 2
+                let b4 = base >> u64(2)
+                var c = local_id().x
+                while c < n4 {
+                    let at = b4 + u64(c)
+                    self.y4[at] = self.y4[at] + self.x4[at]
+                    c += 256u
+                }
+            } else {
+                var c = local_id().x
+                while c < self.cols {
+                    let at = base + u64(c)
+                    self.y[at] = self.y[at] + self.x[at]
+                    c += 256u
+                }
+            }
+        }
+    }
+    mkwe_softmax: Mkwe{
+        scores: shader.buffer_rw(f32)
+        main: fn() {
+            let base = u64(group_id().x) * u64(self.cols)
+            let tid = local_id().x
+            var m = asfloat(4286578688u)
+            var c = tid
+            while c < self.cols {
+                m = max(m, self.scores[base + u64(c)])
+                c += 256u
+            }
+            m = self.block_max(m)
+            if tid == 0u { self.scalar[0] = m }
+            workgroup_barrier()
+            let maximum = self.scalar[0]
+            var sum = 0.0
+            c = tid
+            while c < self.cols {
+                let at = base + u64(c)
+                let p = self.expf(self.scores[at] - maximum)
+                self.scores[at] = p
+                sum = sum + p
+                c += 256u
+            }
+            sum = self.block_sum(sum)
+            if tid == 0u { self.scalar[1] = 1.0 / sum }
+            workgroup_barrier()
+            let inverse = self.scalar[1]
+            c = tid
+            while c < self.cols {
+                let at = base + u64(c)
+                self.scores[at] = self.scores[at] * inverse
+                c += 256u
+            }
+        }
+    }
+
+    // A 32-channel x 64-time output tile per 128 threads; each thread owns
+    // 4 channels x 4 consecutive times. Bias first, then input channels and
+    // taps in CPU order.
+    mkko_conv1d: Kokoro{
+        workgroup_size: 16
+        workgroup_size_y: 8
+        xs4: shader.workgroup(vec4f, 512)
+        live4: shader.workgroup(vec4u, 512)
+        ws4: shader.workgroup(vec4f, 288)
+        x: shader.buffer(f32)
+        w: shader.buffer(f32)
+        bias: shader.buffer(f32)
+        y: shader.buffer_rw(f32)
+        y4: shader.buffer_rw(vec4f)
+        in_ch: shader.uniform(u32)
+        time: shader.uniform(u32)
+        out_ch: shader.uniform(u32)
+        kernel: shader.uniform(u32)
+        out_time: shader.uniform(u32)
+        pad: shader.uniform(u32)
+        stride: shader.uniform(u32)
+        dilation: shader.uniform(u32)
+        aligned4: shader.uniform(u32)
+        inside: fn(q: u32, width: u32, t: u32, pos: u64) -> bool {
+            return q < width && t < self.out_time && pos >= u64(self.pad) && pos - u64(self.pad) < u64(self.time)
+        }
+        tap: fn(q: u32, width: u32, t: u32, pos: u64, ch: u32) -> f32 {
+            if self.inside(q, width, t, pos) { return self.x[u64(ch) * u64(self.time) + pos - u64(self.pad)] }
+            return 0.0
+        }
+        live: fn(q: u32, width: u32, t: u32, pos: u64) -> u32 {
+            if self.inside(q, width, t, pos) { return 1u }
+            return 0u
+        }
+        weight: fn(oc: u32, k: u32, width: u32) -> f32 {
+            if oc < self.out_ch && k < width { return self.w[u64(oc) * u64(width) + u64(k)] }
+            return 0.0
+        }
+        main: fn() {
+            let tx = local_id().x
+            let ty = local_id().y
+            let tid = ty * 16u + tx
+            let t_base = group_id().x * 64u
+            let oc_base = group_id().y * 32u
+            let width = self.in_ch * self.kernel
+            var a0 = vec4f(0.0)
+            var a1 = vec4f(0.0)
+            var a2 = vec4f(0.0)
+            var a3 = vec4f(0.0)
+            let oc = oc_base + ty * 4u
+            if oc < self.out_ch { a0 = vec4f(self.bias[oc]) }
+            if oc + 1u < self.out_ch { a1 = vec4f(self.bias[oc + 1u]) }
+            if oc + 2u < self.out_ch { a2 = vec4f(self.bias[oc + 2u]) }
+            if oc + 3u < self.out_ch { a3 = vec4f(self.bias[oc + 3u]) }
+            // Input loader: row kk = tid/16 + 8i, four consecutive times.
+            let t0 = t_base + (tid & 15u) * 4u
+            let row0 = tid >> 4
+            let st = u64(self.stride)
+            var base = 0u
+            while base < width {
+                let q0 = base + row0
+                var ch = q0 / self.kernel
+                var tap = q0 - ch * self.kernel
+                var e = tid
+                while e < 512u {
+                    let q = base + (e >> 4)
+                    let pos = u64(t0) * st + u64(tap) * u64(self.dilation)
+                    self.xs4[e] = vec4f(self.tap(q, width, t0, pos, ch), self.tap(q, width, t0 + 1u, pos + st, ch),
+                                        self.tap(q, width, t0 + 2u, pos + st * u64(2), ch),
+                                        self.tap(q, width, t0 + 3u, pos + st * u64(3), ch))
+                    self.live4[e] = vec4u(self.live(q, width, t0, pos), self.live(q, width, t0 + 1u, pos + st),
+                                          self.live(q, width, t0 + 2u, pos + st * u64(2)),
+                                          self.live(q, width, t0 + 3u, pos + st * u64(3)))
+                    tap += 8u
+                    while tap >= self.kernel {
+                        tap -= self.kernel
+                        ch += 1u
+                    }
+                    e += 128u
+                }
+                // Weights for 4 consecutive channels at one tap; a warp reads
+                // 32 consecutive taps of each channel row.
+                var f = tid
+                while f < 256u {
+                    let kk = f & 31u
+                    let o = oc_base + (f >> 5) * 4u
+                    let k = base + kk
+                    self.ws4[kk * 9u + (f >> 5)] = vec4f(self.weight(o, k, width), self.weight(o + 1u, k, width),
+                                                        self.weight(o + 2u, k, width), self.weight(o + 3u, k, width))
+                    f += 128u
+                }
+                workgroup_barrier()
+                for k in 0..32 {
+                    let kk = u32(k)
+                    let xv = self.xs4[kk * 16u + tx]
+                    let lv = self.live4[kk * 16u + tx]
+                    let wv = self.ws4[kk * 9u + ty]
+                    a0 = self.mac(a0, wv.x, xv, lv)
+                    a1 = self.mac(a1, wv.y, xv, lv)
+                    a2 = self.mac(a2, wv.z, xv, lv)
+                    a3 = self.mac(a3, wv.w, xv, lv)
+                }
+                workgroup_barrier()
+                base += 32u
+            }
+            let tc = t_base + tx * 4u
+            self.store4(oc, self.out_ch, tc, self.out_time, a0)
+            self.store4(oc + 1u, self.out_ch, tc, self.out_time, a1)
+            self.store4(oc + 2u, self.out_ch, tc, self.out_time, a2)
+            self.store4(oc + 3u, self.out_ch, tc, self.out_time, a3)
+        }
+    }
+    // gates[t][g] = b_ih[g] + b_hh[g] + sum_k w[g][k] * x[t][k], k in order.
+    // A 64-time x 64-gate tile; each thread owns 4 times x 4 gates.
+    mkko_lstm_input: Kokoro{
+        workgroup_size: 16
+        workgroup_size_y: 16
+        xs4: shader.workgroup(vec4f, 544)
+        ws4: shader.workgroup(vec4f, 544)
+        x: shader.buffer(f32)
+        w: shader.buffer(f32)
+        bias_ih: shader.buffer(f32)
+        bias_hh: shader.buffer(f32)
+        y: shader.buffer_rw(f32)
+        y4: shader.buffer_rw(vec4f)
+        time: shader.uniform(u32)
+        input: shader.uniform(u32)
+        gate_count: shader.uniform(u32)
+        aligned4: shader.uniform(u32)
+        row: fn(r: u32, rows: u32, k: u32, from_w: bool) -> f32 {
+            if r >= rows || k >= self.input { return 0.0 }
+            let at = u64(r) * u64(self.input) + u64(k)
+            if from_w { return self.w[at] }
+            return self.x[at]
+        }
+        main: fn() {
+            let tx = local_id().x
+            let ty = local_id().y
+            let tid = ty * 16u + tx
+            let t_base = group_id().x * 64u
+            let g_base = group_id().y * 64u
+            let g = g_base + tx * 4u
+            var b = vec4f(0.0)
+            if g < self.gate_count { b.x = self.bias_ih[g] + self.bias_hh[g] }
+            if g + 1u < self.gate_count { b.y = self.bias_ih[g + 1u] + self.bias_hh[g + 1u] }
+            if g + 2u < self.gate_count { b.z = self.bias_ih[g + 2u] + self.bias_hh[g + 2u] }
+            if g + 3u < self.gate_count { b.w = self.bias_ih[g + 3u] + self.bias_hh[g + 3u] }
+            var a0 = b
+            var a1 = b
+            var a2 = b
+            var a3 = b
+            var base = 0u
+            while base < self.input {
+                // 4 consecutive rows at one column; a warp reads 32
+                // consecutive columns of each row.
+                var e = tid
+                while e < 512u {
+                    let kk = e & 31u
+                    let r = (e >> 5) * 4u
+                    let k = base + kk
+                    let t = t_base + r
+                    let gr = g_base + r
+                    self.xs4[kk * 17u + (e >> 5)] = vec4f(self.row(t, self.time, k, false), self.row(t + 1u, self.time, k, false),
+                                                         self.row(t + 2u, self.time, k, false), self.row(t + 3u, self.time, k, false))
+                    self.ws4[kk * 17u + (e >> 5)] = vec4f(self.row(gr, self.gate_count, k, true), self.row(gr + 1u, self.gate_count, k, true),
+                                                         self.row(gr + 2u, self.gate_count, k, true), self.row(gr + 3u, self.gate_count, k, true))
+                    e += 256u
+                }
+                workgroup_barrier()
+                let live = min(32u, self.input - base)
+                var kk = 0u
+                while kk < live {
+                    let xv = self.xs4[kk * 17u + ty]
+                    let wv = self.ws4[kk * 17u + tx]
+                    a0 = a0 + wv * vec4f(xv.x)
+                    a1 = a1 + wv * vec4f(xv.y)
+                    a2 = a2 + wv * vec4f(xv.z)
+                    a3 = a3 + wv * vec4f(xv.w)
+                    kk += 1u
+                }
+                workgroup_barrier()
+                base += 32u
+            }
+            let t = t_base + ty * 4u
+            self.store4(t, self.time, g, self.gate_count, a0)
+            self.store4(t + 1u, self.time, g, self.gate_count, a1)
+            self.store4(t + 2u, self.time, g, self.gate_count, a2)
+            self.store4(t + 3u, self.time, g, self.gate_count, a3)
+        }
+    }
+    // One LSTM timestep, one warp per hidden unit. Products enter the four
+    // gate sums in column order through shuffles, as the CPU adds them.
+    mkko_lstm_step: Kokoro{
+        workgroup_size: 128
+        has_prev: 0
+        gates: shader.buffer(f32)
+        w: shader.buffer(f32)
+        previous: shader.buffer(f32)
+        c: shader.buffer_rw(f32)
+        y: shader.buffer_rw(f32)
+        hidden: shader.uniform(u32)
+        main: fn() {
+            let lane = local_id().x & 31u
+            let j = group_id().x * 4u + (local_id().x >> 5)
+            if j >= self.hidden { return }
+            let n = u64(self.hidden)
+            var sum = vec4f(self.gates[u64(j)], self.gates[n + u64(j)],
+                            self.gates[n * u64(2) + u64(j)], self.gates[n * u64(3) + u64(j)])
+            if self.has_prev == 1 {
+                let plane = n * n
+                let r0 = u64(j) * n
+                let r1 = r0 + plane
+                let r2 = r1 + plane
+                let r3 = r2 + plane
+                var base = 0u
+                while base < self.hidden {
+                    let k = base + lane
+                    var prod = vec4f(0.0)
+                    if k < self.hidden {
+                        let h = self.previous[k]
+                        let at = u64(k)
+                        prod = vec4f(self.w[r0 + at] * h, self.w[r1 + at] * h,
+                                     self.w[r2 + at] * h, self.w[r3 + at] * h)
+                    }
+                    // Lanes 0..31 in order; constant lanes for a full tile.
+                    if base + 32u <= self.hidden {
+                        sum = self.shfl_add4(sum, prod, 0u)
+                        sum = self.shfl_add4(sum, prod, 4u)
+                        sum = self.shfl_add4(sum, prod, 8u)
+                        sum = self.shfl_add4(sum, prod, 12u)
+                        sum = self.shfl_add4(sum, prod, 16u)
+                        sum = self.shfl_add4(sum, prod, 20u)
+                        sum = self.shfl_add4(sum, prod, 24u)
+                        sum = self.shfl_add4(sum, prod, 28u)
+                    } else {
+                        let live = self.hidden - base
+                        var col = 0u
+                        while col < live {
+                            sum = sum + subgroup_shuffle(prod, col)
+                            col += 1u
+                        }
+                    }
+                    base += 32u
+                }
+            } else {
+                // No previous state: every product is zero.
+                sum = sum + vec4f(0.0)
+            }
+            if lane == 0u {
+                let i = self.sigmoid(sum.x)
+                let f = self.sigmoid(sum.y)
+                let gv = self.tanhf(sum.z)
+                let o = self.sigmoid(sum.w)
+                var cp = 0.0
+                if self.has_prev == 1 { cp = self.c[j] }
+                let cell = f * cp + i * gv
+                self.c[j] = cell
+                self.y[j] = o * self.tanhf(cell)
+            }
+        }
+    }
+
+    // RIFE backward warp: bilinear sample with border clamping.
+    rife_warp: Tile{
+        input: shader.buffer(f32)
+        flow: shader.buffer(f32)
+        output: shader.buffer_rw(f32)
+        width: shader.uniform(u32)
+        height: shader.uniform(u32)
+        channels: shader.uniform(u32)
+        main: fn() {
+            let px = group_id().x * 32u + local_id().x
+            if px >= self.width { return }
+            let plane = u64(self.width) * u64(self.height)
+            let max_x = float(self.width - 1u)
+            let max_y = float(self.height - 1u)
+            var py = group_id().y * 8u + local_id().y
+            while py < self.height {
+                let i = u64(py) * u64(self.width) + u64(px)
+                let fx = min(max(float(px) + self.flow[i], 0.0), max_x)
+                let fy = min(max(float(py) + self.flow[plane + i], 0.0), max_y)
+                let x0 = u32(floor(fx))
+                let y0 = u32(floor(fy))
+                let x1 = min(x0 + 1u, self.width - 1u)
+                let y1 = min(y0 + 1u, self.height - 1u)
+                let lx = fx - float(x0)
+                let ly = fy - float(y0)
+                let r0 = u64(y0) * u64(self.width)
+                let r1 = u64(y1) * u64(self.width)
+                var c = 0u
+                var src = u64(0)
+                while c < self.channels {
+                    let top = fma(self.input[src + r0 + u64(x0)], 1.0 - lx, self.input[src + r0 + u64(x1)] * lx)
+                    let bot = fma(self.input[src + r1 + u64(x0)], 1.0 - lx, self.input[src + r1 + u64(x1)] * lx)
+                    self.output[src + i] = fma(top, 1.0 - ly, bot * ly)
+                    src += plane
+                    c += 1u
+                }
+                py += group_count().y * 8u
+            }
+        }
+    }
+    // ConvTranspose2d as a gather over the taps whose source lands on the
+    // stride lattice, in ascending (ic, ky, kx) order. The live taps of a
+    // row are ky = (oy + pad) mod stride, then every stride-th one.
+    rife_conv_transpose2d: Tile{
+        has_bias: 0
+        stride2: 0
+        input: shader.buffer(f32)
+        weight: shader.buffer(f32)
+        bias: shader.buffer(f32)
+        output: shader.buffer_rw(f32)
+        in_width: shader.uniform(u32)
+        in_height: shader.uniform(u32)
+        out_width: shader.uniform(u32)
+        out_height: shader.uniform(u32)
+        in_channels: shader.uniform(u32)
+        out_channels: shader.uniform(u32)
+        kw: shader.uniform(u32)
+        kh: shader.uniform(u32)
+        pad: shader.uniform(u32)
+        stride: shader.uniform(u32)
+        split: fn(v: u32) -> vec2u {
+            if self.stride2 == 1 { return vec2u(v >> 1, v & 1u) }
+            let q = v / self.stride
+            return vec2u(q, v - q * self.stride)
+        }
+        main: fn() {
+            let ox = group_id().x * 32u + local_id().x
+            let oy = group_id().y * 8u + local_id().y
+            if ox >= self.out_width || oy >= self.out_height { return }
+            let sy = self.split(oy + self.pad)
+            let sx = self.split(ox + self.pad)
+            let taps = self.kh * self.kw
+            let in_plane = u64(self.in_width) * u64(self.in_height)
+            let out_plane = u64(self.out_width) * u64(self.out_height)
+            let at = u64(oy) * u64(self.out_width) + u64(ox)
+            var oc = group_id().z
+            while oc < self.out_channels {
+                var sum = 0.0
+                if self.has_bias == 1 { sum = self.bias[oc] }
+                var src = u64(0)
+                var wbase = u64(oc) * u64(taps)
+                let wstep = u64(self.out_channels) * u64(taps)
+                var ic = 0u
+                while ic < self.in_channels {
+                    var ky = sy.y
+                    var iy = sy.x
+                    while ky < self.kh && iy < 4294967295u {
+                        if iy < self.in_height {
+                            let row = src + u64(iy) * u64(self.in_width)
+                            let wrow = wbase + u64(ky * self.kw)
+                            var kx = sx.y
+                            var ix = sx.x
+                            while kx < self.kw && ix < 4294967295u {
+                                if ix < self.in_width {
+                                    sum = fma(self.input[row + u64(ix)], self.weight[wrow + u64(kx)], sum)
+                                }
+                                kx += self.stride
+                                ix -= 1u
+                            }
+                        }
+                        ky += self.stride
+                        iy -= 1u
+                    }
+                    src += in_plane
+                    wbase += wstep
+                    ic += 1u
+                }
+                self.output[u64(oc) * out_plane + at] = sum
+                oc += group_count().z
+            }
+        }
+    }
+    // ResConv epilogue: LeakyReLU(conv * beta[c] + residual, slope).
+    rife_res_conv: Math{
+        workgroup_size: 256
+        conv: shader.buffer(f32)
+        conv4: shader.buffer(vec4f)
+        residual: shader.buffer(f32)
+        residual4: shader.buffer(vec4f)
+        beta: shader.buffer(f32)
+        output: shader.buffer_rw(f32)
+        output4: shader.buffer_rw(vec4f)
+        plane: shader.uniform(u64)
+        n: shader.uniform(u64)
+        slope: shader.uniform(f32)
+        aligned4: shader.uniform(u32)
+        leaky: fn(v: f32) -> f32 {
+            if v < 0.0 { return v * self.slope }
+            return v
+        }
+        main: fn() {
+            // Channels beyond 65535 continue in grid z.
+            let c = group_id().y + group_id().z * 65535u
+            let start = u64(c) * self.plane
+            if self.aligned4 != 0u {
+                let p = (u64(group_id().x) * u64(256) + u64(local_id().x)) * u64(4)
+                let i = start + p
+                if p < self.plane && i < self.n {
+                    let v = fma(self.conv4[i >> u64(2)], vec4f(self.beta[c]), self.residual4[i >> u64(2)])
+                    self.output4[i >> u64(2)] = vec4f(self.leaky(v.x), self.leaky(v.y), self.leaky(v.z), self.leaky(v.w))
+                }
+            } else {
+                let p = u64(group_id().x) * u64(256) + u64(local_id().x)
+                let i = start + p
+                if p < self.plane && i < self.n {
+                    self.output[i] = self.leaky(fma(self.conv[i], self.beta[c], self.residual[i]))
+                }
+            }
+        }
+    }
+    rife_scale: Math{
+        workgroup_size: 256
+        input: shader.buffer(f32)
+        input4: shader.buffer(vec4f)
+        output: shader.buffer_rw(f32)
+        output4: shader.buffer_rw(vec4f)
+        n: shader.uniform(u64)
+        scale: shader.uniform(f32)
+        aligned4: shader.uniform(u32)
+        main: fn() {
+            let i = u64(group_id().x) * u64(256) + u64(local_id().x)
+            let at = i * u64(4)
+            if self.aligned4 != 0u && at + u64(4) <= self.n {
+                self.output4[i] = self.input4[i] * self.scale
+            } else {
+                for j in 0..4 {
+                    let e = at + u64(j)
+                    if e < self.n { self.output[e] = self.input[e] * self.scale }
+                }
+            }
+        }
+    }
+    rife_fill: Math{
+        workgroup_size: 256
+        output: shader.buffer_rw(f32)
+        output4: shader.buffer_rw(vec4f)
+        n: shader.uniform(u64)
+        value: shader.uniform(f32)
+        aligned4: shader.uniform(u32)
+        main: fn() {
+            let i = u64(group_id().x) * u64(256) + u64(local_id().x)
+            let at = i * u64(4)
+            if self.aligned4 != 0u && at + u64(4) <= self.n {
+                self.output4[i] = vec4f(self.value)
+            } else {
+                for j in 0..4 {
+                    let e = at + u64(j)
+                    if e < self.n { self.output[e] = self.value }
+                }
+            }
+        }
+    }
+    // Sigmoid merge of the warped frames, crop, clamp and RGB8.
+    rife_merge_rgb8: Tile{
+        precise_math: true
+        warped0: shader.buffer(f32)
+        warped1: shader.buffer(f32)
+        mask: shader.buffer(f32)
+        output: shader.buffer_rw(u8)
+        padded_width: shader.uniform(u32)
+        padded_height: shader.uniform(u32)
+        width: shader.uniform(u32)
+        height: shader.uniform(u32)
+        main: fn() {
+            let x = group_id().x * 32u + local_id().x
+            if x >= self.width { return }
+            let plane = u64(self.padded_width) * u64(self.padded_height)
+            var y = group_id().y * 8u + local_id().y
+            while y < self.height {
+                let src = u64(y) * u64(self.padded_width) + u64(x)
+                let m = 1.0 / (1.0 + self.expf(-self.mask[src]))
+                let out = (u64(y) * u64(self.width) + u64(x)) * u64(3)
+                var plane_at = src
+                for c in 0..3 {
+                    let value = fma(self.warped0[plane_at], m, self.warped1[plane_at] * (1.0 - m))
+                    self.output[out + u64(c)] = u8(self.to_byte(value))
+                    plane_at += plane
+                }
+                y += group_count().y * 8u
+            }
+        }
+    }
+    // Four pixels per thread when the widths are multiples of four: 16-byte
+    // plane loads and three packed RGB8 words.
+    rife_merge_rgb8_vec4: Tile{
+        precise_math: true
+        warped0: shader.buffer(vec4f)
+        warped1: shader.buffer(vec4f)
+        mask: shader.buffer(vec4f)
+        output: shader.buffer_rw(u32)
+        padded_width: shader.uniform(u32)
+        padded_height: shader.uniform(u32)
+        width: shader.uniform(u32)
+        height: shader.uniform(u32)
+        sigmoid: fn(x: f32) -> f32 { return 1.0 / (1.0 + self.expf(-x)) }
+        merge: fn(a: vec4f, b: vec4f, m: vec4f) -> vec4u {
+            return vec4u(self.to_byte(fma(a.x, m.x, b.x * (1.0 - m.x))), self.to_byte(fma(a.y, m.y, b.y * (1.0 - m.y))),
+                         self.to_byte(fma(a.z, m.z, b.z * (1.0 - m.z))), self.to_byte(fma(a.w, m.w, b.w * (1.0 - m.w))))
+        }
+        main: fn() {
+            let x4 = group_id().x * 32u + local_id().x
+            let quads = self.width >> 2u
+            if x4 >= quads { return }
+            let pquads = self.padded_width >> 2u
+            let plane = u64(pquads) * u64(self.padded_height)
+            var y = group_id().y * 8u + local_id().y
+            while y < self.height {
+                let src = u64(y) * u64(pquads) + u64(x4)
+                let mv = self.mask[src]
+                let m = vec4f(self.sigmoid(mv.x), self.sigmoid(mv.y), self.sigmoid(mv.z), self.sigmoid(mv.w))
+                let r = self.merge(self.warped0[src], self.warped1[src], m)
+                let g = self.merge(self.warped0[src + plane], self.warped1[src + plane], m)
+                let b = self.merge(self.warped0[src + plane * u64(2)], self.warped1[src + plane * u64(2)], m)
+                let o3 = (u64(y) * u64(quads) + u64(x4)) * u64(3)
+                self.output[o3] = r.x | (g.x << 8u) | (b.x << 16u) | (r.y << 24u)
+                self.output[o3 + u64(1)] = g.y | (b.y << 8u) | (r.z << 16u) | (g.z << 24u)
+                self.output[o3 + u64(2)] = b.z | (r.w << 8u) | (g.w << 16u) | (b.w << 24u)
+                y += group_count().y * 8u
+            }
+        }
+    }
+
+    splat_repo3d_tables_32: SplatTables{workgroup_size: 32}
+    splat_repo3d_tables_64: SplatTables{workgroup_size: 64}
+    splat_rope_pairs_per_head_32: SplatRope{workgroup_size: 32}
+    splat_rope_pairs_per_head_64: SplatRope{workgroup_size: 64}
+
+    // Pixal3D NAF sampling; the large variant takes kernel <= 39.
+    pixal_naf_sample: PixalNaf{
+        scores: shader.workgroup(f32, 900)
+        indices: shader.workgroup(i32, 900)
+    }
+    pixal_naf_sample_large: PixalNaf{
+        scores: shader.workgroup(f32, 6084)
+        indices: shader.workgroup(i32, 6084)
+    }
+    // Planar adaptive average pooling, 32 x 8 output pixels per CTA.
+    pixal_pool: Tile{
+        x: shader.buffer(f32)
+        x4: shader.buffer(vec4f)
+        out: shader.buffer_rw(f32)
+        width: shader.uniform(u32)
+        height: shader.uniform(u32)
+        ow: shader.uniform(u32)
+        oh: shader.uniform(u32)
+        channels: shader.uniform(u32)
+        aligned4: shader.uniform(u32)
+        main: fn() {
+            let px = group_id().x * 32u + local_id().x
+            let py = group_id().y * 8u + local_id().y
+            if px >= self.ow || py >= self.oh { return }
+            let x0 = px * self.width / self.ow
+            let x1 = ((px + 1u) * self.width + self.ow - 1u) / self.ow
+            let y0 = py * self.height / self.oh
+            let y1 = ((py + 1u) * self.height + self.oh - 1u) / self.oh
+            let count = float((x1 - x0) * (y1 - y0))
+            let wide = self.aligned4 != 0u && (x0 & 3u) == 0u && ((x1 - x0) & 3u) == 0u
+            let plane = u64(self.width) * u64(self.height)
+            let out_plane = u64(self.ow) * u64(self.oh)
+            let at = u64(py) * u64(self.ow) + u64(px)
+            var c = group_id().z
+            while c < self.channels {
+                var sum = 0.0
+                var y = y0
+                while y < y1 {
+                    let row = u64(c) * plane + u64(y) * u64(self.width)
+                    if wide {
+                        var xx = x0
+                        while xx < x1 {
+                            let v = self.x4[(row + u64(xx)) >> u64(2)]
+                            sum = sum + v.x
+                            sum = sum + v.y
+                            sum = sum + v.z
+                            sum = sum + v.w
+                            xx += 4u
+                        }
+                    } else {
+                        var xx = x0
+                        while xx < x1 {
+                            sum = sum + self.x[row + u64(xx)]
+                            xx += 1u
+                        }
+                    }
+                    y += 1u
+                }
+                self.out[u64(c) * out_plane + at] = sum / count
+                c += group_count().z
+            }
+        }
+    }
+    // Transpose planar 256-channel features to pixel-major and apply the
+    // four-head 2D RoPE: one warp per pixel, one lane per rotated pair.
+    pixal_rope: Math{
+        workgroup_size: 256
+        x: shader.buffer(f32)
+        periods: shader.buffer(f32)
+        out: shader.buffer_rw(f32)
+        width: shader.uniform(u32)
+        height: shader.uniform(u32)
+        main: fn() {
+            let px = group_id().x * 8u + (local_id().x >> 5)
+            if px >= self.width { return }
+            let pair = local_id().x & 31u
+            let pixels = u64(self.width) * u64(self.height)
+            var py = group_id().y
+            while py < self.height {
+                let pixel = u64(py) * u64(self.width) + u64(px)
+                var coord = float(px)
+                var side = float(self.width)
+                if pair < 16u {
+                    coord = float(py)
+                    side = float(self.height)
+                }
+                let p = 2.0 * (coord + 0.5) / side - 1.0
+                let angle = 6.283185307179586 * p / self.periods[pair & 15u]
+                let sn = sin(angle)
+                let cs = cos(angle)
+                for head in 0..4 {
+                    let channel = u32(head) * 64u + pair
+                    let a = self.x[u64(channel) * pixels + pixel]
+                    let b = self.x[u64(channel + 32u) * pixels + pixel]
+                    self.out[pixel * u64(256) + u64(channel)] = fma(a, cs, -(b * sn))
+                    self.out[pixel * u64(256) + u64(channel + 32u)] = fma(b, cs, a * sn)
+                }
+                py += group_count().y
+            }
+        }
+    }
+}

@@ -62,7 +62,7 @@ pub struct ConstraintGraph {
 use crate::b3_assert;
 use crate::bitset::{clear_bit, create_bit_set, destroy_bit_set, get_bit, set_bit_count_and_clear, set_bit_grow};
 use crate::container::array_remove_swap;
-use crate::contact::{contact_requires_scalar_solver, CONTACT_TOUCHING_FLAG};
+use crate::contact::{contact_wants_wide_solver, CONTACT_TOUCHING_FLAG, SIM_WIDE_SOLVER};
 use crate::core::NULL_INDEX;
 use crate::math_functions::max_int;
 use crate::physics_world::{HexColor, World, AWAKE_SET};
@@ -166,6 +166,7 @@ pub fn add_contact_to_graph(world: &mut World, contact_id: i32) {
     };
     b3_assert!(type_a == BodyType::Dynamic || type_b == BodyType::Dynamic);
 
+    let wide_set_contacts = world.enable_wide_set_contacts;
     let graph = &mut world.constraint_graph;
     let mut color_index = OVERFLOW_INDEX;
 
@@ -210,27 +211,32 @@ pub fn add_contact_to_graph(world: &mut World, contact_id: i32) {
         }
     }
 
-    let is_scalar = contact_requires_scalar_solver(contact_flags) || color_index == OVERFLOW_INDEX;
+    let is_wide = contact_wants_wide_solver(wide_set_contacts, contact_flags, manifold_count, color_index);
 
     let color = &mut graph.colors[color_index as usize];
-    let local_index = if is_scalar {
-        color.contacts.len() as i32
-    } else {
+    let local_index = if is_wide {
         color.convex_contacts.len() as i32
+    } else {
+        color.contacts.len() as i32
     };
 
-    if is_scalar {
+    if is_wide {
+        color.convex_contacts.push(contact_id);
+    } else {
         let spec = crate::contact::ContactSpec {
             contact_id,
             manifold_start: 0,
             manifold_count,
         };
         color.contacts.push(spec);
-    } else {
-        color.convex_contacts.push(contact_id);
     }
 
     let contact = &mut world.contacts[contact_id as usize];
+    if is_wide {
+        contact.flags |= SIM_WIDE_SOLVER;
+    } else {
+        contact.flags &= !SIM_WIDE_SOLVER;
+    }
     contact.color_index = color_index;
     contact.local_index = local_index;
     contact.body_sim_index_a = if type_a == BodyType::Static { NULL_INDEX } else { local_index_a };
@@ -243,7 +249,7 @@ pub fn remove_contact_from_graph(
     body_id_b: i32,
     color_index: i32,
     local_index: i32,
-    multi_manifold: bool,
+    contact_flags: u32,
 ) {
     b3_assert!(0 <= color_index && color_index < GRAPH_COLOR_COUNT as i32);
 
@@ -254,7 +260,9 @@ pub fn remove_contact_from_graph(
         clear_bit(&mut color.body_set, body_id_b as u32);
     }
 
-    if multi_manifold || color_index == OVERFLOW_INDEX {
+    // The flag names the array the contact lives in (see SIM_WIDE_SOLVER).
+    b3_assert!(color_index != OVERFLOW_INDEX || (contact_flags & SIM_WIDE_SOLVER) == 0);
+    if (contact_flags & SIM_WIDE_SOLVER) == 0 {
         let moved_index =
             array_remove_swap(&mut world.constraint_graph.colors[color_index as usize].contacts, local_index);
         if moved_index != NULL_INDEX {
@@ -265,6 +273,7 @@ pub fn remove_contact_from_graph(
             b3_assert!(moved_contact.set_index == AWAKE_SET);
             b3_assert!(moved_contact.color_index == color_index);
             b3_assert!(moved_contact.local_index == moved_index);
+            b3_assert!((moved_contact.flags & SIM_WIDE_SOLVER) == 0);
             moved_contact.local_index = local_index;
         }
     } else {
@@ -278,7 +287,7 @@ pub fn remove_contact_from_graph(
             b3_assert!(moved_contact.set_index == AWAKE_SET);
             b3_assert!(moved_contact.color_index == color_index);
             b3_assert!(moved_contact.local_index == moved_index);
-            b3_assert!(!contact_requires_scalar_solver(moved_contact.flags));
+            b3_assert!((moved_contact.flags & SIM_WIDE_SOLVER) != 0);
             moved_contact.local_index = local_index;
         }
     }

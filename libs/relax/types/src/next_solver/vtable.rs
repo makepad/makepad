@@ -16,9 +16,7 @@ impl Tcx {
     pub fn instantiate_bound_regions_with_erased(&self, value: TraitRef) -> TraitRef {
         let mut replacer = crate::types::fold::BoundVarReplacer::new(
             |_| RegionId::ERASED, |_| panic!("bound type in a trait region binder"));
-        let mut args = Vec::with_capacity(value.args.len());
-        for arg in value.args { args.push(fold::fold_arg(&self.tys, arg, &mut replacer, 0)); }
-        TraitRef { def_id: value.def_id, args }
+        TraitRef { def_id: value.def_id, args: fold::fold_generic_args(&self.tys, value.args, &mut replacer, 0) }
     }
 
     /// vtable.rs own_existential_vtable_entries (the query's provider; the query:
@@ -38,16 +36,15 @@ impl Tcx {
     fn direct_supertraits(&self, prog: &Program, tr: &TraitRef) -> Vec<TraitRef> {
         let mut supers = Vec::new();
         for predicate in self.explicit_super_predicates_of(prog, tr.def_id) {
-            let predicate = self.instantiate_predicate(prog, tr.def_id, &tr.args, &predicate);
+            let predicate = self.instantiate_predicate(prog, tr.def_id, self.tys.list(tr.args), &predicate);
             let PredicateKind::Clause(ClauseKind::Trait(clause)) = predicate.kind else { continue };
             let mut tr = clause.trait_ref;
-            for arg in &mut tr.args {
-                *arg = match *arg {
-                    GenericArg::Lifetime(_) => GenericArg::Lifetime(RegionId::ERASED),
-                    GenericArg::Type(t) => GenericArg::Type(self.normalize_erasing_late_bound_regions(prog, TypingEnv::fully_monomorphized(&prog), t)),
-                    GenericArg::Const(c) => GenericArg::Const(self.tys.expect_const(self.normalize_erasing_late_bound_regions(prog, TypingEnv::fully_monomorphized(&prog), self.tys.intern(TyKind::Const(c))))),
-                };
-            }
+            let args: Vec<GenericArg> = self.tys.list(tr.args).iter().map(|&arg| match arg {
+                GenericArg::Lifetime(_) => GenericArg::Lifetime(RegionId::ERASED),
+                GenericArg::Type(t) => GenericArg::Type(self.normalize_erasing_late_bound_regions(prog, TypingEnv::fully_monomorphized(&prog), t)),
+                GenericArg::Const(c) => GenericArg::Const(self.tys.expect_const(self.normalize_erasing_late_bound_regions(prog, TypingEnv::fully_monomorphized(&prog), self.tys.intern(TyKind::Const(c))))),
+            }).collect();
+            tr.args = self.tys.mk_list(&args);
             supers.push(tr);
         }
         supers
@@ -73,7 +70,7 @@ impl Tcx {
             let mut sibling = false;
             while let Some((tr, emit_vptr, mut siblings)) = stack.pop() {
                 let mut has_entries = false;
-                for predicate in self.supertraits_unfiltered(prog, collect::trait_predicate(tr.def_id, tr.args.clone())) {
+                for predicate in self.supertraits_unfiltered(prog, tr.to_predicate()) {
                     if let PredicateKind::Clause(ClauseKind::Trait(t)) = predicate.kind {
                         has_entries |= !self.own_existential_vtable_entries(prog, t.trait_ref.def_id).is_empty();
                     }
@@ -93,12 +90,12 @@ impl Tcx {
     /// vtable.rs:300-335 first_method_vtable_slot (the query's provider; the query:
     /// Tcx::first_method_vtable_slot, type_queries.rs).
     pub(crate) fn first_method_vtable_slot_uncached(&self, prog: &Program, key: &TraitRef) -> usize {
-        let GenericArg::Type(self_ty) = key.args[0] else { unreachable!() };
+        let GenericArg::Type(self_ty) = self.tys.list(key.args)[0] else { unreachable!() };
         let TyKind::Dyn(def, args, _, regions, _, _, _) = self.tys.kind(self_ty) else { panic!("virtual receiver") };
         let mut compact = vec![self_ty]; compact.extend_from_slice(self.tys.list(*args));
         // vtable.rs:319-321: open the principal's binder before slot lookup.
-        let source = self.instantiate_bound_regions_with_erased(TraitRef { def_id: *def, args: self.complete_args(prog, *def, &compact, *regions) });
-        if self.instantiate_and_check_impossible_clauses(prog, source.def_id, &source.args) { return 0; }
+        let source = self.instantiate_bound_regions_with_erased(TraitRef { def_id: *def, args: self.tys.mk_list(&self.complete_args(prog, *def, &compact, *regions)) });
+        if self.instantiate_and_check_impossible_clauses(prog, source.def_id, self.tys.list(source.args)) { return 0; }
         let mut offset = 0;
         for segment in self.prepare_vtable_segments(prog, source) {
             match segment {
@@ -116,13 +113,13 @@ impl Tcx {
     /// rustc_trait_selection/src/traits/vtable.rs:361-442.
     pub fn supertrait_vtable_slot(&self, prog: &Program, source: TyId, target: TyId) -> Option<usize> {
         let TyKind::Dyn(td, ta, _, tr, _, _, _) = self.tys.kind(target) else { panic!("upcast target") };
-        if *td == crate::program::NO_DEF || super::eval_ctxt::trait_is_auto(prog, *td) { return None; }
+        if *td == crate::program::NO_DEF || self.trait_is_auto(prog, *td) { return None; }
         let TyKind::Dyn(sd, sa, _, sr, _, _, _) = self.tys.kind(source) else { panic!("upcast source") };
         let mut args = vec![source]; args.extend_from_slice(self.tys.list(*sa));
-        let principal = self.instantiate_bound_regions_with_erased(TraitRef { def_id: *sd, args: self.complete_args(prog, *sd, &args, *sr) });
-        if self.instantiate_and_check_impossible_clauses(prog, principal.def_id, &principal.args) { return None; }
+        let principal = self.instantiate_bound_regions_with_erased(TraitRef { def_id: *sd, args: self.tys.mk_list(&self.complete_args(prog, *sd, &args, *sr)) });
+        if self.instantiate_and_check_impossible_clauses(prog, principal.def_id, self.tys.list(principal.args)) { return None; }
         let mut args = vec![source]; args.extend_from_slice(self.tys.list(*ta));
-        let target = self.instantiate_bound_regions_with_erased(TraitRef { def_id: *td, args: self.complete_args(prog, *td, &args, *tr) });
+        let target = self.instantiate_bound_regions_with_erased(TraitRef { def_id: *td, args: self.tys.mk_list(&self.complete_args(prog, *td, &args, *tr)) });
         let mut offset = 0;
         for segment in self.prepare_vtable_segments(prog, principal) {
             match segment {
@@ -145,7 +142,7 @@ impl Tcx {
         let parent = prog.def(def).parent;
         if parent != crate::program::NO_DEF && prog.def(parent).kind == DefKind::Trait {
             let indices = self.generic_indices_of(prog, parent);
-            clauses.push(collect::trait_predicate(parent, args[..indices.types_consts.len() + indices.lifetimes.len()].to_vec()));
+            clauses.push(collect::trait_predicate(&self.tys, parent, &args[..indices.types_consts.len() + indices.lifetimes.len()]));
         }
         let _scratch = self.tys.enter_scratch_if_none();
         let mut infcx = crate::infer::InferCtxt::new(self, crate::tcx::TypingMode::PostAnalysis, TypingEnv::fully_monomorphized(prog).limit);

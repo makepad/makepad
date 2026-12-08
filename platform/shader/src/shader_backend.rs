@@ -111,6 +111,13 @@ impl ShaderBackend {
                 match name_in {
                     id!(f32) => id!(float),
                     id!(f16) => id!(half),
+                    id!(bf16) => id!(bfloat),
+                    id!(i8) => id!(char),
+                    id!(u8) => id!(uchar),
+                    id!(i16) => id!(short),
+                    id!(u16) => id!(ushort),
+                    id!(i64) => id!(long),
+                    id!(u64) => id!(ulong),
                     id!(u32) => id!(uint),
                     id!(i32) => id!(int),
                     id!(vec2f) => id!(packed_float2),
@@ -156,6 +163,7 @@ impl ShaderBackend {
 
     pub fn map_pod_name(&self, name_in: LiveId) -> LiveId {
         match self {
+            Self::Metal if matches!(name_in, id!(bf16) | id!(i8) | id!(u8) | id!(i16) | id!(u16) | id!(i64) | id!(u64)) => self.map_packed_pod_name(name_in),
             Self::Metal | Self::Hlsl => match name_in {
                 id!(f32) => id!(float),
                 id!(f16) => id!(half),
@@ -238,6 +246,13 @@ impl ShaderBackend {
 
     pub fn pod_type_name(&self, ty: &ShaderTypeInline, out: &mut String) {
         match &ty.data.ty {
+            ShaderTypeKind::BF16 => write!(out, "{}", self.map_pod_name(id!(bf16))).unwrap(),
+            ShaderTypeKind::I8 => write!(out, "{}", self.map_pod_name(id!(i8))).unwrap(),
+            ShaderTypeKind::U8 => write!(out, "{}", self.map_pod_name(id!(u8))).unwrap(),
+            ShaderTypeKind::I16 => write!(out, "{}", self.map_pod_name(id!(i16))).unwrap(),
+            ShaderTypeKind::U16 => write!(out, "{}", self.map_pod_name(id!(u16))).unwrap(),
+            ShaderTypeKind::I64 => write!(out, "{}", self.map_pod_name(id!(i64))).unwrap(),
+            ShaderTypeKind::U64 => write!(out, "{}", self.map_pod_name(id!(u64))).unwrap(),
             ShaderTypeKind::F32 => write!(out, "{}", self.map_pod_name(id!(f32)))
                 .ok()
                 .unwrap_or(()),

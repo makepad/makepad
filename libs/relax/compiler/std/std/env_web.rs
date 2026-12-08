@@ -2,7 +2,6 @@
 //! sys/paths/unsupported.rs): no variables, no arguments, no directories. Same public API as
 //! env_unix.rs / env_windows.rs.
 
-use alloc::string::String;
 use core::error::Error;
 use core::fmt;
 use core::marker::PhantomData;
@@ -11,36 +10,9 @@ use crate::ffi::{OsStr, OsString};
 use crate::io;
 use crate::path::{Path, PathBuf};
 
-#[derive(Debug, PartialEq, Eq, Clone)]
-pub enum VarError {
-    NotPresent,
-    NotUnicode(OsString),
-}
-
-impl fmt::Display for VarError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            VarError::NotPresent => f.write_str("environment variable not found"),
-            VarError::NotUnicode(s) => write!(f, "environment variable was not valid unicode: {:?}", s),
-        }
-    }
-}
-
-impl Error for VarError {}
-
 /// No variable is ever set.
 pub fn var_os<K: AsRef<OsStr>>(_key: K) -> Option<OsString> {
     None
-}
-
-pub fn var<K: AsRef<OsStr>>(key: K) -> Result<String, VarError> {
-    match var_os(key) {
-        Some(s) => match s.into_string() {
-            Ok(s) => Ok(s),
-            Err(s) => Err(VarError::NotUnicode(s)),
-        },
-        None => Err(VarError::NotPresent),
-    }
 }
 
 /// Unsafe as real std's: a call needs no unsafe block before edition 2024 (`deprecated_safe_2024`).
@@ -60,15 +32,11 @@ pub unsafe fn remove_var<K: AsRef<OsStr>>(key: K) {
 }
 
 pub struct VarsOs {
-    inner: Env,
-}
-
-pub struct Vars {
-    inner: VarsOs,
+    pub(super) inner: Env,
 }
 
 /// rustc's `Env(!)`: the iterator cannot be made.
-struct Env(!);
+pub(super) struct Env(!);
 
 impl fmt::Debug for Env {
     fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -80,21 +48,10 @@ pub fn vars_os() -> VarsOs {
     panic!("not supported on this platform")
 }
 
-pub fn vars() -> Vars {
-    Vars { inner: vars_os() }
-}
-
 impl Iterator for VarsOs {
     type Item = (OsString, OsString);
     fn next(&mut self) -> Option<(OsString, OsString)> {
         self.inner.0
-    }
-}
-
-impl Iterator for Vars {
-    type Item = (String, String);
-    fn next(&mut self) -> Option<(String, String)> {
-        self.inner.inner.0
     }
 }
 
@@ -104,26 +61,15 @@ impl fmt::Debug for VarsOs {
     }
 }
 
-impl fmt::Debug for Vars {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.debug_struct("Vars").field("inner", &self.inner.inner).finish()
-    }
-}
-
 // ---- args: none
 
 #[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct ArgsOs {
-    inner: SysArgs,
-}
-
-#[must_use = "iterators are lazy and do nothing unless consumed"]
-pub struct Args {
-    inner: ArgsOs,
+    pub(super) inner: SysArgs,
 }
 
 /// rustc's sys `Args {}`: empty.
-struct SysArgs {}
+pub(super) struct SysArgs {}
 
 impl fmt::Debug for SysArgs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -133,10 +79,6 @@ impl fmt::Debug for SysArgs {
 
 pub fn args_os() -> ArgsOs {
     ArgsOs { inner: SysArgs {} }
-}
-
-pub fn args() -> Args {
-    Args { inner: args_os() }
 }
 
 impl Iterator for ArgsOs {
@@ -161,37 +103,9 @@ impl DoubleEndedIterator for ArgsOs {
     }
 }
 
-impl Iterator for Args {
-    type Item = String;
-    fn next(&mut self) -> Option<String> {
-        None
-    }
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (0, Some(0))
-    }
-}
-
-impl ExactSizeIterator for Args {
-    fn len(&self) -> usize {
-        0
-    }
-}
-
-impl DoubleEndedIterator for Args {
-    fn next_back(&mut self) -> Option<String> {
-        None
-    }
-}
-
 impl fmt::Debug for ArgsOs {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.debug_struct("ArgsOs").field("inner", &self.inner).finish()
-    }
-}
-
-impl fmt::Debug for Args {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.debug_struct("Args").field("inner", &self.inner.inner).finish()
     }
 }
 

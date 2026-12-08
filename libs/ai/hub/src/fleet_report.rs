@@ -358,12 +358,14 @@ pub struct FleetJson {
     pub peers: Vec<FleetPeerJson>,
 }
 
+#[cfg(feature = "server")]
 #[derive(Default)]
 pub(crate) struct FleetView {
     pub peers: Vec<FleetPeerJson>,
     pub sampled_at: Option<std::time::Instant>,
 }
 
+#[cfg(feature = "server")]
 impl FleetView {
     /// No discovery or I/O on the request thread. The age continues advancing
     /// while a slow background refresh leaves the previous view in place.

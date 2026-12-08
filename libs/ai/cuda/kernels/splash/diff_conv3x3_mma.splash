@@ -1,0 +1,1012 @@
+// 3x3 convolution on f16 tensor cores (the RealESRGAN, VAE and SAM3 decoder
+// convs), CUDA-only (PTX). Planar maps [channel][y][x], f32 or f16 (is_f16:
+// read as they are, written rounded to nearest); f16 operands, f32
+// accumulators.
+//
+// A block makes BM = 64 output channels x 128 output pixels (8 rows x 16
+// columns), or for a conv of at most 32 channels BM = 32 x 256 (16 x 16),
+// with 4 warps of 32 channels x 64 pixels (2 x 4 accumulator tiles of
+// 16 x 16) each. The K loop takes 16 input channels at a time. For each, the
+// input's halo tile goes to shared memory as [pixel][16 channels] f16
+// (loaded into registers a chunk ahead, rounded there), and the BM channels'
+// weights as [tap][channel][16] f16 (cp.async from the packed copy, a chunk
+// ahead); then 9 taps of the warp's 8 tile products. Rows are 32 B (2 vec4u):
+// their two 16 B halves swap every 4 rows of the array (the *_swizzle32
+// loads), so each ldmatrix 8-row read hits 8 distinct bank groups. For
+// stride 2 the halo's even columns are stored before its odd ones, so the 16
+// pixels of a tile row are 16 consecutive rows for every tap. Each input
+// stage is padded to a multiple of 8 rows (256 B), so the stage and warp
+// bases stay outside the swizzle and every tap offset is a constant.
+//
+// The packed weights: [ci / 16][co rounded up to 64][9 taps][16] f16.
+// Grid: [ceil(out_w / 16) * ceil(out_h / th), ceil(co / BM)].
+let ConvMma = {
+    workgroup_size: 128
+    is_f16: 0
+    has_bias: 0
+    A: shader.coopmat(f16, 16, 16, shader.matrix_a)
+    B: shader.coopmat(f16, 16, 16, shader.matrix_b)
+    C: shader.coopmat(f32, 16, 16, shader.matrix_accumulator)
+    x: shader.buffer(f32)
+    xh: shader.buffer(u16)
+    packed4: shader.buffer(vec4u)
+    bias: shader.buffer(f32)
+    out: shader.buffer_rw(f32)
+    out16: shader.buffer_rw(u16)
+    // `out` / `out16` again, as pixel pairs (fast_pair: even out_w and an
+    // 8 / 4-byte aligned output).
+    out2: shader.buffer_rw(vec2f)
+    out16_2: shader.buffer_rw(u32)
+    in_c: shader.uniform(u32)
+    in_w: shader.uniform(u32)
+    in_h: shader.uniform(u32)
+    out_w: shader.uniform(u32)
+    out_h: shader.uniform(u32)
+    out_c: shader.uniform(u32)
+    co_pad: shader.uniform(u32)
+    tiles_x: shader.uniform(u32)
+    fast_pair: shader.uniform(u32)
+    // 1 when the input's elements reach past u32 indexing: u64 addressing.
+    wide_x: 0
+    // The shared row of halo column hx (stride 2: even columns first).
+    col_map: fn(hx) {
+        var c = hx
+        if self.stride == 2u {
+            c = (hx & 1u) * self.even_cols + (hx >> 1u)
+        }
+        return c
+    }
+    // Halo pixel hp's offset in a plane, or 4294967295 outside the map
+    // (chunk-invariant: computed once per thread and slot).
+    px_off: fn(hp, iy0, ix0) {
+        let hy = hp / self.cols
+        let hx = hp - hy * self.cols
+        let iy = iy0 + i32(hy)
+        let ix = ix0 + i32(hx)
+        var r = 4294967295u
+        if hp < self.pixels && iy >= 0 && ix >= 0 && iy < i32(self.in_h) && ix < i32(self.in_w) {
+            r = u32(iy) * self.in_w + u32(ix)
+        }
+        return r
+    }
+    // Halo pixel hp's first 16-byte slot in an input stage: row * 2, its two
+    // halves swapped every 4 rows (the stage is a multiple of 8 rows, so the
+    // swap does not depend on the stage).
+    px_slot: fn(hp) {
+        let hy = hp / self.cols
+        let row = hy * self.cols + self.col_map(hp - hy * self.cols)
+        return row * 2u + ((row >> 2u) & 1u)
+    }
+    // Channels at, at + plane, .. at + 7 plane as f16 pairs, all eight loads
+    // before the packing; u32 indices.
+    load8n: fn(at, plane) {
+        let a1 = at + plane
+        let a2 = a1 + plane
+        let a3 = a2 + plane
+        let a4 = a3 + plane
+        let a5 = a4 + plane
+        let a6 = a5 + plane
+        let a7 = a6 + plane
+        var r = vec4u(0u, 0u, 0u, 0u)
+        if self.is_f16 != 0 {
+            let h0 = u32(self.xh[at])
+            let h1 = u32(self.xh[a1])
+            let h2 = u32(self.xh[a2])
+            let h3 = u32(self.xh[a3])
+            let h4 = u32(self.xh[a4])
+            let h5 = u32(self.xh[a5])
+            let h6 = u32(self.xh[a6])
+            let h7 = u32(self.xh[a7])
+            r = vec4u(h0 | (h1 << 16u), h2 | (h3 << 16u), h4 | (h5 << 16u), h6 | (h7 << 16u))
+        } else {
+            let x0 = self.x[at]
+            let x1 = self.x[a1]
+            let x2 = self.x[a2]
+            let x3 = self.x[a3]
+            let x4 = self.x[a4]
+            let x5 = self.x[a5]
+            let x6 = self.x[a6]
+            let x7 = self.x[a7]
+            r = vec4u(pack_half2(vec2f(x0, x1)), pack_half2(vec2f(x2, x3)), pack_half2(vec2f(x4, x5)), pack_half2(vec2f(x6, x7)))
+        }
+        return r
+    }
+    // load8n with u64 indices (wide_x).
+    load8w: fn(at, plane) {
+        let a1 = at + plane
+        let a2 = a1 + plane
+        let a3 = a2 + plane
+        let a4 = a3 + plane
+        let a5 = a4 + plane
+        let a6 = a5 + plane
+        let a7 = a6 + plane
+        var r = vec4u(0u, 0u, 0u, 0u)
+        if self.is_f16 != 0 {
+            let h0 = u32(self.xh[at])
+            let h1 = u32(self.xh[a1])
+            let h2 = u32(self.xh[a2])
+            let h3 = u32(self.xh[a3])
+            let h4 = u32(self.xh[a4])
+            let h5 = u32(self.xh[a5])
+            let h6 = u32(self.xh[a6])
+            let h7 = u32(self.xh[a7])
+            r = vec4u(h0 | (h1 << 16u), h2 | (h3 << 16u), h4 | (h5 << 16u), h6 | (h7 << 16u))
+        } else {
+            let x0 = self.x[at]
+            let x1 = self.x[a1]
+            let x2 = self.x[a2]
+            let x3 = self.x[a3]
+            let x4 = self.x[a4]
+            let x5 = self.x[a5]
+            let x6 = self.x[a6]
+            let x7 = self.x[a7]
+            r = vec4u(pack_half2(vec2f(x0, x1)), pack_half2(vec2f(x2, x3)), pack_half2(vec2f(x4, x5)), pack_half2(vec2f(x6, x7)))
+        }
+        return r
+    }
+    // Zero outside the map: m is all ones inside, 0 outside (where the
+    // clamped offset read plane offset 0 instead).
+    masked: fn(v, m) {
+        return vec4u(v.x & m, v.y & m, v.z & m, v.w & m)
+    }
+    // One chunk's weights for the block's BM channels into weight stage
+    // `slot` (array rows): BM x 18 16-byte copies. Copy q is channel q / 18,
+    // half q % 18 (tap half >> 1); q steps by 128 = 7 * 18 + 2.
+    load_weights: fn(chunk, slot, co_first, rem_first) {
+        let co0 = group_id().y * self.bm
+        let src = (u64(chunk) * u64(self.co_pad) + u64(co0)) * u64(18)
+        var co = co_first
+        var rem = rem_first
+        var q = local_id().x
+        while q < self.w16 {
+            let row = slot + (rem >> 1u) * self.bm + co
+            async_copy_16(self.w_buf[row * 2u + ((rem & 1u) ^ ((row >> 2u) & 1u))], self.packed4[src + u64(q)], 16u)
+            co += 7u
+            rem += 2u
+            if rem >= 18u {
+                rem -= 18u
+                co += 1u
+            }
+            q += 128u
+        }
+        async_commit()
+    }
+    // Pixel ox of the output row starting at element `row`.
+    put1: fn(row, ox, v) {
+        if self.is_f16 != 0 {
+            // Rounded before the bounds check, so the store is predicated.
+            let h = u16(pack_half2(vec2f(v, 0.0)) & 65535u)
+            if ox < self.out_w {
+                self.out16[row + u64(ox)] = h
+            }
+        } else {
+            if ox < self.out_w {
+                self.out[row + u64(ox)] = v
+            }
+        }
+    }
+    main: fn() {
+        let tid = local_id().x
+        let lane = subgroup_lane()
+        let warp = tid >> 5u
+        let wm = warp % self.warps_m
+        let wn = warp / self.warps_m
+        let chunks = self.in_c >> 4u
+        let w_stage = self.bm * 9u
+        let oy0 = (group_id().x / self.tiles_x) * self.th
+        let ox0 = (group_id().x % self.tiles_x) * 16u
+        let iy0 = i32(oy0 * self.stride) - i32(self.pad)
+        let ix0 = i32(ox0 * self.stride) - i32(self.pad)
+        var c00 = coopmat_fill(self.C, 0.0)
+        var c01 = coopmat_fill(self.C, 0.0)
+        var c02 = coopmat_fill(self.C, 0.0)
+        var c03 = coopmat_fill(self.C, 0.0)
+        var c10 = coopmat_fill(self.C, 0.0)
+        var c11 = coopmat_fill(self.C, 0.0)
+        var c12 = coopmat_fill(self.C, 0.0)
+        var c13 = coopmat_fill(self.C, 0.0)
+        // Tile row r of the warp starts at halo row (wn * 4 + r) * stride.
+        let row_step = self.stride * self.cols * 1u
+        if self.in_w > 0u && self.in_h > 0u {
+            // Per slot, chunk-invariant: the clamped plane offset (0 outside
+            // the map, always in bounds), its mask and the stage slot.
+            var o0 = 0u
+            var mask0 = 0u
+            var d0 = 0u
+            let raw0 = self.px_off(tid + 0u, iy0, ix0)
+            if raw0 != 4294967295u {
+                o0 = raw0
+                mask0 = 4294967295u
+            }
+            d0 = self.px_slot(tid + 0u)
+            var o1 = 0u
+            var mask1 = 0u
+            var d1 = 0u
+            if self.per_thread > 1u {
+                let raw1 = self.px_off(tid + 128u, iy0, ix0)
+                if raw1 != 4294967295u {
+                    o1 = raw1
+                    mask1 = 4294967295u
+                }
+                d1 = self.px_slot(tid + 128u)
+            }
+            var o2 = 0u
+            var mask2 = 0u
+            var d2 = 0u
+            if self.per_thread > 2u {
+                let raw2 = self.px_off(tid + 256u, iy0, ix0)
+                if raw2 != 4294967295u {
+                    o2 = raw2
+                    mask2 = 4294967295u
+                }
+                d2 = self.px_slot(tid + 256u)
+            }
+            var o3 = 0u
+            var mask3 = 0u
+            var d3 = 0u
+            if self.per_thread > 3u {
+                let raw3 = self.px_off(tid + 384u, iy0, ix0)
+                if raw3 != 4294967295u {
+                    o3 = raw3
+                    mask3 = 4294967295u
+                }
+                d3 = self.px_slot(tid + 384u)
+            }
+            var o4 = 0u
+            var mask4 = 0u
+            var d4 = 0u
+            if self.per_thread > 4u {
+                let raw4 = self.px_off(tid + 512u, iy0, ix0)
+                if raw4 != 4294967295u {
+                    o4 = raw4
+                    mask4 = 4294967295u
+                }
+                d4 = self.px_slot(tid + 512u)
+            }
+            let plane = self.in_w * self.in_h
+            let plane8 = plane * 8u
+            let plane16 = plane * 16u
+            let plane_w = u64(self.in_w) * u64(self.in_h)
+            let plane8_w = plane_w * u64(8)
+            let plane16_w = plane_w * u64(16)
+            let w_co0 = tid / 18u
+            let w_rem0 = tid - w_co0 * 18u
+            self.load_weights(0u, 0u, w_co0, w_rem0)
+            var q0a = vec4u(0u, 0u, 0u, 0u)
+            var q0b = vec4u(0u, 0u, 0u, 0u)
+            var q1a = vec4u(0u, 0u, 0u, 0u)
+            var q1b = vec4u(0u, 0u, 0u, 0u)
+            var q2a = vec4u(0u, 0u, 0u, 0u)
+            var q2b = vec4u(0u, 0u, 0u, 0u)
+            var q3a = vec4u(0u, 0u, 0u, 0u)
+            var q3b = vec4u(0u, 0u, 0u, 0u)
+            var q4a = vec4u(0u, 0u, 0u, 0u)
+            var q4b = vec4u(0u, 0u, 0u, 0u)
+            if self.wide_x != 0 {
+                let src = u64(0)
+                let at0 = src + u64(o0)
+                q0a = self.masked(self.load8w(at0, plane_w), mask0)
+                q0b = self.masked(self.load8w(at0 + plane8_w, plane_w), mask0)
+                if self.per_thread > 1u {
+                    let at1 = src + u64(o1)
+                    q1a = self.masked(self.load8w(at1, plane_w), mask1)
+                    q1b = self.masked(self.load8w(at1 + plane8_w, plane_w), mask1)
+                }
+                if self.per_thread > 2u {
+                    let at2 = src + u64(o2)
+                    q2a = self.masked(self.load8w(at2, plane_w), mask2)
+                    q2b = self.masked(self.load8w(at2 + plane8_w, plane_w), mask2)
+                }
+                if self.per_thread > 3u {
+                    let at3 = src + u64(o3)
+                    q3a = self.masked(self.load8w(at3, plane_w), mask3)
+                    q3b = self.masked(self.load8w(at3 + plane8_w, plane_w), mask3)
+                }
+                if self.per_thread > 4u {
+                    let at4 = src + u64(o4)
+                    q4a = self.masked(self.load8w(at4, plane_w), mask4)
+                    q4b = self.masked(self.load8w(at4 + plane8_w, plane_w), mask4)
+                }
+            } else {
+                let src = 0u
+                let at0 = src + o0
+                q0a = self.masked(self.load8n(at0, plane), mask0)
+                q0b = self.masked(self.load8n(at0 + plane8, plane), mask0)
+                if self.per_thread > 1u {
+                    let at1 = src + o1
+                    q1a = self.masked(self.load8n(at1, plane), mask1)
+                    q1b = self.masked(self.load8n(at1 + plane8, plane), mask1)
+                }
+                if self.per_thread > 2u {
+                    let at2 = src + o2
+                    q2a = self.masked(self.load8n(at2, plane), mask2)
+                    q2b = self.masked(self.load8n(at2 + plane8, plane), mask2)
+                }
+                if self.per_thread > 3u {
+                    let at3 = src + o3
+                    q3a = self.masked(self.load8n(at3, plane), mask3)
+                    q3b = self.masked(self.load8n(at3 + plane8, plane), mask3)
+                }
+                if self.per_thread > 4u {
+                    let at4 = src + o4
+                    q4a = self.masked(self.load8n(at4, plane), mask4)
+                    q4b = self.masked(self.load8n(at4 + plane8, plane), mask4)
+                }
+            }
+            let slot2 = 0u
+            if tid + 0u < self.pixels {
+                self.in_buf[slot2 + d0] = q0a
+                self.in_buf[slot2 + (d0 ^ 1u)] = q0b
+            }
+            if self.per_thread > 1u {
+                if tid + 128u < self.pixels {
+                    self.in_buf[slot2 + d1] = q1a
+                    self.in_buf[slot2 + (d1 ^ 1u)] = q1b
+                }
+            }
+            if self.per_thread > 2u {
+                if tid + 256u < self.pixels {
+                    self.in_buf[slot2 + d2] = q2a
+                    self.in_buf[slot2 + (d2 ^ 1u)] = q2b
+                }
+            }
+            if self.per_thread > 3u {
+                if tid + 384u < self.pixels {
+                    self.in_buf[slot2 + d3] = q3a
+                    self.in_buf[slot2 + (d3 ^ 1u)] = q3b
+                }
+            }
+            if self.per_thread > 4u {
+                if tid + 512u < self.pixels {
+                    self.in_buf[slot2 + d4] = q4a
+                    self.in_buf[slot2 + (d4 ^ 1u)] = q4b
+                }
+            }
+            var chunk = 0u
+            while chunk < chunks {
+                let odd = chunk & 1u
+                let ahead = chunk + 1u < chunks
+                var p0a = vec4u(0u, 0u, 0u, 0u)
+                var p0b = vec4u(0u, 0u, 0u, 0u)
+                var p1a = vec4u(0u, 0u, 0u, 0u)
+                var p1b = vec4u(0u, 0u, 0u, 0u)
+                var p2a = vec4u(0u, 0u, 0u, 0u)
+                var p2b = vec4u(0u, 0u, 0u, 0u)
+                var p3a = vec4u(0u, 0u, 0u, 0u)
+                var p3b = vec4u(0u, 0u, 0u, 0u)
+                var p4a = vec4u(0u, 0u, 0u, 0u)
+                var p4b = vec4u(0u, 0u, 0u, 0u)
+                if ahead {
+                    self.load_weights(chunk + 1u, (1u - odd) * w_stage, w_co0, w_rem0)
+                    if self.wide_x != 0 {
+                        let src = u64(chunk + 1u) * plane16_w
+                        let at0 = src + u64(o0)
+                        p0a = self.masked(self.load8w(at0, plane_w), mask0)
+                        p0b = self.masked(self.load8w(at0 + plane8_w, plane_w), mask0)
+                        if self.per_thread > 1u {
+                            let at1 = src + u64(o1)
+                            p1a = self.masked(self.load8w(at1, plane_w), mask1)
+                            p1b = self.masked(self.load8w(at1 + plane8_w, plane_w), mask1)
+                        }
+                        if self.per_thread > 2u {
+                            let at2 = src + u64(o2)
+                            p2a = self.masked(self.load8w(at2, plane_w), mask2)
+                            p2b = self.masked(self.load8w(at2 + plane8_w, plane_w), mask2)
+                        }
+                        if self.per_thread > 3u {
+                            let at3 = src + u64(o3)
+                            p3a = self.masked(self.load8w(at3, plane_w), mask3)
+                            p3b = self.masked(self.load8w(at3 + plane8_w, plane_w), mask3)
+                        }
+                        if self.per_thread > 4u {
+                            let at4 = src + u64(o4)
+                            p4a = self.masked(self.load8w(at4, plane_w), mask4)
+                            p4b = self.masked(self.load8w(at4 + plane8_w, plane_w), mask4)
+                        }
+                    } else {
+                        let src = (chunk + 1u) * plane16
+                        let at0 = src + o0
+                        p0a = self.masked(self.load8n(at0, plane), mask0)
+                        p0b = self.masked(self.load8n(at0 + plane8, plane), mask0)
+                        if self.per_thread > 1u {
+                            let at1 = src + o1
+                            p1a = self.masked(self.load8n(at1, plane), mask1)
+                            p1b = self.masked(self.load8n(at1 + plane8, plane), mask1)
+                        }
+                        if self.per_thread > 2u {
+                            let at2 = src + o2
+                            p2a = self.masked(self.load8n(at2, plane), mask2)
+                            p2b = self.masked(self.load8n(at2 + plane8, plane), mask2)
+                        }
+                        if self.per_thread > 3u {
+                            let at3 = src + o3
+                            p3a = self.masked(self.load8n(at3, plane), mask3)
+                            p3b = self.masked(self.load8n(at3 + plane8, plane), mask3)
+                        }
+                        if self.per_thread > 4u {
+                            let at4 = src + o4
+                            p4a = self.masked(self.load8n(at4, plane), mask4)
+                            p4b = self.masked(self.load8n(at4 + plane8, plane), mask4)
+                        }
+                    }
+                    async_wait(1u)
+                } else {
+                    async_wait(0u)
+                }
+                workgroup_barrier()
+                // Stage bases in 8-row units (256 bytes), so the swizzled
+                // loads fold every tap offset into their address.
+                let wb8 = odd * (w_stage >> 3u) + wm * 4u
+                let ib8 = odd * (self.in_stage >> 3u) + wn * (row_step >> 1u)
+                if self.stride == 2u {
+                    // Tap (0, 0).
+                    let a0_0 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (0u * self.bm + 0u) * 2u], 2u, shader.row_major_swizzle32)
+                    let a1_0 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (0u * self.bm + 16u) * 2u], 2u, shader.row_major_swizzle32)
+                    let b0_0 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (0u * self.cols + 0u) * 2u], 2u, shader.column_major_swizzle32)
+                    let b2_0 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (2u * self.cols + 0u) * 2u], 2u, shader.column_major_swizzle32)
+                    let b4_0 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (4u * self.cols + 0u) * 2u], 2u, shader.column_major_swizzle32)
+                    let b6_0 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (6u * self.cols + 0u) * 2u], 2u, shader.column_major_swizzle32)
+                    c00 = coopmat_mul_add(a0_0, b0_0, c00)
+                    c01 = coopmat_mul_add(a0_0, b2_0, c01)
+                    c02 = coopmat_mul_add(a0_0, b4_0, c02)
+                    c03 = coopmat_mul_add(a0_0, b6_0, c03)
+                    c10 = coopmat_mul_add(a1_0, b0_0, c10)
+                    c11 = coopmat_mul_add(a1_0, b2_0, c11)
+                    c12 = coopmat_mul_add(a1_0, b4_0, c12)
+                    c13 = coopmat_mul_add(a1_0, b6_0, c13)
+                    // Tap (0, 1).
+                    let a0_1 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (1u * self.bm + 0u) * 2u], 2u, shader.row_major_swizzle32)
+                    let a1_1 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (1u * self.bm + 16u) * 2u], 2u, shader.row_major_swizzle32)
+                    let b0_1 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (0u * self.cols + self.even_cols) * 2u], 2u, shader.column_major_swizzle32)
+                    let b2_1 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (2u * self.cols + self.even_cols) * 2u], 2u, shader.column_major_swizzle32)
+                    let b4_1 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (4u * self.cols + self.even_cols) * 2u], 2u, shader.column_major_swizzle32)
+                    let b6_1 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (6u * self.cols + self.even_cols) * 2u], 2u, shader.column_major_swizzle32)
+                    c00 = coopmat_mul_add(a0_1, b0_1, c00)
+                    c01 = coopmat_mul_add(a0_1, b2_1, c01)
+                    c02 = coopmat_mul_add(a0_1, b4_1, c02)
+                    c03 = coopmat_mul_add(a0_1, b6_1, c03)
+                    c10 = coopmat_mul_add(a1_1, b0_1, c10)
+                    c11 = coopmat_mul_add(a1_1, b2_1, c11)
+                    c12 = coopmat_mul_add(a1_1, b4_1, c12)
+                    c13 = coopmat_mul_add(a1_1, b6_1, c13)
+                    // Tap (0, 2).
+                    let a0_2 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (2u * self.bm + 0u) * 2u], 2u, shader.row_major_swizzle32)
+                    let a1_2 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (2u * self.bm + 16u) * 2u], 2u, shader.row_major_swizzle32)
+                    let b0_2 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (0u * self.cols + 1u) * 2u], 2u, shader.column_major_swizzle32)
+                    let b2_2 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (2u * self.cols + 1u) * 2u], 2u, shader.column_major_swizzle32)
+                    let b4_2 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (4u * self.cols + 1u) * 2u], 2u, shader.column_major_swizzle32)
+                    let b6_2 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (6u * self.cols + 1u) * 2u], 2u, shader.column_major_swizzle32)
+                    c00 = coopmat_mul_add(a0_2, b0_2, c00)
+                    c01 = coopmat_mul_add(a0_2, b2_2, c01)
+                    c02 = coopmat_mul_add(a0_2, b4_2, c02)
+                    c03 = coopmat_mul_add(a0_2, b6_2, c03)
+                    c10 = coopmat_mul_add(a1_2, b0_2, c10)
+                    c11 = coopmat_mul_add(a1_2, b2_2, c11)
+                    c12 = coopmat_mul_add(a1_2, b4_2, c12)
+                    c13 = coopmat_mul_add(a1_2, b6_2, c13)
+                    // Tap (1, 0).
+                    let a0_3 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (3u * self.bm + 0u) * 2u], 2u, shader.row_major_swizzle32)
+                    let a1_3 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (3u * self.bm + 16u) * 2u], 2u, shader.row_major_swizzle32)
+                    let b1_0 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (1u * self.cols + 0u) * 2u], 2u, shader.column_major_swizzle32)
+                    let b3_0 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (3u * self.cols + 0u) * 2u], 2u, shader.column_major_swizzle32)
+                    let b5_0 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (5u * self.cols + 0u) * 2u], 2u, shader.column_major_swizzle32)
+                    let b7_0 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (7u * self.cols + 0u) * 2u], 2u, shader.column_major_swizzle32)
+                    c00 = coopmat_mul_add(a0_3, b1_0, c00)
+                    c01 = coopmat_mul_add(a0_3, b3_0, c01)
+                    c02 = coopmat_mul_add(a0_3, b5_0, c02)
+                    c03 = coopmat_mul_add(a0_3, b7_0, c03)
+                    c10 = coopmat_mul_add(a1_3, b1_0, c10)
+                    c11 = coopmat_mul_add(a1_3, b3_0, c11)
+                    c12 = coopmat_mul_add(a1_3, b5_0, c12)
+                    c13 = coopmat_mul_add(a1_3, b7_0, c13)
+                    // Tap (1, 1).
+                    let a0_4 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (4u * self.bm + 0u) * 2u], 2u, shader.row_major_swizzle32)
+                    let a1_4 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (4u * self.bm + 16u) * 2u], 2u, shader.row_major_swizzle32)
+                    let b1_1 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (1u * self.cols + self.even_cols) * 2u], 2u, shader.column_major_swizzle32)
+                    let b3_1 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (3u * self.cols + self.even_cols) * 2u], 2u, shader.column_major_swizzle32)
+                    let b5_1 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (5u * self.cols + self.even_cols) * 2u], 2u, shader.column_major_swizzle32)
+                    let b7_1 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (7u * self.cols + self.even_cols) * 2u], 2u, shader.column_major_swizzle32)
+                    c00 = coopmat_mul_add(a0_4, b1_1, c00)
+                    c01 = coopmat_mul_add(a0_4, b3_1, c01)
+                    c02 = coopmat_mul_add(a0_4, b5_1, c02)
+                    c03 = coopmat_mul_add(a0_4, b7_1, c03)
+                    c10 = coopmat_mul_add(a1_4, b1_1, c10)
+                    c11 = coopmat_mul_add(a1_4, b3_1, c11)
+                    c12 = coopmat_mul_add(a1_4, b5_1, c12)
+                    c13 = coopmat_mul_add(a1_4, b7_1, c13)
+                    // Tap (1, 2).
+                    let a0_5 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (5u * self.bm + 0u) * 2u], 2u, shader.row_major_swizzle32)
+                    let a1_5 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (5u * self.bm + 16u) * 2u], 2u, shader.row_major_swizzle32)
+                    let b1_2 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (1u * self.cols + 1u) * 2u], 2u, shader.column_major_swizzle32)
+                    let b3_2 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (3u * self.cols + 1u) * 2u], 2u, shader.column_major_swizzle32)
+                    let b5_2 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (5u * self.cols + 1u) * 2u], 2u, shader.column_major_swizzle32)
+                    let b7_2 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (7u * self.cols + 1u) * 2u], 2u, shader.column_major_swizzle32)
+                    c00 = coopmat_mul_add(a0_5, b1_2, c00)
+                    c01 = coopmat_mul_add(a0_5, b3_2, c01)
+                    c02 = coopmat_mul_add(a0_5, b5_2, c02)
+                    c03 = coopmat_mul_add(a0_5, b7_2, c03)
+                    c10 = coopmat_mul_add(a1_5, b1_2, c10)
+                    c11 = coopmat_mul_add(a1_5, b3_2, c11)
+                    c12 = coopmat_mul_add(a1_5, b5_2, c12)
+                    c13 = coopmat_mul_add(a1_5, b7_2, c13)
+                    // Tap (2, 0).
+                    let a0_6 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (6u * self.bm + 0u) * 2u], 2u, shader.row_major_swizzle32)
+                    let a1_6 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (6u * self.bm + 16u) * 2u], 2u, shader.row_major_swizzle32)
+                    let b8_0 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (8u * self.cols + 0u) * 2u], 2u, shader.column_major_swizzle32)
+                    c00 = coopmat_mul_add(a0_6, b2_0, c00)
+                    c01 = coopmat_mul_add(a0_6, b4_0, c01)
+                    c02 = coopmat_mul_add(a0_6, b6_0, c02)
+                    c03 = coopmat_mul_add(a0_6, b8_0, c03)
+                    c10 = coopmat_mul_add(a1_6, b2_0, c10)
+                    c11 = coopmat_mul_add(a1_6, b4_0, c11)
+                    c12 = coopmat_mul_add(a1_6, b6_0, c12)
+                    c13 = coopmat_mul_add(a1_6, b8_0, c13)
+                    // Tap (2, 1).
+                    let a0_7 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (7u * self.bm + 0u) * 2u], 2u, shader.row_major_swizzle32)
+                    let a1_7 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (7u * self.bm + 16u) * 2u], 2u, shader.row_major_swizzle32)
+                    let b8_1 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (8u * self.cols + self.even_cols) * 2u], 2u, shader.column_major_swizzle32)
+                    c00 = coopmat_mul_add(a0_7, b2_1, c00)
+                    c01 = coopmat_mul_add(a0_7, b4_1, c01)
+                    c02 = coopmat_mul_add(a0_7, b6_1, c02)
+                    c03 = coopmat_mul_add(a0_7, b8_1, c03)
+                    c10 = coopmat_mul_add(a1_7, b2_1, c10)
+                    c11 = coopmat_mul_add(a1_7, b4_1, c11)
+                    c12 = coopmat_mul_add(a1_7, b6_1, c12)
+                    c13 = coopmat_mul_add(a1_7, b8_1, c13)
+                    // Tap (2, 2).
+                    let a0_8 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (8u * self.bm + 0u) * 2u], 2u, shader.row_major_swizzle32)
+                    let a1_8 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (8u * self.bm + 16u) * 2u], 2u, shader.row_major_swizzle32)
+                    let b8_2 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (8u * self.cols + 1u) * 2u], 2u, shader.column_major_swizzle32)
+                    c00 = coopmat_mul_add(a0_8, b2_2, c00)
+                    c01 = coopmat_mul_add(a0_8, b4_2, c01)
+                    c02 = coopmat_mul_add(a0_8, b6_2, c02)
+                    c03 = coopmat_mul_add(a0_8, b8_2, c03)
+                    c10 = coopmat_mul_add(a1_8, b2_2, c10)
+                    c11 = coopmat_mul_add(a1_8, b4_2, c11)
+                    c12 = coopmat_mul_add(a1_8, b6_2, c12)
+                    c13 = coopmat_mul_add(a1_8, b8_2, c13)
+                } else {
+                    // Tap (0, 0).
+                    let a0_0 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (0u * self.bm + 0u) * 2u], 2u, shader.row_major_swizzle32)
+                    let a1_0 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (0u * self.bm + 16u) * 2u], 2u, shader.row_major_swizzle32)
+                    let b0_0 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (0u * self.cols + 0u) * 2u], 2u, shader.column_major_swizzle32)
+                    let b1_0 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (1u * self.cols + 0u) * 2u], 2u, shader.column_major_swizzle32)
+                    let b2_0 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (2u * self.cols + 0u) * 2u], 2u, shader.column_major_swizzle32)
+                    let b3_0 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (3u * self.cols + 0u) * 2u], 2u, shader.column_major_swizzle32)
+                    c00 = coopmat_mul_add(a0_0, b0_0, c00)
+                    c01 = coopmat_mul_add(a0_0, b1_0, c01)
+                    c02 = coopmat_mul_add(a0_0, b2_0, c02)
+                    c03 = coopmat_mul_add(a0_0, b3_0, c03)
+                    c10 = coopmat_mul_add(a1_0, b0_0, c10)
+                    c11 = coopmat_mul_add(a1_0, b1_0, c11)
+                    c12 = coopmat_mul_add(a1_0, b2_0, c12)
+                    c13 = coopmat_mul_add(a1_0, b3_0, c13)
+                    // Tap (0, 1).
+                    let a0_1 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (1u * self.bm + 0u) * 2u], 2u, shader.row_major_swizzle32)
+                    let a1_1 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (1u * self.bm + 16u) * 2u], 2u, shader.row_major_swizzle32)
+                    let b0_1 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (0u * self.cols + 1u) * 2u], 2u, shader.column_major_swizzle32)
+                    let b1_1 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (1u * self.cols + 1u) * 2u], 2u, shader.column_major_swizzle32)
+                    let b2_1 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (2u * self.cols + 1u) * 2u], 2u, shader.column_major_swizzle32)
+                    let b3_1 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (3u * self.cols + 1u) * 2u], 2u, shader.column_major_swizzle32)
+                    c00 = coopmat_mul_add(a0_1, b0_1, c00)
+                    c01 = coopmat_mul_add(a0_1, b1_1, c01)
+                    c02 = coopmat_mul_add(a0_1, b2_1, c02)
+                    c03 = coopmat_mul_add(a0_1, b3_1, c03)
+                    c10 = coopmat_mul_add(a1_1, b0_1, c10)
+                    c11 = coopmat_mul_add(a1_1, b1_1, c11)
+                    c12 = coopmat_mul_add(a1_1, b2_1, c12)
+                    c13 = coopmat_mul_add(a1_1, b3_1, c13)
+                    // Tap (0, 2).
+                    let a0_2 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (2u * self.bm + 0u) * 2u], 2u, shader.row_major_swizzle32)
+                    let a1_2 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (2u * self.bm + 16u) * 2u], 2u, shader.row_major_swizzle32)
+                    let b0_2 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (0u * self.cols + 2u) * 2u], 2u, shader.column_major_swizzle32)
+                    let b1_2 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (1u * self.cols + 2u) * 2u], 2u, shader.column_major_swizzle32)
+                    let b2_2 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (2u * self.cols + 2u) * 2u], 2u, shader.column_major_swizzle32)
+                    let b3_2 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (3u * self.cols + 2u) * 2u], 2u, shader.column_major_swizzle32)
+                    c00 = coopmat_mul_add(a0_2, b0_2, c00)
+                    c01 = coopmat_mul_add(a0_2, b1_2, c01)
+                    c02 = coopmat_mul_add(a0_2, b2_2, c02)
+                    c03 = coopmat_mul_add(a0_2, b3_2, c03)
+                    c10 = coopmat_mul_add(a1_2, b0_2, c10)
+                    c11 = coopmat_mul_add(a1_2, b1_2, c11)
+                    c12 = coopmat_mul_add(a1_2, b2_2, c12)
+                    c13 = coopmat_mul_add(a1_2, b3_2, c13)
+                    // Tap (1, 0).
+                    let a0_3 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (3u * self.bm + 0u) * 2u], 2u, shader.row_major_swizzle32)
+                    let a1_3 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (3u * self.bm + 16u) * 2u], 2u, shader.row_major_swizzle32)
+                    let b4_0 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (4u * self.cols + 0u) * 2u], 2u, shader.column_major_swizzle32)
+                    c00 = coopmat_mul_add(a0_3, b1_0, c00)
+                    c01 = coopmat_mul_add(a0_3, b2_0, c01)
+                    c02 = coopmat_mul_add(a0_3, b3_0, c02)
+                    c03 = coopmat_mul_add(a0_3, b4_0, c03)
+                    c10 = coopmat_mul_add(a1_3, b1_0, c10)
+                    c11 = coopmat_mul_add(a1_3, b2_0, c11)
+                    c12 = coopmat_mul_add(a1_3, b3_0, c12)
+                    c13 = coopmat_mul_add(a1_3, b4_0, c13)
+                    // Tap (1, 1).
+                    let a0_4 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (4u * self.bm + 0u) * 2u], 2u, shader.row_major_swizzle32)
+                    let a1_4 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (4u * self.bm + 16u) * 2u], 2u, shader.row_major_swizzle32)
+                    let b4_1 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (4u * self.cols + 1u) * 2u], 2u, shader.column_major_swizzle32)
+                    c00 = coopmat_mul_add(a0_4, b1_1, c00)
+                    c01 = coopmat_mul_add(a0_4, b2_1, c01)
+                    c02 = coopmat_mul_add(a0_4, b3_1, c02)
+                    c03 = coopmat_mul_add(a0_4, b4_1, c03)
+                    c10 = coopmat_mul_add(a1_4, b1_1, c10)
+                    c11 = coopmat_mul_add(a1_4, b2_1, c11)
+                    c12 = coopmat_mul_add(a1_4, b3_1, c12)
+                    c13 = coopmat_mul_add(a1_4, b4_1, c13)
+                    // Tap (1, 2).
+                    let a0_5 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (5u * self.bm + 0u) * 2u], 2u, shader.row_major_swizzle32)
+                    let a1_5 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (5u * self.bm + 16u) * 2u], 2u, shader.row_major_swizzle32)
+                    let b4_2 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (4u * self.cols + 2u) * 2u], 2u, shader.column_major_swizzle32)
+                    c00 = coopmat_mul_add(a0_5, b1_2, c00)
+                    c01 = coopmat_mul_add(a0_5, b2_2, c01)
+                    c02 = coopmat_mul_add(a0_5, b3_2, c02)
+                    c03 = coopmat_mul_add(a0_5, b4_2, c03)
+                    c10 = coopmat_mul_add(a1_5, b1_2, c10)
+                    c11 = coopmat_mul_add(a1_5, b2_2, c11)
+                    c12 = coopmat_mul_add(a1_5, b3_2, c12)
+                    c13 = coopmat_mul_add(a1_5, b4_2, c13)
+                    // Tap (2, 0).
+                    let a0_6 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (6u * self.bm + 0u) * 2u], 2u, shader.row_major_swizzle32)
+                    let a1_6 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (6u * self.bm + 16u) * 2u], 2u, shader.row_major_swizzle32)
+                    let b5_0 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (5u * self.cols + 0u) * 2u], 2u, shader.column_major_swizzle32)
+                    c00 = coopmat_mul_add(a0_6, b2_0, c00)
+                    c01 = coopmat_mul_add(a0_6, b3_0, c01)
+                    c02 = coopmat_mul_add(a0_6, b4_0, c02)
+                    c03 = coopmat_mul_add(a0_6, b5_0, c03)
+                    c10 = coopmat_mul_add(a1_6, b2_0, c10)
+                    c11 = coopmat_mul_add(a1_6, b3_0, c11)
+                    c12 = coopmat_mul_add(a1_6, b4_0, c12)
+                    c13 = coopmat_mul_add(a1_6, b5_0, c13)
+                    // Tap (2, 1).
+                    let a0_7 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (7u * self.bm + 0u) * 2u], 2u, shader.row_major_swizzle32)
+                    let a1_7 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (7u * self.bm + 16u) * 2u], 2u, shader.row_major_swizzle32)
+                    let b5_1 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (5u * self.cols + 1u) * 2u], 2u, shader.column_major_swizzle32)
+                    c00 = coopmat_mul_add(a0_7, b2_1, c00)
+                    c01 = coopmat_mul_add(a0_7, b3_1, c01)
+                    c02 = coopmat_mul_add(a0_7, b4_1, c02)
+                    c03 = coopmat_mul_add(a0_7, b5_1, c03)
+                    c10 = coopmat_mul_add(a1_7, b2_1, c10)
+                    c11 = coopmat_mul_add(a1_7, b3_1, c11)
+                    c12 = coopmat_mul_add(a1_7, b4_1, c12)
+                    c13 = coopmat_mul_add(a1_7, b5_1, c13)
+                    // Tap (2, 2).
+                    let a0_8 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (8u * self.bm + 0u) * 2u], 2u, shader.row_major_swizzle32)
+                    let a1_8 = coopmat_load(self.A, self.w_buf[wb8 * 16u + (8u * self.bm + 16u) * 2u], 2u, shader.row_major_swizzle32)
+                    let b5_2 = coopmat_load(self.B, self.in_buf[ib8 * 16u + (5u * self.cols + 2u) * 2u], 2u, shader.column_major_swizzle32)
+                    c00 = coopmat_mul_add(a0_8, b2_2, c00)
+                    c01 = coopmat_mul_add(a0_8, b3_2, c01)
+                    c02 = coopmat_mul_add(a0_8, b4_2, c02)
+                    c03 = coopmat_mul_add(a0_8, b5_2, c03)
+                    c10 = coopmat_mul_add(a1_8, b2_2, c10)
+                    c11 = coopmat_mul_add(a1_8, b3_2, c11)
+                    c12 = coopmat_mul_add(a1_8, b4_2, c12)
+                    c13 = coopmat_mul_add(a1_8, b5_2, c13)
+                }
+                if ahead {
+                    let slot2 = (1u - odd) * (self.in_stage * 2u)
+                    if tid + 0u < self.pixels {
+                        self.in_buf[slot2 + d0] = p0a
+                        self.in_buf[slot2 + (d0 ^ 1u)] = p0b
+                    }
+                    if self.per_thread > 1u {
+                        if tid + 128u < self.pixels {
+                            self.in_buf[slot2 + d1] = p1a
+                            self.in_buf[slot2 + (d1 ^ 1u)] = p1b
+                        }
+                    }
+                    if self.per_thread > 2u {
+                        if tid + 256u < self.pixels {
+                            self.in_buf[slot2 + d2] = p2a
+                            self.in_buf[slot2 + (d2 ^ 1u)] = p2b
+                        }
+                    }
+                    if self.per_thread > 3u {
+                        if tid + 384u < self.pixels {
+                            self.in_buf[slot2 + d3] = p3a
+                            self.in_buf[slot2 + (d3 ^ 1u)] = p3b
+                        }
+                    }
+                    if self.per_thread > 4u {
+                        if tid + 512u < self.pixels {
+                            self.in_buf[slot2 + d4] = p4a
+                            self.in_buf[slot2 + (d4 ^ 1u)] = p4b
+                        }
+                    }
+                }
+                workgroup_barrier()
+                chunk += 1u
+            }
+        }
+
+        // Accumulator element i: channel row g (+ 8 when i & 2), pixel
+        // column 2 * (lane & 3) + (i & 1) of tile i >> 2.
+        let cb = group_id().y * self.bm + wm * 32u + (lane >> 2u)
+        let oyb = oy0 + wn * 4u
+        let oxb = ox0 + (lane & 3u) * 2u
+        let out_plane = u64(self.out_w) * u64(self.out_h)
+        // A tile wholly inside the output with pair stores: columns oxb,
+        // oxb + 1 and oxb + 8, oxb + 9 of 4 rows per channel, oxb even.
+        let half_w = self.out_w >> 1u
+        let interior = self.fast_pair != 0u && ox0 + 16u <= self.out_w && oyb + 4u <= self.out_h
+        let co00 = cb + 0u
+        if co00 < self.out_c {
+            var b00 = 0.0
+            if self.has_bias != 0 {
+                b00 = self.bias[co00]
+            }
+            if interior {
+                var pp00 = u64(co00) * u64(half_w) * u64(self.out_h) + u64(oyb) * u64(half_w) + u64(oxb >> 1u)
+                if self.is_f16 != 0 {
+                    self.out16_2[pp00] = pack_half2(vec2f(coopmat_get(c00, 0u) + b00, coopmat_get(c00, 1u) + b00))
+                    self.out16_2[pp00 + u64(4)] = pack_half2(vec2f(coopmat_get(c00, 4u) + b00, coopmat_get(c00, 5u) + b00))
+                    pp00 += u64(half_w)
+                    self.out16_2[pp00] = pack_half2(vec2f(coopmat_get(c01, 0u) + b00, coopmat_get(c01, 1u) + b00))
+                    self.out16_2[pp00 + u64(4)] = pack_half2(vec2f(coopmat_get(c01, 4u) + b00, coopmat_get(c01, 5u) + b00))
+                    pp00 += u64(half_w)
+                    self.out16_2[pp00] = pack_half2(vec2f(coopmat_get(c02, 0u) + b00, coopmat_get(c02, 1u) + b00))
+                    self.out16_2[pp00 + u64(4)] = pack_half2(vec2f(coopmat_get(c02, 4u) + b00, coopmat_get(c02, 5u) + b00))
+                    pp00 += u64(half_w)
+                    self.out16_2[pp00] = pack_half2(vec2f(coopmat_get(c03, 0u) + b00, coopmat_get(c03, 1u) + b00))
+                    self.out16_2[pp00 + u64(4)] = pack_half2(vec2f(coopmat_get(c03, 4u) + b00, coopmat_get(c03, 5u) + b00))
+                } else {
+                    self.out2[pp00] = vec2f(coopmat_get(c00, 0u) + b00, coopmat_get(c00, 1u) + b00)
+                    self.out2[pp00 + u64(4)] = vec2f(coopmat_get(c00, 4u) + b00, coopmat_get(c00, 5u) + b00)
+                    pp00 += u64(half_w)
+                    self.out2[pp00] = vec2f(coopmat_get(c01, 0u) + b00, coopmat_get(c01, 1u) + b00)
+                    self.out2[pp00 + u64(4)] = vec2f(coopmat_get(c01, 4u) + b00, coopmat_get(c01, 5u) + b00)
+                    pp00 += u64(half_w)
+                    self.out2[pp00] = vec2f(coopmat_get(c02, 0u) + b00, coopmat_get(c02, 1u) + b00)
+                    self.out2[pp00 + u64(4)] = vec2f(coopmat_get(c02, 4u) + b00, coopmat_get(c02, 5u) + b00)
+                    pp00 += u64(half_w)
+                    self.out2[pp00] = vec2f(coopmat_get(c03, 0u) + b00, coopmat_get(c03, 1u) + b00)
+                    self.out2[pp00 + u64(4)] = vec2f(coopmat_get(c03, 4u) + b00, coopmat_get(c03, 5u) + b00)
+                }
+            } else {
+                let dst00 = u64(co00) * out_plane
+                if oyb + 0u < self.out_h {
+                    let row000 = dst00 + u64(oyb + 0u) * u64(self.out_w)
+                    self.put1(row000, oxb + 0u, coopmat_get(c00, 0u) + b00)
+                    self.put1(row000, oxb + 1u, coopmat_get(c00, 1u) + b00)
+                    self.put1(row000, oxb + 8u, coopmat_get(c00, 4u) + b00)
+                    self.put1(row000, oxb + 9u, coopmat_get(c00, 5u) + b00)
+                }
+                if oyb + 1u < self.out_h {
+                    let row001 = dst00 + u64(oyb + 1u) * u64(self.out_w)
+                    self.put1(row001, oxb + 0u, coopmat_get(c01, 0u) + b00)
+                    self.put1(row001, oxb + 1u, coopmat_get(c01, 1u) + b00)
+                    self.put1(row001, oxb + 8u, coopmat_get(c01, 4u) + b00)
+                    self.put1(row001, oxb + 9u, coopmat_get(c01, 5u) + b00)
+                }
+                if oyb + 2u < self.out_h {
+                    let row002 = dst00 + u64(oyb + 2u) * u64(self.out_w)
+                    self.put1(row002, oxb + 0u, coopmat_get(c02, 0u) + b00)
+                    self.put1(row002, oxb + 1u, coopmat_get(c02, 1u) + b00)
+                    self.put1(row002, oxb + 8u, coopmat_get(c02, 4u) + b00)
+                    self.put1(row002, oxb + 9u, coopmat_get(c02, 5u) + b00)
+                }
+                if oyb + 3u < self.out_h {
+                    let row003 = dst00 + u64(oyb + 3u) * u64(self.out_w)
+                    self.put1(row003, oxb + 0u, coopmat_get(c03, 0u) + b00)
+                    self.put1(row003, oxb + 1u, coopmat_get(c03, 1u) + b00)
+                    self.put1(row003, oxb + 8u, coopmat_get(c03, 4u) + b00)
+                    self.put1(row003, oxb + 9u, coopmat_get(c03, 5u) + b00)
+                }
+            }
+        }
+        let co01 = cb + 8u
+        if co01 < self.out_c {
+            var b01 = 0.0
+            if self.has_bias != 0 {
+                b01 = self.bias[co01]
+            }
+            if interior {
+                var pp01 = u64(co01) * u64(half_w) * u64(self.out_h) + u64(oyb) * u64(half_w) + u64(oxb >> 1u)
+                if self.is_f16 != 0 {
+                    self.out16_2[pp01] = pack_half2(vec2f(coopmat_get(c00, 2u) + b01, coopmat_get(c00, 3u) + b01))
+                    self.out16_2[pp01 + u64(4)] = pack_half2(vec2f(coopmat_get(c00, 6u) + b01, coopmat_get(c00, 7u) + b01))
+                    pp01 += u64(half_w)
+                    self.out16_2[pp01] = pack_half2(vec2f(coopmat_get(c01, 2u) + b01, coopmat_get(c01, 3u) + b01))
+                    self.out16_2[pp01 + u64(4)] = pack_half2(vec2f(coopmat_get(c01, 6u) + b01, coopmat_get(c01, 7u) + b01))
+                    pp01 += u64(half_w)
+                    self.out16_2[pp01] = pack_half2(vec2f(coopmat_get(c02, 2u) + b01, coopmat_get(c02, 3u) + b01))
+                    self.out16_2[pp01 + u64(4)] = pack_half2(vec2f(coopmat_get(c02, 6u) + b01, coopmat_get(c02, 7u) + b01))
+                    pp01 += u64(half_w)
+                    self.out16_2[pp01] = pack_half2(vec2f(coopmat_get(c03, 2u) + b01, coopmat_get(c03, 3u) + b01))
+                    self.out16_2[pp01 + u64(4)] = pack_half2(vec2f(coopmat_get(c03, 6u) + b01, coopmat_get(c03, 7u) + b01))
+                } else {
+                    self.out2[pp01] = vec2f(coopmat_get(c00, 2u) + b01, coopmat_get(c00, 3u) + b01)
+                    self.out2[pp01 + u64(4)] = vec2f(coopmat_get(c00, 6u) + b01, coopmat_get(c00, 7u) + b01)
+                    pp01 += u64(half_w)
+                    self.out2[pp01] = vec2f(coopmat_get(c01, 2u) + b01, coopmat_get(c01, 3u) + b01)
+                    self.out2[pp01 + u64(4)] = vec2f(coopmat_get(c01, 6u) + b01, coopmat_get(c01, 7u) + b01)
+                    pp01 += u64(half_w)
+                    self.out2[pp01] = vec2f(coopmat_get(c02, 2u) + b01, coopmat_get(c02, 3u) + b01)
+                    self.out2[pp01 + u64(4)] = vec2f(coopmat_get(c02, 6u) + b01, coopmat_get(c02, 7u) + b01)
+                    pp01 += u64(half_w)
+                    self.out2[pp01] = vec2f(coopmat_get(c03, 2u) + b01, coopmat_get(c03, 3u) + b01)
+                    self.out2[pp01 + u64(4)] = vec2f(coopmat_get(c03, 6u) + b01, coopmat_get(c03, 7u) + b01)
+                }
+            } else {
+                let dst01 = u64(co01) * out_plane
+                if oyb + 0u < self.out_h {
+                    let row010 = dst01 + u64(oyb + 0u) * u64(self.out_w)
+                    self.put1(row010, oxb + 0u, coopmat_get(c00, 2u) + b01)
+                    self.put1(row010, oxb + 1u, coopmat_get(c00, 3u) + b01)
+                    self.put1(row010, oxb + 8u, coopmat_get(c00, 6u) + b01)
+                    self.put1(row010, oxb + 9u, coopmat_get(c00, 7u) + b01)
+                }
+                if oyb + 1u < self.out_h {
+                    let row011 = dst01 + u64(oyb + 1u) * u64(self.out_w)
+                    self.put1(row011, oxb + 0u, coopmat_get(c01, 2u) + b01)
+                    self.put1(row011, oxb + 1u, coopmat_get(c01, 3u) + b01)
+                    self.put1(row011, oxb + 8u, coopmat_get(c01, 6u) + b01)
+                    self.put1(row011, oxb + 9u, coopmat_get(c01, 7u) + b01)
+                }
+                if oyb + 2u < self.out_h {
+                    let row012 = dst01 + u64(oyb + 2u) * u64(self.out_w)
+                    self.put1(row012, oxb + 0u, coopmat_get(c02, 2u) + b01)
+                    self.put1(row012, oxb + 1u, coopmat_get(c02, 3u) + b01)
+                    self.put1(row012, oxb + 8u, coopmat_get(c02, 6u) + b01)
+                    self.put1(row012, oxb + 9u, coopmat_get(c02, 7u) + b01)
+                }
+                if oyb + 3u < self.out_h {
+                    let row013 = dst01 + u64(oyb + 3u) * u64(self.out_w)
+                    self.put1(row013, oxb + 0u, coopmat_get(c03, 2u) + b01)
+                    self.put1(row013, oxb + 1u, coopmat_get(c03, 3u) + b01)
+                    self.put1(row013, oxb + 8u, coopmat_get(c03, 6u) + b01)
+                    self.put1(row013, oxb + 9u, coopmat_get(c03, 7u) + b01)
+                }
+            }
+        }
+        let co10 = cb + 16u
+        if co10 < self.out_c {
+            var b10 = 0.0
+            if self.has_bias != 0 {
+                b10 = self.bias[co10]
+            }
+            if interior {
+                var pp10 = u64(co10) * u64(half_w) * u64(self.out_h) + u64(oyb) * u64(half_w) + u64(oxb >> 1u)
+                if self.is_f16 != 0 {
+                    self.out16_2[pp10] = pack_half2(vec2f(coopmat_get(c10, 0u) + b10, coopmat_get(c10, 1u) + b10))
+                    self.out16_2[pp10 + u64(4)] = pack_half2(vec2f(coopmat_get(c10, 4u) + b10, coopmat_get(c10, 5u) + b10))
+                    pp10 += u64(half_w)
+                    self.out16_2[pp10] = pack_half2(vec2f(coopmat_get(c11, 0u) + b10, coopmat_get(c11, 1u) + b10))
+                    self.out16_2[pp10 + u64(4)] = pack_half2(vec2f(coopmat_get(c11, 4u) + b10, coopmat_get(c11, 5u) + b10))
+                    pp10 += u64(half_w)
+                    self.out16_2[pp10] = pack_half2(vec2f(coopmat_get(c12, 0u) + b10, coopmat_get(c12, 1u) + b10))
+                    self.out16_2[pp10 + u64(4)] = pack_half2(vec2f(coopmat_get(c12, 4u) + b10, coopmat_get(c12, 5u) + b10))
+                    pp10 += u64(half_w)
+                    self.out16_2[pp10] = pack_half2(vec2f(coopmat_get(c13, 0u) + b10, coopmat_get(c13, 1u) + b10))
+                    self.out16_2[pp10 + u64(4)] = pack_half2(vec2f(coopmat_get(c13, 4u) + b10, coopmat_get(c13, 5u) + b10))
+                } else {
+                    self.out2[pp10] = vec2f(coopmat_get(c10, 0u) + b10, coopmat_get(c10, 1u) + b10)
+                    self.out2[pp10 + u64(4)] = vec2f(coopmat_get(c10, 4u) + b10, coopmat_get(c10, 5u) + b10)
+                    pp10 += u64(half_w)
+                    self.out2[pp10] = vec2f(coopmat_get(c11, 0u) + b10, coopmat_get(c11, 1u) + b10)
+                    self.out2[pp10 + u64(4)] = vec2f(coopmat_get(c11, 4u) + b10, coopmat_get(c11, 5u) + b10)
+                    pp10 += u64(half_w)
+                    self.out2[pp10] = vec2f(coopmat_get(c12, 0u) + b10, coopmat_get(c12, 1u) + b10)
+                    self.out2[pp10 + u64(4)] = vec2f(coopmat_get(c12, 4u) + b10, coopmat_get(c12, 5u) + b10)
+                    pp10 += u64(half_w)
+                    self.out2[pp10] = vec2f(coopmat_get(c13, 0u) + b10, coopmat_get(c13, 1u) + b10)
+                    self.out2[pp10 + u64(4)] = vec2f(coopmat_get(c13, 4u) + b10, coopmat_get(c13, 5u) + b10)
+                }
+            } else {
+                let dst10 = u64(co10) * out_plane
+                if oyb + 0u < self.out_h {
+                    let row100 = dst10 + u64(oyb + 0u) * u64(self.out_w)
+                    self.put1(row100, oxb + 0u, coopmat_get(c10, 0u) + b10)
+                    self.put1(row100, oxb + 1u, coopmat_get(c10, 1u) + b10)
+                    self.put1(row100, oxb + 8u, coopmat_get(c10, 4u) + b10)
+                    self.put1(row100, oxb + 9u, coopmat_get(c10, 5u) + b10)
+                }
+                if oyb + 1u < self.out_h {
+                    let row101 = dst10 + u64(oyb + 1u) * u64(self.out_w)
+                    self.put1(row101, oxb + 0u, coopmat_get(c11, 0u) + b10)
+                    self.put1(row101, oxb + 1u, coopmat_get(c11, 1u) + b10)
+                    self.put1(row101, oxb + 8u, coopmat_get(c11, 4u) + b10)
+                    self.put1(row101, oxb + 9u, coopmat_get(c11, 5u) + b10)
+                }
+                if oyb + 2u < self.out_h {
+                    let row102 = dst10 + u64(oyb + 2u) * u64(self.out_w)
+                    self.put1(row102, oxb + 0u, coopmat_get(c12, 0u) + b10)
+                    self.put1(row102, oxb + 1u, coopmat_get(c12, 1u) + b10)
+                    self.put1(row102, oxb + 8u, coopmat_get(c12, 4u) + b10)
+                    self.put1(row102, oxb + 9u, coopmat_get(c12, 5u) + b10)
+                }
+                if oyb + 3u < self.out_h {
+                    let row103 = dst10 + u64(oyb + 3u) * u64(self.out_w)
+                    self.put1(row103, oxb + 0u, coopmat_get(c13, 0u) + b10)
+                    self.put1(row103, oxb + 1u, coopmat_get(c13, 1u) + b10)
+                    self.put1(row103, oxb + 8u, coopmat_get(c13, 4u) + b10)
+                    self.put1(row103, oxb + 9u, coopmat_get(c13, 5u) + b10)
+                }
+            }
+        }
+        let co11 = cb + 24u
+        if co11 < self.out_c {
+            var b11 = 0.0
+            if self.has_bias != 0 {
+                b11 = self.bias[co11]
+            }
+            if interior {
+                var pp11 = u64(co11) * u64(half_w) * u64(self.out_h) + u64(oyb) * u64(half_w) + u64(oxb >> 1u)
+                if self.is_f16 != 0 {
+                    self.out16_2[pp11] = pack_half2(vec2f(coopmat_get(c10, 2u) + b11, coopmat_get(c10, 3u) + b11))
+                    self.out16_2[pp11 + u64(4)] = pack_half2(vec2f(coopmat_get(c10, 6u) + b11, coopmat_get(c10, 7u) + b11))
+                    pp11 += u64(half_w)
+                    self.out16_2[pp11] = pack_half2(vec2f(coopmat_get(c11, 2u) + b11, coopmat_get(c11, 3u) + b11))
+                    self.out16_2[pp11 + u64(4)] = pack_half2(vec2f(coopmat_get(c11, 6u) + b11, coopmat_get(c11, 7u) + b11))
+                    pp11 += u64(half_w)
+                    self.out16_2[pp11] = pack_half2(vec2f(coopmat_get(c12, 2u) + b11, coopmat_get(c12, 3u) + b11))
+                    self.out16_2[pp11 + u64(4)] = pack_half2(vec2f(coopmat_get(c12, 6u) + b11, coopmat_get(c12, 7u) + b11))
+                    pp11 += u64(half_w)
+                    self.out16_2[pp11] = pack_half2(vec2f(coopmat_get(c13, 2u) + b11, coopmat_get(c13, 3u) + b11))
+                    self.out16_2[pp11 + u64(4)] = pack_half2(vec2f(coopmat_get(c13, 6u) + b11, coopmat_get(c13, 7u) + b11))
+                } else {
+                    self.out2[pp11] = vec2f(coopmat_get(c10, 2u) + b11, coopmat_get(c10, 3u) + b11)
+                    self.out2[pp11 + u64(4)] = vec2f(coopmat_get(c10, 6u) + b11, coopmat_get(c10, 7u) + b11)
+                    pp11 += u64(half_w)
+                    self.out2[pp11] = vec2f(coopmat_get(c11, 2u) + b11, coopmat_get(c11, 3u) + b11)
+                    self.out2[pp11 + u64(4)] = vec2f(coopmat_get(c11, 6u) + b11, coopmat_get(c11, 7u) + b11)
+                    pp11 += u64(half_w)
+                    self.out2[pp11] = vec2f(coopmat_get(c12, 2u) + b11, coopmat_get(c12, 3u) + b11)
+                    self.out2[pp11 + u64(4)] = vec2f(coopmat_get(c12, 6u) + b11, coopmat_get(c12, 7u) + b11)
+                    pp11 += u64(half_w)
+                    self.out2[pp11] = vec2f(coopmat_get(c13, 2u) + b11, coopmat_get(c13, 3u) + b11)
+                    self.out2[pp11 + u64(4)] = vec2f(coopmat_get(c13, 6u) + b11, coopmat_get(c13, 7u) + b11)
+                }
+            } else {
+                let dst11 = u64(co11) * out_plane
+                if oyb + 0u < self.out_h {
+                    let row110 = dst11 + u64(oyb + 0u) * u64(self.out_w)
+                    self.put1(row110, oxb + 0u, coopmat_get(c10, 2u) + b11)
+                    self.put1(row110, oxb + 1u, coopmat_get(c10, 3u) + b11)
+                    self.put1(row110, oxb + 8u, coopmat_get(c10, 6u) + b11)
+                    self.put1(row110, oxb + 9u, coopmat_get(c10, 7u) + b11)
+                }
+                if oyb + 1u < self.out_h {
+                    let row111 = dst11 + u64(oyb + 1u) * u64(self.out_w)
+                    self.put1(row111, oxb + 0u, coopmat_get(c11, 2u) + b11)
+                    self.put1(row111, oxb + 1u, coopmat_get(c11, 3u) + b11)
+                    self.put1(row111, oxb + 8u, coopmat_get(c11, 6u) + b11)
+                    self.put1(row111, oxb + 9u, coopmat_get(c11, 7u) + b11)
+                }
+                if oyb + 2u < self.out_h {
+                    let row112 = dst11 + u64(oyb + 2u) * u64(self.out_w)
+                    self.put1(row112, oxb + 0u, coopmat_get(c12, 2u) + b11)
+                    self.put1(row112, oxb + 1u, coopmat_get(c12, 3u) + b11)
+                    self.put1(row112, oxb + 8u, coopmat_get(c12, 6u) + b11)
+                    self.put1(row112, oxb + 9u, coopmat_get(c12, 7u) + b11)
+                }
+                if oyb + 3u < self.out_h {
+                    let row113 = dst11 + u64(oyb + 3u) * u64(self.out_w)
+                    self.put1(row113, oxb + 0u, coopmat_get(c13, 2u) + b11)
+                    self.put1(row113, oxb + 1u, coopmat_get(c13, 3u) + b11)
+                    self.put1(row113, oxb + 8u, coopmat_get(c13, 6u) + b11)
+                    self.put1(row113, oxb + 9u, coopmat_get(c13, 7u) + b11)
+                }
+            }
+        }
+    }
+}
+
+{
+    // Stride 1, at most 32 output channels: 32 channels x 16 x 16 pixels.
+    conv3x3_mma_s1_b32: ConvMma{
+        stride: 1 pad: 1 bm: 32 warps_m: 1 th: 16 cols: 18 even_cols: 9 pixels: 324 in_stage: 328 per_thread: 3 w16: 576
+        in_buf: shader.workgroup(vec4u, 1312) w_buf: shader.workgroup(vec4u, 1152)
+    }
+    // Stride 1: 64 channels x 8 x 16 pixels.
+    conv3x3_mma_s1_b64: ConvMma{
+        stride: 1 pad: 1 bm: 64 warps_m: 2 th: 8 cols: 18 even_cols: 9 pixels: 180 in_stage: 184 per_thread: 2 w16: 1152
+        in_buf: shader.workgroup(vec4u, 736) w_buf: shader.workgroup(vec4u, 2304)
+    }
+    // Stride 2 (no padding on the top-left): 64 channels x 8 x 16 pixels.
+    conv3x3_mma_s2_b64: ConvMma{
+        stride: 2 pad: 0 bm: 64 warps_m: 2 th: 8 cols: 33 even_cols: 17 pixels: 561 in_stage: 568 per_thread: 5 w16: 1152
+        in_buf: shader.workgroup(vec4u, 2272) w_buf: shader.workgroup(vec4u, 2304)
+    }
+}

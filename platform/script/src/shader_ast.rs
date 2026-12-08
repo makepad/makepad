@@ -43,6 +43,11 @@ impl TypedReturn {
             ScriptToken::U40(value) => (pods.pod_i32, Literal::Scalar(IrLit::I32(value as i32)), ScriptValue::from_u40(value)),
             ScriptToken::U32(value) => (pods.pod_u32, Literal::Scalar(IrLit::U32(value)), ScriptValue::from_u32(value)),
             ScriptToken::I32(value) => (pods.pod_i32, Literal::Scalar(IrLit::I32(value)), ScriptValue::from_i32(value)),
+            ScriptToken::F16(value) => (pods.pod_f16, Literal::Scalar(IrLit::F16(value)), ScriptValue::from_f16(value)),
+            // A `PUSH_CONST` literal (`0xffu8`, `u64::MAX`) has no inline
+            // immediate to check against: the bytecode path lowers it exactly.
+            ScriptToken::U8(_) | ScriptToken::I8(_) | ScriptToken::U16(_) | ScriptToken::I16(_)
+            | ScriptToken::U64(_) | ScriptToken::I64(_) | ScriptToken::AbstractU64(_) => return None,
             ScriptToken::Identifier(name) if name == id!(true) || name == id!(false) => {
                 let value = name == id!(true);
                 (pods.pod_bool, Literal::Scalar(IrLit::Bool(value)), ScriptValue::from_bool(value))

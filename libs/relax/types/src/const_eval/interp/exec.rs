@@ -36,7 +36,7 @@ impl Interp<'_> {
             }
             StatementKind::SetDiscriminant { place, variant_index } => { let p = self.eval_place(place)?; self.write_discriminant(p, variant_index.0) }
             StatementKind::StorageLive(l) => {
-                let ty = self.frames.last().unwrap().body.local_decls[l.0 as usize].ty;
+                let ty = self.frames.last().unwrap().body.local_decls.ty(*l);
                 let (size, align) = self.size_align(ty)?;
                 if let Some(old) = self.frames.last().unwrap().locals[l.0 as usize] { self.allocs[old as usize].live = false; }
                 let a = self.alloc(Alloc::new(size, align, Kind::Stack));
@@ -204,7 +204,7 @@ impl Interp<'_> {
     fn adt_tags(&self, ty: TyId) -> R<Vec<u128>> {
         let TyKind::Adt(d, ..) = self.tcx.tys.kind(ty) else { return unsupported("discriminant of a non-enum") };
         let Some(adt) = self.tcx.adts.get(d) else { return unsupported("adt") };
-        if let Some(pin) = &adt.tag_pin { return Ok(pin.tags.clone()); }
+        if let Some(pin) = adt.tag_pin() { return Ok(pin.tags.clone()); }
         self.adt_discrs(ty)
     }
 
@@ -544,7 +544,7 @@ impl Interp<'_> {
         let tmp = self.alloc(Alloc::new(size, align, Kind::Stack));
         let ps = self.ps; self.allocs[tmp as usize].put(0, args, ps);
         let this = self.ptr_val(Ptr { prov: Some(Prov { alloc: tmp, shared: true }), off: 0 }, None);
-        let ret_ty = body.local_decls[0].ty;
+        let ret_ty = body.local_decls.ty_at(0);
         let ret = self.call_to_completion(body, vec![this])?;
         // Option<&'static str>
         let place = MPlace { ptr: Ptr { prov: Some(Prov { alloc: ret, shared: false }), off: 0 }, meta: None, ty: ret_ty, variant: None, packed: None };
@@ -574,7 +574,7 @@ impl Interp<'_> {
     fn caller_location(&mut self, ref_ty: TyId) -> R<u32> {
         let TyKind::Ref(_, loc_ty, _) = self.tcx.tys.kind(ref_ty).clone() else { return unsupported("caller_location type") };
         let span = self.frames.iter().rev().find_map(|f| {
-            let tracked = matches!(f.body.source.kind, mir::BodyKind::Fn) && self.tcx.fn_sig(self.prog, f.body.source.owner).is_some_and(|s| s.track_caller);
+            let tracked = matches!(f.body.source.kind, mir::BodyKind::Fn) && self.tcx.fn_sig(self.prog, f.body.source.owner).is_some_and(|s| s.track_caller());
             if tracked { return None; }
             let bb = &f.body.basic_blocks[f.block.0 as usize];
             Some(if f.stmt < bb.statements.len() { bb.statements[f.stmt].source_info.span } else { bb.terminator.as_ref()?.source_info.span })
@@ -620,7 +620,7 @@ impl Interp<'_> {
     /// Calls `body` with `args` on a stack of its own and runs it to its return; the allocation of
     /// the return value.
     fn call_to_completion(&mut self, body: Rc<Body>, args: Vec<Val>) -> R<u32> {
-        let ty = body.local_decls[0].ty;
+        let ty = body.local_decls.ty_at(0);
         let (size, align) = self.size_align(ty)?;
         let ret = self.alloc(Alloc::new(size, align, Kind::Stack));
         let place = MPlace { ptr: Ptr { prov: Some(Prov { alloc: ret, shared: false }), off: 0 }, meta: None, ty, variant: None, packed: None };

@@ -97,7 +97,7 @@ impl<'a> ConstCx<'a> {
                 }
             }
             BodyKind::Fn => {
-                if tcx.fn_sig(prog, owner)?.is_const {
+                if tcx.fn_sig(prog, owner)?.is_const() {
                     Some(ConstContext::ConstFn)
                 } else {
                     None
@@ -166,10 +166,10 @@ pub struct ConstCheck {
 pub fn mir_const_qualif(cx: &ConstCx<'_>) -> Result<ConstCheck, Blocked> {
     super::qualifs::check_body_types(cx)?;
     if cx.const_kind.is_none() {
-        let ret = cx.body.local_decls[0].ty;
+        let ret = cx.body.local_decls.ty_at(0);
         return Ok(ConstCheck { qualifs: in_any_value_of_ty(cx, ret, false), errors: Vec::new() });
     }
-    let ret = cx.body.local_decls[0].ty;
+    let ret = cx.body.local_decls.ty_at(0);
     if cx.tcx.tys.flags(ret).intersects(crate::types::TypeFlags::HAS_ERROR) {
         // It's possible to reach here without an error being emitted (#121103).
         return Ok(ConstCheck { qualifs: ConstQualifs { tainted_by_errors: true, ..Default::default() }, errors: Vec::new() });

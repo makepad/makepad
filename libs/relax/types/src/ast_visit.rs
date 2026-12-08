@@ -75,7 +75,7 @@ pub fn walk_exprs<'a, V: Visitor<'a>>(v: &mut V, l: List<ExprId>) {
 
 pub fn walk_expr<'a, V: Visitor<'a>>(v: &mut V, e: ExprId) {
     let ast = v.ast();
-    match ast.expr(e).kind {
+    match ast.expr(e).kind() {
         ExprKind::Lit(_) | ExprKind::Path(_) | ExprKind::Continue(_) | ExprKind::Underscore => {}
         ExprKind::Unary(_, x) | ExprKind::Cast(x, _) | ExprKind::Paren(x) | ExprKind::Box(x)
         | ExprKind::Try(x) | ExprKind::Await(x) | ExprKind::Field(x, _) | ExprKind::TupleField(x, _)

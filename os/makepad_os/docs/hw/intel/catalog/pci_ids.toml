@@ -1,0 +1,493 @@
+# Clean-room Intel GPU PCI Device ID Registry (Vendor 0x8086, MIT OR Apache-2.0)
+# Matches `os/makepad_os/intel/src/pci.rs`. Evidence: public PCI IDs & Linux i915/xe PCI tables, 2026-12-06.
+
+# --- Gen12 Xe-LP: Tiger Lake (TGL), Rocket Lake (RKL), DG1, Alder Lake (ADL), Raptor Lake (RPL) ---
+[[device]]
+vendor = "0x8086"
+device_id = "0x9A40"
+codename = "TigerLake"
+name = "Intel Iris Xe Graphics (Tiger Lake-LP GT2)"
+gen = "Gen12XeLp"
+integrated = true
+gmd_id = "12.00"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x9A49"
+codename = "TigerLake"
+name = "Intel Iris Xe Graphics (Tiger Lake-LP GT2 96EU)"
+gen = "Gen12XeLp"
+integrated = true
+gmd_id = "12.00"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x9A60"
+codename = "TigerLake"
+name = "Intel UHD Graphics (Tiger Lake-H GT1)"
+gen = "Gen12XeLp"
+integrated = true
+gmd_id = "12.00"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x9A68"
+codename = "TigerLake"
+name = "Intel UHD Graphics (Tiger Lake-H GT1 32EU)"
+gen = "Gen12XeLp"
+integrated = true
+gmd_id = "12.00"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x9A70"
+codename = "TigerLake"
+name = "Intel UHD Graphics (Tiger Lake-H GT1 16EU)"
+gen = "Gen12XeLp"
+integrated = true
+gmd_id = "12.00"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x9A78"
+codename = "TigerLake"
+name = "Intel UHD Graphics (Tiger Lake-LP GT2 48EU)"
+gen = "Gen12XeLp"
+integrated = true
+gmd_id = "12.00"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x4905"
+codename = "DG1"
+name = "Intel Iris Xe MAX (DG1 Discrete)"
+gen = "Gen12XeLp"
+integrated = false
+gmd_id = "12.10"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x4906"
+codename = "DG1"
+name = "Intel Iris Xe Pod (DG1 Discrete)"
+gen = "Gen12XeLp"
+integrated = false
+gmd_id = "12.10"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x4C8A"
+codename = "RocketLake"
+name = "Intel UHD Graphics 750 (Rocket Lake-S)"
+gen = "Gen12XeLp"
+integrated = true
+gmd_id = "12.00"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x4C8B"
+codename = "RocketLake"
+name = "Intel UHD Graphics 730 (Rocket Lake-S)"
+gen = "Gen12XeLp"
+integrated = true
+gmd_id = "12.00"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x4680"
+codename = "AlderLakeS"
+name = "Intel UHD Graphics 770 (Alder Lake-S GT1)"
+gen = "Gen12XeLp"
+integrated = true
+gmd_id = "12.00"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x4682"
+codename = "AlderLakeS"
+name = "Intel UHD Graphics 730 (Alder Lake-S GT1)"
+gen = "Gen12XeLp"
+integrated = true
+gmd_id = "12.00"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x4690"
+codename = "AlderLakeS"
+name = "Intel UHD Graphics 770 (Alder Lake-S Refresh)"
+gen = "Gen12XeLp"
+integrated = true
+gmd_id = "12.00"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x4692"
+codename = "AlderLakeS"
+name = "Intel UHD Graphics 730 (Alder Lake-S Refresh)"
+gen = "Gen12XeLp"
+integrated = true
+gmd_id = "12.00"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x46A0"
+codename = "AlderLakeP"
+name = "Intel Iris Xe Graphics (Alder Lake-P GT2)"
+gen = "Gen12XeLp"
+integrated = true
+gmd_id = "12.00"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x46A6"
+codename = "AlderLakeP"
+name = "Intel Iris Xe Graphics (Alder Lake-P 96EU)"
+gen = "Gen12XeLp"
+integrated = true
+gmd_id = "12.00"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x46A8"
+codename = "AlderLakeP"
+name = "Intel Iris Xe Graphics (Alder Lake-P 80EU)"
+gen = "Gen12XeLp"
+integrated = true
+gmd_id = "12.00"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x46AA"
+codename = "AlderLakeP"
+name = "Intel UHD Graphics (Alder Lake-P 64EU)"
+gen = "Gen12XeLp"
+integrated = true
+gmd_id = "12.00"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x46B3"
+codename = "AlderLakeP"
+name = "Intel UHD Graphics (Alder Lake-P 48EU)"
+gen = "Gen12XeLp"
+integrated = true
+gmd_id = "12.00"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x46D0"
+codename = "AlderLakeN"
+name = "Intel UHD Graphics (Alder Lake-N 32EU)"
+gen = "Gen12XeLp"
+integrated = true
+gmd_id = "12.00"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x46D1"
+codename = "AlderLakeN"
+name = "Intel UHD Graphics (Alder Lake-N 24EU)"
+gen = "Gen12XeLp"
+integrated = true
+gmd_id = "12.00"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x46D2"
+codename = "AlderLakeN"
+name = "Intel UHD Graphics (Alder Lake-N 16EU)"
+gen = "Gen12XeLp"
+integrated = true
+gmd_id = "12.00"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0xA780"
+codename = "RaptorLakeS"
+name = "Intel UHD Graphics 770 (Raptor Lake-S)"
+gen = "Gen12XeLp"
+integrated = true
+gmd_id = "12.00"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0xA788"
+codename = "RaptorLakeS"
+name = "Intel UHD Graphics (Raptor Lake-HX)"
+gen = "Gen12XeLp"
+integrated = true
+gmd_id = "12.00"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0xA7A0"
+codename = "RaptorLakeP"
+name = "Intel Iris Xe Graphics (Raptor Lake-P 96EU)"
+gen = "Gen12XeLp"
+integrated = true
+gmd_id = "12.00"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0xA7A1"
+codename = "RaptorLakeP"
+name = "Intel Iris Xe Graphics (Raptor Lake-U 96EU)"
+gen = "Gen12XeLp"
+integrated = true
+gmd_id = "12.00"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0xA7A8"
+codename = "RaptorLakeP"
+name = "Intel Iris Xe Graphics (Raptor Lake-P 80EU)"
+gen = "Gen12XeLp"
+integrated = true
+gmd_id = "12.00"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0xA7A9"
+codename = "RaptorLakeP"
+name = "Intel UHD Graphics (Raptor Lake-U 64EU)"
+gen = "Gen12XeLp"
+integrated = true
+gmd_id = "12.00"
+
+# --- Xe-HPG: Intel Arc Alchemist (DG2-G10 / G11 / G12) ---
+[[device]]
+vendor = "0x8086"
+device_id = "0x56A0"
+codename = "DG2-G10"
+name = "Intel Arc A770 (Alchemist DG2-G10)"
+gen = "XeHpg"
+integrated = false
+gmd_id = "12.55"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x56A1"
+codename = "DG2-G10"
+name = "Intel Arc A750 (Alchemist DG2-G10)"
+gen = "XeHpg"
+integrated = false
+gmd_id = "12.55"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x56A2"
+codename = "DG2-G10"
+name = "Intel Arc A580 (Alchemist DG2-G10)"
+gen = "XeHpg"
+integrated = false
+gmd_id = "12.55"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x56A5"
+codename = "DG2-G11"
+name = "Intel Arc A380 (Alchemist DG2-G11)"
+gen = "XeHpg"
+integrated = false
+gmd_id = "12.55"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x56A6"
+codename = "DG2-G11"
+name = "Intel Arc A310 (Alchemist DG2-G11)"
+gen = "XeHpg"
+integrated = false
+gmd_id = "12.55"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x5690"
+codename = "DG2-G10M"
+name = "Intel Arc A770M (Alchemist Mobile)"
+gen = "XeHpg"
+integrated = false
+gmd_id = "12.55"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x5691"
+codename = "DG2-G10M"
+name = "Intel Arc A730M (Alchemist Mobile)"
+gen = "XeHpg"
+integrated = false
+gmd_id = "12.55"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x5692"
+codename = "DG2-G10M"
+name = "Intel Arc A550M (Alchemist Mobile)"
+gen = "XeHpg"
+integrated = false
+gmd_id = "12.55"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x5693"
+codename = "DG2-G11M"
+name = "Intel Arc A370M (Alchemist Mobile)"
+gen = "XeHpg"
+integrated = false
+gmd_id = "12.55"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x5694"
+codename = "DG2-G11M"
+name = "Intel Arc A350M (Alchemist Mobile)"
+gen = "XeHpg"
+integrated = false
+gmd_id = "12.55"
+
+# --- Xe-LPG / Xe-LPG+: Meteor Lake (MTL) and Arrow Lake (ARL) ---
+[[device]]
+vendor = "0x8086"
+device_id = "0x7D40"
+codename = "MeteorLake"
+name = "Intel Graphics (Meteor Lake-U Xe-LPG)"
+gen = "XeLpg"
+integrated = true
+gmd_id = "12.70"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x7D45"
+codename = "MeteorLake"
+name = "Intel Graphics (Meteor Lake-P Xe-LPG)"
+gen = "XeLpg"
+integrated = true
+gmd_id = "12.70"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x7D55"
+codename = "MeteorLake"
+name = "Intel Arc Graphics (Meteor Lake-H 8-Xe Core)"
+gen = "XeLpg"
+integrated = true
+gmd_id = "12.70"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x7DD5"
+codename = "MeteorLake"
+name = "Intel Arc Graphics (Meteor Lake-P/H Embedded)"
+gen = "XeLpg"
+integrated = true
+gmd_id = "12.70"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x7D51"
+codename = "ArrowLake"
+name = "Intel Arc 140T / 130T (Arrow Lake-H Xe-LPG+)"
+gen = "XeLpg"
+integrated = true
+gmd_id = "12.74"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x7D67"
+codename = "ArrowLake"
+name = "Intel Graphics (Arrow Lake-S Xe-LPG)"
+gen = "XeLpg"
+integrated = true
+gmd_id = "12.71"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x7DD1"
+codename = "ArrowLake"
+name = "Intel Graphics (Arrow Lake-U Xe-LPG+)"
+gen = "XeLpg"
+integrated = true
+gmd_id = "12.74"
+
+# --- Xe2-LPG: Lunar Lake (LNL) and Panther Lake (PTL Xe3-compat) ---
+[[device]]
+vendor = "0x8086"
+device_id = "0x64A0"
+codename = "LunarLake"
+name = "Intel Arc 140V / 130V (Lunar Lake Xe2-LPG)"
+gen = "Xe2Lpg"
+integrated = true
+gmd_id = "20.04"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x6420"
+codename = "LunarLake"
+name = "Intel Arc Graphics (Lunar Lake-M Xe2-LPG)"
+gen = "Xe2Lpg"
+integrated = true
+gmd_id = "20.04"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0x64B0"
+codename = "LunarLake"
+name = "Intel Arc Graphics (Lunar Lake-V Xe2-LPG)"
+gen = "Xe2Lpg"
+integrated = true
+gmd_id = "20.04"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0xB080"
+codename = "PantherLake"
+name = "Intel Arc Graphics (Panther Lake Xe3/Xe2-compat)"
+gen = "Xe2Lpg"
+integrated = true
+gmd_id = "30.00"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0xB081"
+codename = "PantherLake"
+name = "Intel Graphics (Panther Lake-U Xe3/Xe2-compat)"
+gen = "Xe2Lpg"
+integrated = true
+gmd_id = "30.00"
+
+# --- Xe2-HPG: Intel Arc Battlemage (BMG-G21) ---
+[[device]]
+vendor = "0x8086"
+device_id = "0xE20B"
+codename = "BMG-G21"
+name = "Intel Arc B580 (Battlemage Xe2-HPG)"
+gen = "Xe2Hpg"
+integrated = false
+gmd_id = "20.01"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0xE20C"
+codename = "BMG-G21"
+name = "Intel Arc B570 (Battlemage Xe2-HPG)"
+gen = "Xe2Hpg"
+integrated = false
+gmd_id = "20.01"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0xE202"
+codename = "BMG-G21"
+name = "Intel Arc Battlemage (BMG-G21 Engineering)"
+gen = "Xe2Hpg"
+integrated = false
+gmd_id = "20.01"
+
+[[device]]
+vendor = "0x8086"
+device_id = "0xE212"
+codename = "BMG-G21"
+name = "Intel Arc Pro Battlemage (BMG-G21 Workstation)"
+gen = "Xe2Hpg"
+integrated = false
+gmd_id = "20.01"

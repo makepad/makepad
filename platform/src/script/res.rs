@@ -369,6 +369,40 @@ pub fn crate_resource_abs_path(vm: &mut ScriptVm, logical_path: &str) -> Option<
     resolve_crate_resource_paths(vm, crate_part, file_path).map(|(abs_path, _, _)| abs_path)
 }
 
+/// The web's load of a resource once its web URL is known: the dependency table first (the
+/// package's files, or the ones the page provided in hand with `ToWasmProvideDependency`), else
+/// a fetch of the URL. In an offline peer sandbox (`ToWasmPeerResourceMode`, `connect-src 'none'`)
+/// a miss fails at once (a lazy font the bundle left out, `NotoColorEmoji.ttf`), so no fetch is
+/// ever started. Returns the URL to fetch, if any; the resource is then `Loading`.
+#[cfg(any(target_arch = "wasm32", test))]
+fn web_resource_load_step(
+    cx: &Cx,
+    res: &mut CxScriptResource,
+    offline_resources_only: bool,
+    is_packaged: bool,
+) -> Option<String> {
+    if let Some(dep_path) = res.dependency_path.as_deref() {
+        if let Ok(data) = cx.get_dependency(dep_path) {
+            res.data = CxScriptResourceData::Loaded(data);
+            return None;
+        }
+    }
+    if offline_resources_only {
+        res.data = CxScriptResourceData::Error("resource not in peer bundle".into());
+        return None;
+    }
+    if let Some(url) = res.web_url.clone() {
+        res.data = CxScriptResourceData::Loading;
+        Some(url)
+    } else {
+        res.data = CxScriptResourceData::Error(format!(
+            "Failed to load resource: {} (dep: {:?}, packaged: {})",
+            res.abs_path, res.dependency_path, is_packaged,
+        ));
+        None
+    }
+}
+
 fn font_policy_declares_path(font_set: crate::FontSet, dependency_path: Option<&str>) -> bool {
     let Some(dependency_path) = dependency_path else {
         return false;
@@ -391,7 +425,7 @@ impl Cx {
         let is_packaged = self.package_root.is_some();
 
         #[cfg(target_arch = "wasm32")]
-        let mut pending_http = None::<(LiveId, String)>;
+        let pending_http: Option<(LiveId, String)>;
 
         {
             let mut resources = self.script_data.resources.resources.borrow_mut();
@@ -424,24 +458,17 @@ impl Cx {
                 res.web_url = None;
             }
 
+            #[cfg(target_arch = "wasm32")]
+            {
+                pending_http = web_resource_load_step(self, res, self.os.offline_resources_only, is_packaged)
+                    .map(|url| (LiveId::unique(), url));
+            }
+
+            #[cfg(not(target_arch = "wasm32"))]
             if let Some(dep_path) = res.dependency_path.as_deref() {
                 if let Ok(data) = self.get_dependency(dep_path) {
                     res.data = CxScriptResourceData::Loaded(data);
                     return;
-                }
-            }
-
-            #[cfg(target_arch = "wasm32")]
-            {
-                if let Some(url) = res.web_url.clone() {
-                    let request_id = LiveId::unique();
-                    res.data = CxScriptResourceData::Loading;
-                    pending_http = Some((request_id, url));
-                } else {
-                    res.data = CxScriptResourceData::Error(format!(
-                        "Failed to load resource: {} (dep: {:?}, packaged: {})",
-                        res.abs_path, res.dependency_path, is_packaged,
-                    ));
                 }
             }
 
@@ -484,6 +511,26 @@ impl Cx {
                 crate::error!("http_request failed for {}: {}", request_id.0, err);
             }
         }
+    }
+
+    /// A file the page provided in hand (`ToWasmProvideDependency`): it joins the dependency
+    /// table, and every resource already registered under its path holds its bytes (and redraws).
+    /// True if one did.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn provide_peer_dependency(&mut self, path: &str, data: Rc<Vec<u8>>) -> bool {
+        self.provide_dependency(path, data.clone());
+        let mut updated = false;
+        for res in self.script_data.resources.resources.borrow_mut().iter_mut() {
+            if res.dependency_path.as_deref() == Some(path) {
+                res.data = CxScriptResourceData::Loaded(data.clone());
+                updated = true;
+            }
+        }
+        if updated {
+            self.script_data.resources.bump_generation();
+            self.redraw_all();
+        }
+        updated
     }
 
     pub fn load_script_resource(&mut self, heap_key: usize, handle: ScriptHandle) {
@@ -671,6 +718,59 @@ mod tests {
         assert_eq!(resources.path_for_handle(3, handle).as_deref(), Some("font.ttf"));
         resources.gc_heaps(&[3]);
         assert!(resources.resources.borrow().is_empty());
+    }
+
+    /// A peer-shipped app's page provides its fonts and icons in hand before `ToWasmInit`
+    /// (`ToWasmProvideDependency`) and turns on offline mode (`ToWasmPeerResourceMode`): the
+    /// bundled files load from the dependency table, and a lazy font the bundle left out
+    /// fails at once. No resource starts a fetch (`http_start` takes only what the load step
+    /// returns), so nothing trips the frame's `connect-src 'none'`.
+    #[test]
+    fn provide_dependency_before_init_resolves_resources_with_zero_http_fetch() {
+        use super::*;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let font = "makepad_widgets/resources/IBMPlexSans-Text.ttf";
+        let icon = "makepad_widgets/resources/icons/search.svg";
+        let emoji = "makepad_widgets/resources/NotoColorEmoji.ttf";
+        // Before init nothing is registered yet: the files only join the dependency table.
+        assert!(!cx.provide_peer_dependency(font, Rc::new(b"ttf".to_vec())));
+        assert!(!cx.provide_peer_dependency(icon, Rc::new(b"<svg/>".to_vec())));
+        // The app's `crate_resource`s register as they do on the web: a dependency path and a URL.
+        for (heap, dep) in [(1, font), (2, icon), (3, emoji)] {
+            cx.script_data.resources.insert_resource(heap, CxScriptResource {
+                abs_path: format!("/src/{dep}"), dependency_path: Some(dep.into()), web_url: Some(format!("/{dep}")),
+                data: CxScriptResourceData::NotLoaded, handles: vec![(heap, ScriptHandle::ZERO)],
+            });
+        }
+        let mut fetches = Vec::new();
+        for res in cx.script_data.resources.resources.borrow_mut().iter_mut() {
+            fetches.extend(web_resource_load_step(&cx, res, true, false));
+        }
+        assert!(fetches.is_empty(), "offline peer mode fetched {fetches:?}");
+        assert!(cx.script_data.resources.http_resources.is_empty());
+        let data_of = |cx: &Cx, dep: &str| {
+            let resources = cx.script_data.resources.resources.borrow();
+            resources.iter().find(|r| r.dependency_path.as_deref() == Some(dep)).unwrap().data.clone()
+        };
+        assert!(matches!(data_of(&cx, font), CxScriptResourceData::Loaded(d) if d.as_slice() == b"ttf"));
+        assert!(matches!(data_of(&cx, icon), CxScriptResourceData::Loaded(d) if d.as_slice() == b"<svg/>"));
+        assert!(matches!(data_of(&cx, emoji), CxScriptResourceData::Error(e) if e == "resource not in peer bundle"));
+        assert_eq!(cx.get_dependency(font).unwrap().as_slice(), b"ttf");
+        assert!(cx.get_dependency(emoji).is_err());
+
+        // Without offline mode the same miss fetches its URL: the mode is what keeps it home.
+        let mut online = CxScriptResource {
+            abs_path: "/src/emoji".into(), dependency_path: Some(emoji.into()), web_url: Some(format!("/{emoji}")),
+            data: CxScriptResourceData::NotLoaded, handles: vec![(4, ScriptHandle::ZERO)],
+        };
+        assert_eq!(web_resource_load_step(&cx, &mut online, false, false), Some(format!("/{emoji}")));
+        assert!(matches!(online.data, CxScriptResourceData::Loading));
+
+        // A file provided after registration reaches the resource that failed, and redraws.
+        let generation = cx.script_data.resources.generation.get();
+        assert!(cx.provide_peer_dependency(emoji, Rc::new(b"emoji".to_vec())));
+        assert_ne!(cx.script_data.resources.generation.get(), generation);
+        assert!(matches!(data_of(&cx, emoji), CxScriptResourceData::Loaded(d) if d.as_slice() == b"emoji"));
     }
 
     #[test]

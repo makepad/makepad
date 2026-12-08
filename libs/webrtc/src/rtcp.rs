@@ -1,5 +1,6 @@
 //! RTP control packets. Audio sends compound SR/RR and SDES. Video sends
-//! reception reports, generic NACK, PLI and REMB. Both consume sender reports.
+//! reception reports, generic NACK, PLI and REMB. Both consume sender reports, and a video
+//! sender reads the browser's NACK, PLI, FIR and REMB ([`parse_feedback`]).
 
 /// One reception report block about the stream from `source`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -168,6 +169,71 @@ pub fn sender_reports(packet: &[u8]) -> Vec<(u32, u32)> {
     out
 }
 
+/// What a browser asks of a stream we send.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InboundFeedback {
+    /// A keyframe of our `media_ssrc`: a PLI (PT 206, FMT 1) or a FIR (PT 206, FMT 4).
+    Keyframe { media_ssrc: u32 },
+    /// These sequence numbers of our `media_ssrc` again: a generic NACK (PT 205, FMT 1).
+    Nack { media_ssrc: u32, lost_seqs: Vec<u16> },
+    /// The browser's bitrate estimate for our `media_ssrcs`: REMB (PT 206, FMT 15).
+    Remb { bitrate_bps: u64, media_ssrcs: Vec<u32> },
+}
+
+/// The feedback in a (compound) RTCP packet, in its order. Packets of other kinds, and ones
+/// cut short, are skipped.
+pub fn parse_feedback(compound_rtcp: &[u8]) -> Vec<InboundFeedback> {
+    let word = |bytes: &[u8]| u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let mut out = Vec::new();
+    let mut rest = compound_rtcp;
+    while rest.len() >= 4 && rest[0] >> 6 == 2 {
+        let len = (usize::from(u16::from_be_bytes([rest[2], rest[3]])) + 1) * 4;
+        let Some(one) = rest.get(..len) else { break };
+        rest = &rest[len..];
+        let (format, kind) = (one[0] & 0x1f, one[1]);
+        if !matches!(kind, 205 | 206) || one.len() < 12 {
+            continue;
+        }
+        let media_ssrc = word(&one[8..12]);
+        let fci = &one[12..];
+        match (kind, format) {
+            (205, 1) => {
+                let mut lost_seqs = Vec::new();
+                for pair in fci.chunks_exact(4) {
+                    let pid = u16::from_be_bytes([pair[0], pair[1]]);
+                    let blp = u16::from_be_bytes([pair[2], pair[3]]);
+                    lost_seqs.push(pid);
+                    lost_seqs.extend((0..16).filter(|bit| blp & (1 << bit) != 0).map(|bit| pid.wrapping_add(bit + 1)));
+                }
+                if !lost_seqs.is_empty() {
+                    out.push(InboundFeedback::Nack { media_ssrc, lost_seqs });
+                }
+            }
+            (206, 1) => out.push(InboundFeedback::Keyframe { media_ssrc }),
+            // FIR names its streams in the entries: (SSRC, command sequence number, reserved).
+            (206, 4) => out.extend(fci.chunks_exact(8).map(|entry| InboundFeedback::Keyframe { media_ssrc: word(&entry[..4]) })),
+            (206, 15) if fci.len() >= 8 && &fci[..4] == b"REMB" => {
+                let exp = u32::from(fci[5] >> 2);
+                let mantissa = (u64::from(fci[5] & 3) << 16) | u64::from(u16::from_be_bytes([fci[6], fci[7]]));
+                let bitrate_bps = if exp > mantissa.leading_zeros() { u64::MAX } else { mantissa << exp };
+                let media_ssrcs = fci[8..].chunks_exact(4).take(usize::from(fci[4])).map(word).collect();
+                out.push(InboundFeedback::Remb { bitrate_bps, media_ssrcs });
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A full intra request from `ssrc` for a keyframe of `media` (RFC 5104), numbered `command`.
+pub fn fir(ssrc: u32, media: u32, command: u8) -> Vec<u8> {
+    let mut body = ssrc.to_be_bytes().to_vec();
+    body.extend_from_slice(&0u32.to_be_bytes());
+    body.extend_from_slice(&media.to_be_bytes());
+    body.extend_from_slice(&[command, 0, 0, 0]);
+    header(4, 206, &body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,5 +264,17 @@ mod tests {
         sr.extend_from_slice(&[0; 12]);
         let compound = [sr.clone(), pli(3, 4)].concat();
         assert_eq!(sender_reports(&compound), vec![(9, 0x3344_5566)], "the middle of the NTP time, from a compound packet");
+
+        // What a browser sends about our stream reads back, from one compound packet.
+        let compound = [sr, n.clone(), wrap, pli(3, 4), fir(3, 5, 1), r.clone(), remb(1, u64::MAX, &[6, 7])].concat();
+        assert_eq!(parse_feedback(&compound), vec![
+            InboundFeedback::Nack { media_ssrc: 2, lost_seqs: vec![100, 101, 103, 117, 118] },
+            InboundFeedback::Nack { media_ssrc: 2, lost_seqs: vec![65535, 0] },
+            InboundFeedback::Keyframe { media_ssrc: 4 },
+            InboundFeedback::Keyframe { media_ssrc: 5 },
+            InboundFeedback::Remb { bitrate_bps: 1_000_000 & !((1 << exp) - 1), media_ssrcs: vec![2] },
+            InboundFeedback::Remb { bitrate_bps: 0x3_ffff << 46, media_ssrcs: vec![6, 7] },
+        ], "NACK, PLI, FIR and REMB of a compound packet");
+        assert!(parse_feedback(&n[..n.len() - 2]).is_empty() && parse_feedback(&[0x81, 205, 0xff, 0xff]).is_empty(), "a packet cut short is skipped");
     }
 }

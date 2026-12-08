@@ -290,6 +290,9 @@ impl Opcode {
     pub const FIELD_SLOT_READ: Self = Self(143); // stack [parent, name] -> [parent, name, proto]
     /// `:=` through a path: replace the parent's named vec child in place, else append.
     pub const ASSIGN_FIELD_VEC: Self = Self(144); // stack [parent, name, value] -> [nil]
+    /// A literal no inline value holds exactly (`0xffu8`, `u64::MAX`):
+    /// arg = index into the body's `ScriptParser::const_scalars`.
+    pub const PUSH_CONST: Self = Self(145); // stack [] -> [value]
 }
 
 impl fmt::Debug for OpcodeArgs {
@@ -488,6 +491,7 @@ impl Opcode {
             Self::VAR_SLOT => Some("var_slot"),
             Self::FIELD_SLOT_READ => Some("<field_slot_rd>"),
             Self::ASSIGN_FIELD_VEC => Some(".:="),
+            Self::PUSH_CONST => Some("push_const"),
             _ => None,
         }
     }

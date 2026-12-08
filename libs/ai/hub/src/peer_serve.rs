@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub const BLOB_PATH_PREFIX: &str = "/v1/model_blob/";
+pub use crate::protocol::BLOB_PATH_PREFIX;
 
 pub const DEFAULT_CHUNK_MAX: u64 = 32 * 1024 * 1024;
 pub const DEFAULT_MAX_SERVES: usize = 3;

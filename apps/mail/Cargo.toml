@@ -26,9 +26,11 @@ tweaker = ["dep:makepad-widgets-tweaker", "makepad-widgets/data", "makepad-widge
 standalone = []
 
 [dependencies]
-makepad-widgets = { path = "../../widgets", default-features = false, features = ["rich_text", "glass"] }
+makepad-widgets = { path = "../../widgets", default-features = false, features = ["rich_text", "glass", "data", "pdf"] }
 makepad-widgets-tweaker = { path = "../../widgets/families/tweaker", optional = true }
 makepad-ai-services = { path = "../../libs/ai/services" }
+# The Email Writer's assistant: the hub's chat session only, no local model runtimes.
+makepad-ai-hub = { path = "../../libs/ai/hub", default-features = false }
 makepad-app-module = { path = "../../libs/app_module" }
 makepad-strict-json = { path = "../../libs/strict_json" }
 makepad-civil-time = { path = "../../libs/civil_time" }
@@ -37,6 +39,13 @@ makepad-search = { path = "../../libs/search" }
 makepad-sqlite = { path = "../../libs/sqlite_query" }
 makepad-base64 = { path = "../../libs/base64" }
 makepad-html = { path = "../../libs/html" }
+# The AI scanner: PDF text out of attachments, linear-time skip rules, and
+# the spreadsheet engine with its .xlsx reader and writer (the library only).
+makepad-pdf-parse = { path = "../../libs/pdf_parse" }
+makepad-regex = { path = "../../libs/regex" }
+makepad-app-sheets = { path = "../sheets", default-features = false }
+# Gmail: HTTPS, OS randomness, SHA-256 and at-rest protection.
+makepad-network = { path = "../../platform/network" }
 
 [[bin]]
 name = "mail-index"

@@ -4,7 +4,8 @@
 //! Layout (aligned `u32` words so the image section maps directly as `&'static [u32]`):
 //!   words[0] = total_len (exact original `PackedToks::len()`)
 //!   words[1] = authored_n (prefix `[0..authored_n)` reconstructed via `lexer::lex` + patches)
-//!   words[2] = edition as u32 | (flags as u32) << 16   (flags bit 0: expansion stream is LZ4-framed)
+//!   words[2] = edition as u32 | (flags as u32) << 16   (flags bit 0: expansion stream is LZ4-framed;
+//!              bit 1: the authored prefix is a skeleton lex, `lexer::lex_skeleton_into`)
 //!   words[3] = src_len (authored byte length expected by `lexer::lex`)
 //!   words[4] = n_runs (count of uncompressed O(1) retained AST runs)
 //!   words[5] = retained_words_len (u32 words of `PackedToks` for the retained tokens)
@@ -30,13 +31,16 @@
 //! `CompactTokProvider` into `PackedToks`'s bounded L1/L2 LRU cache.
 
 use crate::ast::{Ast, ItemKind};
-use crate::lexer::{Tok, T};
-use crate::packed::{PackedToks, TokProvider};
+use crate::lexer::{Tok, TokenSink, T};
+use crate::packed::{PackedToks, PackedToksBuilder, TokProvider};
 use crate::parser::FileSrc;
 use std::sync::Arc;
 
 const HEADER_WORDS: usize = 10;
 const FLAG_EXP_LZ4: u16 = 1;
+/// The authored prefix re-lexes with `lexer::lex_skeleton_into` (its fn bodies are `T::LazyBody`
+/// tokens): a deterministic function of the authored text and edition, as `lex_into` is.
+pub const FLAG_SKELETON_LEX: u16 = 1 << 1;
 const GAP_MERGE: u32 = 4;
 
 fn put_varint(mut v: u32, out: &mut Vec<u8>) {
@@ -91,7 +95,7 @@ pub fn collect_retained_runs(ast: &Ast, tok_base: u32, total_len: usize) -> Vec<
             push_local(a.toks.lo.saturating_sub(3), a.toks.hi);
         }
     }
-    for m in ast.mac_calls.iter() {
+    for m in ast.mac_calls().iter() {
         if m.toks.hi > m.toks.lo {
             push_local(m.toks.lo, m.toks.hi);
         }
@@ -177,7 +181,7 @@ fn encode_exp_stream(toks: &PackedToks, start: usize) -> (Vec<u8>, bool) {
     (raw, false)
 }
 
-fn decode_exp_stream(bytes: &[u8], n_exp: usize, lz4: bool, out: &mut Vec<Tok>) -> Option<()> {
+fn decode_exp_stream_into(bytes: &[u8], n_exp: usize, lz4: bool, out: &mut impl TokenSink) -> Option<()> {
     if n_exp == 0 {
         return bytes.is_empty().then_some(());
     }
@@ -202,13 +206,12 @@ fn decode_exp_stream(bytes: &[u8], n_exp: usize, lz4: bool, out: &mut Vec<Tok>) 
     let lens = &raw[4 + n_exp..4 + 2 * n_exp];
     let gaps = &raw[4 + 2 * n_exp..streams_end];
     let esc = &raw[streams_end..];
-    out.reserve(n_exp);
     let mut ei = 0usize;
     let mut prev_hi = 0u32;
     for i in 0..n_exp {
         let kb = kinds[i];
         let kind_u8 = kb & 0x7f;
-        if kind_u8 > T::DocComment as u8 {
+        if kind_u8 > T::LazyBody as u8 {
             return None;
         }
         let kind: T = unsafe { std::mem::transmute::<u8, T>(kind_u8) };
@@ -228,7 +231,7 @@ fn decode_exp_stream(bytes: &[u8], n_exp: usize, lz4: bool, out: &mut Vec<Tok>) 
             (lo, hi)
         };
         prev_hi = hi;
-        out.push(Tok { kind, lo, hi });
+        out.push(kind, lo, hi);
     }
     (ei == n_esc).then_some(())
 }
@@ -243,7 +246,22 @@ pub fn encode_compact(
     ast: &Ast,
     tok_base: u32,
     authored: Option<(&[u8], u16)>,
+    authored_patches: Option<(u32, &[(u32, Tok)], u16, u32)>,
     attr_src: Option<&[u8]>,
+) -> Vec<u32> {
+    encode_compact_lexed(toks, ast, tok_base, authored, authored_patches, attr_src, false)
+}
+
+/// `encode_compact` for a file whose authored tokens are a skeleton lex (`skeleton`: its
+/// `ParsedFile::skeleton_lex`): the image re-lexes them with `lex_skeleton_into`.
+pub fn encode_compact_lexed(
+    toks: &PackedToks,
+    ast: &Ast,
+    tok_base: u32,
+    authored: Option<(&[u8], u16)>,
+    authored_patches: Option<(u32, &[(u32, Tok)], u16, u32)>,
+    attr_src: Option<&[u8]>,
+    skeleton: bool,
 ) -> Vec<u32> {
     let total_len = toks.len();
     // 1. Collect retained O(1) runs and pack their tokens.
@@ -321,47 +339,53 @@ pub fn encode_compact(
         }
     }
 
-    // 2. Authored prefix diff against `lexer::lex` (when eligible).
-    let mut authored_n = 0u32;
-    let mut edition = 2021u16;
-    let mut src_len = 0u32;
-    let mut patches = Vec::new();
-    if let Some((src, ed)) = authored {
+    // A cold parse already folded its edit log. Restored files can reconstruct it by comparison.
+    let mut fallback = Vec::new();
+    let mut edition = 2021;
+    let mut src_len = 0;
+    let prefix = authored_patches.or_else(|| {
+        let (src, ed) = authored?;
         edition = ed;
         src_len = src.len() as u32;
         let mut lexed = Vec::with_capacity(src.len() / 4);
-        if crate::lexer::lex(src, ed, &mut lexed).is_ok() && lexed.len() <= total_len {
-            let mut diffs: Vec<(u32, Tok)> = Vec::new();
-            let mut too_many = false;
-            let limit = (lexed.len() / 6).max(32);
-            for (i, &lt) in lexed.iter().enumerate() {
-                let actual = toks.at(i);
-                if actual != lt {
-                    diffs.push((i as u32, actual));
-                    if diffs.len() > limit {
-                        too_many = true;
-                        break;
-                    }
-                }
+        if skeleton {
+            crate::lexer::lex_skeleton_into(src, ed, &mut lexed, None).ok()?;
+        } else {
+            crate::lexer::lex(src, ed, &mut lexed).ok()?;
+        }
+        if lexed.len() > total_len { return None; }
+        let limit = (lexed.len() / 6).max(32);
+        for (i, &original) in lexed.iter().enumerate() {
+            let actual = toks.at(i);
+            if actual != original {
+                fallback.push((i as u32, actual));
+                if fallback.len() > limit { return None; }
             }
-            if !too_many {
-                authored_n = lexed.len() as u32;
-                put_varint(diffs.len() as u32, &mut patches);
-                let mut prev = 0u32;
-                for (idx, t) in diffs {
-                    put_varint(idx - prev, &mut patches);
-                    prev = idx;
-                    patches.push(t.kind as u8);
-                    put_varint(t.lo, &mut patches);
-                    put_varint(t.hi.wrapping_sub(t.lo), &mut patches);
-                }
+        }
+        Some((lexed.len() as u32, fallback.as_slice(), ed, src.len() as u32))
+    });
+    let mut authored_n = 0;
+    let mut patches = Vec::new();
+    if let Some((n, diffs, ed, len)) = prefix {
+        edition = ed;
+        src_len = len;
+        if n as usize <= total_len && diffs.len() <= (n as usize / 6).max(32) {
+            authored_n = n;
+            put_varint(diffs.len() as u32, &mut patches);
+            let mut prev = 0;
+            for &(idx, t) in diffs {
+                put_varint(idx - prev, &mut patches);
+                prev = idx;
+                patches.push(t.kind as u8);
+                put_varint(t.lo, &mut patches);
+                put_varint(t.hi.wrapping_sub(t.lo), &mut patches);
             }
         }
     }
 
     // 3. Stream-split delta + LZ4 for `[authored_n..total_len)`.
     let (exp_bytes, exp_lz4) = encode_exp_stream(toks, authored_n as usize);
-    let flags: u16 = if exp_lz4 { FLAG_EXP_LZ4 } else { 0 };
+    let flags: u16 = if exp_lz4 { FLAG_EXP_LZ4 } else { 0 } | if skeleton && authored_n > 0 { FLAG_SKELETON_LEX } else { 0 };
 
     // 4. Assemble aligned u32 payload.
     let tail_bytes = patches.len() + exp_bytes.len() + attr_ids.len() + attr_strs.len();
@@ -407,6 +431,8 @@ struct CompactTokProvider {
     edition: u16,
     src_len: usize,
     exp_lz4: bool,
+    /// FLAG_SKELETON_LEX: the authored prefix is `lex_skeleton_into`'s
+    skeleton: bool,
     patches: &'static [u8],
     exp: &'static [u8],
     attr_toks: &'static [u32],
@@ -416,32 +442,78 @@ struct CompactTokProvider {
     src: Option<FileSrc>,
 }
 
+/// Patch indices are delta-coded from the previous patch, including zero deltas.
+fn read_patch(cursor: &mut &[u8], prev_idx: u32) -> Option<(u32, Tok)> {
+    let idx = prev_idx.checked_add(get_varint(cursor)?)?;
+    let (&byte, rest) = cursor.split_first()?;
+    if byte > T::LazyBody as u8 { return None; }
+    // T is repr(u8) with contiguous discriminants through LazyBody.
+    let kind = unsafe { std::mem::transmute::<u8, T>(byte) };
+    *cursor = rest;
+    let lo = get_varint(cursor)?;
+    let hi = lo.wrapping_add(get_varint(cursor)?);
+    Some((idx, Tok { kind, lo, hi }))
+}
+
+struct PatchedSink<'a> {
+    builder: &'a mut PackedToksBuilder,
+    next_idx: u32,
+    patch_rem: usize,
+    next_patch: Option<(u32, Tok)>,
+    cursor: &'a [u8],
+}
+
+impl<'a> PatchedSink<'a> {
+    fn new(builder: &'a mut PackedToksBuilder, mut cursor: &'a [u8]) -> Self {
+        let patch_rem = get_varint(&mut cursor).expect("validated patch count") as usize;
+        let mut sink = Self { builder, next_idx: 0, patch_rem, next_patch: None, cursor };
+        sink.advance_patch(0);
+        sink
+    }
+
+    fn advance_patch(&mut self, prev_idx: u32) {
+        self.next_patch = if self.patch_rem == 0 {
+            None
+        } else {
+            self.patch_rem -= 1;
+            Some(read_patch(&mut self.cursor, prev_idx).expect("validated patch"))
+        };
+    }
+}
+
+impl TokenSink for PatchedSink<'_> {
+    #[inline]
+    fn push(&mut self, kind: T, lo: u32, hi: u32) {
+        let mut token = Tok { kind, lo, hi };
+        while let Some((idx, replacement)) = self.next_patch {
+            if idx != self.next_idx { break; }
+            token = replacement;
+            self.advance_patch(idx);
+        }
+        self.builder.push(token.kind, token.lo, token.hi);
+        self.next_idx += 1;
+    }
+}
+
 impl TokProvider for CompactTokProvider {
     fn materialize(&self) -> PackedToks {
-        let mut toks = Vec::with_capacity(self.total_len);
+        let mut builder = PackedToksBuilder::with_capacity(self.total_len);
         if self.authored_n > 0 {
             let src = self.src.as_ref().expect("compact authored tokens require FileSrc");
+            let mut sink = PatchedSink::new(&mut builder, self.patches);
             src.with_authored(self.src_len, |authored| {
-                crate::lexer::lex(authored, self.edition, &mut toks).ok().expect("validated authored source lexes");
+                if self.skeleton {
+                    crate::lexer::lex_skeleton_into(authored, self.edition, &mut sink, None).expect("validated authored source lexes");
+                } else {
+                    crate::lexer::lex_into(authored, self.edition, &mut sink).expect("validated authored source lexes");
+                }
             });
-            assert_eq!(toks.len(), self.authored_n, "compact authored token count mismatch");
-            let mut r = self.patches;
-            let count = get_varint(&mut r).expect("validated patch count") as usize;
-            let mut idx = 0u32;
-            for _ in 0..count {
-                idx = idx.checked_add(get_varint(&mut r).expect("patch idx")).expect("patch idx overflow");
-                let kind_u8 = *r.first().expect("patch kind");
-                r = &r[1..];
-                let kind: T = unsafe { std::mem::transmute::<u8, T>(kind_u8) };
-                let lo = get_varint(&mut r).expect("patch lo");
-                let hi = lo.wrapping_add(get_varint(&mut r).expect("patch len"));
-                toks[idx as usize] = Tok { kind, lo, hi };
-            }
+            assert_eq!(sink.next_idx as usize, self.authored_n, "compact authored token count mismatch");
+            assert!(sink.next_patch.is_none(), "compact patch exceeds authored prefix");
         }
         let n_exp = self.total_len - self.authored_n;
-        decode_exp_stream(self.exp, n_exp, self.exp_lz4, &mut toks).expect("validated compact expansion tokens");
-        assert_eq!(toks.len(), self.total_len);
-        PackedToks::encode(&toks)
+        decode_exp_stream_into(self.exp, n_exp, self.exp_lz4, &mut builder).expect("validated compact expansion tokens");
+        builder.finish()
     }
 
     fn raw_words(&self) -> &[u32] {
@@ -456,6 +528,11 @@ impl TokProvider for CompactTokProvider {
         let hi = u16::from_le_bytes([*self.attr_str_offs.get(o + 2)?, *self.attr_str_offs.get(o + 3)?]) as usize;
         self.attr_str_pool.get(lo..hi)
     }
+}
+
+/// Whether an `S_TOKS_COMPACT` section's authored tokens are a skeleton lex (FLAG_SKELETON_LEX).
+pub fn compact_is_skeleton(words: &[u32]) -> bool {
+    words.get(2).is_some_and(|w| ((w >> 16) as u16) & FLAG_SKELETON_LEX != 0)
 }
 
 /// Validates and maps an `S_TOKS_COMPACT` / `P_TOKS_COMPACT` section into a zero-heap
@@ -474,7 +551,7 @@ pub fn mapped_compact(
     let ed_flags = words[2];
     let edition = (ed_flags & 0xffff) as u16;
     let flags = (ed_flags >> 16) as u16;
-    if flags & !FLAG_EXP_LZ4 != 0 {
+    if flags & !(FLAG_EXP_LZ4 | FLAG_SKELETON_LEX) != 0 {
         return None;
     }
     let src_len = words[3] as usize;
@@ -572,17 +649,8 @@ pub fn mapped_compact(
         let count = get_varint(&mut r)? as usize;
         let mut idx = 0u32;
         for _ in 0..count {
-            idx = idx.checked_add(get_varint(&mut r)?)?;
-            if idx as usize >= authored_n {
-                return None;
-            }
-            let &k = r.first()?;
-            if k > T::DocComment as u8 {
-                return None;
-            }
-            r = &r[1..];
-            let _lo = get_varint(&mut r)?;
-            let _len = get_varint(&mut r)?;
+            (idx, _) = read_patch(&mut r, idx)?;
+            if idx as usize >= authored_n { return None; }
         }
         if !r.is_empty() {
             return None;
@@ -620,6 +688,7 @@ pub fn mapped_compact(
         edition,
         src_len,
         exp_lz4,
+        skeleton: flags & FLAG_SKELETON_LEX != 0,
         patches,
         exp,
         attr_toks,
@@ -636,7 +705,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compact_round_trip_with_edits_macros_and_lazy_bodies() {
+    fn compact_tok_provider_streaming_materialize_matches_legacy() {
+        let src = b"a + b";
+        let mut authored = Vec::new();
+        crate::lexer::lex(src, 2021, &mut authored).unwrap();
+        let last = authored.len() as u32 - 1;
+        for (indices, n_exp) in [(&[][..], 0), (&[0, 1, 1, last][..], 256)] {
+            let mut toks = authored.clone();
+            let mut patches = Vec::new();
+            put_varint(indices.len() as u32, &mut patches);
+            let mut prev_idx = 0;
+            for (i, &idx) in indices.iter().enumerate() {
+                let t = Tok { kind: T::Interp, lo: 70000 + i as u32, hi: i as u32 };
+                toks[idx as usize] = t;
+                put_varint(idx - prev_idx, &mut patches);
+                patches.push(t.kind as u8);
+                put_varint(t.lo, &mut patches);
+                put_varint(t.hi.wrapping_sub(t.lo), &mut patches);
+                prev_idx = idx;
+            }
+            for i in 0..n_exp {
+                toks.push(Tok { kind: T::Ident, lo: i, hi: i + 1 });
+            }
+            let expected = PackedToks::encode(&toks);
+            let (exp, exp_lz4) = encode_exp_stream(&expected, authored.len());
+            assert_eq!(exp_lz4, n_exp > 0, "exercise the framed expansion decoder");
+            let provider = CompactTokProvider {
+                raw_words: &[], total_len: toks.len(), authored_n: authored.len(),
+                edition: 2021, src_len: src.len(), src: Some(FileSrc::mapped(src)),
+                patches: patches.leak(), exp: exp.leak(), exp_lz4, skeleton: false,
+                attr_toks: &[], attr_ids: &[], attr_str_offs: &[], attr_str_pool: "",
+            };
+            assert_eq!(provider.materialize().words(), expected.words(), "patch indices {indices:?}");
+        }
+    }
+
+    #[test]
+    fn compact_toks_patch_log_matches_relex_roundtrip() {
         let sess = &Arc::new(crate::Session::default());
         let cfg = crate::cfg::CfgSet::host(sess, &[]);
         let path = "compact_test.rs";
@@ -676,7 +781,9 @@ pub fn lazy_target(x: u32) -> u32 {
             )
             .unwrap();
             let authored = &pf.src[..pf.src_len as usize];
-            let compact_words = encode_compact(&pf.toks, &pf.ast, 0, Some((authored, pf.edition)), Some(&pf.src[..]));
+            let compact_words = encode_compact(&pf.toks, &pf.ast, 0, Some((authored, pf.edition)), None, Some(&pf.src[..]));
+            let patches = Some((pf.authored_n, pf.authored_patches.as_ref(), pf.edition, pf.src_len));
+            assert_eq!(compact_words, encode_compact(&pf.toks, &pf.ast, 0, None, patches, Some(&pf.src[..])));
             let leaked: &'static [u32] = Box::leak(compact_words.into_boxed_slice());
             let frame: &'static [u8] = Box::leak(crate::lz4::compress_framed(&pf.src).into_boxed_slice());
             let deferred_src = FileSrc::lz4(frame, pf.src_len as usize, pf.src.len(), None);
@@ -721,7 +828,7 @@ pub fn lazy_target(x: u32) -> u32 {
             }
         }
         let packed = PackedToks::encode(&tricky);
-        let compact = encode_compact(&packed, &Ast::default(), 0, None, None);
+        let compact = encode_compact(&packed, &Ast::default(), 0, None, None, None);
         let leaked: &'static [u32] = Box::leak(compact.into_boxed_slice());
         let restored = mapped_compact(leaked, None, None, false).unwrap();
         assert_eq!(restored.to_vec(), tricky);

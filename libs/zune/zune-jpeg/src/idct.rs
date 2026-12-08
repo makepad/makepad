@@ -39,7 +39,7 @@ use makepad_zune_core::options::DecoderOptions;
 use crate::decoder::IDCTPtr;
 use crate::idct::scalar::{idct_int, idct_int_1x1};
 
-#[cfg(feature = "x86")]
+#[cfg(all(feature = "x86", not(makepad_os)))]
 pub mod avx2;
 #[cfg(feature = "neon")]
 pub mod neon;
@@ -50,7 +50,7 @@ pub mod scalar;
 #[allow(unused_variables)]
 pub fn choose_idct_func(options: &DecoderOptions) -> IDCTPtr {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    #[cfg(feature = "x86")]
+    #[cfg(all(feature = "x86", not(makepad_os)))]
     {
         if options.use_avx2() {
             debug!("Using vector integer IDCT");
@@ -84,7 +84,7 @@ pub fn choose_idct_func(options: &DecoderOptions) -> IDCTPtr {
 /// **The callee must uphold that contract on return**
 pub fn choose_idct_4x4_func(_options: &DecoderOptions) -> IDCTPtr {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    #[cfg(feature = "x86")]
+    #[cfg(all(feature = "x86", not(makepad_os)))]
     {
         if _options.use_avx2() {
             debug!("Using vector integer IDCT");
@@ -141,7 +141,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(all(feature = "x86", not(makepad_os), any(target_arch = "x86", target_arch = "x86_64")))]
     #[test]
     fn avx2_idct_short_output() {
         let options = DecoderOptions::new_fast();

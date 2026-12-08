@@ -1,6 +1,6 @@
 //! Shell diagnostics copied by their owners; inspection never waits for a shell turn.
 
-use makepad_remote::json_str;
+use makepad_remote_core::json_str;
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
@@ -24,7 +24,7 @@ pub(crate) struct Snapshot {
     pub refused: Option<String>,
     pub hub: &'static str,
     // A retiring reader must not mark a replacement connection broken.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
     pub hub_id: usize,
     pub app_frame_shown: Option<bool>,
     /// When the first app frame went to the WM (`crate::clock_ns`).
@@ -41,7 +41,7 @@ impl Snapshot {
             backend, reason,
             wm_socket: None, protocol: None, wire: None, admitted: None, refused: None,
             hub: "none",
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(makepad_os)))]
             hub_id: 0,
             app_frame_shown: None, app_frame_at: None, detached: false,
             windows: HashMap::new(),
@@ -59,6 +59,7 @@ pub(crate) fn end_run() {
     s.app_frame_at = None;
 }
 
+#[cfg_attr(makepad_os, allow(dead_code))]
 pub(crate) fn window_made() {
     snapshot().windows_made += 1;
 }

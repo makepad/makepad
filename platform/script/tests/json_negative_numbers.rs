@@ -53,6 +53,14 @@ fn arrays_and_nested_values_keep_the_sign() {
     );
     assert!(nested.contains("\"lo\":-7"), "nested object negative lost: {nested}");
     assert!(nested.contains("[-14400]"), "nested array negative lost: {nested}");
+    // Integers past the tokenizer's 40-bit inline range (millisecond
+    // timestamps) arrive as a wider token kind; they must parse the same.
+    let wide = eval_str(
+        &mut vm,
+        "let o = \"{\\\"t\\\":1700000000000,\\\"a\\\":[-1700000000000]}\".parse_json()\n(\"\" + o.to_json())",
+    );
+    assert!(wide.contains("\"t\":1700000000000"), "wide object integer lost: {wide}");
+    assert!(wide.contains("[-1700000000000]"), "wide array integer lost: {wide}");
 }
 
 /// A control character is written as `\u00XX`: 6 bytes, where the declared bound counted 1 (or,

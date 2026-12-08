@@ -1,0 +1,23 @@
+# Standalone workspace: clean-room bare-metal Intel GPU driver
+# (Gen12 Xe-LP / Xe-HPG / Xe-LPG / Xe2-LPG / Xe2-HPG) for MakepadOS
+# (`#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, zero external crates).
+[workspace]
+
+[package]
+name = "makepad-os-intel"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Clean-room bare-metal Intel GPU driver (Gen12/Xe-LP/Xe-HPG/Xe-LPG/Xe2) for MakepadOS"
+publish = false
+
+[lib]
+name = "makepad_os_intel"
+path = "src/lib.rs"
+
+[dependencies]
+makepad-os-core = { path = "../core", features = ["alloc"] }
+
+[features]
+default = []
+mock-hw = []

@@ -1,6 +1,6 @@
 // ported from N:rustc_resolve/src/def_collector.rs @8d1a764
 use crate::ast::*;
-use crate::program::{Def, DefId, DefKind, Program};
+use crate::program::{Def, DefId, DefKind, OwnerBodyDefs, Program, BODY_DEF_MAX_ORD, BODY_DEF_MAX_OWNER};
 
 /// Relax's arenas have separate node spaces; generated async nodes have their
 /// own space too. These are AST identities, never definition identities.
@@ -17,21 +17,192 @@ pub enum NodeId {
 
 static NO_NAMES: std::sync::LazyLock<crate::fxhash::HashSet<crate::program::Sym>> = std::sync::LazyLock::new(Default::default);
 
+#[derive(Clone, Debug)]
+pub struct FilePreDefs {
+    pub items: Vec<PreItemDefs>,
+}
+
+#[derive(Clone, Debug)]
+pub enum PreItemDefs { NeedsWalk, Ready(PreItemPlan) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParentSlot { Owner, Variant(u32), Child(u32) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreFieldName { None, Span(u32, u32), TupleIndex(u32) }
+
+impl PreFieldName {
+    fn intern(self, prog: &mut Program, file: u32) -> Option<crate::program::Sym> {
+        match self {
+            Self::None => None,
+            Self::Span(lo, hi) => Some(prog.ident(file, Ident { lo, hi })),
+            Self::TupleIndex(i) => Some(prog.syms.intern(&i.to_string())),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreChildDef {
+    pub parent: ParentSlot,
+    pub node: NodeId,
+    pub kind: DefKind,
+    pub name: PreFieldName,
+    pub is_pub: bool,
+    pub is_opaque: bool,
+    pub is_repeat_count: bool,
+    pub block_id: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PreItemPlan {
+    pub children: Vec<PreChildDef>,
+    pub reparent_items: Vec<(ParentSlot, ItemId)>,
+    pub call_names: Vec<(u32, u32)>,
+    pub has_const_ribs: bool,
+    // Preserve fn_body's publication of identifiers from expansions in the lazy part.
+    body_at: Option<usize>,
+}
+
+pub fn scan_file_defs(pf: &crate::parser::ParsedFile, cfg: &crate::cfg::CfgSet) -> FilePreDefs {
+    // Includes calls already expanded away by the parser, including empty expansions.
+    let mut calls: Vec<_> = pf.exp_map.iter().chain(pf.parts().flat_map(|p| p.exp_map.iter()))
+        .map(|(_, _, call)| pf.call_site(call)).collect();
+    calls.sort_unstable();
+    let items = pf.ast.items.iter().enumerate().map(|(i, it)| {
+        let call = calls.partition_point(|&lo| lo < it.lo);
+        if matches!(it.kind, ItemKind::Mac(_) | ItemKind::MacroRules(_)) || it.lo >= pf.src_len
+            || calls.get(call).is_some_and(|&lo| lo < it.hi)
+            || pf.ast.list(it.attrs).iter().any(|a| {
+                if a.toks.lo == a.toks.hi { return false; }
+                let head = pf.tok_text(a.toks.lo);
+                matches!(head, "derive" | "cfg_attr" | "test" | "bench") || !crate::builtin_attrs::is_builtin_attr(head)
+                    || (a.toks.lo + 1 < a.toks.hi && pf.tok_text(a.toks.lo + 1) == "::")
+            })
+        { return PreItemDefs::NeedsWalk; }
+        let item = ItemId(i as u32);
+        if let ItemKind::Fn(sig, b, _) = it.kind {
+            let sig = pf.ast.fn_sig(sig);
+            if sig.asyncness && b.is_none() && sig.lazy_body.is_none() {
+                return PreItemDefs::NeedsWalk;
+            }
+        }
+        let sink = PreDefScanner { pf, cfg, plan: Default::default(), needs_walk: false };
+        let mut walk = AstDefWalk::new(sink, &pf.ast, 0, ParentSlot::Owner, u32::MAX);
+        // a lazily parsed body's definitions are body-local (ensure_body_defs): the plan, like
+        // the live walk, covers the signature alone and opens no body
+        walk.skip_lazy_body = true;
+        if walk.visit_item_syntax(ParentSlot::Owner, item, false).is_err() || walk.prog.needs_walk {
+            return PreItemDefs::NeedsWalk;
+        }
+        let mut plan = walk.prog.plan;
+        plan.has_const_ribs = walk.const_ribs;
+        plan.call_names.sort_unstable();
+        plan.call_names.dedup();
+        PreItemDefs::Ready(plan)
+    }).collect();
+    FilePreDefs { items }
+}
+
 pub fn collect_definitions(prog: &mut Program, owner: DefId) -> Result<(), String> {
     if !prog.collected_definitions.insert(owner) { return Ok(()); }
-    let file = prog.def(owner).file;
+    // (a body opened before this collection was walked against the previous one)
+    prog.body_defs.clear(owner);
+    let def = *prog.def(owner);
+    let file = def.file;
     let pf = prog.files[file as usize].clone();
-    let scope = prog.def(owner).scope;
-    let mut visitor = DefCollector { prog, ast: &pf.ast, file, parent_def: owner, scope, legacy: false, legacy_attrs: None, legacy_names: &NO_NAMES, call_names: Some(Vec::new()), const_ribs: false, bindings: Vec::new(), checking_defs: false, creates_defs: false, creates_defs_at: 0, legacy_calls: Default::default(), legacy_children: Vec::new(), restricted: Vec::new(), owner_lo: 0 };
+    let pre = prog.file_pre_defs.get(&file).cloned();
+    let skip_lazy = owner.0 <= BODY_DEF_MAX_OWNER;
+    let mut visitor = DefCollector::new(prog, &pf.ast, file, owner, def.scope);
+    visitor.skip_lazy_body = skip_lazy;
+    // (a plan skips every lazily parsed body: an owner past the body-local range walks its own)
+    let plan_fits = skip_lazy || !is_lazy_fn(&pf.ast, def.item);
+    if let Some(PreItemDefs::Ready(plan)) = pre.as_ref().filter(|_| plan_fits).and_then(|fd| fd.items.get(def.item.0 as usize)) {
+        // Usually load_file already interned every call name. If a body introduces a new
+        // symbol, let the live walk intern it in order among generated child names.
+        let names: Option<Vec<_>> = plan.call_names.iter().map(|&(lo, hi)| {
+            visitor.prog.syms.get(pf.text(Ident { lo, hi }))
+        }).collect();
+        if let Some(names) = names {
+            // A skipped block module can leave the live walk in an enclosing block's
+            // scope. Its nearest syntactic block alone cannot identify that scope.
+            if plan.children.iter().all(|c| c.block_id.is_none_or(|b| visitor.prog.block_mods.contains_key(&(file, b)))) {
+                visitor.replay(owner, plan, names)?;
+                return Ok(());
+            }
+        }
+    }
     visitor.visit_item(owner)?;
-    // an owner with a constant or generic-default rib is walked by the legacy pass (its
-    // late.rs const-rib checks report there): no entry
-    if visitor.const_ribs { return Ok(()); }
-    let mut names = visitor.call_names.take().unwrap_or_default();
-    names.sort_unstable();
-    names.dedup();
-    prog.legacy_call_names.insert(owner, names);
+    if let Some(names) = visitor.finish_names() { visitor.prog.legacy_call_names.insert(owner, names); }
     Ok(())
+}
+
+/// Whether item `item` is a fn whose body the load skipped (parsed on demand: ParsedFile::part).
+fn is_lazy_fn(ast: &Ast, item: ItemId) -> bool {
+    matches!(ast.item(item).kind, ItemKind::Fn(sig, body, _) if body.is_none() && ast.fn_sig(sig).lazy_body.is_some())
+}
+
+/// The expression arenas of an owner's collected syntax: its item's, and its body's unless that
+/// body is lazily parsed (whose definitions and legacy calls are body-local: ensure_body_defs).
+fn owner_expr_ranges(prog: &Program, owner: DefId, file: u32, item: ItemId) -> Vec<(u32, u32)> {
+    if prog.fn_is_lazy(owner) {
+        let r = prog.files[file as usize].ast.item(item).ranges;
+        return vec![(r[0], r[1])];
+    }
+    prog.item_expr_ranges(file, item)
+}
+
+/// The definitions of lazily parsed fn `owner`'s body (closures, anonymous and inline
+/// constants, an async fn's body), made on the first need and published for the program's
+/// life: the closures and constants a collection of the whole item would make, in the same
+/// order, with the same parents, names and disambiguators, under body-local ids
+/// (`DefId::body_local(owner, ordinal)`, the ordinal the walk's pre-order). The body's legacy
+/// const generic calls are lowered here too. Nothing here depends on what opened the body or
+/// when: the same ids in every run, on every thread.
+pub fn ensure_body_defs(prog: &Program, owner: DefId) -> Result<&OwnerBodyDefs, String> {
+    if let Some(b) = prog.body_defs.get(owner) { return Ok(b); }
+    if !prog.fn_is_lazy(owner) { return Err(format!("`{}` has no lazily parsed body", prog.def_path(owner))); }
+    if !prog.collected_definitions.contains(&owner) { return Err(format!("`{}` is not collected", prog.def_path(owner))); }
+    let built = build_body_defs(prog, owner)?;
+    Ok(prog.body_defs.publish(owner, Box::new(built)))
+}
+
+fn build_body_defs(prog: &Program, owner: DefId) -> Result<OwnerBodyDefs, String> {
+    let def = *prog.def(owner);
+    let file = def.file;
+    let pf = prog.files[file as usize].clone();
+    let sink = BodySink { prog, owner, file, krate: def.krate, item: def.item, defs: Vec::new(), nodes: Vec::new(),
+        repeat_counts: Vec::new(), counters: Default::default(), errors: Vec::new(), overflow: false };
+    // the collection's walk of the whole item: the signature's nodes are the skeleton's
+    let mut walk = AstDefWalk::new(sink, &pf.ast, file, owner, def.scope);
+    walk.visit_item(owner)?;
+    let const_ribs = walk.const_ribs;
+    let call_names = walk.call_names.take().unwrap_or_default();
+    let mut sink = walk.prog;
+    // lower_legacy_const_owners for the body: an owner none of whose calls names a legacy callee
+    // lowers nothing, unless it has constant ribs to report in (check_generic_path: walked with
+    // or without any legacy callee in the program, as the eager pass walks it)
+    let attrs = prog.legacy_const_attrs.clone();
+    let names = prog.legacy_callee_names();
+    let mut legacy = None;
+    if const_ribs || (!attrs.is_empty() && call_names.iter().any(|s| names.contains(s))) {
+        let mut lw = AstDefWalk::new(sink, &pf.ast, file, owner, def.scope);
+        lw.legacy = true;
+        lw.legacy_attrs = Some(&attrs);
+        lw.legacy_names = &names;
+        lw.call_names = None;
+        lw.owner_lo = pf.ast.item(def.item).lo;
+        if let Err(error) = lw.visit_item(owner) { lw.prog.report(error); }
+        let (calls, children, restricted) = (std::mem::take(&mut lw.legacy_calls), std::mem::take(&mut lw.legacy_children), std::mem::take(&mut lw.restricted));
+        sink = lw.prog;
+        if !calls.is_empty() || !restricted.is_empty() {
+            let ranges = if calls.is_empty() { Vec::new() } else { prog.item_expr_ranges(file, def.item) };
+            legacy = Some(std::sync::Arc::new(LegacyOwner { file, ranges, calls, children, restricted }));
+        }
+    }
+    if sink.overflow {
+        return Err(format!("`{}`: more than {} closures and constants in one lazily parsed body", prog.def_path(owner), BODY_DEF_MAX_ORD + 1));
+    }
+    Ok(OwnerBodyDefs { file, defs: sink.defs.into(), nodes: sink.nodes.into(), repeat_counts: sink.repeat_counts.into(), legacy, errors: sink.errors.into() })
 }
 
 /// rustc_ast_lowering/src/expr.rs:594-679: the split is published before typeck.
@@ -149,8 +320,12 @@ pub fn lower_legacy_const_generics_relinked(prog: &mut Program, first_def: usize
 pub fn lower_legacy_const_owners(prog: &mut Program, owners: &[DefId]) -> usize {
     let attrs = prog.legacy_const_attrs.clone();
     let names = legacy_callee_names(prog, &attrs);
+    // the module bindings and attributes the names come from may have changed: an opened lazy
+    // body lowers its calls again with the names of now
+    prog.forget_legacy_names();
     let mut results = Vec::new();
     for &owner in owners {
+        if prog.fn_is_lazy(owner) { prog.body_defs.clear(owner); }
         let def = prog.def(owner);
         let (file, scope, item) = (def.file, def.scope, def.item);
         // an owner none of whose calls names a legacy callee (legacy_call_names, recorded by its
@@ -161,14 +336,15 @@ pub fn lower_legacy_const_owners(prog: &mut Program, owners: &[DefId]) -> usize 
             continue;
         }
         let pf = prog.files[file as usize].clone();
-        let mut visitor = DefCollector { prog, ast: &pf.ast, file, parent_def: owner, scope,
+        let mut visitor = DefCollector { prog, expected: None, ast: &pf.ast, file, parent_def: owner, scope,
             legacy: true, legacy_attrs: Some(&attrs), legacy_names: &names, call_names: None, const_ribs: false, bindings: Vec::new(), checking_defs: false, creates_defs: false, creates_defs_at: 0,
-            legacy_calls: Default::default(), legacy_children: Vec::new(), restricted: Vec::new(), owner_lo: pf.ast.item(item).lo };
+            legacy_calls: Default::default(), legacy_children: Vec::new(), restricted: Vec::new(), owner_lo: pf.ast.item(item).lo,
+            skip_lazy_body: owner.0 <= BODY_DEF_MAX_OWNER };
         if let Err(error) = visitor.visit_item(owner) { visitor.prog.errors.push(error); }
         let calls = visitor.legacy_calls;
         let children = visitor.legacy_children;
         let restricted = visitor.restricted;
-        let ranges = if calls.is_empty() { Vec::new() } else { prog.item_expr_ranges(file, item) };
+        let ranges = if calls.is_empty() { Vec::new() } else { owner_expr_ranges(prog, owner, file, item) };
         let result = LegacyOwner { file, ranges, calls, children, restricted };
         results.push((owner, std::sync::Arc::new(result)));
     }
@@ -185,7 +361,7 @@ pub fn lower_legacy_const_owners(prog: &mut Program, owners: &[DefId]) -> usize 
 /// one of these, so a call whose last segment names none of them resolves to no legacy
 /// callee and lowers as a plain call (expr.rs:594-679): lower_legacy_call skips its
 /// resolution, the walk's cost in every body.
-fn legacy_callee_names(prog: &Program, attrs: &crate::fxhash::HashMap<DefId, Vec<u32>>) -> crate::fxhash::HashSet<crate::program::Sym> {
+pub(crate) fn legacy_callee_names(prog: &Program, attrs: &crate::fxhash::HashMap<DefId, Vec<u32>>) -> crate::fxhash::HashSet<crate::program::Sym> {
     let mut names = crate::fxhash::HashSet::default();
     if attrs.is_empty() { return names; }
     for &d in attrs.keys() { names.insert(prog.def(d).name); }
@@ -206,7 +382,7 @@ pub fn retarget_legacy_owner(prog: &mut Program, owner: DefId) {
     let mut next = (*previous).clone();
     next.file = def.file;
     if !next.calls.is_empty() {
-        next.ranges = prog.item_expr_ranges(def.file, def.item);
+        next.ranges = owner_expr_ranges(prog, owner, def.file, def.item);
         let mut old_len = 0;
         let mut new_len = 0;
         for &(lo, hi) in &previous.ranges { old_len += hi - lo; }
@@ -316,11 +492,15 @@ enum ValueRib {
 #[derive(Clone, Copy)]
 enum ConstRestriction { NonTrivial, Discriminant, ParamTy }
 
-struct DefCollector<'a> {
-    prog: &'a mut Program,
+type DefCollector<'a> = AstDefWalk<'a, &'a mut Program>;
+type DefEvent = (DefId, DefId, u32, NodeId, Option<crate::program::Sym>, DefKind);
+
+struct AstDefWalk<'a, S: DefSink> {
+    prog: S,
+    expected: Option<Vec<DefEvent>>,
     ast: &'a Ast,
     file: u32,
-    parent_def: DefId,
+    parent_def: S::Parent,
     scope: u32,
     legacy: bool,
     legacy_attrs: Option<&'a crate::fxhash::HashMap<DefId, Vec<u32>>>,
@@ -342,10 +522,238 @@ struct DefCollector<'a> {
     /// the legacy pass: LegacyOwner::restricted, and the owner item's start they are offsets from
     restricted: Vec<u32>,
     owner_lo: u32,
+    /// leave a lazily parsed fn body unwalked: its definitions are body-local (ensure_body_defs)
+    skip_lazy_body: bool,
 }
 
-impl DefCollector<'_> {
-    fn create_def(&mut self, node: NodeId, name: Option<crate::program::Sym>, kind: DefKind) -> DefId {
+/// Syntax drives both passes. Only the sink knows whether parents are real definitions or
+/// offsets into a worker plan. Legacy resolution uses the live sink and the same traversal.
+trait DefSink: Sized {
+    type Parent: Copy;
+    fn child(w: &mut AstDefWalk<'_, Self>, node: NodeId, name: PreFieldName, kind: DefKind) -> Self::Parent;
+    fn variant(&self, owner: Self::Parent, i: usize) -> Self::Parent;
+    fn body(&mut self, file: u32, item: ItemId) -> Result<Option<BlockId>, String>;
+    fn initializer(&self, file: u32, item: ItemId) -> Result<Option<ExprId>, String>;
+    fn block(&self, ast: &Ast, file: u32, b: BlockId) -> Option<u32>;
+    fn reparent(&mut self, file: u32, i: ItemId, parent: Self::Parent);
+    fn repeat(&mut self, def: Self::Parent);
+    fn call(w: &mut AstDefWalk<'_, Self>, name: Ident);
+    fn skip_macro(&mut self) -> bool { false }
+    fn generic_path(_w: &mut AstDefWalk<'_, Self>, _p: Path, _ty: bool) {}
+    fn legacy_call(_w: &mut AstDefWalk<'_, Self>, _e: ExprId, _f: ExprId, _args: List<ExprId>) {}
+}
+
+impl DefSink for &mut Program {
+    type Parent = DefId;
+    fn child(w: &mut AstDefWalk<'_, Self>, node: NodeId, name: PreFieldName, kind: DefKind) -> DefId {
+        let sym = name.intern(w.prog, w.file);
+        let id = w.create_live_def(node, sym, kind);
+        if let Some(events) = &mut w.expected { events.push((id, w.parent_def, w.scope, node, sym, kind)); }
+        id
+    }
+    fn variant(&self, owner: DefId, i: usize) -> DefId { self.variants[self.def(owner).sub as usize][i] }
+    fn body(&mut self, file: u32, item: ItemId) -> Result<Option<BlockId>, String> { self.fn_body(file, item) }
+    fn initializer(&self, file: u32, item: ItemId) -> Result<Option<ExprId>, String> { self.const_body(file, item) }
+    fn block(&self, _: &Ast, file: u32, b: BlockId) -> Option<u32> { self.block_mods.get(&(file, b.0)).copied() }
+    fn reparent(&mut self, file: u32, i: ItemId, parent: DefId) {
+        if let Some(&d) = self.item_defs.get(&(file, i.0)) { self.defs[d.0 as usize].parent = parent; }
+    }
+    fn repeat(&mut self, d: DefId) { self.repeat_expr_counts.insert(d); }
+    fn call(w: &mut AstDefWalk<'_, Self>, name: Ident) {
+        let sym = w.prog.ident(w.file, name);
+        if let Some(names) = &mut w.call_names { names.push(sym); }
+    }
+    fn generic_path(w: &mut AstDefWalk<'_, Self>, p: Path, ty: bool) { w.check_generic_path(p, ty); }
+    fn legacy_call(w: &mut AstDefWalk<'_, Self>, e: ExprId, f: ExprId, args: List<ExprId>) { w.lower_legacy_call(e, f, args); }
+}
+
+/// The sink of a lazily parsed body's walk (ensure_body_defs), under `&Program`: its new
+/// definitions go to its own list, by ordinal, as create_live_def would add them to the
+/// program's; the signature's are the collection's (found by node, as create_live_def finds
+/// an existing one).
+struct BodySink<'p> {
+    prog: &'p Program,
+    owner: DefId,
+    file: u32,
+    krate: u32,
+    item: ItemId,
+    defs: Vec<Def>,
+    nodes: Vec<NodeId>,
+    repeat_counts: Vec<u16>,
+    /// (parent, kind) -> the next disambiguator (create_live_def's def_disambiguators: a body
+    /// definition's parent is the owner, whose counter the signature's children advanced, or
+    /// another body definition)
+    counters: crate::fxhash::HashMap<(DefId, DefKind), u32>,
+    errors: Vec<String>,
+    /// more definitions than an ordinal holds
+    overflow: bool,
+}
+
+impl BodySink<'_> {
+    fn find(&self, node: NodeId) -> Option<DefId> {
+        if let Some(i) = self.nodes.iter().position(|&n| n == node) { return Some(DefId::body_local(self.owner, i as u16)); }
+        self.prog.node_id_to_def_id.get(&(self.file, node)).copied()
+    }
+}
+
+impl DefSink for BodySink<'_> {
+    type Parent = DefId;
+    fn child(w: &mut AstDefWalk<'_, Self>, node: NodeId, name: PreFieldName, kind: DefKind) -> DefId {
+        // create_live_def, with the program's tables read and the body's own written
+        if w.checking_defs {
+            if let (false, NodeId::AnonConst(e) | NodeId::InlineConst(e) | NodeId::Closure(e)) = (w.creates_defs, node) { w.creates_defs_at = w.ast.expr(e).lo; }
+            w.creates_defs = true; return w.parent_def;
+        }
+        if let Some(d) = w.prog.find(node) { return d; }
+        let sink = &mut w.prog;
+        debug_assert!(matches!(name, PreFieldName::None) && kind != DefKind::OpaqueTy, "a body definition is unnamed and no opaque type: {node:?}");
+        let parent = w.parent_def;
+        let prog = sink.prog;
+        let next = sink.counters.entry((parent, kind)).or_insert_with(|| {
+            if parent == sink.owner { prog.def_disambiguators.get(&(parent, kind, None)).copied().unwrap_or(0) } else { 0 }
+        });
+        let disambiguator = *next;
+        *next += 1;
+        let label = match kind {
+            DefKind::AnonConst => "constant", DefKind::Closure => "closure",
+            DefKind::OpaqueTy => "opaque", DefKind::Field => "field", _ => unreachable!(),
+        };
+        let text = format!("{{{}#{}}}", label, disambiguator);
+        let symbol = prog.syms.get(&text).unwrap_or_else(|| prog.syms.intern_late(&text));
+        if sink.defs.len() as u32 > BODY_DEF_MAX_ORD { sink.overflow = true; return parent; }
+        sink.defs.push(Def { kind, name: symbol, parent, file: sink.file, item: sink.item,
+            sub: disambiguator, is_pub: false, krate: sink.krate, scope: w.scope });
+        sink.nodes.push(node);
+        DefId::body_local(sink.owner, (sink.defs.len() - 1) as u16)
+    }
+    fn variant(&self, owner: DefId, i: usize) -> DefId { self.prog.variants[self.prog.def(owner).sub as usize][i] }
+    fn body(&mut self, file: u32, item: ItemId) -> Result<Option<BlockId>, String> { self.prog.fn_body(file, item) }
+    fn initializer(&self, file: u32, item: ItemId) -> Result<Option<ExprId>, String> { self.prog.const_body(file, item) }
+    fn block(&self, _: &Ast, file: u32, b: BlockId) -> Option<u32> { self.prog.block_mods.get(&(file, b.0)).copied() }
+    // (a lazily parsed body holds no items: the skeleton lexer keeps such a body eager)
+    fn reparent(&mut self, _: u32, _: ItemId, _: DefId) {}
+    fn repeat(&mut self, d: DefId) {
+        if d.is_body_local() && d.body_owner() == self.owner && !self.repeat_counts.contains(&(d.body_ord() as u16)) { self.repeat_counts.push(d.body_ord() as u16); }
+    }
+    fn call(w: &mut AstDefWalk<'_, Self>, name: Ident) {
+        let pf = &w.prog.prog.files[w.file as usize];
+        let text = pf.text(name);
+        let Some(sym) = w.prog.prog.syms.get(text.strip_prefix("r#").unwrap_or(text)) else { return };
+        if let Some(names) = &mut w.call_names { names.push(sym); }
+    }
+    fn generic_path(w: &mut AstDefWalk<'_, Self>, p: Path, ty: bool) { w.check_generic_path(p, ty); }
+    fn legacy_call(w: &mut AstDefWalk<'_, Self>, e: ExprId, f: ExprId, args: List<ExprId>) { w.lower_legacy_call(e, f, args); }
+}
+
+impl LiveSink for BodySink<'_> {
+    fn program(&self) -> &Program { self.prog }
+    fn def_krate(&self, d: DefId) -> u32 { if d.is_body_local() { self.krate } else { self.prog.def(d).krate } }
+    fn report(&mut self, error: String) {
+        if !self.prog.errors.contains(&error) && !self.errors.contains(&error) { self.errors.push(error); }
+    }
+}
+
+struct PreDefScanner<'a> {
+    pf: &'a crate::parser::ParsedFile,
+    cfg: &'a crate::cfg::CfgSet,
+    plan: PreItemPlan,
+    needs_walk: bool,
+}
+
+impl DefSink for PreDefScanner<'_> {
+    type Parent = ParentSlot;
+    fn child(w: &mut AstDefWalk<'_, Self>, node: NodeId, name: PreFieldName, kind: DefKind) -> ParentSlot {
+        let children = &mut w.prog.plan.children;
+        let slot = ParentSlot::Child(children.len() as u32);
+        children.push(PreChildDef { parent: w.parent_def, node, name, kind, is_pub: false,
+            is_opaque: kind == DefKind::OpaqueTy, is_repeat_count: false, block_id: (w.scope != u32::MAX).then_some(w.scope) });
+        slot
+    }
+    fn variant(&self, _: ParentSlot, i: usize) -> ParentSlot { ParentSlot::Variant(i as u32) }
+    fn body(&mut self, _: u32, item: ItemId) -> Result<Option<BlockId>, String> {
+        let ItemKind::Fn(_, b, _) = self.pf.ast.item(item).kind else { unreachable!() };
+        self.plan.body_at = Some(self.plan.children.len());
+        if b.is_some() { return Ok(b.get()); }
+        self.pf.lazy_body(item, self.cfg).transpose().map(|b| b.map(|x| x.0))
+    }
+    fn initializer(&self, _: u32, item: ItemId) -> Result<Option<ExprId>, String> {
+        match self.pf.ast.item(item).kind {
+            ItemKind::Static(_, _, e) | ItemKind::Const(_, e) => Ok(e.get()),
+            _ => unreachable!(),
+        }
+    }
+    fn block(&self, ast: &Ast, _: u32, b: BlockId) -> Option<u32> {
+        ast.stmts(b).iter().any(|s| matches!(s, Stmt::Item(_))).then_some(b.0)
+    }
+    fn reparent(&mut self, _: u32, i: ItemId, parent: ParentSlot) {
+        self.plan.reparent_items.push((parent, i));
+        if matches!(self.pf.ast.item(i).kind, ItemKind::Mac(_) | ItemKind::MacroRules(_)) { self.needs_walk = true; }
+    }
+    fn repeat(&mut self, d: ParentSlot) {
+        let ParentSlot::Child(i) = d else { unreachable!() };
+        self.plan.children[i as usize].is_repeat_count = true;
+    }
+    fn call(w: &mut AstDefWalk<'_, Self>, name: Ident) { w.prog.plan.call_names.push((name.lo, name.hi)); }
+    fn skip_macro(&mut self) -> bool { self.needs_walk = true; true }
+}
+
+impl AstDefWalk<'_, &mut Program> {
+    fn replay(&mut self, owner: DefId, plan: &PreItemPlan, names: Vec<crate::program::Sym>) -> Result<(), String> {
+        static VERIFY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let verify = *VERIFY.get_or_init(|| std::env::var("RELAX_VERIFY_PRE_DEFS").is_ok_and(|v| v == "1"));
+        let def = *self.prog.def(owner);
+        let file = def.file;
+        let expected_names = if verify {
+            self.expected = Some(Vec::new());
+            self.visit_item(owner)?;
+            self.finish_names()
+        } else { None };
+        let expected = self.expected.take();
+        let mut allocated = Vec::with_capacity(plan.children.len());
+        let resolve = |slot, ids: &[DefId], p: &Program| match slot {
+            ParentSlot::Owner => owner,
+            ParentSlot::Variant(i) => p.variants[def.sub as usize][i as usize],
+            ParentSlot::Child(i) => ids[i as usize],
+        };
+        // fn_body also records demand and interns the lazy part's names. Preserve its
+        // position relative to allocations in both the written signature and the body.
+        for (i, c) in plan.children.iter().enumerate() {
+            if plan.body_at == Some(i) { self.prog.fn_body(file, def.item)?; }
+            self.parent_def = resolve(c.parent, &allocated, self.prog);
+            self.scope = c.block_id.and_then(|b| self.prog.block_mods.get(&(file, b)).copied()).unwrap_or(def.scope);
+            let name = c.name.intern(self.prog, file);
+            let id = self.create_live_def(c.node, name, c.kind);
+            if let Some(events) = &expected {
+                assert_eq!(events.get(i), Some(&(id, self.parent_def, self.scope, c.node, name, c.kind)), "pre-def allocation in {owner:?}");
+                assert_eq!(self.prog.repeat_expr_counts.contains(&id), c.is_repeat_count);
+            }
+            if c.is_repeat_count { self.prog.repeat_expr_counts.insert(id); }
+            allocated.push(id);
+        }
+        if plan.body_at == Some(allocated.len()) { self.prog.fn_body(file, def.item)?; }
+        if matches!(self.ast.item(def.item).kind, ItemKind::Const(..) | ItemKind::Static(..)) {
+            self.prog.const_body(file, def.item)?;
+        }
+        if let Some(events) = expected { assert_eq!(events.len(), allocated.len(), "pre-def count in {owner:?}"); }
+        for &(slot, item) in &plan.reparent_items {
+            if let Some(&d) = self.prog.item_defs.get(&(file, item.0)) {
+                let parent = resolve(slot, &allocated, self.prog);
+                if verify { assert_eq!(self.prog.def(d).parent, parent); }
+                self.prog.defs[d.0 as usize].parent = parent;
+            }
+        }
+        self.const_ribs = plan.has_const_ribs;
+        self.call_names = Some(names);
+        let actual = self.finish_names();
+        if verify {
+            assert_eq!(expected_names, actual, "pre-def call names in {owner:?}");
+            self.prog.verified_pre_defs += 1;
+        }
+        if let Some(names) = actual { self.prog.legacy_call_names.insert(owner, names); }
+        Ok(())
+    }
+
+    fn create_live_def(&mut self, node: NodeId, name: Option<crate::program::Sym>, kind: DefKind) -> DefId {
         if self.checking_defs {
             if let (false, NodeId::AnonConst(e) | NodeId::InlineConst(e) | NodeId::Closure(e)) = (self.creates_defs, node) { self.creates_defs_at = self.ast.expr(e).lo; }
             self.creates_defs = true; return self.parent_def;
@@ -395,10 +803,33 @@ impl DefCollector<'_> {
         id
     }
 
-    fn with_parent(&mut self, parent: DefId) -> DefId {
-        std::mem::replace(&mut self.parent_def, parent)
+    fn finish_names(&mut self) -> Option<Vec<crate::program::Sym>> {
+        if self.const_ribs { return None; }
+        let mut names = self.call_names.take().unwrap_or_default();
+        names.sort_unstable();
+        names.dedup();
+        Some(names)
     }
+}
 
+/// A sink whose parents are real definitions of a program: the collection's (`&mut Program`)
+/// and a lazily parsed body's (BodySink). Legacy const generic lowering and the generic-path
+/// checks run over either.
+trait LiveSink: DefSink<Parent = DefId> {
+    fn program(&self) -> &Program;
+    /// The crate of definition `d` (a body's own definitions are not in the program yet).
+    fn def_krate(&self, d: DefId) -> u32;
+    /// Report a collection error (once).
+    fn report(&mut self, error: String);
+}
+
+impl LiveSink for &mut Program {
+    fn program(&self) -> &Program { self }
+    fn def_krate(&self, d: DefId) -> u32 { self.def(d).krate }
+    fn report(&mut self, error: String) { if !self.errors.contains(&error) { self.errors.push(error); } }
+}
+
+impl<S: LiveSink> AstDefWalk<'_, S> {
     // rustc_resolve/src/late.rs:5224-5283 and ident.rs:1609-1780.
     // Generic and constant ribs share the lexical stack with legacy-call resolution.
     fn push_item_generics(&mut self, item: ItemId) {
@@ -421,7 +852,8 @@ impl DefCollector<'_> {
         if !self.bindings.iter().any(|rib| matches!(rib, ValueRib::Constant { .. } | ValueRib::Forward(_))) { return; }
         let Some(first) = self.ast.segs(p.segs).first() else { return; };
         let type_ns = type_ns || p.segs.len() > 1;
-        let pf = &self.prog.files[self.file as usize];
+        let prog = self.prog.program();
+        let pf = &prog.files[self.file as usize];
         let name = pf.seg_text(*first);
         let mut restriction = None;
         let mut forward = false;
@@ -438,8 +870,8 @@ impl DefCollector<'_> {
                 ValueRib::SelfParam if type_ns && name == "Self" => { found = true; break; }
                 ValueRib::Binding(binding) if !type_ns && pf.text(*binding) == name && pf.hyg_visible(binding.lo, self.ast.seg_name(*first).lo) => return,
                 ValueRib::Module(scope) => {
-                    if let Some(sym) = self.prog.syms.get(name) {
-                        if self.prog.lookup_in_module(*scope, sym, type_ns, &mut Vec::new()).is_some() { return; }
+                    if let Some(sym) = prog.syms.get(name) {
+                        if prog.lookup_in_module(*scope, sym, type_ns, &mut Vec::new()).is_some() { return; }
                     }
                 }
                 _ => {}
@@ -456,9 +888,9 @@ impl DefCollector<'_> {
             ConstRestriction::ParamTy => "E0770: the type of const parameters must not depend on other generic parameters",
         }) };
         if let Some(message) = message {
-            let error = if message.starts_with('E') { self.prog.record_error(self.file, p.lo, "resolve", message.into()) }
-                else { self.prog.record_uncoded_error(self.file, p.lo, "resolve", message.into()) };
-            if !self.prog.errors.contains(&error) { self.prog.errors.push(error); }
+            let error = if message.starts_with('E') { prog.record_error(self.file, p.lo, "resolve", message.into()) }
+                else { prog.record_uncoded_error(self.file, p.lo, "resolve", message.into()) };
+            self.prog.report(error);
             if p.lo >= self.owner_lo && !self.restricted.contains(&(p.lo - self.owner_lo)) { self.restricted.push(p.lo - self.owner_lo); }
         }
     }
@@ -469,53 +901,72 @@ impl DefCollector<'_> {
     /// item is the old version's impl or trait that lists it -- never the new version's item
     /// number read in the old version's tree.
     fn container_item(&self, parent: DefId, child: ItemId) -> ItemId {
-        let p = self.prog.def(parent);
+        let p = self.prog.program().def(parent);
         if p.file == self.file { return p.item; }
         // (an impl in a fn body is in the file's lazily parsed part, whose ids follow the tree's)
         let trees = std::iter::once(self.ast).chain(self.ast.part.get().map(|p| &**p));
-        let found = trees.flat_map(|t| t.items.iter().enumerate().map(move |(i, it)| (ItemId(t.base[23] + i as u32), it.kind))).find(|&(_, kind)| match kind {
+        let found = trees.flat_map(|t| t.items.iter().enumerate().map(move |(i, it)| (ItemId(t.base_of(23) + i as u32), it.kind))).find(|&(_, kind)| match kind {
             ItemKind::Impl(r) => self.ast.list(self.ast.row(r).items).contains(&child),
             ItemKind::Trait(r) => self.ast.list(self.ast.row(r).items).contains(&child),
             _ => false,
         });
         match found {
             Some((id, _)) => id,
-            None => panic!("item {} of `{}` is listed by no impl or trait of its file version", child.0, self.prog.def_path(parent)),
+            None => panic!("item {} of `{}` is listed by no impl or trait of its file version", child.0, self.prog.program().def_path(parent)),
         }
     }
 
     fn visit_item(&mut self, owner: DefId) -> Result<(), String> {
+        let prog = self.prog.program();
+        let def = *prog.def(owner);
         if self.legacy {
-            let (parent, own) = (self.prog.def(owner).parent, self.prog.def(owner).item);
-            if parent != crate::program::NO_DEF && matches!(self.prog.def(parent).kind, DefKind::Trait | DefKind::Impl) {
-                let container = self.container_item(parent, own);
+            let parent = def.parent;
+            if parent != crate::program::NO_DEF && matches!(prog.def(parent).kind, DefKind::Trait | DefKind::Impl) {
+                let container = self.container_item(parent, def.item);
                 self.push_item_generics(container);
             }
-            self.push_item_generics(own);
+            self.push_item_generics(def.item);
         }
-        let item = self.prog.def(owner).item;
+        self.visit_item_syntax(owner, def.item, def.kind == DefKind::ForeignFn)
+    }
+}
+
+impl<'a, S: DefSink> AstDefWalk<'a, S> {
+    fn new(prog: S, ast: &'a Ast, file: u32, parent_def: S::Parent, scope: u32) -> Self {
+        Self { prog, ast, file, parent_def, scope, expected: None, legacy: false, legacy_attrs: None,
+            legacy_names: &NO_NAMES, call_names: Some(Vec::new()), const_ribs: false, bindings: Vec::new(),
+            checking_defs: false, creates_defs: false, creates_defs_at: 0, legacy_calls: Default::default(),
+            legacy_children: Vec::new(), restricted: Vec::new(), owner_lo: 0, skip_lazy_body: false }
+    }
+
+    fn with_parent(&mut self, parent: S::Parent) -> S::Parent {
+        std::mem::replace(&mut self.parent_def, parent)
+    }
+
+    fn visit_item_syntax(&mut self, owner: S::Parent, item: ItemId, foreign: bool) -> Result<(), String> {
         match self.ast.item(item).kind {
             ItemKind::Fn(sig, _, _) => {
+                let walks_body = !(self.skip_lazy_body && is_lazy_fn(self.ast, item));
                 let sig = *self.ast.fn_sig(sig);
                 self.visit_generics(sig.generics);
                 if let Some(SelfParam::Typed(_, ty)) = sig.self_param.get() { self.visit_ty(ty, false); }
                 for p in self.ast.list(sig.params) { self.visit_pat(p.pat); self.visit_ty(p.ty, false); self.bind_pat(p.pat); }
-                if sig.asyncness && self.prog.def(owner).kind != DefKind::ForeignFn {
+                if sig.asyncness && !foreign {
                     // Nightly :270: the written output is inside the return opaque;
                     // the body is inside the desugared coroutine closure.
-                    let ret = self.create_def(NodeId::AsyncReturn(item), None, DefKind::OpaqueTy);
+                    let ret = S::child(self, NodeId::AsyncReturn(item), PreFieldName::None, DefKind::OpaqueTy);
                     let saved = self.with_parent(ret);
                     if let Some(t) = sig.ret.get() { self.visit_ty(t, true); }
                     self.parent_def = saved;
-                    if let Some(b) = self.prog.fn_body(self.file, item)? {
-                        let closure = self.create_def(NodeId::AsyncBody(item), None, DefKind::Closure);
+                    if let Some(b) = if walks_body { self.prog.body(self.file, item)? } else { None } {
+                        let closure = S::child(self, NodeId::AsyncBody(item), PreFieldName::None, DefKind::Closure);
                         let saved = self.with_parent(closure);
                         self.visit_block(b);
                         self.parent_def = saved;
                     }
                 } else {
                     if let Some(t) = sig.ret.get() { self.visit_ty(t, true); }
-                    if let Some(b) = self.prog.fn_body(self.file, item)? { self.visit_block(b); }
+                    if walks_body { if let Some(b) = self.prog.body(self.file, item)? { self.visit_block(b); } }
                 }
             }
             ItemKind::Struct(r) => { let StructItem { generics: g, data } = *self.ast.row(r); self.visit_generics(g); self.visit_variant_data(data); }
@@ -524,7 +975,7 @@ impl DefCollector<'_> {
                 let EnumItem { generics: g, variants } = *self.ast.row(r);
                 self.visit_generics(g);
                 for (i, v) in self.ast.list(variants).iter().enumerate() {
-                    let vd = self.prog.variants[self.prog.def(owner).sub as usize][i];
+                    let vd = self.prog.variant(owner, i);
                     let saved = self.with_parent(vd);
                     self.visit_variant_data(v.data);
                     if let Some(e) = v.disc.get() { self.visit_const(e, Some(ConstRestriction::Discriminant), false); }
@@ -538,11 +989,11 @@ impl DefCollector<'_> {
             }
             ItemKind::Const(ty, _) => {
                 if let Some(t) = ty.get() { self.visit_ty(t, false); }
-                if let Some(e) = self.prog.const_body(self.file, item)? { self.visit_expr(e); }
+                if let Some(e) = self.prog.initializer(self.file, item)? { self.visit_expr(e); }
             }
             ItemKind::Static(_, ty, _) => {
                 self.visit_ty(ty, false);
-                if let Some(e) = self.prog.const_body(self.file, item)? { self.visit_expr(e); }
+                if let Some(e) = self.prog.initializer(self.file, item)? { self.visit_expr(e); }
             }
             ItemKind::Trait(r) => {
                 let TraitItem { generics, supers, .. } = *self.ast.row(r);
@@ -569,10 +1020,10 @@ impl DefCollector<'_> {
     fn visit_fields(&mut self, fields: List<FieldDef>) {
         for (i, f) in self.ast.list(fields).iter().enumerate() {
             let name = match f.name.get() {
-                Some(name) => self.prog.ident(self.file, name),
-                None => self.prog.syms.intern(&i.to_string()),
+                Some(id) => PreFieldName::Span(id.lo, id.hi),
+                None => PreFieldName::TupleIndex(i as u32),
             };
-            let def = self.create_def(NodeId::Field(fields.lo + i as u32), Some(name), DefKind::Field);
+            let def = S::child(self, NodeId::Field(fields.lo + i as u32), name, DefKind::Field);
             let saved = self.with_parent(def);
             self.visit_ty(f.ty, false);
             if let Some(e) = f.default.get() { self.visit_anon_const(e); }
@@ -639,7 +1090,7 @@ impl DefCollector<'_> {
                         // A bare generic argument is syntactically a type until
                         // resolution chooses the const-parameter namespace.
                         if let Ty::Path(p) = *self.ast.ty(t) {
-                            if p.segs.len() == 1 { self.check_generic_path(p, false); }
+                            if p.segs.len() == 1 { S::generic_path(self, p, false); }
                         }
                         self.visit_ty(t, opaque);
                     }
@@ -670,11 +1121,11 @@ impl DefCollector<'_> {
             Ty::Array(t, n) => { self.visit_ty(t, opaque); self.visit_anon_const(n); }
             Ty::ImplTrait(bs) => {
                 if opaque {
-                    let def = self.create_def(NodeId::OpaqueTy(ty), None, DefKind::OpaqueTy);
+                    let def = S::child(self, NodeId::OpaqueTy(ty), PreFieldName::None, DefKind::OpaqueTy);
                     let saved = self.with_parent(def); self.visit_bounds(bs, true); self.parent_def = saved;
                 } else { self.visit_bounds(bs, false); }
             }
-            Ty::Path(p) => { self.check_generic_path(p, true); self.visit_path(p, opaque); },
+            Ty::Path(p) => { S::generic_path(self, p, true); self.visit_path(p, opaque); },
             Ty::Ref(_, _, t) | Ty::Ptr(_, t) | Ty::Slice(t) | Ty::Paren(t) => self.visit_ty(t, opaque),
             Ty::Tuple(ts) => for t in self.ast.list(ts) { self.visit_ty(*t, opaque); },
             Ty::Fn(f) => {
@@ -689,11 +1140,11 @@ impl DefCollector<'_> {
     }
     fn is_potential_trivial_const_arg(&self, e: ExprId) -> bool {
         // rustc_ast/src/ast.rs:1420-1442: exactly one brace layer.
-        let e = match self.ast.expr(e).kind {
+        let e = match self.ast.expr(e).kind() {
             ExprKind::Block(b, l) if l.is_none() => match self.ast.stmts(b) { [Stmt::Expr(false, e)] => *e, _ => e },
             _ => e,
         };
-        match self.ast.expr(e).kind {
+        match self.ast.expr(e).kind() {
             ExprKind::Path(p) => p.no_qself() && !p.global() && p.segs.len() == 1 && self.ast.gargs(self.ast.seg_args(self.ast.segs(p.segs)[0])).is_none(),
             _ => false,
         }
@@ -703,8 +1154,8 @@ impl DefCollector<'_> {
         self.visit_const(e, reason, false);
     }
     fn visit_const(&mut self, e: ExprId, reason: Option<ConstRestriction>, repeat: bool) {
-        let def = self.create_def(NodeId::AnonConst(e), None, DefKind::AnonConst);
-        if repeat && !self.checking_defs { self.prog.repeat_expr_counts.insert(def); }
+        let def = S::child(self, NodeId::AnonConst(e), PreFieldName::None, DefKind::AnonConst);
+        if repeat && !self.checking_defs { self.prog.repeat(def); }
         let ribs = self.bindings.len();
         if reason.is_some() { self.const_ribs = true; }
         if self.legacy { if let Some(reason) = reason { self.bindings.push(ValueRib::Constant { reason, repeat }); } }
@@ -716,7 +1167,7 @@ impl DefCollector<'_> {
         // rustc_resolve/src/late.rs:885: anonymous consts resolve in their
         // lexical block, including its local items, independently of ownership.
         let saved_scope = self.scope;
-        if let Some(&scope) = self.prog.block_mods.get(&(self.file, b.0)) {
+        if let Some(scope) = self.prog.block(self.ast, self.file, b) {
             self.scope = scope;
             if self.legacy && !self.checking_defs { self.bindings.push(ValueRib::Module(scope)); }
         }
@@ -736,9 +1187,7 @@ impl DefCollector<'_> {
                         self.creates_defs = true; continue;
                     }
                     if !self.legacy {
-                        if let Some(&d) = self.prog.item_defs.get(&(self.file, i.0)) {
-                            self.prog.defs[d.0 as usize].parent = self.parent_def;
-                        }
+                        self.prog.reparent(self.file, i, self.parent_def);
                     }
                 }
                 Stmt::Empty => {}
@@ -771,19 +1220,19 @@ impl DefCollector<'_> {
     }
     fn visit_expr(&mut self, e: ExprId) {
         if self.checking_defs && self.creates_defs { return; }
-        match self.ast.expr(e).kind {
+        match self.ast.expr(e).kind() {
             ExprKind::Repeat(v, n) => {
                 self.visit_expr(v);
                 let reason = if self.is_potential_trivial_const_arg(n) { None } else { Some(ConstRestriction::NonTrivial) };
                 self.visit_const(n, reason, true);
             }
             ExprKind::ConstBlock(b) => {
-                let def = self.create_def(NodeId::InlineConst(e), None, DefKind::AnonConst);
+                let def = S::child(self, NodeId::InlineConst(e), PreFieldName::None, DefKind::AnonConst);
                 let saved = self.with_parent(def); self.visit_block(b); self.parent_def = saved;
             }
             ExprKind::Closure(row) => {
                 let ClosureRow { params, ret, body, .. } = *self.ast.row(row);
-                let def = self.create_def(NodeId::Closure(e), None, DefKind::Closure);
+                let def = S::child(self, NodeId::Closure(e), PreFieldName::None, DefKind::Closure);
                 let saved = self.with_parent(def);
                 let bindings = self.bindings.len();
                 for p in self.ast.list(params) { self.visit_pat(p.pat); if let Some(t) = p.ty.get() { self.visit_ty(t, false); } self.bind_pat(p.pat); }
@@ -791,16 +1240,16 @@ impl DefCollector<'_> {
                 self.bindings.truncate(bindings);
             }
             ExprKind::Async(_, b) => {
-                let def = self.create_def(NodeId::Closure(e), None, DefKind::Closure);
+                let def = S::child(self, NodeId::Closure(e), PreFieldName::None, DefKind::Closure);
                 let saved = self.with_parent(def);
                 self.visit_block(b); self.parent_def = saved;
             }
-            ExprKind::Path(p) => { self.check_generic_path(p, false); self.visit_path(p, false); },
+            ExprKind::Path(p) => { S::generic_path(self, p, false); self.visit_path(p, false); },
             ExprKind::Unary(_, x) | ExprKind::Field(x, _) | ExprKind::TupleField(x, _) |
             ExprKind::AddrOf(_, _, x) | ExprKind::Try(x) | ExprKind::Await(x) | ExprKind::Paren(x) | ExprKind::Box(x) => self.visit_expr(x),
             ExprKind::Binary(_, a, b) | ExprKind::Assign(a, b) | ExprKind::AssignOp(_, a, b) | ExprKind::Index(a, b) => { self.visit_expr(a); self.visit_expr(b); }
             ExprKind::Call(f, args) => {
-                if self.legacy && !self.checking_defs { self.lower_legacy_call(e, f, args); }
+                if self.legacy && !self.checking_defs { S::legacy_call(self, e, f, args); }
                 if !self.checking_defs && self.call_names.is_some() { self.note_call_name(f); }
                 self.visit_expr(f); for e in self.ast.list(args) { self.visit_expr(*e); }
             }
@@ -872,33 +1321,33 @@ impl DefCollector<'_> {
 
     /// The name lower_legacy_call looks up for a call of `callee`, if it gets that far.
     fn note_call_name(&mut self, callee: ExprId) {
-        let ExprKind::Path(path) = self.ast.expr(callee).kind else { return; };
+        let ExprKind::Path(path) = self.ast.expr(callee).kind() else { return; };
         if !path.no_qself() { return; }
         let Some(last) = self.ast.segs(path.segs).last() else { return; };
         if self.ast.gargs(self.ast.seg_args(*last)).is_some() { return; }
-        let text = self.prog.files[self.file as usize].seg_text(*last);
-        let text = text.strip_prefix("r#").unwrap_or(text).to_string();
-        let name = self.prog.syms.intern(&text);
-        if let Some(names) = self.call_names.as_mut() { names.push(name); }
+        S::call(self, self.ast.seg_name(*last));
     }
+}
 
+impl<S: LiveSink> AstDefWalk<'_, S> {
     fn lower_legacy_call(&mut self, call: ExprId, callee: ExprId, args: List<ExprId>) {
         if self.legacy_calls.contains_key(&call) { return; }
-        let ExprKind::Path(path) = self.ast.expr(callee).kind else { return; };
+        let ExprKind::Path(path) = self.ast.expr(callee).kind() else { return; };
         if !path.no_qself() { return; }
         let segments = self.ast.segs(path.segs);
         let Some(last) = segments.last() else { return; };
         if self.ast.gargs(self.ast.seg_args(*last)).is_some() { return; }
+        let prog = self.prog.program();
         {
-            let pf = &self.prog.files[self.file as usize];
+            let pf = &prog.files[self.file as usize];
             let text = pf.seg_text(*last);
             let text = text.strip_prefix("r#").unwrap_or(text);
-            if !self.prog.syms.get(text).is_some_and(|s| self.legacy_names.contains(&s)) { return; }
+            if !prog.syms.get(text).is_some_and(|s| self.legacy_names.contains(&s)) { return; }
         }
-        let segs = crate::program::path_segs(self.prog, self.file, &path);
+        let segs = crate::program::path_segs(prog, self.file, &path);
         // rustc_resolve/src/lib.rs:2627-2655 consumes a fully resolved value path.
         let target = if segs.len() == 1 && !path.global() {
-            let pf = &self.prog.files[self.file as usize];
+            let pf = &prog.files[self.file as usize];
             let mut item = None;
             for rib in self.bindings.iter().rev() {
                 match rib {
@@ -908,25 +1357,25 @@ impl DefCollector<'_> {
                     ValueRib::Generic(binding, false) if pf.text(*binding) == pf.seg_text(*last) => return,
                     ValueRib::Generic(..) | ValueRib::SelfParam | ValueRib::Constant { .. } | ValueRib::Forward(_) => {},
                     ValueRib::Module(scope) => {
-                        if let Some(d) = self.prog.lookup_in_module(*scope, segs[0].1, false, &mut Vec::new()) {
+                        if let Some(d) = prog.lookup_in_module(*scope, segs[0].1, false, &mut Vec::new()) {
                             item = Some(d); break;
                         }
                     }
                 }
             }
-            item.or_else(|| self.prog.lookup_in_scope(self.scope, segs[0].1, false))
+            item.or_else(|| prog.lookup_in_scope(self.scope, segs[0].1, false))
         } else {
-            let Some(parent) = self.prog.resolve_mod_path(self.scope, path.global(), &segs[..segs.len()-1], false, false) else { return; };
-            self.prog.lookup_in_container(parent, segs[segs.len()-1].1, false)
+            let Some(parent) = prog.resolve_mod_path(self.scope, path.global(), &segs[..segs.len()-1], false, false) else { return; };
+            prog.lookup_in_container(parent, segs[segs.len()-1].1, false)
         };
         let Some(target) = target else { return; };
-        let def = self.prog.def(target);
-        if !matches!(def.kind, DefKind::Fn | DefKind::AssocFn) || def.krate == self.prog.def(self.parent_def).krate { return; }
+        let def = prog.def(target);
+        if !matches!(def.kind, DefKind::Fn | DefKind::AssocFn) || def.krate == self.prog.def_krate(self.parent_def) { return; }
         let Some(positions) = self.legacy_attrs.and_then(|attrs| attrs.get(&target)).cloned() else { return; };
         let mut split = LegacyConstArgs { callee: target, positions, const_args: Vec::new(), value_args: Vec::new(), invalid: false };
         for (index, &arg) in self.ast.list(args).iter().enumerate() {
             if split.positions.contains(&(index as u32)) {
-                let child = self.create_def(NodeId::AnonConst(arg), None, DefKind::AnonConst);
+                let child = S::child(self, NodeId::AnonConst(arg), PreFieldName::None, DefKind::AnonConst);
                 self.legacy_children.push((arg, child));
                 // WillCreateDefIdsVisitor (expr.rs:90-109) uses the same AST walk;
                 // the checking mode records definition-producing nodes without installing them.
@@ -935,9 +1384,9 @@ impl DefCollector<'_> {
                 self.checking_defs = false;
                 // (once per call, at the node that creates the definition: InvalidLegacyConstGenericArg)
                 if self.creates_defs && !split.invalid {
-                    let error = self.prog.record_uncoded_error(self.file, self.creates_defs_at, "resolve",
+                    let error = self.prog.program().record_uncoded_error(self.file, self.creates_defs_at, "resolve",
                         "invalid argument to a legacy const generic: cannot have const blocks, closures, async blocks or items".into());
-                    if !self.prog.errors.contains(&error) { self.prog.errors.push(error); }
+                    self.prog.report(error);
                     split.invalid = true;
                 }
                 self.visit_anon_const(arg);
@@ -947,8 +1396,11 @@ impl DefCollector<'_> {
         self.legacy_calls.insert(call, split);
     }
 
+}
+
+impl<S: DefSink> AstDefWalk<'_, S> {
     fn visit_mac(&mut self, m: MacCall) {
-        if m.args == NO_MAC_ARGS { return; }
+        if self.prog.skip_macro() || m.args == NO_MAC_ARGS { return; }
         let args = *self.ast.mac_arg(m.args);
         for e in self.ast.list(args.exprs) { self.visit_expr(*e); }
         if let Some(p) = args.pat.get() { self.visit_pat(p); } if let Some(e) = args.guard.get() { self.visit_expr(e); }
@@ -964,6 +1416,90 @@ impl DefCollector<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Collect the same prepared AST with and without the worker result. Compare IDs as
+    /// numbers (including symbols), so differences in allocation order are observable.
+    fn pre_defs_parity(source: &str, label: &str) -> (Program, FilePreDefs) {
+        let session = std::sync::Arc::new(crate::Session::default());
+        let cfg = crate::cfg::CfgSet::host(&session, &[]);
+        let root = std::env::temp_dir().join(format!("relax-pre-defs-{label}-{}.rs", std::process::id()));
+        std::fs::write(&root, "#![no_std]").unwrap();
+        let collect = |use_plan: bool| {
+            let mut p = Program::new(&session);
+            let k = p.load_crate("defs", root.to_str().unwrap(), 2021, cfg.clone(), vec![]).unwrap();
+            let m = p.crates[k as usize].root_mod;
+            let file = p.files.len() as u32;
+            let mut pf = crate::parser::parse_owned(&session, source.as_bytes().to_vec(), 2021).unwrap();
+            crate::program::prepare_file(&mut pf, &cfg);
+            if pf.lazy.is_some() { let _ = pf.part(&cfg); }
+            let plans = std::sync::Arc::new(scan_file_defs(&pf, &cfg));
+            if use_plan { p.file_pre_defs.insert(file, plans.clone()); }
+            assert_eq!(p.add_generated_file("defs.rs", pf, k, m).unwrap(), file);
+            (p, plans)
+        };
+        let (live, _) = collect(false);
+        let (mut replay, plans) = collect(true);
+        assert_eq!(live.defs.len(), replay.defs.len());
+        for (i, (a, b)) in live.defs.iter().zip(&replay.defs).enumerate() {
+            let fields = |d: &Def| (d.kind, d.name, d.parent, d.file, d.item, d.sub, d.is_pub, d.krate, d.scope);
+            assert_eq!(fields(a), fields(b), "DefId {i}");
+            assert_eq!(live.syms.str(a.name), replay.syms.str(b.name));
+        }
+        macro_rules! same_map {
+            ($field:ident) => {
+                assert_eq!(replay.$field.iter().collect::<std::collections::BTreeMap<_, _>>(),
+                    live.$field.iter().collect::<std::collections::BTreeMap<_, _>>(), stringify!($field))
+            };
+        }
+        same_map!(def_disambiguators);
+        same_map!(node_id_to_def_id);
+        same_map!(def_id_to_node_id);
+        same_map!(opaque_types_defined_by);
+        same_map!(child_definitions);
+        assert_eq!(replay.repeat_expr_counts.iter().collect::<std::collections::BTreeSet<_>>(),
+            live.repeat_expr_counts.iter().collect::<std::collections::BTreeSet<_>>());
+        assert_eq!(replay.legacy_call_names, live.legacy_call_names);
+        replay.file_pre_defs.clear();
+        std::fs::remove_file(root).unwrap();
+        (replay, std::sync::Arc::try_unwrap(plans).unwrap())
+    }
+
+    #[test]
+    fn chk2_pre_defs_bit_exact_defid_parity() {
+        let (prog, plans) = pre_defs_parity(r#"
+            trait Tr { fn f(&self); }
+            struct S { r#type: [u8; 3] }
+            struct Tuple(u8, [u16; 2]);
+            enum E { A = 4, B(u8), C { field: u32 } }
+            impl Tr for S { fn f(&self) { called(); } }
+            fn called() {}
+            async fn go<const N: usize>() -> impl Tr {
+                let _ = [0; N];
+                let _ = || { fn nested() {} nested(); let _ = || 2; };
+                S { r#type: [0; 3] }
+            }
+        "#, "rich");
+        assert!(plans.items.iter().all(|i| matches!(i, PreItemDefs::Ready(_))));
+        assert!(!prog.repeat_expr_counts.is_empty() && !prog.opaque_types_defined_by.is_empty());
+        assert!(plans.items.iter().any(|i| matches!(i, PreItemDefs::Ready(p) if !p.reparent_items.is_empty())));
+        assert!(prog.legacy_call_names.values().any(|names| !names.is_empty()));
+    }
+
+    #[test]
+    fn chk2_pre_defs_macro_fallback_exact() {
+        let (p, plans) = pre_defs_parity(r#"
+            macro_rules! expr { () => { || 3 }; }
+            #[derive(Clone)] struct S(u8);
+            fn uses_expr() { let _ = expr!(); }
+            fn uses_items() { make_items!(); }
+            fn plain() { let _ = || 2; }
+        "#, "macros");
+        let pf = p.files.last().unwrap();
+        for name in ["S", "uses_expr", "uses_items", "plain"] {
+            let i = pf.ast.items.iter().position(|it| pf.text(it.name) == name).unwrap();
+            assert_eq!(matches!(plans.items[i], PreItemDefs::NeedsWalk), name != "plain", "{name}");
+        }
+    }
+
     #[test]
     fn definitions_have_parent_owned_identities() {
         let dir = std::env::temp_dir().join(format!("relax-def-collector-{}", std::process::id()));
@@ -1246,7 +1782,7 @@ mod round45_tests {
         let (&call, split) = b_result.calls.iter().next().unwrap();
         assert!(prog.legacy_const_call(b, new, call).is_some());
         let e = prog.files[new as usize].ast.expr(split.const_args[0]);
-        assert_eq!(prog.files[new as usize].bytes(e.lo, e.hi), b"4");
+        assert_eq!(prog.files[new as usize].bytes(e.lo, prog.files[new as usize].ast.expr_hi(split.const_args[0])), b"4");
         assert_eq!(prog.node_id_to_def_id[&(new, NodeId::AnonConst(split.const_args[0]))], b_child);
         assert_eq!(crate::crate_image::encode(&prog.impl_trait_in_trait_data), rpitit);
         assert_eq!(crate::crate_image::encode(&prog.associated_types_for_impl_traits), associated);

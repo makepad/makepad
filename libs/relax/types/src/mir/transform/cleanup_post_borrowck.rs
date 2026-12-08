@@ -30,5 +30,5 @@ pub fn cleanup_post_borrowck(body: &mut Body) {
         }
     }
     body.user_type_annotations.clear();
-    for decl in &mut body.local_decls { decl.user_ty.clear(); }
+    body.local_decls.clear_user_tys();
 }

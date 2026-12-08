@@ -108,7 +108,7 @@ impl<'w, 'a> Visitor<'a> for Pre<'w, 'a> {
     fn ast(&self) -> &'a Ast { self.w.ast }
     fn expr(&mut self, e: ExprId) {
         let saved = self.closure;
-        if matches!(self.w.ast.expr(e).kind, ExprKind::Closure(_) | ExprKind::Async(..)) { self.closure = e.0; }
+        if matches!(self.w.ast.expr(e).kind(), ExprKind::Closure(_) | ExprKind::Async(..)) { self.closure = e.0; }
         ast_visit::walk_expr(self, e);
         self.closure = saved;
     }
@@ -146,7 +146,7 @@ impl<'w, 'a> Visitor<'a> for Pre<'w, 'a> {
 }
 
 fn unparen(ast: &Ast, mut e: ExprId) -> ExprId {
-    while let ExprKind::Paren(x) = ast.expr(e).kind { e = x; }
+    while let ExprKind::Paren(x) = ast.expr(e).kind() { e = x; }
     e
 }
 
@@ -163,7 +163,7 @@ fn block_tail(ast: &Ast, b: BlockId) -> Option<ExprId> {
 fn innermost_tail(ast: &Ast, mut b: BlockId) -> Option<ExprId> {
     loop {
         let t = block_tail(ast, b)?;
-        match ast.expr(unparen(ast, t)).kind {
+        match ast.expr(unparen(ast, t)).kind() {
             ExprKind::Block(b2, _) | ExprKind::Unsafe(b2) => b = b2,
             _ => return Some(t),
         }
@@ -174,7 +174,7 @@ fn innermost_tail(ast: &Ast, mut b: BlockId) -> Option<ExprId> {
 fn peel_blocks(ast: &Ast, mut e: ExprId) -> ExprId {
     loop {
         e = unparen(ast, e);
-        match ast.expr(e).kind {
+        match ast.expr(e).kind() {
             ExprKind::Block(b, _) | ExprKind::Unsafe(b) if ast.stmts(b).len() == 1 && block_tail(ast, b).is_some() => e = block_tail(ast, b).unwrap(),
             _ => return e,
         }
@@ -278,7 +278,7 @@ impl<'a> L2<'a> {
     /// `cx.expr_or_init`.
     fn expr_or_init(&self, e: ExprId) -> ExprId {
         let mut e = peel_blocks(self.ast, e);
-        while let ExprKind::Path(_) = self.ast.expr(e).kind {
+        while let ExprKind::Path(_) = self.ast.expr(e).kind() {
             let Some(Res::Local(l)) = self.body.res.get(&e.0).copied() else { break };
             let Some(&init) = self.init.get(&l) else { break };
             e = peel_blocks(self.ast, init);
@@ -297,13 +297,13 @@ impl<'a> L2<'a> {
         let mut raw_get = false;
         loop {
             e = peel_blocks(ast, e);
-            let next = match ast.expr(e).kind {
+            let next = match ast.expr(e).kind() {
                 ExprKind::Cast(x, _) => Some(x),
                 ExprKind::MethodCall(x, row) if ast.list(ast.row(row).args).is_empty() => {
                     let name = self.body.methods.get(&e.0).and_then(|m| diag_name(self.prog, m.def));
                     if matches!(name.as_deref(), Some("ptr_cast" | "const_ptr_cast" | "ptr_cast_mut" | "ptr_cast_const")) { Some(x) } else { None }
                 }
-                ExprKind::Call(f, args) if ast.list(args).len() == 1 && matches!(ast.expr(unparen(ast, f)).kind, ExprKind::Path(_)) => {
+                ExprKind::Call(f, args) if ast.list(args).len() == 1 && matches!(ast.expr(unparen(ast, f)).kind(), ExprKind::Path(_)) => {
                     let name = match self.body.res.get(&unparen(ast, f).0) { Some(Res::Def(d)) => diag_name(self.prog, *d), _ => None };
                     if matches!(name.as_deref(), Some("ptr_from_ref" | "unsafe_cell_raw_get" | "transmute")) {
                         if name.as_deref() == Some("unsafe_cell_raw_get") { raw_get = true; }
@@ -326,9 +326,9 @@ impl<'a> L2<'a> {
     fn lint_addr_of_local(&self, expr: ExprId) {
         let Some(Some(cx)) = self.fns.last() else { return };
         let inner = self.peel_casts(expr);
-        let ExprKind::AddrOf(false, _, x) = self.ast.expr(inner).kind else { return };
+        let ExprKind::AddrOf(false, _, x) = self.ast.expr(inner).kind() else { return };
         let x = peel_blocks(self.ast, x);
-        if !matches!(self.ast.expr(x).kind, ExprKind::Path(_)) { return; }
+        if !matches!(self.ast.expr(x).kind(), ExprKind::Path(_)) { return; }
         let Some(Res::Local(l)) = self.body.res.get(&x.0).copied() else { return };
         if self.owner.get(&l).copied() != Some(cx.owner) { return; }
         let name = self.names.get(&l).map(|n| self.prog.files[self.body.file as usize].text(*n).to_string()).unwrap_or_default();
@@ -340,7 +340,7 @@ impl<'a> L2<'a> {
     /// `is_temporary_rvalue`.
     fn is_temporary_rvalue(&self, e: ExprId) -> bool {
         let e = unparen(self.ast, e);
-        match self.ast.expr(e).kind {
+        match self.ast.expr(e).kind() {
             ExprKind::Call(..) | ExprKind::MethodCall(..) | ExprKind::Binary(..) | ExprKind::Mac(_) => true,
             ExprKind::If(..) | ExprKind::Loop(..) | ExprKind::Match(..) | ExprKind::Block(..) | ExprKind::Unsafe(_)
             | ExprKind::While(_) | ExprKind::For(_) | ExprKind::Try(_) | ExprKind::Await(_) => true,
@@ -371,7 +371,7 @@ impl<'a> L2<'a> {
 
     /// `lint_expr` of dangling.rs.
     fn lint_temporary(&self, e: ExprId) {
-        let ExprKind::MethodCall(recv, row) = self.ast.expr(e).kind else { return };
+        let ExprKind::MethodCall(recv, row) = self.ast.expr(e).kind() else { return };
         if !self.is_temporary_rvalue(recv) { return; }
         let Some(ty) = self.expr_ty(recv) else { return };
         if !self.owns_allocation(ty) { return; }
@@ -392,7 +392,7 @@ impl<'a> L2<'a> {
     /// is involved (the mutation goes through a pointer), or the root is no constant.
     fn const_place_root(&self, e: ExprId) -> Option<(ExprId, bool)> {
         let e = unparen(self.ast, e);
-        match self.ast.expr(e).kind {
+        match self.ast.expr(e).kind() {
             ExprKind::Path(_) => match self.body.res.get(&e.0).copied() {
                 Some(Res::Def(d)) if matches!(self.prog.def(d).kind, DefKind::Const | DefKind::AssocConst) => Some((e, false)),
                 Some(Res::ConstParam(_)) => Some((e, false)),
@@ -431,9 +431,9 @@ impl<'a> L2<'a> {
         const BORROW: &str = "taking a mutable reference to a `const` item";
         let ast = self.ast;
         let pos = ast.expr(e).lo;
-        match ast.expr(e).kind {
+        match ast.expr(e).kind() {
             ExprKind::Assign(l, _) | ExprKind::AssignOp(_, l, _) => {
-                let overloaded_op = matches!(ast.expr(e).kind, ExprKind::AssignOp(..)) && self.body.binops.get(&e.0).is_some();
+                let overloaded_op = matches!(ast.expr(e).kind(), ExprKind::AssignOp(..)) && self.body.binops.get(&e.0).is_some();
                 let Some((root, over)) = self.const_place_root(l) else { return };
                 if overloaded_op {
                     self.emit(&CONST_ITEM_MUTATION, pos, BORROW);
@@ -500,13 +500,13 @@ impl<'a> Visitor<'a> for L2<'a> {
         self.lint_ptr_nulls(e);
         self.lint_transmutes(e);
         self.lint_reference_casting(e);
-        if matches!(ast.expr(e).kind, ExprKind::Path(_)) { self.lint_mutable_transmutes(e); self.lint_unused_qualifications(e); }
+        if matches!(ast.expr(e).kind(), ExprKind::Path(_)) { self.lint_mutable_transmutes(e); self.lint_unused_qualifications(e); }
         self.lint_unsafe_block(e);
         self.lint_invalid_value(e);
         self.lint_interior_mutable_consts(e);
         self.lint_closure_returning_async_block(e);
-        if matches!(ast.expr(e).kind, ExprKind::Path(_)) { self.lint_prelude_path(e); }
-        match ast.expr(e).kind {
+        if matches!(ast.expr(e).kind(), ExprKind::Path(_)) { self.lint_prelude_path(e); }
+        match ast.expr(e).kind() {
             ExprKind::Call(f, args) => {
                 self.expr(f);
                 let saved = std::mem::replace(&mut self.inside_call_args, true);
@@ -551,7 +551,7 @@ impl<'a> Visitor<'a> for L2<'a> {
                 self.fns.push(cx);
                 ast_visit::walk_expr(self, e);
                 if let Some(Some(_)) = self.fns.last() {
-                    if let ExprKind::Block(b, l) = ast.expr(unparen(ast, c.body)).kind {
+                    if let ExprKind::Block(b, l) = ast.expr(unparen(ast, c.body)).kind() {
                         if l.get().is_none() { if let Some(t) = innermost_tail(ast, b) { self.lint_addr_of_local(t); } }
                     }
                 }
@@ -600,7 +600,7 @@ impl<'a> L2<'a> {
 
     /// `lint_edition_dependent_dot_call` (rustc_hir_typeck method/prelude_edition_lints.rs).
     fn lint_prelude_dot_call(&self, e: ExprId) {
-        let ExprKind::MethodCall(recv, row) = self.ast.expr(e).kind else { return };
+        let ExprKind::MethodCall(recv, row) = self.ast.expr(e).kind() else { return };
         let ed = self.edition();
         if ed >= 2024 { return; }
         let name = self.prog.files[self.body.file as usize].seg_text(self.ast.row(row).seg);
@@ -638,7 +638,7 @@ impl<'a> L2<'a> {
             };
         }
         let object = matches!(self.kind(t), TyKind::Dyn(..));
-        let inherent_like = object || (parent != crate::program::NO_DEF && self.prog.def(parent).kind == DefKind::Impl && self.tcx.impl_trait.get(&parent).is_none());
+        let inherent_like = object || (parent != crate::program::NO_DEF && self.prog.def(parent).kind == DefKind::Impl && self.tcx.impl_trait(self.prog, parent).is_none());
         if inherent_like {
             // avoid repeatedly adding unneeded `&*`s
             if m.derefs == 1 && m.autoref != 0 && matches!(self.kind(self_ty), TyKind::Ref(..)) { return; }
@@ -676,7 +676,7 @@ impl<'a> L2<'a> {
                     let _scratch = self.tcx.tys.enter_scratch_if_none();
                     let infcx = crate::infer::InferCtxt::new(self.tcx, self.env.mode, self.env.limit);
                     let var = infcx.next_ty_var();
-                    let r = infcx.type_implements_trait(self.prog, self.env.param_env, crate::next_solver::TraitRef { def_id: tr, args: vec![crate::consts::GenericArg::Type(self.tcx.tys.erase_regions(st)), crate::consts::GenericArg::Type(var)] });
+                    let r = infcx.type_implements_trait(self.prog, self.env.param_env, crate::next_solver::TraitRef { def_id: tr, args: self.tcx.tys.mk_list(&[crate::consts::GenericArg::Type(self.tcx.tys.erase_regions(st)), crate::consts::GenericArg::Type(var)]) });
                     if !r.may_apply() { return; }
                 }
             }
@@ -690,7 +690,7 @@ impl<'a> L2<'a> {
 impl<'a> L2<'a> {
     /// `ShadowedIntoIter::check_expr` (rustc_lint shadowed_into_iter.rs).
     fn lint_shadowed_into_iter(&self, e: ExprId) {
-        let ExprKind::MethodCall(recv, row) = self.ast.expr(e).kind else { return };
+        let ExprKind::MethodCall(recv, row) = self.ast.expr(e).kind() else { return };
         let Some(m) = self.body.methods.get(&e.0).copied() else { return };
         if Some(m.def) != self.lang(LangItem::IntoIterIntoIter) { return; }
         let Some(rt) = self.expr_ty(recv) else { return };
@@ -760,7 +760,7 @@ impl<'a> L2<'a> {
             self.expr_ty(b).is_some_and(|t| matches!(self.kind(t), TyKind::Ref(..)) || (matches!(self.kind(t), TyKind::Adt(d, ..) if Some(d) == self.lang(LangItem::OwnedBox)) && false))
                 || self.body.ov_deref(b.0, 0).is_some() || self.body.ov_deref(e.0, 0).is_some()
         };
-        match self.ast.expr(e).kind {
+        match self.ast.expr(e).kind() {
             ExprKind::Path(_) => match self.body.res.get(&e.0).copied() {
                 Some(Res::Local(_)) | Some(Res::Err) => true,
                 Some(Res::Def(d)) => self.prog.def(d).kind == DefKind::Static,
@@ -784,7 +784,7 @@ impl<'a> L2<'a> {
     fn find_significant_dropper(&self, e: ExprId) -> bool {
         let ast = self.ast;
         let e = unparen(ast, e);
-        match ast.expr(e).kind {
+        match ast.expr(e).kind() {
             ExprKind::AddrOf(_, _, x) => return self.promoted_temp_with_drop(x) || self.find_significant_dropper(x),
             ExprKind::Index(x, i) => return self.promoted_temp_with_drop(x) || self.find_significant_dropper(x) || self.find_significant_dropper(i),
             ExprKind::Field(x, _) | ExprKind::TupleField(x, _) => return self.promoted_temp_with_drop(x) || self.find_significant_dropper(x),
@@ -806,7 +806,7 @@ impl<'a> L2<'a> {
         }
         let mut found = false;
         let mut kids: Vec<ExprId> = Vec::new();
-        match ast.expr(e).kind {
+        match ast.expr(e).kind() {
             ExprKind::Unary(_, x) | ExprKind::Cast(x, _) | ExprKind::Box(x) | ExprKind::Try(x) | ExprKind::Await(x) | ExprKind::Repeat(x, _) => kids.push(x),
             ExprKind::Binary(_, a, b) | ExprKind::Assign(a, b) | ExprKind::AssignOp(_, a, b) => { kids.push(a); kids.push(b); }
             ExprKind::Call(f, args) => { kids.push(f); kids.extend_from_slice(ast.list(args)); }
@@ -834,22 +834,22 @@ impl<'a> L2<'a> {
     fn lint_if_let_rescope(&mut self, e: ExprId) {
         if self.edition() >= 2024 { return; }
         let ast = self.ast;
-        if !matches!(ast.expr(e).kind, ExprKind::If(..)) { return; }
+        if !matches!(ast.expr(e).kind(), ExprKind::If(..)) { return; }
         if self.skip_if.contains(&e.0) { return; }
-        if self.stmt_like.contains(&e.0) && matches!(ast.expr(e).kind, ExprKind::If(_, _, els) if els.get().is_none()) { return; }
+        if self.stmt_like.contains(&e.0) && matches!(ast.expr(e).kind(), ExprKind::If(_, _, els) if els.get().is_none()) { return; }
         let mut cur = e;
         let mut first: Option<u32> = None;
         loop {
-            let ExprKind::If(cond, _, alt) = ast.expr(cur).kind else { break };
+            let ExprKind::If(cond, _, alt) = ast.expr(cur).kind() else { break };
             self.skip_if.insert(cur.0);
             let cond = unparen(ast, cond);
-            if let ExprKind::Let(_, init) = ast.expr(cond).kind {
+            if let ExprKind::Let(_, init) = ast.expr(cond).kind() {
                 if first.is_none() && (self.promoted_temp_with_drop(init) || self.find_significant_dropper(init)) {
                     first = Some(ast.expr(cond).lo);
                 }
             }
             match alt.get() {
-                Some(a) => { let a = unparen(ast, a); if matches!(ast.expr(a).kind, ExprKind::If(..)) { cur = a; } else { break } }
+                Some(a) => { let a = unparen(ast, a); if matches!(ast.expr(a).kind(), ExprKind::If(..)) { cur = a; } else { break } }
                 None => break,
             }
         }
@@ -878,7 +878,7 @@ impl<'a> L2<'a> {
     fn peel_borrows(&self, mut e: ExprId) -> ExprId {
         loop {
             e = unparen(self.ast, e);
-            match self.ast.expr(e).kind {
+            match self.ast.expr(e).kind() {
                 ExprKind::AddrOf(false, _, x) => e = x,
                 _ => return e,
             }
@@ -889,7 +889,7 @@ impl<'a> L2<'a> {
         match self.kind(t) {
             TyKind::Str | TyKind::Slice(_) | TyKind::Dyn(..) | TyKind::Foreign(_) => false,
             TyKind::Adt(..) | TyKind::Param(_) | TyKind::Alias(..) => match self.lang(LangItem::Sized) {
-                Some(s) => self.tcx.type_implements_trait(self.prog, self.env, crate::next_solver::TraitRef { def_id: s, args: vec![crate::consts::GenericArg::Type(t)] }).must_apply_modulo_regions(),
+                Some(s) => self.tcx.type_implements_trait(self.prog, self.env, crate::next_solver::TraitRef { def_id: s, args: self.tcx.tys.mk_list(&[crate::consts::GenericArg::Type(t)]) }).must_apply_modulo_regions(),
                 None => true,
             },
             _ => true,
@@ -900,15 +900,15 @@ impl<'a> L2<'a> {
     fn check_limits(&self, op: BinOp, l: ExprId, r: ExprId) -> bool {
         let ast = self.ast;
         let (l, r) = (unparen(ast, l), unparen(ast, r));
-        let (lit, expr, swap) = match (&ast.expr(l).kind, &ast.expr(r).kind) {
+        let (lit, expr, swap) = match (&ast.expr(l).kind(), &ast.expr(r).kind()) {
             (ExprKind::Lit(_), _) => (l, r, true),
             (_, ExprKind::Lit(_)) => (r, l, false),
             _ => return true,
         };
         // normalise so that the literal is on the right
         let norm = if swap { match op { BinOp::Lt => BinOp::Gt, BinOp::Le => BinOp::Ge, BinOp::Gt => BinOp::Lt, BinOp::Ge => BinOp::Le, o => o } } else { op };
-        let ExprKind::Lit(LitKind::Int) = ast.expr(lit).kind else { return true };
-        let text = std::str::from_utf8(self.prog.files[self.body.file as usize].bytes(ast.expr(lit).lo, ast.expr(lit).hi)).unwrap_or("");
+        let ExprKind::Lit(LitKind::Int) = ast.expr(lit).kind() else { return true };
+        let text = std::str::from_utf8(self.prog.files[self.body.file as usize].bytes(ast.expr(lit).lo, ast.expr_hi(lit))).unwrap_or("");
         let Some(v) = crate::const_fold::parse_int_lit(text) else { return true };
         let Some(et) = self.expr_ty(expr) else { return true };
         let TyKind::Int(p) = self.kind(et) else { return true };
@@ -960,7 +960,7 @@ impl<'a> L2<'a> {
     fn lint_comparisons(&self, e: ExprId) {
         let ast = self.ast;
         let pos = ast.expr(e).lo;
-        match ast.expr(e).kind {
+        match ast.expr(e).kind() {
             ExprKind::Binary(op, l, r) if is_comparison(op) => {
                 if !self.check_limits(op, l, r) {
                     self.emit(&UNUSED_COMPARISONS, pos, "comparison is useless due to type limits");
@@ -972,7 +972,7 @@ impl<'a> L2<'a> {
             }
             ExprKind::Call(f, args) if ast.list(args).len() == 2 => {
                 let f = unparen(ast, f);
-                if !matches!(ast.expr(f).kind, ExprKind::Path(_)) { return; }
+                if !matches!(ast.expr(f).kind(), ExprKind::Path(_)) { return; }
                 let Some(Res::Def(d)) = self.body.res.get(&f.0).copied() else { return };
                 let Some(op) = diag_name(self.prog, d).and_then(|n| self.cmp_op_of(&n)) else { return };
                 let a = ast.list(args);
@@ -992,7 +992,7 @@ impl<'a> L2<'a> {
     fn lint_nan(&self, e: ExprId, op: BinOp, l: ExprId, r: ExprId) {
         let is_nan = |x: ExprId| -> bool {
             let x = self.peel_borrows(peel_blocks(self.ast, x));
-            if !matches!(self.ast.expr(x).kind, ExprKind::Path(_)) { return false; }
+            if !matches!(self.ast.expr(x).kind(), ExprKind::Path(_)) { return false; }
             let Some(Res::Def(d)) = self.body.res.get(&x.0).copied() else { return false };
             matches!(diag_name(self.prog, d).as_deref(), Some("f16_nan" | "f32_nan" | "f64_nan" | "f128_nan"))
         };
@@ -1044,19 +1044,19 @@ pub const CLOSURE_RETURNING_ASYNC_BLOCK: Lint = lint::lint("closure_returning_as
 impl<'a> L2<'a> {
     /// `AsyncClosureUsage::check_expr` (rustc_lint async_closures.rs).
     fn lint_closure_returning_async_block(&self, e: ExprId) {
-        let ExprKind::Closure(row) = self.ast.expr(e).kind else { return };
+        let ExprKind::Closure(row) = self.ast.expr(e).kind() else { return };
         let c = *self.ast.row(row);
         if c.is_async { return; }
         let mut body = c.body;
         // only blocks without statements are peeled
         loop {
-            match self.ast.expr(body).kind {
+            match self.ast.expr(body).kind() {
                 ExprKind::Paren(x) => body = x,
                 ExprKind::Block(b, l) if l.get().is_none() && self.ast.stmts(b).len() == 1 && block_tail(self.ast, b).is_some() => body = block_tail(self.ast, b).unwrap(),
                 _ => break,
             }
         }
-        if matches!(self.ast.expr(body).kind, ExprKind::Async(..)) {
+        if matches!(self.ast.expr(body).kind(), ExprKind::Async(..)) {
             self.emit(&CLOSURE_RETURNING_ASYNC_BLOCK, self.ast.expr(e).lo, "closure returning async block can be made into an async closure");
         }
     }
@@ -1070,7 +1070,7 @@ pub const INVALID_NULL_ARGUMENTS: Lint = lint::lint("invalid_null_arguments");
 impl<'a> L2<'a> {
     fn call_def(&self, f: ExprId) -> Option<DefId> {
         let f = unparen(self.ast, f);
-        if !matches!(self.ast.expr(f).kind, ExprKind::Path(_)) { return None; }
+        if !matches!(self.ast.expr(f).kind(), ExprKind::Path(_)) { return None; }
         match self.body.res.get(&f.0).copied() { Some(Res::Def(d)) => Some(d), _ => None }
     }
 
@@ -1081,7 +1081,7 @@ impl<'a> L2<'a> {
         let mut cast = false;
         loop {
             e = peel_blocks(ast, e);
-            match ast.expr(e).kind {
+            match ast.expr(e).kind() {
                 ExprKind::MethodCall(_, row) if ast.list(ast.row(row).args).is_empty() => {
                     if let Some(m) = self.body.methods.get(&e.0) {
                         if has_def_attr(self.prog, m.def, "rustc_never_returns_null_ptr") {
@@ -1100,7 +1100,7 @@ impl<'a> L2<'a> {
                 }
                 _ => {}
             }
-            let next = match ast.expr(e).kind {
+            let next = match ast.expr(e).kind() {
                 ExprKind::Cast(x, t) if matches!(ast.ty(t), Ty::Ptr(..)) => Some(x),
                 ExprKind::MethodCall(x, row) if ast.list(ast.row(row).args).is_empty()
                     && self.body.methods.get(&e.0).and_then(|m| diag_name(self.prog, m.def)).is_some_and(|n| n == "ptr_cast" || n == "ptr_cast_mut" || n == "const_ptr_cast") => Some(x),
@@ -1124,12 +1124,12 @@ impl<'a> L2<'a> {
     /// `is_null_ptr`: a null pointer constant behind casts and bindings.
     fn is_null_ptr_arg(&self, e: ExprId) -> bool {
         let e = self.peel_casts(e);
-        match self.ast.expr(e).kind {
+        match self.ast.expr(e).kind() {
             ExprKind::Call(f, args) if self.ast.list(args).is_empty() =>
                 self.call_def(f).and_then(|d| diag_name(self.prog, d)).is_some_and(|n| n == "ptr_null" || n == "ptr_null_mut"),
             ExprKind::Lit(LitKind::Int) => {
-                let x = self.ast.expr(e);
-                let t = std::str::from_utf8(self.prog.files[self.body.file as usize].bytes(x.lo, x.hi)).unwrap_or("");
+                let (lo, hi) = self.ast.expr_span(e);
+                let t = std::str::from_utf8(self.prog.files[self.body.file as usize].bytes(lo, hi)).unwrap_or("");
                 crate::const_fold::parse_int_lit(t) == Some(0)
             }
             _ => false,
@@ -1140,7 +1140,7 @@ impl<'a> L2<'a> {
         let ast = self.ast;
         let pos = ast.expr(e).lo;
         let is_null_fn = |d: DefId| matches!(diag_name(self.prog, d).as_deref(), Some("ptr_const_is_null" | "ptr_is_null"));
-        match ast.expr(e).kind {
+        match ast.expr(e).kind() {
             ExprKind::Call(f, args) => {
                 let Some(d) = self.call_def(f) else { return };
                 let a = ast.list(args);
@@ -1172,12 +1172,12 @@ impl<'a> L2<'a> {
             ExprKind::Binary(BinOp::Eq, l, r) => {
                 let (to_check, msg) = if let Some(m) = self.useless_null_check(l) { (r, m) } else if let Some(m) = self.useless_null_check(r) { (l, m) } else { return };
                 let tc = peel_blocks(ast, to_check);
-                match ast.expr(tc).kind {
+                match ast.expr(tc).kind() {
                     ExprKind::Cast(x, _) => {
                         let x = unparen(ast, x);
-                        if let ExprKind::Lit(LitKind::Int) = ast.expr(x).kind {
-                            let xe = ast.expr(x);
-                            let t = std::str::from_utf8(self.prog.files[self.body.file as usize].bytes(xe.lo, xe.hi)).unwrap_or("");
+                        if let ExprKind::Lit(LitKind::Int) = ast.expr(x).kind() {
+                            let (lo, hi) = ast.expr_span(x);
+                            let t = std::str::from_utf8(self.prog.files[self.body.file as usize].bytes(lo, hi)).unwrap_or("");
                             if crate::const_fold::parse_int_lit(t) == Some(0) { self.emit(&USELESS_PTR_NULL_CHECKS, pos, &msg); }
                         }
                     }
@@ -1203,7 +1203,7 @@ impl<'a> L2<'a> {
     /// prefix whose last segment names the same item when written alone in the current scope.
     fn lint_unused_qualifications(&self, e: ExprId) {
         let ast = self.ast;
-        let ExprKind::Path(p) = ast.expr(e).kind else { return };
+        let ExprKind::Path(p) = ast.expr(e).kind() else { return };
         if p.global() || p.has_qself() { return; }
         let segs = ast.segs(p.segs);
         if segs.len() < 2 { return; }
@@ -1255,7 +1255,7 @@ impl<'a> L2<'a> {
     /// `borrow_or_assign`: `&(mut) *<e>`, `*<e> = ..`, `*<e> += ..`, `ptr::write(<e>, ..)`.
     fn borrow_or_assign(&self, e: ExprId) -> Option<(ExprId, RcPat)> {
         let ast = self.ast;
-        let (inner, pat) = match ast.expr(e).kind {
+        let (inner, pat) = match ast.expr(e).kind() {
             ExprKind::AddrOf(_, m, x) => (x, RcPat::Borrow(m)),
             ExprKind::Assign(x, _) | ExprKind::AssignOp(_, x, _) => (x, RcPat::Assign),
             ExprKind::Call(f, args) => {
@@ -1268,7 +1268,7 @@ impl<'a> L2<'a> {
             _ => return None,
         };
         // the paren-free operand `*<e>`
-        match ast.expr(inner).kind {
+        match ast.expr(inner).kind() {
             ExprKind::Unary(UnOp::Deref, x) => Some((x, pat)),
             _ => None,
         }
@@ -1319,8 +1319,8 @@ impl<'a> L2<'a> {
         let Some(start_ty) = self.expr_ty(e) else { return false };
         let TyKind::Ref(_, inner_start, _) = self.kind(start_ty) else { return false };
         let mut e_alloc = self.expr_or_init(e);
-        if let ExprKind::AddrOf(_, _, x) = ast.expr(e_alloc).kind { e_alloc = x; }
-        if matches!(ast.expr(e_alloc).kind, ExprKind::Index(..) | ExprKind::Field(..) | ExprKind::TupleField(..) | ExprKind::Unary(UnOp::Deref, _)) { return false; }
+        if let ExprKind::AddrOf(_, _, x) = ast.expr(e_alloc).kind() { e_alloc = x; }
+        if matches!(ast.expr(e_alloc).kind(), ExprKind::Index(..) | ExprKind::Field(..) | ExprKind::TupleField(..) | ExprKind::Unary(UnOp::Deref, _)) { return false; }
         let Some(alloc_ty) = self.expr_ty(e_alloc) else { return false };
         if matches!(self.kind(alloc_ty), TyKind::Ptr(..) | TyKind::Ref(..)) { return false; }
         if !(self.rc_layoutable(alloc_ty) && self.rc_layoutable(inner_start) && self.rc_layoutable(inner_end)) { return false; }
@@ -1346,7 +1346,7 @@ impl<'a> L2<'a> {
     /// `CheckTransmutes::check_expr` (rustc_lint transmute.rs).
     fn lint_transmutes(&self, e: ExprId) {
         let ast = self.ast;
-        let ExprKind::Call(callee, args) = ast.expr(e).kind else { return };
+        let ExprKind::Call(callee, args) = ast.expr(e).kind() else { return };
         let a = ast.list(args);
         if a.len() != 1 { return; }
         let Some(d) = self.call_def(callee) else { return };
@@ -1393,9 +1393,10 @@ impl<'a> L2<'a> {
         // integer -> pointer
         if is_int(&sk) {
             let inner = match dk { TyKind::Ref(_, i, _) | TyKind::Ptr(_, i) => i, _ => return };
-            if let ExprKind::Lit(LitKind::Int) = ast.expr(unparen(ast, a[0])).kind {
-                let x = ast.expr(unparen(ast, a[0]));
-                let t = std::str::from_utf8(self.prog.files[self.body.file as usize].bytes(x.lo, x.hi)).unwrap_or("");
+            let literal = unparen(ast, a[0]);
+            if let ExprKind::Lit(LitKind::Int) = ast.expr(literal).kind() {
+                let (lo, hi) = ast.expr_span(literal);
+                let t = std::str::from_utf8(self.prog.files[self.body.file as usize].bytes(lo, hi)).unwrap_or("");
                 if crate::const_fold::parse_int_lit(t) == Some(0) { return; }
             }
             if self.layout_1zst(inner, 0) != Some(false) { return; }
@@ -1422,10 +1423,10 @@ fn unsafe_attrs(prog: &Program, file: u32, attrs: &[Attr], emit: &dyn Fn(u32, &s
 }
 
 /// The item-level `unsafe_code` checks over the definitions of the checked crates marked in `own`.
-pub fn check_items(prog: &Program, own: &[bool]) {
+pub fn check_items(prog: &Program, own: &[bool], files: Option<&std::collections::HashSet<u32>>) {
     for i in 0..prog.defs.len() {
         let d = prog.defs[i];
-        if !own.get(d.krate as usize).copied().unwrap_or(false) { continue; }
+        if !own.get(d.krate as usize).copied().unwrap_or(false) || !lint::in_files(files, d.file) { continue; }
         if !matches!(d.kind, DefKind::Fn | DefKind::AssocFn | DefKind::Static | DefKind::Trait | DefKind::Impl) { continue; }
         let id = DefId(i as u32);
         let ast = &prog.files[d.file as usize].ast;
@@ -1462,7 +1463,7 @@ pub fn check_items(prog: &Program, own: &[bool]) {
 
 impl<'a> L2<'a> {
     fn lint_unsafe_block(&self, e: ExprId) {
-        if let ExprKind::Unsafe(_) = self.ast.expr(e).kind {
+        if let ExprKind::Unsafe(_) = self.ast.expr(e).kind() {
             self.emit(&lint::UNSAFE_CODE, self.ast.expr(e).lo, "usage of an `unsafe` block");
         }
     }
@@ -1473,12 +1474,12 @@ impl<'a> L2<'a> {
 pub const INTERNAL_EQ_TRAIT_METHOD_IMPLS: Lint = lint::lint("internal_eq_trait_method_impls");
 
 /// `InternalEqTraitMethodImpls::check_impl_item`: a hand-written `Eq::assert_receiver_is_total_eq`.
-pub fn check_eq_impls(prog: &Program, tcx: &Tcx, own: &[bool]) {
+pub fn check_eq_impls(prog: &Program, tcx: &Tcx, own: &[bool], files: Option<&std::collections::HashSet<u32>>) {
     for i in 0..prog.defs.len() {
         let d = prog.defs[i];
-        if d.kind != DefKind::AssocFn || !own.get(d.krate as usize).copied().unwrap_or(false) || d.parent == crate::program::NO_DEF { continue; }
+        if d.kind != DefKind::AssocFn || !own.get(d.krate as usize).copied().unwrap_or(false) || !lint::in_files(files, d.file) || d.parent == crate::program::NO_DEF { continue; }
         if prog.def(d.parent).kind != DefKind::Impl || prog.syms.str(d.name) != "assert_receiver_is_total_eq" { continue; }
-        let Some(&tr) = tcx.impl_trait.get(&d.parent) else { continue };
+        let Some(tr) = tcx.impl_trait(prog, d.parent) else { continue };
         let item = prog.traits[prog.def(tr).sub as usize].iter().copied().find(|&it| prog.def(it).name == d.name);
         if !item.is_some_and(|it| diag_name(prog, it).as_deref() == Some("assert_receiver_is_total_eq")) { continue; }
         let ast = &prog.files[d.file as usize].ast;
@@ -1519,11 +1520,12 @@ fn first_use_pos(ast: &Ast, t: &UseTree) -> Option<u32> {
 }
 
 /// `use` declarations of deprecated items (rustc stability `visit_path` of the use paths).
-pub fn check_use_deprecations(prog: &Program, tcx: &Tcx, own: &[bool]) {
+pub fn check_use_deprecations(prog: &Program, tcx: &Tcx, own: &[bool], files: Option<&std::collections::HashSet<u32>>) {
     let dp = Dp { prog, tcx };
     for (m, md) in prog.mods.iter().enumerate() {
-        if !own.get(md.krate as usize).copied().unwrap_or(false) || md.lexical_parent.is_some() { continue; }
+        if !own.get(md.krate as usize).copied().unwrap_or(false) || !prog.is_live_mod(m as u32) || md.lexical_parent.is_some() { continue; }
         let (file, items) = crate::lint_dead::module_items(prog, m as u32);
+        if !lint::in_files(files, file) { continue; }
         let ast = &prog.files[file as usize].ast;
         for &it in &items {
             let item = ast.item(it);
@@ -1550,11 +1552,11 @@ pub fn check_use_deprecations(prog: &Program, tcx: &Tcx, own: &[bool]) {
 }
 
 /// Deprecated items named in item signatures (rustc stability `visit_path` of the types and bounds).
-pub fn check_signature_deprecations(prog: &Program, tcx: &Tcx, own: &[bool]) {
+pub fn check_signature_deprecations(prog: &Program, tcx: &Tcx, own: &[bool], files: Option<&std::collections::HashSet<u32>>) {
     let dp = Dp { prog, tcx };
     for i in 0..prog.defs.len() {
         let d = prog.defs[i];
-        if !own.get(d.krate as usize).copied().unwrap_or(false) { continue; }
+        if !own.get(d.krate as usize).copied().unwrap_or(false) || !lint::in_files(files, d.file) { continue; }
         if !matches!(d.kind, DefKind::Fn | DefKind::AssocFn | DefKind::Struct | DefKind::Enum | DefKind::Union | DefKind::TypeAlias | DefKind::Trait | DefKind::Impl | DefKind::Const | DefKind::AssocConst | DefKind::Static) { continue; }
         let ast = &prog.files[d.file as usize].ast;
         let item = *ast.item(d.item);
@@ -1593,10 +1595,10 @@ enum InitKind { Zeroed, Uninit }
 impl<'a> L2<'a> {
     fn is_zero_expr(&self, e: ExprId) -> bool {
         let e = unparen(self.ast, e);
-        match self.ast.expr(e).kind {
+        match self.ast.expr(e).kind() {
             ExprKind::Lit(LitKind::Int) => {
                 let x = self.ast.expr(e);
-                let t = std::str::from_utf8(self.prog.files[self.body.file as usize].bytes(x.lo, x.hi)).unwrap_or("");
+                let t = std::str::from_utf8(self.prog.files[self.body.file as usize].bytes(x.lo, self.ast.expr_hi(e))).unwrap_or("");
                 crate::const_fold::parse_int_lit(t) == Some(0)
             }
             ExprKind::Tuple(xs) => self.ast.list(xs).iter().all(|&x| self.is_zero_expr(x)),
@@ -1606,7 +1608,7 @@ impl<'a> L2<'a> {
 
     fn dangerous_init(&self, e: ExprId) -> Option<InitKind> {
         let ast = self.ast;
-        match ast.expr(e).kind {
+        match ast.expr(e).kind() {
             ExprKind::Call(f, args) => {
                 let d = self.call_def(f)?;
                 match diag_name(self.prog, d).as_deref() {
@@ -1619,7 +1621,7 @@ impl<'a> L2<'a> {
             ExprKind::MethodCall(recv, _) => {
                 let m = self.body.methods.get(&e.0)?;
                 if diag_name(self.prog, m.def).as_deref() != Some("assume_init") { return None; }
-                let ExprKind::Call(f, _) = ast.expr(unparen(ast, recv)).kind else { return None };
+                let ExprKind::Call(f, _) = ast.expr(unparen(ast, recv)).kind() else { return None };
                 let d = self.call_def(f)?;
                 match diag_name(self.prog, d).as_deref() {
                     Some("maybe_uninit_zeroed") => Some(InitKind::Zeroed),
@@ -1641,8 +1643,8 @@ impl<'a> L2<'a> {
             if let Some(m) = self.ty_init_error(ft, init, depth + 1) { field_err = Some(m); break; }
         }
         // a constrained layout (NonNull, NonZero ...)
-        if a.valid_start.is_some() || a.valid_end.is_some() {
-            let non_null = a.valid_start.is_some_and(|s| s > 0);
+        if a.valid_start().is_some() || a.valid_end().is_some() {
+            let non_null = a.valid_start().is_some_and(|s| s > 0);
             let msg = if non_null { "must be non-null" } else if init == InitKind::Uninit { "must be initialized inside its custom valid range" } else { return field_err };
             let _ = ty;
             return Some(format!("`{}` {}", crate::typeck::ty_to_string(false, self.prog, self.tcx, ty), msg));
@@ -1714,24 +1716,24 @@ pub const CONST_ITEM_INTERIOR_MUTATIONS: Lint = lint::lint("const_item_interior_
 impl<'a> L2<'a> {
     fn lint_interior_mutable_consts(&self, e: ExprId) {
         let ast = self.ast;
-        let (method, receiver) = match ast.expr(e).kind {
+        let (method, receiver) = match ast.expr(e).kind() {
             ExprKind::MethodCall(r, _) => (self.body.methods.get(&e.0).map(|m| m.def), r),
             ExprKind::Call(f, args) => {
                 let a = ast.list(args);
                 let Some(&first) = a.first() else { return };
-                let ExprKind::AddrOf(_, _, recv) = ast.expr(unparen(ast, first)).kind else { return };
-                if !matches!(ast.expr(unparen(ast, f)).kind, ExprKind::Path(_)) { return; }
+                let ExprKind::AddrOf(_, _, recv) = ast.expr(unparen(ast, first)).kind() else { return };
+                if !matches!(ast.expr(unparen(ast, f)).kind(), ExprKind::Path(_)) { return; }
                 (self.call_def(f), recv)
             }
             _ => return,
         };
         let Some(method) = method else { return };
         let recv = unparen(ast, receiver);
-        if !matches!(ast.expr(recv).kind, ExprKind::Path(_)) { return; }
+        if !matches!(ast.expr(recv).kind(), ExprKind::Path(_)) { return; }
         let Some(Res::Def(c)) = self.body.res.get(&recv.0).copied() else { return };
         if !matches!(self.prog.def(c).kind, DefKind::Const | DefKind::AssocConst) { return; }
         // derefs among the receiver's adjustments are arbitrary code
-        if let ExprKind::MethodCall(..) = ast.expr(e).kind {
+        if let ExprKind::MethodCall(..) = ast.expr(e).kind() {
             if self.body.methods.get(&e.0).is_some_and(|m| m.derefs > 0) { return; }
         }
         if !has_def_attr(self.prog, method, "rustc_should_not_be_called_on_const_items") { return; }
@@ -1749,11 +1751,11 @@ pub const REFINING_IMPL_TRAIT_INTERNAL: Lint = lint::lint("refining_impl_trait_i
 /// not an opaque of the impl method itself ("the hidden type is not an opaque": the first
 /// refinement test of `check_refining_return_position_impl_trait_in_trait`). The bound-set and
 /// capture comparisons are not ported.
-pub fn check_refining_impls(prog: &Program, tcx: &Tcx, own: &[bool]) {
+pub fn check_refining_impls(prog: &Program, tcx: &Tcx, own: &[bool], files: Option<&std::collections::HashSet<u32>>) {
     for i in 0..prog.defs.len() {
         let d = prog.defs[i];
-        if d.kind != DefKind::AssocFn || !own.get(d.krate as usize).copied().unwrap_or(false) || d.parent == crate::program::NO_DEF { continue; }
-        if prog.def(d.parent).kind != DefKind::Impl || tcx.impl_trait.get(&d.parent).is_none() { continue; }
+        if d.kind != DefKind::AssocFn || !own.get(d.krate as usize).copied().unwrap_or(false) || !lint::in_files(files, d.file) || d.parent == crate::program::NO_DEF { continue; }
+        if prog.def(d.parent).kind != DefKind::Impl || tcx.impl_trait(prog, d.parent).is_none() { continue; }
         let id = DefId(i as u32);
         let Some(&trait_m) = prog.trait_item_def_id.get(&id) else { continue };
         // the trait method has return-position impl trait: some RPITIT synthesized for it

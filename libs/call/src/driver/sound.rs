@@ -1,6 +1,6 @@
 //! One worker owns the shared app's source and each incoming voice and share decoder.
 use super::share_audio::{ShareSound, ShareSoundDecoder, ShareSoundSource, ShareStreamEncoder, StreamPacket};
-use super::voice::VoiceDecoder;
+use super::voice::{PeerTap, TapWrite, VoiceDecoder};
 use super::{PeerId, Shared, Spawn, UiMsg};
 use makepad_teamtalk::jitter::{JitterRing, RING};
 use std::collections::{HashMap, VecDeque};
@@ -20,7 +20,24 @@ pub(super) const SOUND_FEED_GROUPS: usize = 32;
 
 pub(super) struct VoiceDest {
     pub ring: Arc<JitterRing>,
+    /// The network mixer has its own single-consumer ring while guest bridging is active.
+    pub bridge_ring: std::sync::OnceLock<Arc<JitterRing>>,
     pub counts: Arc<VoiceDecodeCounts>,
+    /// This voice's 16 kHz transcript tap: unallocated until remote transcription first turns on.
+    pub tap: std::sync::OnceLock<Arc<PeerTap>>,
+}
+
+impl VoiceDest {
+    pub fn new(ring: Arc<JitterRing>, counts: Arc<VoiceDecodeCounts>) -> Self {
+        Self { ring, bridge_ring: Default::default(), counts, tap: Default::default() }
+    }
+
+    /// The same speaker without the bridge: same ring, counts and transcript tap.
+    pub fn unbridged(&self) -> Self {
+        let next = Self::new(self.ring.clone(), self.counts.clone());
+        if let Some(tap) = self.tap.get() { let _ = next.tap.set(tap.clone()); }
+        next
+    }
 }
 
 #[derive(Default)]
@@ -79,6 +96,7 @@ pub(super) enum SoundJob {
     Datagram { pending: Arc<AtomicUsize>, sound: Arc<ShareSound>, seq: u32, restart: bool, payload: Vec<u8> },
     Voice { pending: Arc<AtomicUsize>, dest: Arc<VoiceDest>, seq: u32, flags: u8, payload: Vec<u8> },
     ForgetVoice(Arc<VoiceDest>),
+    MoveVoice(Arc<VoiceDest>, Arc<VoiceDest>),
     Stop,
 }
 
@@ -101,8 +119,9 @@ impl SoundWorker {
         if let Some(rx) = jobs {
             let _ = ui.send(UiMsg::SoundStarted);
             let worker = self.clone();
+            let taps = shared.clone();
             super::spawn_worker(spawn, "call sound", shared.clone(), ui.clone(), signal.clone(),
-                move || worker.run(rx, || wake()));
+                move || worker.run(rx, || wake(), &taps));
         }
     }
 
@@ -110,7 +129,7 @@ impl SoundWorker {
         if self.jobs.lock().unwrap().is_none() { let _ = self.tx.send(SoundJob::Detach); }
     }
 
-    fn run(self, rx: Receiver<SoundJob>, wake_net: impl Fn()) {
+    fn run(self, rx: Receiver<SoundJob>, wake_net: impl Fn(), shared: &Shared) {
         let mut source: Option<Encoding> = None;
         let mut decoders = HashMap::new();
         let mut voices = HashMap::new();
@@ -141,7 +160,10 @@ impl SoundWorker {
                     }
                     SoundJob::Voice { pending, dest, seq, flags, payload } => {
                         let decoder = voices.entry(Arc::as_ptr(&dest)).or_insert_with(VoiceDecoder::default);
-                        let result = decoder.insert(&dest.ring, seq, flags, &payload);
+                        // The call-wide switch goes off on the UI thread before any per-peer switch.
+                        let tap = dest.tap.get().filter(|tap| shared.remote_taps.load(Ordering::Acquire) && tap.is_on())
+                            .map(|tap| TapWrite { tap, now_us: shared.now_us() });
+                        let result = decoder.insert_with_tap(&dest.ring, dest.bridge_ring.get().map(Arc::as_ref), tap, seq, flags, &payload);
                         if result.bad { dest.counts.bad.fetch_add(1, Ordering::Relaxed); }
                         if result.late { dest.counts.late.fetch_add(1, Ordering::Relaxed); }
                         if result.concealed != 0 { dest.counts.concealed.fetch_add(result.concealed.into(), Ordering::Relaxed); }
@@ -149,6 +171,11 @@ impl SoundWorker {
                     }
                     SoundJob::ForgetVoice(dest) => {
                         voices.remove(&Arc::as_ptr(&dest));
+                    }
+                    SoundJob::MoveVoice(old, new) => {
+                        if let Some(decoder) = voices.remove(&Arc::as_ptr(&old)) {
+                            voices.insert(Arc::as_ptr(&new), decoder);
+                        }
                     }
                     SoundJob::Stop => return,
                 }

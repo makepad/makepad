@@ -120,7 +120,7 @@ impl Fcx<'_> {
         if let Ok(Certainty::Maybe(_)) = certainty {
             // `$0: Unsize<dyn Trait>` where `$0: Sized`: unsizing definitely has to happen.
             if is_unsize {
-                if let (Some(crate::consts::GenericArg::Type(self_ty)), Some(crate::consts::GenericArg::Type(target))) = (args.first(), args.get(1)) {
+                if let (Some(crate::consts::GenericArg::Type(self_ty)), Some(crate::consts::GenericArg::Type(target))) = (self.tcx.tys.list(args).first(), self.tcx.tys.list(args).get(1)) {
                     let (self_ty, target) = (self.shallow(*self_ty), self.shallow(*target));
                     if matches!(self.tcx.tys.kind(target), TyKind::Dyn(..)) && matches!(self.tcx.tys.kind(self_ty), TyKind::Infer(_)) && self.type_var_is_sized(self_ty) {
                         return false;

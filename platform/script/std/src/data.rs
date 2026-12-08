@@ -1,7 +1,6 @@
 use relax_api::relax_api;
-use crate::makepad_network::{NetworkRuntime, NetworkRuntimeHandle};
+use crate::makepad_network_api::NetworkRuntimeHandle;
 use crate::{net::*, run::*, task::*};
-use std::sync::Arc;
 
 /// Capabilities granted by the embedding host. Platform sinks can add bits here
 /// as they adopt the same policy. Only persistent grants pass to child VMs.
@@ -79,7 +78,7 @@ impl ScriptStd {
     }
 
     #[inline(always)]
-    pub fn with_network_runtime(net: Arc<NetworkRuntime>) -> Self {
+    pub fn with_network_runtime(net: impl Into<NetworkRuntimeHandle>) -> Self {
         Self::with_network_handle(net.into())
     }
 
@@ -92,7 +91,7 @@ impl ScriptStd {
     }
 
     #[inline(always)]
-    pub fn set_network_runtime(&mut self, net: Arc<NetworkRuntime>) {
+    pub fn set_network_runtime(&mut self, net: impl Into<NetworkRuntimeHandle>) {
         self.set_network_handle(net.into());
     }
 

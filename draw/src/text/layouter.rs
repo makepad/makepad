@@ -272,13 +272,27 @@ fn glyph_record_words(fonts: Vec<(u64, Vec<u64>)>) -> u32 {
 
 impl Layouter {
     pub fn new(settings: Settings) -> Self {
+        Self::from_loader(Loader::new(settings.loader), settings.cache_size)
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub fn new_with_web_fallback(settings: Settings, table: Rc<RefCell<super::web_fallback::WebFallbackTable>>) -> Self {
+        Self::from_loader(Loader::new_with_web_fallback(settings.loader, table), settings.cache_size)
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub fn web_fallback(&self) -> &Rc<RefCell<super::web_fallback::WebFallbackTable>> {
+        self.loader.web_fallback()
+    }
+
+    fn from_loader(loader: Loader, cache_size: usize) -> Self {
         Self {
-            loader: Loader::new(settings.loader),
-            cache_size: settings.cache_size,
+            loader,
+            cache_size,
             cache_bytes: 0,
             cache_generation: 0,
             cached_results: FxHashMap::with_capacity_and_hasher(
-                settings.cache_size,
+                cache_size,
                 Default::default(),
             ),
             cache_lru_order: LruList::default(),
@@ -323,6 +337,7 @@ impl Layouter {
             for row in &text.rows {
                 let mut fonts = std::collections::HashSet::new();
                 for glyph in &row.glyphs {
+                    if glyph.is_web_fallback() { continue; }
                     let hash = *self.font_hashes.entry(glyph.font.id()).or_insert_with(|| fnv64(glyph.font.data().as_slice()));
                     record.drawn.entry(hash).or_default().insert(glyph.id);
                     if fonts.insert(hash) {
@@ -342,6 +357,7 @@ impl Layouter {
         for row in &text.rows {
             let mut last: Option<FontId> = None;
             for glyph in &row.glyphs {
+                if glyph.is_web_fallback() { continue; }
                 let entry = map.entry(glyph.font.id()).or_insert_with(|| RecordedFont {
                     font: glyph.font.clone(),
                     glyphs: Default::default(),
@@ -368,7 +384,7 @@ impl Layouter {
     fn check_missing(&mut self, text: &LaidoutText) {
         for row in &text.rows {
             for glyph in &row.glyphs {
-                if glyph.id != 0 {
+                if !glyph.is_missing() {
                     continue;
                 }
                 let Some(c) = row.text.get(glyph.cluster..).and_then(|s| s.chars().next()) else { continue };
@@ -438,6 +454,18 @@ impl Layouter {
 
     pub fn define_font(&mut self, id: FontId, definition: FontDefinition) {
         self.loader.define_font(id, definition);
+    }
+
+    pub fn undefine_font(&mut self, id: FontId) -> bool {
+        if !self.loader.undefine_font(id) {
+            return false;
+        }
+        self.font_family_generation += 1;
+        self.cached_results.clear();
+        self.cache_lru_order.clear();
+        self.cache_bytes = 0;
+        self.font_hashes.remove(&id);
+        true
     }
 
     /// Appends an OS face to every family (see
@@ -937,6 +965,8 @@ impl LayoutContext {
                 font_size_in_lpxs: self.style.font_size_in_lpxs(),
                 color: self.style.color,
                 id: shaped.id,
+                #[cfg(any(target_arch = "wasm32", test))]
+                web_fallback: shaped.web_fallback,
                 cluster: cluster_start + shaped.cluster,
                 direction: shaped.direction,
                 advance_in_ems: shaped.advance_in_ems,
@@ -1080,7 +1110,7 @@ impl LayoutContext {
                     .unwrap_or(0.0),
                 last_row.origin_in_lpxs.y - last_row.descender_in_lpxs,
             ),
-            has_missing_glyph: self.rows.iter().flat_map(|row| &row.glyphs).any(|glyph| glyph.id == 0),
+            has_missing_glyph: self.rows.iter().flat_map(|row| &row.glyphs).any(LaidoutGlyph::is_missing),
             rows: self.rows,
             is_truncated,
             line_break_before_next_run,
@@ -1199,6 +1229,8 @@ impl LayoutContext {
                 font_size_in_lpxs,
                 color: self.style.color,
                 id: glyph.id,
+                #[cfg(any(target_arch = "wasm32", test))]
+                web_fallback: glyph.web_fallback,
                 cluster: last_row.text.len(), // beyond the text range
                 direction: glyph.direction,
                 advance_in_ems: glyph.advance_in_ems,
@@ -2174,6 +2206,8 @@ struct VisualGrapheme {
 
 #[derive(Clone, Debug)]
 pub struct LaidoutGlyph {
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub web_fallback: Option<super::web_fallback::WebFallbackGlyphId>,
     pub origin_in_lpxs: Point<f32>,
     pub font: Rc<Font>,
     pub font_size_in_lpxs: f32,
@@ -2186,6 +2220,15 @@ pub struct LaidoutGlyph {
 }
 
 impl LaidoutGlyph {
+    pub fn is_web_fallback(&self) -> bool {
+        #[cfg(any(target_arch = "wasm32", test))]
+        { self.web_fallback.is_some() }
+        #[cfg(not(any(target_arch = "wasm32", test)))]
+        { false }
+    }
+
+    pub fn is_missing(&self) -> bool { self.id == 0 && !self.is_web_fallback() }
+
     pub fn advance_in_lpxs(&self) -> f32 {
         self.advance_in_ems * self.font_size_in_lpxs
     }
@@ -2207,6 +2250,10 @@ impl LaidoutGlyph {
     }
 
     pub fn rasterize(&self, dpx_per_em: f32) -> Option<RasterizedGlyph> {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(id) = self.web_fallback { return self.font.rasterize_web_fallback(id, dpx_per_em); }
+        #[cfg(all(not(target_arch = "wasm32"), test))]
+        if self.is_web_fallback() { return None; }
         self.font.rasterize_glyph(self.id, dpx_per_em)
     }
 }
@@ -2533,6 +2580,11 @@ mod tests {
 
     fn real_font_layouter() -> Layouter {
         let mut layouter = Layouter::new(Settings::default());
+        define_test_fonts(&mut layouter);
+        layouter
+    }
+
+    fn define_test_fonts(layouter: &mut Layouter) {
         let resources =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../widgets/resources");
         for (family_id, font_id, file) in [
@@ -2562,7 +2614,6 @@ mod tests {
                 },
             );
         }
-        layouter
     }
 
     fn get_test_style(family: u64) -> Style {
@@ -2584,6 +2635,64 @@ mod tests {
             style: get_test_style(family),
             options,
         })
+    }
+
+    #[test]
+    fn web_fallback_shaping_preserves_cluster_boundaries_wrapping_selection_and_rtl() {
+        use super::{Cursor, Direction, Selection};
+        use crate::text::web_fallback::{TestHost, WebFallbackTable};
+        use std::{cell::RefCell, collections::HashSet};
+        let host = Rc::new(TestHost { available: true, ..Default::default() });
+        let table = Rc::new(RefCell::new(WebFallbackTable::new_with_host(host.clone())));
+        let mut layouter = Layouter::new_with_web_fallback(Settings::default(), table.clone());
+        define_test_fonts(&mut layouter);
+        layouter.record_glyphs(true);
+        assert!(Rc::ptr_eq(layouter.web_fallback(), &table));
+        let text = "🎈 Balloons 🌩️ ✦ 👨‍👩‍👧‍👦";
+        let layout = layout_text(&mut layouter, LATIN_FAMILY, text, LayoutOptions::default());
+        let row = &layout.rows[0];
+        let fallback: Vec<_> = row.glyphs.iter().filter(|g| g.is_web_fallback()).collect();
+        assert_eq!(fallback.len(), 4);
+        for (glyph, cluster) in fallback.iter().zip(["🎈", "🌩️", "✦", "👨‍👩‍👧‍👦"]) {
+            let start = text.find(cluster).unwrap();
+            let end = start + cluster.len();
+            assert_eq!(glyph.cluster, start);
+            assert_eq!(row.glyphs.iter().filter(|g| (start..end).contains(&g.cluster)).count(), 1);
+            let table = table.as_ref().borrow();
+            let entry = table.get(glyph.web_fallback.unwrap()).unwrap();
+            assert_eq!(&*entry.cluster, cluster);
+            assert_eq!(entry.style.prefer_emoji, cluster != "✦");
+            assert_eq!(glyph.advance_in_ems, if cluster == "✦" { 0.75 } else { 1.25 });
+            let cursor = |index| Cursor { index, prefer_next_row: false };
+            for index in [start, end] {
+                assert_eq!(layout.position_to_cursor(layout.cursor_to_position(cursor(index))).index, index);
+            }
+            let spans = layout.selection_rects(Selection { anchor: cursor(start), cursor: cursor(end) });
+            assert_eq!(spans.len(), 1);
+            assert!((spans[0].rect_in_lpxs.size.width - glyph.advance_in_lpxs()).abs() < 0.001);
+        }
+        assert_eq!(row.width_in_lpxs, row.glyphs.iter().map(|g| g.advance_in_lpxs()).sum::<f32>());
+        assert!(!layout.has_missing_glyph);
+        let width = fallback[0].advance_in_lpxs() * 1.5;
+        let wrapped = layout_text(&mut layouter, LATIN_FAMILY, "🌩️ 👨‍👩‍👧‍👦", wrapping_options(width));
+        assert_eq!(wrapped.rows.len(), 2);
+        for (row, cluster) in wrapped.rows.iter().zip(["🌩️", "👨‍👩‍👧‍👦"]) {
+            assert_eq!(row.text.trim(), cluster);
+            assert_eq!(row.glyphs.iter().filter(|g| g.is_web_fallback()).count(), 1);
+        }
+        let symbols = layout_text(&mut layouter, LATIN_FAMILY, "New things ✦", Default::default());
+        assert_eq!(symbols.rows[0].glyphs.last().unwrap().web_fallback, fallback[2].web_fallback);
+        let rtl_text = "A אב B";
+        let rtl = layout_text(&mut layouter, LATIN_FAMILY, rtl_text, Default::default());
+        let offsets: Vec<_> = rtl.rows[0].glyphs.iter().filter(|g| g.direction == Direction::Rtl && g.is_web_fallback()).map(|g| g.cluster).collect();
+        assert_eq!(offsets, [rtl_text.find('ב').unwrap(), rtl_text.find('א').unwrap()]);
+        assert!(!rtl.has_missing_glyph && !wrapped.has_missing_glyph && !symbols.has_missing_glyph);
+        assert_eq!(layouter.missing_glyphs(), 0);
+        let recorded = layouter.take_recorded_glyphs();
+        assert!(!recorded.is_empty());
+        assert!(recorded.iter().all(|face| !face.glyphs.contains(&0)));
+        let measures = host.measures.borrow();
+        assert_eq!(measures.iter().collect::<HashSet<_>>().len(), measures.len(), "measure once per cluster and style");
     }
 
     fn wrapping_options(max_width: f32) -> LayoutOptions {

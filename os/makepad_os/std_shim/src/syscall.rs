@@ -1,0 +1,327 @@
+//! Clocks, the scheduler's few questions, `syscall(2)` for the calls `std` makes directly
+//! (the futex above all), and the process's fixed identity.
+
+use crate::pthread::{futex_wait, futex_wake, sleep_ns};
+use crate::{fail, pal, set_errno, EAGAIN, EFAULT, EINVAL, ENOSYS, EPERM, ESRCH, ETIMEDOUT};
+use core::ffi::{c_char, c_int, c_long, c_void};
+
+/// The one process there is.
+pub(crate) const PID: c_int = 2;
+
+const CLOCK_REALTIME: c_int = 0;
+const CLOCK_REALTIME_COARSE: c_int = 5;
+pub(crate) const CLOCK_THREAD_CPUTIME_ID: c_int = 3;
+const TIMER_ABSTIME: c_int = 1;
+const NS: u64 = 1_000_000_000;
+
+#[repr(C)]
+pub struct Timespec {
+    sec: i64,
+    nsec: i64,
+}
+
+fn now_ns(clock: c_int) -> u64 {
+    let pal = pal();
+    if clock != CLOCK_REALTIME && clock != CLOCK_REALTIME_COARSE {
+        return (pal.monotonic_ns)();
+    }
+    // The kernel's wall clock is whole seconds: the UTC second the machine started in plus
+    // the monotonic clock's seconds. So the monotonic clock's fraction is the wall clock's
+    // too, as long as both are read inside one second; a second that ticks in between is
+    // read again (once is enough: the next tick is a second away).
+    loop {
+        let secs = (pal.wall_clock_secs)();
+        let monotonic = (pal.monotonic_ns)();
+        if (pal.wall_clock_secs)() == secs {
+            return secs * NS + monotonic % NS;
+        }
+    }
+}
+
+/// Nanoseconds of a `timespec`; `None` for one that is no time.
+unsafe fn timespec_ns(ts: *const Timespec) -> Option<u64> {
+    let (sec, nsec) = ((*ts).sec, (*ts).nsec);
+    if sec < 0 || !(0..NS as i64).contains(&nsec) {
+        return None;
+    }
+    Some((sec as u64).saturating_mul(NS).saturating_add(nsec as u64))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn clock_gettime(clock: c_int, out: *mut Timespec) -> c_int {
+    if !(0..=11).contains(&clock) {
+        return fail(EINVAL);
+    }
+    let now = now_ns(clock);
+    out.write(Timespec { sec: (now / NS) as i64, nsec: (now % NS) as i64 });
+    0
+}
+
+/// Returns its error instead of setting `errno`, as POSIX has it.
+#[no_mangle]
+pub unsafe extern "C" fn clock_nanosleep(clock: c_int, flags: c_int, request: *const Timespec, _remain: *mut Timespec) -> c_int {
+    if request.is_null() {
+        return EFAULT;
+    }
+    let Some(ns) = timespec_ns(request) else { return EINVAL };
+    sleep_ns(if flags & TIMER_ABSTIME != 0 { ns.saturating_sub(now_ns(clock)) } else { ns });
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn sched_yield() -> c_int {
+    (pal().thread_yield)();
+    0
+}
+
+/// Every core, as far as a thread count goes.
+#[no_mangle]
+pub unsafe extern "C" fn sched_getaffinity(_pid: c_int, len: usize, mask: *mut u8) -> c_int {
+    let cpus = pal().cpu_count as usize;
+    if len * 8 < cpus {
+        return fail(EINVAL);
+    }
+    crate::mem::memset(mask as *mut c_void, 0, len);
+    for cpu in 0..cpus {
+        *mask.add(cpu / 8) |= 1 << (cpu % 8);
+    }
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn sched_getscheduler(_pid: c_int) -> c_int {
+    0 // SCHED_OTHER
+}
+
+/// A thread's class is the kernel's choice of core for it.
+#[no_mangle]
+pub extern "C" fn sched_setscheduler(_pid: c_int, _policy: c_int, _param: *const c_void) -> c_int {
+    fail(EPERM)
+}
+
+#[no_mangle]
+pub extern "C" fn getpriority(_which: c_int, _who: c_int) -> c_int {
+    set_errno(0);
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn setpriority(_which: c_int, _who: c_int, _priority: c_int) -> c_int {
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn sysconf(name: c_int) -> c_long {
+    let table = pal();
+    match name {
+        2 => 100,                                                   // _SC_CLK_TCK
+        4 => 1024,                                                  // _SC_OPEN_MAX
+        30 => 4096,                                                 // _SC_PAGESIZE
+        75 => 16384,                                                // _SC_THREAD_STACK_MIN
+        83 | 84 => table.cpu_count as c_long,                       // _SC_NPROCESSORS_CONF, _ONLN
+        85 | 86 => (table.total_ram_bytes / table.page_size) as c_long, // _SC_PHYS_PAGES, _SC_AVPHYS_PAGES
+        249 => 2048,                                                // _SC_MINSIGSTKSZ
+        250 => 8192,                                                // _SC_SIGSTKSZ
+        _ => {
+            set_errno(EINVAL);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn getauxval(kind: u64) -> u64 {
+    match kind {
+        6 => 4096, // AT_PAGESZ
+        _ => {
+            set_errno(crate::ENOENT);
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn getrandom(out: *mut c_void, len: usize, _flags: u32) -> isize {
+    (pal().getrandom)(out as *mut u8, len) as isize
+}
+
+#[repr(C)]
+pub struct Rlimit {
+    current: u64,
+    max: u64,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn getrlimit(resource: c_int, out: *mut Rlimit) -> c_int {
+    const INFINITY: u64 = u64::MAX;
+    out.write(match resource {
+        3 => Rlimit { current: makepad_os_core::abi::JIT_STACK_DEFAULT as u64, max: makepad_os_core::abi::JIT_STACK_MAX as u64 }, // RLIMIT_STACK
+        7 => Rlimit { current: 1024, max: 1024 },                                                                             // RLIMIT_NOFILE
+        _ => Rlimit { current: INFINITY, max: INFINITY },
+    });
+    0
+}
+
+/// `struct rusage` (Linux x86-64): two `timeval`s and 14 counters.
+#[repr(C)]
+pub struct Rusage {
+    words: [i64; 18],
+}
+
+/// No resource accounting: every time and counter reads 0.
+#[no_mangle]
+pub unsafe extern "C" fn getrusage(_who: c_int, out: *mut Rusage) -> c_int {
+    if out.is_null() {
+        return fail(EFAULT);
+    }
+    out.write(Rusage { words: [0; 18] });
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn prctl(option: c_int, arg: usize, _a3: usize, _a4: usize, _a5: usize) -> c_int {
+    if option == 15 {
+        // PR_SET_NAME
+        let name = crate::cstr(arg as *const c_char);
+        (pal().thread_set_name)(name.as_ptr(), name.len());
+    }
+    0
+}
+
+/// The C library the image's code was built for.
+#[no_mangle]
+pub extern "C" fn gnu_get_libc_version() -> *const c_char {
+    c"2.39".as_ptr()
+}
+
+#[no_mangle]
+pub extern "C" fn getpid() -> c_int {
+    PID
+}
+
+#[no_mangle]
+pub extern "C" fn getppid() -> c_int {
+    1
+}
+
+#[no_mangle]
+pub extern "C" fn gettid() -> c_int {
+    crate::pthread::pthread_self() as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn getuid() -> u32 {
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn getpgid(_pid: c_int) -> c_int {
+    PID
+}
+
+#[no_mangle]
+pub extern "C" fn getsid(_pid: c_int) -> c_int {
+    PID
+}
+
+#[repr(C)]
+pub struct IoVec {
+    pub base: *mut u8,
+    pub len: usize,
+}
+
+/// Reads this process's own memory without faulting on what is not there: how a fault
+/// handler looks at an address it does not trust.
+#[no_mangle]
+pub unsafe extern "C" fn process_vm_readv(pid: c_int, local: *const IoVec, local_count: u64, remote: *const IoVec, remote_count: u64, _flags: u64) -> isize {
+    if pid != PID {
+        return crate::fail_long(ESRCH);
+    }
+    let (mut done, mut li, mut lo) = (0usize, 0u64, 0usize);
+    for ri in 0..remote_count {
+        let source = &*remote.add(ri as usize);
+        let mut taken = 0;
+        while taken < source.len && li < local_count {
+            let target = &*local.add(li as usize);
+            let piece = (source.len - taken).min(target.len - lo);
+            if piece != 0 && !crate::pthread::copy_guarded(target.base.add(lo), source.base.add(taken), piece) {
+                return if done != 0 { done as isize } else { crate::fail_long(EFAULT) };
+            }
+            done += piece;
+            taken += piece;
+            lo += piece;
+            if lo == target.len {
+                li += 1;
+                lo = 0;
+            }
+        }
+    }
+    done as isize
+}
+
+const FUTEX_WAIT: c_int = 0;
+const FUTEX_WAKE: c_int = 1;
+const FUTEX_WAIT_BITSET: c_int = 9;
+const FUTEX_WAKE_BITSET: c_int = 10;
+const FUTEX_CLOCK_REALTIME: c_int = 256;
+
+/// `futex(2)`: the wait and wake operations, which is what locks are built from.
+unsafe fn futex(word: *const u32, op: c_int, value: u32, timeout: *const Timespec) -> c_long {
+    match op & 0x7F {
+        FUTEX_WAIT | FUTEX_WAIT_BITSET => {
+            let timeout_ns = if timeout.is_null() {
+                -1
+            } else {
+                let Some(ns) = timespec_ns(timeout) else { return c_long::from(fail(EINVAL)) };
+                // FUTEX_WAIT counts from now; the bitset form names a moment.
+                let relative = if op & 0x7F == FUTEX_WAIT { ns } else { ns.saturating_sub(now_ns(if op & FUTEX_CLOCK_REALTIME != 0 { CLOCK_REALTIME } else { 1 })) };
+                if relative == 0 {
+                    return c_long::from(fail(if word.read_volatile() == value { ETIMEDOUT } else { EAGAIN }));
+                }
+                relative.min(i64::MAX as u64) as i64
+            };
+            match futex_wait(word, value, timeout_ns) {
+                0 => 0,
+                e => c_long::from(fail(-e)),
+            }
+        }
+        FUTEX_WAKE | FUTEX_WAKE_BITSET => c_long::from(futex_wake(word, value.min(i32::MAX as u32))),
+        _ => c_long::from(fail(ENOSYS)),
+    }
+}
+
+/// `syscall(2)` for the numbers the image's code uses directly; the others do not exist
+/// (`ENOSYS`), which is what that code falls back from.
+#[no_mangle]
+pub unsafe extern "C" fn syscall(number: c_long, a1: usize, a2: usize, a3: usize, a4: usize, _a5: usize, _a6: usize) -> c_long {
+    #[cfg(target_arch = "x86_64")]
+    match number {
+        24 => c_long::from(sched_yield()),
+        39 => c_long::from(PID),
+        186 => c_long::from(gettid()),
+        202 => futex(a1 as *const u32, a2 as c_int, a3 as u32, a4 as *const Timespec),
+        228 => c_long::from(clock_gettime(a1 as c_int, a2 as *mut Timespec)),
+        318 => getrandom(a1 as *mut c_void, a2, a3 as u32) as c_long,
+        _ => c_long::from(fail(ENOSYS)),
+    }
+    #[cfg(target_arch = "aarch64")]
+    match number {
+        98 => futex(a1 as *const u32, a2 as c_int, a3 as u32, a4 as *const Timespec),
+        113 => c_long::from(clock_gettime(a1 as c_int, a2 as *mut Timespec)),
+        124 => c_long::from(sched_yield()),
+        // LLVM libunwind probes readable code pages via SYS_rt_sigprocmask(-1, addr, NULL, 8)
+        // and treats errno == EFAULT as unreadable.
+        135 if a1 as isize == -1 && a2 != 0 => {
+            let mut probe = 0u8;
+            if crate::pthread::copy_guarded(&mut probe, a2 as *const u8, 1) {
+                c_long::from(fail(EINVAL))
+            } else {
+                c_long::from(fail(EFAULT))
+            }
+        }
+        172 => c_long::from(PID),
+        178 => c_long::from(gettid()),
+        278 => getrandom(a1 as *mut c_void, a2, a3 as u32) as c_long,
+        _ => c_long::from(fail(ENOSYS)),
+    }
+}

@@ -18,7 +18,7 @@
 //! in the kernel and kills every process in the job.
 
 use std::io;
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Child, Command};
 // nvidia-smi is the only caller; a Mac with the Metal probe has none.
 #[cfg(not(all(target_os = "macos", feature = "ai-common")))]
 use std::process::{Output, Stdio};
@@ -38,7 +38,8 @@ pub(crate) fn spawn(command: &mut Command) -> io::Result<Child> {
 }
 
 /// Equivalent to [`Command::status`], through the contained spawn path.
-pub(crate) fn status(command: &mut Command) -> io::Result<ExitStatus> {
+#[cfg(feature = "server")]
+pub(crate) fn status(command: &mut Command) -> io::Result<std::process::ExitStatus> {
     spawn(command)?.wait()
 }
 
@@ -55,6 +56,7 @@ pub(crate) fn output(command: &mut Command) -> io::Result<Output> {
 /// Force-kills the whole Unix process group, with direct-child fallback when
 /// the best-effort `setpgid` setup failed. Other platforms retain the direct
 /// child kill; Windows descendants remain contained by the service Job.
+#[cfg(any(feature = "server", all(test, unix)))]
 pub(crate) fn kill_tree(child: &mut Child) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -118,7 +120,7 @@ fn configure(_command: &mut Command) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, any(target_os = "linux", feature = "server", test)))]
 mod unix {
     pub(super) const SIGKILL: i32 = 9;
 

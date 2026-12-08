@@ -191,18 +191,21 @@ pub fn ecdh_p256(key: &[u8; 97], peer_point: &[u8]) -> io::Result<[u8; 32]> {
     }
 }
 
-pub(super) struct NativeAes128Ecb(*mut c_void);
+pub(super) type NativeAes128Ecb = NativeAesEcb<16>;
+pub(super) type NativeAes256Ecb = NativeAesEcb<32>;
+
+pub(super) struct NativeAesEcb<const KEY_LEN: usize>(*mut c_void);
 
 // SAFETY: CommonCrypto permits sequential use across threads. The handle is exclusively owned.
-unsafe impl Send for NativeAes128Ecb {}
+unsafe impl<const KEY_LEN: usize> Send for NativeAesEcb<KEY_LEN> {}
 
-impl NativeAes128Ecb {
-    pub(super) fn new(key: &[u8; 16]) -> io::Result<Self> {
+impl<const KEY_LEN: usize> NativeAesEcb<KEY_LEN> {
+    pub(super) fn new(key: &[u8; KEY_LEN]) -> io::Result<Self> {
         const CC_ENCRYPT: u32 = 0;
         const CC_ALGORITHM_AES: u32 = 0;
         const CC_OPTION_ECB_MODE: u32 = 2;
         let mut handle = ptr::null_mut();
-        // SAFETY: CommonCrypto reads the 16-byte key and writes the new handle. ECB needs no IV.
+        // SAFETY: CommonCrypto reads the supplied key and writes the new handle. ECB needs no IV.
         let status = unsafe {
             CCCryptorCreate(CC_ENCRYPT, CC_ALGORITHM_AES, CC_OPTION_ECB_MODE,
                 key.as_ptr(), key.len(), ptr::null(), &mut handle)
@@ -233,7 +236,7 @@ impl NativeAes128Ecb {
     }
 }
 
-impl Drop for NativeAes128Ecb {
+impl<const KEY_LEN: usize> Drop for NativeAesEcb<KEY_LEN> {
     fn drop(&mut self) {
         // SAFETY: this value owns the handle from CCCryptorCreate and releases it once.
         unsafe { CCCryptorRelease(self.0) };

@@ -17,7 +17,7 @@ mod fonts;
 #[cfg(not(target_os = "android"))]
 pub(crate) mod gl_interop;
 mod hosted;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 pub(crate) mod linux;
 pub(crate) mod loop_watch;
 mod media;
@@ -127,6 +127,9 @@ pub struct HalClient {
     pub(crate) externally_driven: bool,
     /// the open session: its id and the backend's capabilities
     pub(crate) info: Option<HalInfo>,
+    /// The payload compilers of dialects the tree's own backends do not cover
+    /// (`Cx::register_draw_dialect`), by dialect.
+    pub(crate) draw_dialects: Vec<(u32, u64)>,
     /// memory `hal_pump` writes events into, kept between turns
     pub(crate) events: Option<EventStore>,
     pub(crate) frames: FrameBuilder,
@@ -250,7 +253,7 @@ pub struct HalClient {
     /// entries whose real-time code Relax still compiles: they go to the HAL once it is ready
     #[cfg(relax)]
     pub(crate) audio_waiting: Vec<media::AudioWaiting>,
-    #[cfg(any(target_vendor = "apple", target_os = "windows", target_os = "linux"))]
+    #[cfg(any(target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(makepad_os))))]
     pub(crate) game: media::GameClient,
     pub(crate) camera: camera::CameraClient,
     /// videos the app's own decoder plays, and the ones the HAL's native player plays
@@ -280,6 +283,7 @@ impl Default for HalClient {
         Self {
             externally_driven: false,
             info: None,
+            draw_dialects: Vec::new(),
             events: None,
             frames: FrameBuilder::default(),
             a11y_present_waiters: Vec::new(),
@@ -346,7 +350,7 @@ impl Default for HalClient {
             retired_ctx: Vec::new(),
             #[cfg(relax)]
             audio_waiting: Vec::new(),
-            #[cfg(any(target_vendor = "apple", target_os = "windows", target_os = "linux"))]
+            #[cfg(any(target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(makepad_os))))]
             game: Default::default(),
             camera: Default::default(),
             software_videos: HashMap::new(),

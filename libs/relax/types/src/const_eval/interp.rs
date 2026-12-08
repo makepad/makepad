@@ -390,9 +390,9 @@ impl<'a> Interp<'a> {
         let env = crate::tcx::TypingEnv { limit: crate::tcx::RecursionLimit::for_item(prog, body.def), param_env: body.param_env.unwrap_or_default(), mode: crate::tcx::TypingMode::borrowck(tcx, prog, body.def) };
         let eval = crate::tcx::EvalCx::new(prog, tcx, env, &state);
         let root = match BuildRoot::new(BuildCx { prog, tcx, env, eval: &eval }, &body) { Ok(r) => r, Err(e) => return unsupported(format!("build root: {e}")) };
-        let owner = match prog.def_id_to_node_id.get(&def) {
-            Some((_, relax_front::def_collector::NodeId::AnonConst(expr))) if prog.def(def).kind == DefKind::AnonConst => crate::borrowck::body::CheckedBody { owner: def, kind: crate::borrowck::body::BodyKind::AnonConst(*expr) },
-            Some((_, relax_front::def_collector::NodeId::InlineConst(expr))) => crate::borrowck::body::CheckedBody { owner: typeck_root, kind: crate::borrowck::body::BodyKind::InlineConst(*expr) },
+        let owner = match prog.def_node(def) {
+            Some((_, relax_front::def_collector::NodeId::AnonConst(expr))) if prog.def(def).kind == DefKind::AnonConst => crate::borrowck::body::CheckedBody { owner: def, kind: crate::borrowck::body::BodyKind::AnonConst(expr) },
+            Some((_, relax_front::def_collector::NodeId::InlineConst(expr))) => crate::borrowck::body::CheckedBody { owner: typeck_root, kind: crate::borrowck::body::BodyKind::InlineConst(expr) },
             _ => match crate::borrowck::body::CheckedBody::item(prog, def) { Some(o) => o, None => return unsupported("not a body owner") },
         };
         let mut mir = match build_mir(&root, owner) { Ok(m) => m, Err(e) => return unsupported(format!("build: {:?}", e.reason)) };
@@ -438,7 +438,7 @@ impl<'a> Interp<'a> {
         if let Some(r) = self.consts.get(&key) { return r.map_err(|_| Stop::Referenced); }
         if self.nesting > 16 { return unsupported("nested constants"); }
         let body = self.body_of(def, args)?;
-        if root { self.frames_root_ty = Some(body.local_decls[0].ty); }
+        if root { self.frames_root_ty = Some(body.local_decls.ty_at(0)); }
         // (a nested constant runs on a stack of its own; the root's failing frames stay for its span;
         // it counts its own steps, and its long-running reports are its own check's)
         let saved = if root { Vec::new() } else { std::mem::take(&mut self.frames) };
@@ -456,7 +456,7 @@ impl<'a> Interp<'a> {
 
     /// Runs a constant-like body (no arguments) to completion; returns the allocation of its value.
     fn run_body(&mut self, body: Rc<Body>) -> R<u32> {
-        let ty = body.local_decls[0].ty;
+        let ty = body.local_decls.ty_at(0);
         let (size, align) = self.size_align(ty)?;
         let ret = self.alloc(Alloc::new(size, align, Kind::Global));
         let place = MPlace { ptr: Ptr { prov: Some(Prov { alloc: ret, shared: false }), off: 0 }, meta: None, ty, variant: None, packed: None };
@@ -548,7 +548,7 @@ impl<'a> Interp<'a> {
         };
         for i in 0..n {
             if i == 0 || i <= body.arg_count as usize || !has_storage[i] {
-                let (size, align) = self.size_align(body.local_decls[i].ty)?;
+                let (size, align) = self.size_align(body.local_decls.ty_at(i))?;
                 locals[i] = Some(self.alloc(Alloc::new(size, align, Kind::Stack)));
             }
         }
@@ -764,12 +764,15 @@ impl<'a> Interp<'a> {
         let f = self.frames.last().unwrap();
         let Some(a) = f.locals[l.0 as usize] else { return ub("accessing a dead local variable") };
         if !self.allocs[a as usize].live { return ub("accessing a dead local variable"); }
-        Ok(MPlace { ptr: Ptr { prov: Some(Prov { alloc: a, shared: false }), off: 0 }, meta: None, ty: f.body.local_decls[l.0 as usize].ty, variant: None, packed: None })
+        Ok(MPlace { ptr: Ptr { prov: Some(Prov { alloc: a, shared: false }), off: 0 }, meta: None, ty: f.body.local_decls.ty(l), variant: None, packed: None })
     }
 
     fn eval_place(&mut self, place: &Place) -> R<MPlace> {
         let mut p = self.local_place(place.local)?;
-        for elem in &place.projection {
+        if place.proj.is_empty() { return Ok(p); }
+        // The place is the current frame's; its projection lives in that body's table.
+        let body = Rc::clone(&self.frames.last().unwrap().body);
+        for elem in body.projs.elems(place.proj) {
             p = match elem {
                 PlaceElem::Deref => {
                     let pointee = match self.tcx.tys.kind(p.ty) {

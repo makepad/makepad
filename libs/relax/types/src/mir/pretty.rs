@@ -6,11 +6,13 @@ use crate::tcx::Tcx;
 use std::fmt::Write;
 
 pub fn print_body(prog: &Program, tcx: &Tcx, name: &str, body: &Body) -> String {
-    Printer { prog, tcx }.body(name, body)
+    Printer { prog, tcx, projs: &body.projs }.body(name, body)
 }
 struct Printer<'a> {
     prog: &'a Program,
     tcx: &'a Tcx,
+    /// The printed body's projections.
+    projs: &'a ProjTable,
 }
 impl Printer<'_> {
     fn ty(&self, ty: TyId) -> String {
@@ -34,16 +36,17 @@ impl Printer<'_> {
             if i != 1 {
                 s.push_str(", ");
             }
-            let ty = body.local_decls.get(i).map(|d| self.ty(d.ty)).unwrap_or_else(|| "<missing>".into());
+            let ty = body.local_decls.get_ty(i).map(|ty| self.ty(ty)).unwrap_or_else(|| "<missing>".into());
             write!(s, "_{i}: {ty}").unwrap();
         }
-        let ret = body.local_decls.first().map(|d| self.ty(d.ty)).unwrap_or_else(|| "<missing>".into());
+        let ret = body.local_decls.get_ty(0).map(|ty| self.ty(ty)).unwrap_or_else(|| "<missing>".into());
         writeln!(s, ") -> {ret} {{").unwrap();
-        for (i, decl) in body.local_decls.iter().enumerate() {
+        for i in 0..body.local_decls.len() {
             if i != 0 && i <= body.arg_count as usize {
                 continue;
             }
-            writeln!(s, "    let {}_{i}: {};", if decl.mutability == Mutability::Mut { "mut " } else { "" }, self.ty(decl.ty)).unwrap();
+            let mutability = body.local_decls.flags_at(i).mutability();
+            writeln!(s, "    let {}_{i}: {};", if mutability == Mutability::Mut { "mut " } else { "" }, self.ty(body.local_decls.ty_at(i))).unwrap();
         }
         for (i, annotation) in body.user_type_annotations.iter().enumerate() {
             writeln!(s, "    user_ty#{i}: {:?} // inferred {}", annotation.user_ty.value.kind, self.ty(annotation.inferred_ty)).unwrap();
@@ -68,13 +71,13 @@ impl Printer<'_> {
         s.push_str("}\n");
         for (i, promoted) in body.promoted.iter().enumerate() {
             s.push('\n');
-            s.push_str(&self.body(&format!("{name}::promoted[{i}]"), promoted));
+            s.push_str(&Printer { prog: self.prog, tcx: self.tcx, projs: &promoted.projs }.body(&format!("{name}::promoted[{i}]"), promoted));
         }
         s
     }
     fn place(&self, place: &Place) -> String {
         let mut s = format!("_{}", place.local.0);
-        for elem in &place.projection {
+        for elem in self.projs.elems(place.proj) {
             s = match elem {
                 PlaceElem::Deref => format!("(*{s})"),
                 PlaceElem::Field(field, ty) => format!("({s}.{}: {})", field.0, self.ty(*ty)),

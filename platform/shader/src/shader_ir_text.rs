@@ -5,6 +5,7 @@
 use relax_api::relax_api;
 
 use crate::shader_ir::*;
+use crate::shader_ir_compute_text::{metal_cm_coords, metal_cm_shape};
 use crate::shader_output::{pick_twin_name, glsl_texture_uniform_name, TextureType};
 use makepad_live_id::{id, LiveId};
 use std::fmt::Write;
@@ -128,6 +129,13 @@ impl<'a> TextCx<'a> {
     pub fn scalar_name(&self, s: IrScalar) -> &'static str {
         match self.dialect {
             Dialect::Wgsl => match s {
+                IrScalar::BF16 => "bf16",
+                IrScalar::I8 => "i8",
+                IrScalar::U8 => "u8",
+                IrScalar::I16 => "i16",
+                IrScalar::U16 => "u16",
+                IrScalar::I64 => "i64",
+                IrScalar::U64 => "u64",
                 IrScalar::Bool => "bool",
                 IrScalar::F32 => "f32",
                 IrScalar::F16 => "f16",
@@ -135,12 +143,26 @@ impl<'a> TextCx<'a> {
                 IrScalar::U32 => "u32",
             },
             Dialect::Glsl | Dialect::Hlsl => match s {
+                IrScalar::BF16 => "bfloat16_t",
+                IrScalar::I8 => "int8_t",
+                IrScalar::U8 => "uint8_t",
+                IrScalar::I16 => "int16_t",
+                IrScalar::U16 => "uint16_t",
+                IrScalar::I64 => "int64_t",
+                IrScalar::U64 => "uint64_t",
                 IrScalar::Bool => "bool",
                 IrScalar::F32 | IrScalar::F16 => "float",
                 IrScalar::I32 => "int",
                 IrScalar::U32 => "uint",
             },
             Dialect::Metal => match s {
+                IrScalar::BF16 => "bfloat",
+                IrScalar::I8 => "char",
+                IrScalar::U8 => "uchar",
+                IrScalar::I16 => "short",
+                IrScalar::U16 => "ushort",
+                IrScalar::I64 => "long",
+                IrScalar::U64 => "ulong",
                 IrScalar::Bool => "bool",
                 IrScalar::F32 => "float",
                 IrScalar::F16 => "half",
@@ -188,12 +210,14 @@ impl<'a> TextCx<'a> {
                     IrScalar::I32 => format!("vec{}i", n),
                     IrScalar::U32 => format!("vec{}u", n),
                     IrScalar::Bool => format!("vec{}<bool>", n),
+                    _ => format!("vec{n}<{}>", self.scalar_name(*s)),
                 },
                 Dialect::Glsl => match s {
                     IrScalar::F32 | IrScalar::F16 => format!("vec{}", n),
                     IrScalar::I32 => format!("ivec{}", n),
                     IrScalar::U32 => format!("uvec{}", n),
                     IrScalar::Bool => format!("bvec{}", n),
+                    _ => format!("{}{n}", self.scalar_name(*s)),
                 },
                 Dialect::Hlsl | Dialect::Metal => format!("{}{}", self.scalar_name(*s), n),
             },
@@ -224,7 +248,8 @@ impl<'a> TextCx<'a> {
                 Dialect::Metal => format!("array<{}, {}>", self.ty_name(*e), n),
             },
             IrTy::Struct(s) => self.struct_name(*s),
-            IrTy::CooperativeMatrix(_) => unreachable!("cooperative matrices are compute SPIR-V types"),
+            IrTy::CooperativeMatrix(cm) if self.metal() => format!("_mp_cm_{}", metal_cm_shape(*cm)),
+            IrTy::CooperativeMatrix(_) => unreachable!("unsupported matrix target rejected by compute layout"),
             IrTy::Texture(tt) => match self.dialect {
                 Dialect::Wgsl => wgsl_texture_type(*tt).to_string(),
                 Dialect::Glsl => self.glsl_sampler_type(*tt).to_string(),
@@ -294,6 +319,10 @@ impl<'a> TextCx<'a> {
                         match (self.metal(), scalar) {
                             (true, IrScalar::F32) => format!("as_type<float>({bits})"),
                             (true, IrScalar::I32) => format!("as_type<int>({bits})"),
+                            (true, IrScalar::I64 | IrScalar::U64) => {
+                                let wide = format!("(ulong({bits}) | (ulong(_mp.kp[{}]) << 32u))", word + 1);
+                                if scalar == IrScalar::I64 { format!("as_type<long>({wide})") } else { wide }
+                            }
                             (false, IrScalar::F32) => format!("asfloat({bits})"),
                             (false, IrScalar::I32) => format!("asint({bits})"),
                             (true, IrScalar::F16) => format!("as_type<half2>({bits})[{}]", (byte % 4) / 2),
@@ -445,6 +474,26 @@ impl<'a> TextCx<'a> {
                     format!("{}i", v)
                 }
             }
+            IrLit::BF16(v) => format!("{}({})", self.scalar_name(IrScalar::BF16), f32_text(v)),
+            IrLit::I8(v) => format!("{}({v})", self.scalar_name(IrScalar::I8)),
+            IrLit::U8(v) => format!("{}({v})", self.scalar_name(IrScalar::U8)),
+            IrLit::I16(v) => format!("{}({v})", self.scalar_name(IrScalar::I16)),
+            IrLit::U16(v) => format!("{}({v})", self.scalar_name(IrScalar::U16)),
+            IrLit::I64(i64::MIN) => match self.dialect {
+                Dialect::Metal => "(-9223372036854775807L - 1L)".to_string(),
+                Dialect::Glsl | Dialect::Hlsl => "(-9223372036854775807LL - 1LL)".to_string(),
+                Dialect::Wgsl => "i64(-9223372036854775807 - 1)".to_string(),
+            },
+            IrLit::I64(v) => match self.dialect {
+                Dialect::Metal => format!("{v}L"),
+                Dialect::Glsl | Dialect::Hlsl => format!("{v}LL"),
+                Dialect::Wgsl => format!("i64({v})"),
+            },
+            IrLit::U64(v) => match self.dialect {
+                Dialect::Metal => format!("{v}UL"),
+                Dialect::Glsl | Dialect::Hlsl => format!("{v}ULL"),
+                Dialect::Wgsl => format!("u64({v})"),
+            },
             IrLit::U32(v) => format!("{}u", v),
             IrLit::AbstractInt(v) => format!("{}", v),
             IrLit::AbstractFloat(v) => wgsl_float(v),
@@ -698,9 +747,9 @@ impl<'a> TextCx<'a> {
             IrTy::Scalar(s) | IrTy::Vec(_, s) => {
                 let z = match s {
                     IrScalar::Bool => "false",
-                    IrScalar::F32 | IrScalar::F16 => "0.0",
-                    IrScalar::I32 => "0",
-                    IrScalar::U32 => "0u",
+                    IrScalar::F32 | IrScalar::F16 | IrScalar::BF16 => "0.0",
+                    IrScalar::I8 | IrScalar::I16 | IrScalar::I32 | IrScalar::I64 => "0",
+                    IrScalar::U8 | IrScalar::U16 | IrScalar::U32 | IrScalar::U64 => "0u",
                 };
                 if matches!(self.m.get(ty), IrTy::Scalar(_)) {
                     z.to_string()
@@ -1369,10 +1418,25 @@ impl<'a> TextCx<'a> {
         let ex = &f.exprs[e as usize];
         let ty = ex.ty;
         Some(match &ex.kind {
+            ExprKind::Convert(src) if matches!(self.m.get(ty), IrTy::CooperativeMatrix(_)) =>
+                self.metal_cm_convert(f, *src, ty),
+            ExprKind::Construct(args) if matches!(self.m.get(ty), IrTy::CooperativeMatrix(_)) => {
+                let IrTy::CooperativeMatrix(cm) = *self.m.get(ty) else { unreachable!() };
+                let v = args.first().map_or_else(|| "0".into(), |a| self.expr(f, *a));
+                format!("_mp_cm_fill_{}({v})", metal_cm_shape(cm))
+            }
             ExprKind::Binary(op, a, b) => {
                 let at = f.exprs[*a as usize].ty;
                 let sa = self.expr(f, *a);
                 let sb = self.expr(f, *b);
+                if self.m.scalar_of(at) == Some(IrScalar::BF16) {
+                    let wide = |t| match self.m.lanes(t) { 0 | 1 => "float".to_owned(), n => format!("float{n}") };
+                    let lhs = format!("{}({sa})", wide(at));
+                    let rhs = format!("{}({sb})", wide(f.exprs[*b as usize].ty));
+                    let expr = if *op == BinOp::Rem { format!("fmod({lhs}, {rhs})") }
+                        else { format!("({lhs} {} {rhs})", op.text()) };
+                    return Some(format!("{}({expr})", self.ty_name(ty)));
+                }
                 if *op == BinOp::Rem && self.m.scalar_of(ty).map(|s| s.is_float()).unwrap_or(false) {
                     let sa = if self.m.lanes(at) < self.m.lanes(ty) { format!("{}({})", self.ty_name(ty), sa) } else { sa };
                     return Some(format!("fmod({}, {})", sa, sb));
@@ -1400,9 +1464,19 @@ impl<'a> TextCx<'a> {
                         return Some(format!("({} {} {})", sa, o, sb));
                     }
                 }
-                format!("({} {} {})", sa, op.text(), sb)
+                let expr = format!("({} {} {})", sa, op.text(), sb);
+                if matches!(self.m.get(ty), IrTy::Scalar(IrScalar::I8 | IrScalar::U8 | IrScalar::I16 | IrScalar::U16)) {
+                    format!("{}({expr})", self.ty_name(ty))
+                } else { expr }
             }
-            ExprKind::Bitcast(a) => format!("as_type<{}>({})", self.ty_name(ty), self.expr(f, *a)),
+            ExprKind::Bitcast(a) => {
+                let from = f.exprs[*a as usize].ty;
+                let value = self.expr(f, *a);
+                if self.m.scalar_of(from).is_some_and(|s| s.width() == 2) && matches!(self.m.scalar_of(ty), Some(IrScalar::U32 | IrScalar::I32)) {
+                    let half_bits = match self.m.lanes(from) { 0 | 1 => "ushort".into(), n => format!("ushort{n}") };
+                    format!("{}(as_type<{half_bits}>({value}))", self.ty_name(ty))
+                } else { format!("as_type<{}>({value})", self.ty_name(ty)) }
+            }
             ExprKind::Construct(args) => {
                 let mut parts = Vec::new();
                 for a in args {
@@ -1410,7 +1484,7 @@ impl<'a> TextCx<'a> {
                 }
                 self.metal_construct(ty, &parts)
             }
-            ExprKind::Builtin(op, args) => return self.metal_builtin(f, *op, args),
+            ExprKind::Builtin(op, args) => return self.metal_builtin(f, *op, args, ty),
             ExprKind::Select(c, t, fl) => {
                 let ct = f.exprs[*c as usize].ty;
                 let cs = self.expr(f, *c);
@@ -1517,8 +1591,58 @@ impl<'a> TextCx<'a> {
         })
     }
 
-    fn metal_builtin(&mut self, f: &IrFunction, op: Builtin, args: &[ExprId]) -> Option<String> {
+    fn metal_cm_scratch(&self) -> String {
+        let elems = self.compute.unwrap().cooperative_matrices.iter().map(|cm| cm.rows * cm.cols).max().unwrap();
+        format!("(_mp._mp_cm_scratch + _mp._subgroup_id * {elems}u)")
+    }
+
+    fn metal_cm_convert(&mut self, f: &IrFunction, src: ExprId, dst: TyId) -> String {
+        let IrTy::CooperativeMatrix(a) = *self.m.get(f.ty_of(src)) else { unreachable!() };
+        let IrTy::CooperativeMatrix(b) = *self.m.get(dst) else { unreachable!() };
+        format!("_mp_cm_convert_{}_{}({}, {}, _mp._subgroup_lane)", metal_cm_shape(a), metal_cm_shape(b),
+            self.expr(f, src), self.metal_cm_scratch())
+    }
+
+    fn metal_builtin(&mut self, f: &IrFunction, op: Builtin, args: &[ExprId], ty: TyId) -> Option<String> {
         let name = match op {
+            Builtin::CooperativeLoad | Builtin::CooperativeStore => {
+                let store = op == Builtin::CooperativeStore;
+                let cm_ty = if store { f.ty_of(args[1]) } else { ty };
+                let IrTy::CooperativeMatrix(cm) = *self.m.get(cm_ty) else { unreachable!() };
+                let scalar = self.scalar_name(cm.scalar.ir_scalar().unwrap());
+                let (g, off) = self.memory_place(f, args[0], true)?;
+                let space = if self.m.globals[g as usize].kind == IrGlobalKind::Io(IrIo::Workgroup) { "threadgroup" } else { "device" };
+                let elem = ir_array_stride(self.m, f.ty_of(args[0]));
+                let qual = if store { "" } else { "const " };
+                let ptr = format!("reinterpret_cast<{qual}{space} {scalar} *>(reinterpret_cast<{qual}{space} uchar *>({}) + ({off}))", self.global_name(g));
+                let stride = self.expr(f, args[1 + usize::from(store)]);
+                let layout = self.expr(f, args[2 + usize::from(store)]);
+                let args_tail = format!("{ptr}, ulong({stride}) * {elem}ul / sizeof({scalar}), bool({layout})");
+                let shape = metal_cm_shape(cm);
+                return Some(if store { format!("_mp_cm_store_{shape}({}, {args_tail})", self.expr(f, args[1])) }
+                    else { format!("_mp_cm_load_{shape}({args_tail})") });
+            }
+            Builtin::CooperativeMulAdd => {
+                let names: Vec<_> = args.iter().map(|&a| match self.m.get(f.ty_of(a)) {
+                    IrTy::CooperativeMatrix(cm) => metal_cm_shape(*cm), _ => unreachable!(),
+                }).collect();
+                let values: Vec<_> = args.iter().map(|&a| self.expr(f, a)).collect();
+                return Some(format!("_mp_cm_mma_{}({})", names.join("_"), values.join(", ")));
+            }
+            Builtin::CooperativeLen | Builtin::CooperativeRowOf | Builtin::CooperativeColOf => {
+                let IrTy::CooperativeMatrix(cm) = *self.m.get(f.ty_of(args[0])) else { unreachable!() };
+                if op == Builtin::CooperativeLen { return Some(format!("{}u", cm.rows * cm.cols / 32)); }
+                let (r, c) = metal_cm_coords(cm, "_mp._subgroup_lane", &self.expr(f, args[1]));
+                return Some(if op == Builtin::CooperativeRowOf { r } else { c });
+            }
+            Builtin::CooperativeRepackCToA => return Some(self.metal_cm_convert(f, args[0], ty)),
+            Builtin::CooperativeGet | Builtin::CooperativeSet | Builtin::CooperativeScale |
+            Builtin::CooperativeRowScale | Builtin::CooperativeRowSum | Builtin::CooperativeRowMax => {
+                let IrTy::CooperativeMatrix(cm) = *self.m.get(f.ty_of(args[0])) else { unreachable!() };
+                let mut operands = vec![self.expr(f, args[0]), self.metal_cm_scratch(), "_mp._subgroup_lane".into()];
+                operands.extend(args[1..].iter().map(|&a| self.expr(f, a)));
+                return Some(format!("_mp_cm_{op:?}_{}({})", metal_cm_shape(cm), operands.join(", ")));
+            }
             Builtin::InverseSqrt => "rsqrt",
             Builtin::Dpdx => "dfdx",
             Builtin::Dpdy => "dfdy",
@@ -1820,22 +1944,36 @@ impl<'a> TextCx<'a> {
 
     /// Byte location within an HLSL raw buffer, including vector lanes.
     fn raw_buffer_place(&mut self, f: &IrFunction, e: ExprId) -> Option<(GlobalId, String)> {
+        self.memory_place(f, e, false)
+    }
+
+    fn memory_place(&mut self, f: &IrFunction, e: ExprId, workgroup: bool) -> Option<(GlobalId, String)> {
         match f.exprs[e as usize].kind {
             ExprKind::Index(base, index) => {
                 if let ExprKind::Global(g) = f.exprs[base as usize].kind {
-                    if matches!(self.m.globals[g as usize].kind, IrGlobalKind::Io(IrIo::Storage(_))) {
+                    let kind = self.m.globals[g as usize].kind;
+                    if matches!(kind, IrGlobalKind::Io(IrIo::Storage(_))) || (workgroup && kind == IrGlobalKind::Io(IrIo::Workgroup)) {
                         let ty = f.exprs[e as usize].ty;
                         let (size, align) = ir_layout(self.m, ty);
                         let stride = round_up(size, align);
-                        return Some((g, format!("({}) * {stride}u", self.expr(f, index))));
+                        let index = self.expr(f, index);
+                        let offset = if self.metal() { format!("ulong({index}) * {stride}ul") }
+                            else { format!("({index}) * {stride}u") };
+                        return Some((g, offset));
                     }
                 }
-                let (g, off) = self.raw_buffer_place(f, base)?;
+                let (g, off) = self.memory_place(f, base, workgroup)?;
                 let size = self.m.scalar_of(f.exprs[e as usize].ty)?.width();
                 Some((g, format!("({off}) + ({}) * {size}u", self.expr(f, index))))
             }
+            ExprKind::Field(base, idx) => {
+                let (g, off) = self.memory_place(f, base, workgroup)?;
+                let IrTy::Struct(si) = *self.m.get(f.exprs[base as usize].ty) else { return None };
+                let field_off = ir_struct_offsets(self.m, si)[idx as usize];
+                Some((g, format!("({off}) + {field_off}u")))
+            }
             ExprKind::Swizzle(base, lanes, 1) => {
-                let (g, off) = self.raw_buffer_place(f, base)?;
+                let (g, off) = self.memory_place(f, base, workgroup)?;
                 let size = self.m.scalar_of(f.exprs[e as usize].ty)?.width();
                 Some((g, format!("({off}) + {}u", lanes[0] as u32 * size)))
             }
@@ -1970,24 +2108,82 @@ impl<'a> TextCx<'a> {
             return Some(if metal { "threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup)" }
                 else { "AllMemoryBarrierWithGroupSync()" }.into());
         }
-        if matches!(op, Builtin::AtomicAdd | Builtin::AtomicMin | Builtin::AtomicMax) {
+        if op == Builtin::WorkgroupBarrier {
+            return Some(if metal { "threadgroup_barrier(mem_flags::mem_threadgroup)" }
+                else { "GroupMemoryBarrierWithGroupSync()" }.into());
+        }
+        if matches!(op, Builtin::AtomicAdd | Builtin::AtomicMin | Builtin::AtomicMax | Builtin::AtomicCas | Builtin::AtomicExch) {
             let value = self.expr(f, args[1]);
-            let (g, off) = self.raw_buffer_place(f, args[0]).expect("atomic buffer place");
+            let (g, off) = self.memory_place(f, args[0], true).expect("atomic memory place");
             let name = match op { Builtin::AtomicMin => "min", Builtin::AtomicMax => "max", _ => "add" };
             if metal {
-                let scalar = if ty == TY_I32 { "int" } else { "uint" };
+                let workgroup = self.m.globals[g as usize].kind == IrGlobalKind::Io(IrIo::Workgroup);
+                let space = if workgroup { "threadgroup" } else { "device" };
                 let buffer = self.global_name(g);
-                return Some(format!("atomic_fetch_{name}_explicit(reinterpret_cast<device atomic_{scalar}*>({buffer}) + (({off}) / 4u), {value}, memory_order_relaxed)"));
+                if op == Builtin::AtomicAdd && ty == TY_F32 && workgroup {
+                    let ptr = format!("(reinterpret_cast<threadgroup atomic_uint*>({buffer}) + (({off}) / 4u))");
+                    return Some(format!("_mp_atomic_add_f32_tg({ptr}, {value})"));
+                }
+                let scalar = self.ty_name(ty);
+                let ptr = format!("(reinterpret_cast<{space} atomic_{scalar}*>({buffer}) + (({off}) / 4u))");
+                return Some(match op {
+                    Builtin::AtomicCas => format!("_mp_atomic_cas({ptr}, {value}, {})", self.expr(f, args[2])),
+                    Builtin::AtomicExch => format!("atomic_exchange_explicit({ptr}, {value}, memory_order_relaxed)"),
+                    _ => format!("atomic_fetch_{name}_explicit({ptr}, {value}, memory_order_relaxed)"),
+                });
             }
             let suffix = if name == "add" { String::new() } else { format!("{name}_") };
             return Some(format!("_mp_atomic_{suffix}{}({off}, {value})", self.plain_global_name(g)));
         }
         let name = match op {
-            Builtin::SubgroupAdd => "simd_sum", Builtin::SubgroupMin => "simd_min",
-            Builtin::SubgroupMax => "simd_max", Builtin::SubgroupShuffle => "simd_shuffle",
-            Builtin::SubgroupShuffleXor => "simd_shuffle_xor", Builtin::SubgroupFirst => "simd_broadcast_first",
+            Builtin::SubgroupAdd | Builtin::SubgroupMin | Builtin::SubgroupMax => {
+                let fun = match op { Builtin::SubgroupMin => "min", Builtin::SubgroupMax => "max", _ => "sum" };
+                let x = self.expr(f, args[0]);
+                return Some(match ty {
+                    TY_BF16 => format!("bfloat(simd_{fun}(float({x})))"),
+                    TY_BOOL => format!("bool(simd_{fun}(uint({x})))"),
+                    TY_U64 | TY_I64 => format!("_mp_wide_{fun}({x})"),
+                    _ => format!("simd_{fun}({x})"),
+                });
+            }
+            Builtin::SubgroupShuffle | Builtin::SubgroupShuffleXor | Builtin::SubgroupShuffleDown | Builtin::SubgroupShuffleUp | Builtin::SubgroupFirst => {
+                let fun = match op { Builtin::SubgroupShuffleXor => "simd_shuffle_xor", Builtin::SubgroupShuffleDown => "simd_shuffle_down",
+                    Builtin::SubgroupShuffleUp => "simd_shuffle_up", Builtin::SubgroupFirst => "simd_broadcast_first", _ => "simd_shuffle" };
+                let x = self.expr(f, args[0]);
+                let selector = if args.len() == 1 { String::new() } else { format!(", ushort({})", self.expr(f, args[1])) };
+                return Some(match ty {
+                    TY_U64 | TY_I64 => format!("as_type<{}>({fun}(as_type<uint2>({x}){selector}))", self.ty_name(ty)),
+                    TY_BF16 => format!("as_type<bfloat>({fun}(as_type<ushort>({x}){selector}))"),
+                    TY_BOOL => format!("bool({fun}(uint({x}){selector}))"),
+                    _ => format!("{fun}({x}{selector})"),
+                });
+            }
+            Builtin::SubgroupAny => "simd_any", Builtin::SubgroupAll => "simd_all",
+            Builtin::SubgroupBallot => return Some(format!("uint(static_cast<uint64_t>(simd_ballot({})))", self.expr(f, args[0]))),
+            Builtin::SubgroupBarrier => return Some("simdgroup_barrier(mem_flags::mem_threadgroup)".into()),
             Builtin::ExtractBits => "_mp_extract_bits", Builtin::Dot4U8 => "_mp_dot4_u8",
-            Builtin::PackHalf2 => "_mp_pack_half2",
+            Builtin::PackHalf2 => "_mp_pack_half2", Builtin::Dot4I8 => "_mp_dot4_i8", Builtin::Dot4U8I8 => "_mp_dot4_u8_i8",
+            Builtin::Erf => "_mp_erf",
+            Builtin::IsNan | Builtin::IsInf => {
+                let cmp = if op == Builtin::IsNan { ">" } else { "==" };
+                return Some(format!("((as_type<uint>(float({})) & 0x7fffffffu) {cmp} 0x7f800000u)", self.expr(f, args[0])));
+            }
+            Builtin::PopCount => "popcount", Builtin::Clz => "clz", Builtin::BitReverse => "reverse_bits",
+            Builtin::BytePerm => "_mp_byte_perm", Builtin::MulHi => "mulhi",
+            Builtin::F32ToBf16Rn | Builtin::F32ToBf16Trunc => {
+                return Some(format!("as_type<bfloat>(_mp_bf16_bits({}, {}))", self.expr(f, args[0]), op == Builtin::F32ToBf16Rn));
+            }
+            Builtin::PackBf16x2 => "_mp_pack_bf16", Builtin::UnpackBf16x2 => "_mp_unpack_bf16",
+            Builtin::PackF8E4M3x2 => "_mp_pack_fp8", Builtin::UnpackF8E4M3x2 => "_mp_unpack_fp8",
+            Builtin::PackF4E2M1x2 => "_mp_pack_fp4", Builtin::UnpackF4E2M1x2 => "_mp_unpack_fp4",
+            Builtin::AsyncCopy16 | Builtin::AsyncCopy8 => {
+                let (d, di) = self.memory_place(f, args[0], true).expect("workgroup copy destination");
+                let (s, si) = self.memory_place(f, args[1], false).expect("storage copy source");
+                let len = if op == Builtin::AsyncCopy16 { 16 } else { 8 };
+                return Some(format!("_mp_async_copy<{len}>(reinterpret_cast<threadgroup uchar*>({}), {di}, reinterpret_cast<const device uchar*>({}), {si}, {})",
+                    self.global_name(d), self.global_name(s), self.expr(f, args[2])));
+            }
+            Builtin::AsyncCommit | Builtin::AsyncWait | Builtin::AsyncWaitAll => return Some("((void)0)".into()),
             _ => return None,
         };
         Some(self.call_text(f, name, args))

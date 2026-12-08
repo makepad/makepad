@@ -1,7 +1,7 @@
 //! Checks whether locals that appear in a promotion context (`Candidate`) are actually promotable:
 //! rustc_mir_transform/src/promote_consts.rs `Validator` (1.97.1).
 use super::super::const_check::{ConstContext, ConstCx};
-use super::super::qualifs::{in_rvalue, last_projection, operand_ty, place_prefix_ty, place_ty, HasMutInterior, NeedsDrop, NotSync, Qualif};
+use super::super::qualifs::{in_rvalue, last_projection, operand_ty, place_ty, HasMutInterior, NeedsDrop, NotSync, Qualif};
 use super::{is_thread_local_static, stmt_at, Candidate, StmtOrTerm, TempState};
 use crate::mir::*;
 use crate::program::DefKind;
@@ -36,7 +36,7 @@ impl Validator<'_> {
 
         // We do not check all the projections (they do not get promoted anyway), but we do stay away
         // from promoting anything involving a dereference.
-        if place.projection.contains(&PlaceElem::Deref) {
+        if self.ccx.body.projs.is_indirect(place.proj) {
             return Err(Unpromotable);
         }
 
@@ -56,7 +56,7 @@ impl Validator<'_> {
             }
             StmtOrTerm::Term(terminator) => {
                 assert!(matches!(terminator.kind, TerminatorKind::Call { .. }));
-                let return_ty = ccx.body.local_decls[local.0 as usize].ty;
+                let return_ty = ccx.body.local_decls.ty(local);
                 Q::in_any_value_of_ty(ccx, return_ty)
             }
         }
@@ -99,7 +99,7 @@ impl Validator<'_> {
 
     fn validate_place(&mut self, place: &Place) -> Result<(), Unpromotable> {
         let ccx = self.ccx;
-        let Some((place_base, elem)) = last_projection(place) else {
+        let Some((place_base, elem)) = last_projection(&ccx.body.projs, place) else {
             return self.validate_local(place.local);
         };
 
@@ -119,7 +119,7 @@ impl Validator<'_> {
 
                 // We need to make sure this is a `Deref` of a local with no further projections.
                 let is_static_deref = (|| {
-                    if !place_base.projection.is_empty() {
+                    if !place_base.proj.is_empty() {
                         return None;
                     }
                     let TempState::Defined { location, .. } = self.temps[place_base.local.0 as usize] else { return None };
@@ -344,7 +344,7 @@ impl Validator<'_> {
             Rvalue::RawPtr(_, place) => {
                 // We accept `&raw *`, i.e., raw reborrows -- creating a raw pointer is no problem,
                 // only using it is.
-                if let Some((place_base, PlaceElem::Deref)) = last_projection(place) {
+                if let Some((place_base, PlaceElem::Deref)) = last_projection(&self.ccx.body.projs, place) {
                     let base_ty = place_ty(ccx, &place_base);
                     if let TyKind::Ref(..) = ccx.tcx.tys.kind(base_ty) {
                         return self.validate_place(&place_base);
@@ -356,7 +356,7 @@ impl Validator<'_> {
             Rvalue::Ref(_, kind, place) => {
                 // Special-case reborrows to be more like a copy of the reference.
                 let mut place_simplified = place.clone();
-                if let Some((place_base, PlaceElem::Deref)) = last_projection(&place_simplified) {
+                if let Some((place_base, PlaceElem::Deref)) = last_projection(&self.ccx.body.projs, &place_simplified) {
                     let base_ty = place_ty(ccx, &place_base);
                     if let TyKind::Ref(..) = ccx.tcx.tys.kind(base_ty) {
                         place_simplified = place_base;
@@ -432,7 +432,7 @@ impl Validator<'_> {
         // accept them at this point.
         let fn_ty = operand_ty(ccx, callee);
         if let TyKind::FnDef(def_id, ..) = *ccx.tcx.tys.kind(fn_ty) {
-            if ccx.tcx.fn_sig(ccx.prog, def_id).is_some_and(|sig| sig.rustc_promotable) {
+            if ccx.tcx.fn_sig(ccx.prog, def_id).is_some_and(|sig| sig.rustc_promotable()) {
                 return Ok(());
             }
         }
@@ -448,7 +448,7 @@ impl Validator<'_> {
         // Make sure the callee is a `const fn`.
         let is_const_fn = match *ccx.tcx.tys.kind(fn_ty) {
             TyKind::FnDef(def_id, ..) => {
-                matches!(ccx.prog.def(def_id).kind, DefKind::Fn | DefKind::AssocFn) && ccx.tcx.fn_sig(ccx.prog, def_id).is_some_and(|sig| sig.is_const)
+                matches!(ccx.prog.def(def_id).kind, DefKind::Fn | DefKind::AssocFn) && ccx.tcx.fn_sig(ccx.prog, def_id).is_some_and(|sig| sig.is_const())
             }
             _ => false,
         };
@@ -504,9 +504,4 @@ pub(super) fn validate_candidates(ccx: &ConstCx<'_>, temps: &mut [TempState], mu
 
     candidates.retain(|&candidate| validator.validate_candidate(candidate).is_ok());
     candidates
-}
-
-#[allow(dead_code)]
-fn _unused(ccx: &ConstCx<'_>, place: &Place) -> crate::types::TyId {
-    place_prefix_ty(ccx, place, 0)
 }

@@ -509,9 +509,18 @@ unsafe fn set_types(transform: &IMFTransform, options: &VideoStreamEncoderOption
     a.SetUINT64(&MF_MT_FRAME_SIZE, size).map_err(|e| hr_err("set out frame size", e))?;
     a.SetUINT64(&MF_MT_FRAME_RATE, rate).map_err(|e| hr_err("set out frame rate", e))?;
     a.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32).map_err(|e| hr_err("set out interlace mode", e))?;
-    // H.264 High (eAVEncH264VProfile_High = 100), H.265 Main (eAVEncH265VProfile_Main_420_8 = 1);
+    // H.264 High (eAVEncH264VProfile_High = 100), or baseline (eAVEncH264VProfile_Base = 66) for
+    // a decoder that takes no other; H.265 Main (eAVEncH265VProfile_Main_420_8 = 1);
     // the encoder picks the level for the size and rate
-    let _ = a.SetUINT32(&MF_MT_VIDEO_PROFILE, if options.codec == StreamVideoCodec::Hevc { 1 } else { 100 });
+    if options.constrained_baseline {
+        if options.codec != StreamVideoCodec::H264 {
+            return Err(VideoFileError::new("the constrained baseline profile is H.264 only"));
+        }
+        // An encoder that refuses the profile must not send another to that decoder.
+        a.SetUINT32(&MF_MT_VIDEO_PROFILE, 66).map_err(|e| hr_err("set out profile (H.264 baseline)", e))?;
+    } else {
+        let _ = a.SetUINT32(&MF_MT_VIDEO_PROFILE, if options.codec == StreamVideoCodec::Hevc { 1 } else { 100 });
+    }
     set_bt709(a);
     transform.SetOutputType(0, &out_type, 0).map_err(|e| hr_err("IMFTransform::SetOutputType", e))?;
     let in_type = MFCreateMediaType().map_err(|e| hr_err("MFCreateMediaType(in)", e))?;

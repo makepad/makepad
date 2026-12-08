@@ -1,15 +1,26 @@
 # Warm check server
 
 `relax serve [--workspace DIR] [--idle-min 30]` resolves and canonicalizes the workspace
-with Relax's resolver. It publishes `PORT TOKEN PID\n` in
-`<workspace>/target/relax/serve/<16 lowercase hex digits>/endpoint`. Cargo target-dir overrides
+with Relax's resolver. It publishes its endpoint in
+`<workspace>/target/relax/serve/<16 lowercase hex digits>/endpoint`: on Unix
+`unix SOCKET TOKEN PID\n` (the socket path may hold spaces; the token and pid are the last two
+words), on Windows `PORT TOKEN PID\n` (loopback TCP). Cargo target-dir overrides
 select `<target>/relax`; `RELAX_CACHE_DIR` explicitly replaces that directory. Run
 `relax clean` from the workspace root or a member subdirectory to remove the whole `relax`
 directory, including serve files and startup manifests. The directory key is the
-low 64 bits of Relax's Sip128 hash of the canonical root. The token is 32 OS-random bytes,
+low 64 bits of Relax's Sip128 hash of the canonical root, the target triple and the profile:
+one server per worktree, target and profile. The compiler's build is not in the key, so a
+rebuilt compiler finds its predecessor's server and replaces it. The token is 32 OS-random bytes,
 hex encoded. The endpoint and lock are private files. An OS file lock prevents duplicate
-servers and is released on crashes; a subsequent server replaces a stale endpoint.
+servers and is released on crashes; a subsequent server replaces a stale endpoint and socket.
 A second live server invocation prints the endpoint and exits successfully.
+
+The Unix socket is `checkd.sock` beside the endpoint, 0600 in the owner-only serve folder. Where
+that path would pass 96 bytes (macOS allows 104 for a socket path), it is
+`/tmp/makepad-serve-<uid>/<16 hex digits>.sock` in a 0700 folder of the user's. Both ends check
+that the other runs as the same user (`getpeereid` on macOS, `SO_PEERCRED` on Linux); the token
+is checked as well. `relax serve stop [--workspace DIR]` asks the workspace's server to stop
+(then SIGTERM, then SIGKILL, as an upgrade does).
 
 All examples below are single JSON lines. Replace `TOKEN` and `/workspace/main.rs`.
 IDs are integers within JSON's exactly representable range. Errors have the shape
@@ -51,8 +62,15 @@ Subscribe (stays on that connection, loads the package on first use):
 ```
 
 Events follow disk edits, including edits first detected by a concurrent check. The
-watcher polls source stamps every 100 ms. Slow clients have a bounded outbound queue
-and a five-second write timeout.
+server keeps one file watch (inotify on Linux, FSEvents on macOS, ReadDirectoryChangesW on
+Windows) over every loaded package's sources and the manifests that shape them (the workspace's
+`Cargo.toml`, `Cargo.lock`, `.cargo/config.toml` and each loaded workspace crate's
+`Cargo.toml`). Subscribers hear of an edit within 25 ms; with no subscriber the server stats
+nothing between requests. A request stats only the files the watch named (on macOS and Windows,
+whose events arrive after the write returns, every watched file, a few milliseconds), and every
+file after lost events. An edited manifest drops the packages that read it: they load again,
+resolution included, at their next use (a subscribed one at once). Slow clients have a bounded
+outbound queue and a five-second write timeout.
 
 Status:
 
@@ -112,6 +130,9 @@ use the same cleanup path.
 - `relax check --no-serve [--json] PKG`: always one-shot.
 - `relax check --serve [--json] PKG`: start a detached server if necessary, with stdin closed
   and stdout/stderr appended to `serve.log` beside the endpoint; wait up to 30 minutes.
+- `RELAX_AUTO_SERVE=1 relax check [--json] PKG`: as `--serve`, but a server that cannot start
+  leaves the check one-shot.
+- `relax serve stop [--workspace DIR]`: stop the workspace's server.
 - `relax schema [--serve] PKG ITEM`
 - `relax hover [--serve] PKG FILE LINE COL`
 - `relax definition [--serve] PKG FILE LINE COL`
@@ -126,7 +147,10 @@ watch, etc.) keep their one-shot behavior and do not implicitly connect. Explici
 
 Run `./run.sh /absolute/path/to/relax` with the `relax` binary (or makepad's, which runs the
 same commands). Without one, it builds makepad's host binary, which only a makepad checkout has:
-run it from that workspace root, as devhub's CI does (`live:check-server`). The Python socket client creates an isolated copy
+run it from that workspace root, as devhub's CI does (`live:check-server`). It also checks that a
+manifest edit reloads the package, `serve stop`, and that a server of another compiler is stopped
+and replaced, both one from before the Unix sockets (a TCP endpoint) and one on a Unix socket.
+The Python socket client creates an isolated copy
 of the adjacent fixture, sets both Relax and Cargo offline, and retains logs and sources
 under the printed temporary directory. It compares diagnostic lines and summary fields
 with one-shot output, normalizing only milliseconds, and prints warm check/edit timings.

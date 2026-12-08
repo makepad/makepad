@@ -10,15 +10,15 @@ use values::LivenessValues;
 fn definition(origin: NllRegionVariableOrigin, universe: u32) -> RegionDefinition {
     RegionDefinition { origin, universe: UniverseIndex(universe), external_name: None }
 }
-fn constraint(sup: usize, sub: usize, category: ConstraintCategory) -> OutlivesConstraint {
-    OutlivesConstraint { sup, sub, category, location: None, span: crate::mir::Span { file: 0, lo: sup as u32, hi: sub as u32 }, from_closure: false }
+fn constraint(sup: RegionVid, sub: RegionVid, category: ConstraintCategory) -> OutlivesConstraint {
+    OutlivesConstraint { sup, sub, category, location: None, span: crate::mir::Span { file: 0, lo: sup, hi: sub }, from_closure: false }
 }
-fn constraints(edges: &[(usize, usize)]) -> OutlivesConstraintSet {
+fn constraints(edges: &[(RegionVid, RegionVid)]) -> OutlivesConstraintSet {
     let mut set = OutlivesConstraintSet::default();
     for &(a,b) in edges { set.push(constraint(a,b,ConstraintCategory::Assignment)); }
     set
 }
-fn solve(definitions: Vec<RegionDefinition>, edges: OutlivesConstraintSet, universals: &[(usize,Class)], known: &[(usize,usize)], live: LivenessValues, points: usize) -> RegionInferenceContext {
+fn solve(definitions: Vec<RegionDefinition>, edges: OutlivesConstraintSet, universals: &[(RegionVid,Class)], known: &[(RegionVid,RegionVid)], live: LivenessValues, points: usize) -> RegionInferenceContext {
     let relations = UniversalRegionRelations::create(UniversalRegions::new(0,None,universals.to_vec()), definitions.len(),known);
     let lowered = compute_sccs_applying_placeholder_outlives_constraints(definitions,edges,0);
     RegionInferenceContext::solve(&crate::tcx::Tcx::new(),&crate::program::Program::new(&std::sync::Arc::new(crate::Session::default())),lowered,relations,live,points,&[],&[],false)
@@ -33,17 +33,17 @@ fn annotated_sccs_and_values_match_reachability() {
         let mut reach = vec![vec![false;n];n];
         for a in 0..n { for b in 0..n {
             bits = bits.wrapping_mul(6364136223846793005).wrapping_add(1);
-            if a == 0 || bits >> 61 == 0 { edges.push((a,b)); reach[a][b] = true; }
+            if a == 0 || bits >> 61 == 0 { edges.push((a as RegionVid,b as RegionVid)); reach[a][b] = true; }
         } reach[a][a] = true; }
         for k in 0..n { for a in 0..n { for b in 0..n { reach[a][b] |= reach[a][k] && reach[k][b]; } } }
         let mut defs = vec![definition(NllRegionVariableOrigin::Existential,0);n];
         defs[0].origin = NllRegionVariableOrigin::FreeRegion;
         let mut live = LivenessValues::new(n,n);
-        for r in 0..n { live.add_point(r,r); }
+        for r in 0..n { live.add_point(r as RegionVid,r); }
         let cx = solve(defs,constraints(&edges),&[(0,Class::Global)],&[],live,n);
         for a in 0..n { for b in 0..n {
-            assert_eq!(cx.region_contains_point(a,b),reach[a][b],"seed {seed}, {a}:{b}");
-            assert_eq!(cx.constraint_sccs.scc(a)==cx.constraint_sccs.scc(b),reach[a][b] && reach[b][a]);
+            assert_eq!(cx.region_contains_point(a as RegionVid,b),reach[a][b],"seed {seed}, {a}:{b}");
+            assert_eq!(cx.constraint_sccs.scc(a as RegionVid)==cx.constraint_sccs.scc(b as RegionVid),reach[a][b] && reach[b][a]);
         } }
     }
 }
@@ -54,7 +54,7 @@ fn placeholder_leak_is_rewritten_and_blame_uses_original_path() {
     let defs = vec![definition(NllRegionVariableOrigin::FreeRegion,0), definition(NllRegionVariableOrigin::Existential,0),definition(NllRegionVariableOrigin::Placeholder(p),1)];
     let lowered = compute_sccs_applying_placeholder_outlives_constraints(defs,constraints(&[(1,2)]),0);
     assert_eq!(lowered.constraint_sccs.scc(1),lowered.constraint_sccs.scc(0));
-    assert!(lowered.outlives_constraints.outlives.iter().any(|c| c.sup == 1 && c.sub == 0 && c.category == ConstraintCategory::OutlivesUnnameablePlaceholder(2)));
+    assert!(lowered.outlives_constraints.iter().any(|c| c.sup == 1 && c.sub == 0 && c.category == ConstraintCategory::OutlivesUnnameablePlaceholder(2)));
     let defs = vec![definition(NllRegionVariableOrigin::FreeRegion,0), definition(NllRegionVariableOrigin::Placeholder(p),1)];
     let cx = solve(defs,constraints(&[(1,0)]),&[(0,Class::Global)],&[],LivenessValues::new(2,0),0);
     assert!(cx.errors.iter().any(|e| matches!(e, RegionErrorKind::PlaceholderOutlivesIllegalRegion { longer_fr:1,.. })));
@@ -214,12 +214,12 @@ fn v1_if_eq_ignores_bivariant_opaque_arguments() {
     assert!(run(opaque(2, 0), opaque(1, 0)).errors.is_empty());
     assert!(matches!(run(opaque(0, 2), opaque(0, 1)).errors.as_slice(),[RegionErrorKind::TypeTest { test:0 }]));
 }
-fn opaque_witness(tcx: &crate::tcx::Tcx, prog: &crate::program::Program, ty: TyId, universals: usize, edges: &[(usize,usize)]) -> (opaque_types::HiddenTypes,Vec<opaque_types::DeferredOpaqueTypeError>) {
+fn opaque_witness(tcx: &crate::tcx::Tcx, prog: &crate::program::Program, ty: TyId, universals: usize, edges: &[(RegionVid,RegionVid)]) -> (opaque_types::HiddenTypes,Vec<opaque_types::DeferredOpaqueTypeError>) {
     let defs = (0..universals).map(|i| RegionDefinition {
         external_name:Some(tcx.tys.intern_region(if i == 0 { RegionKind::ReStatic } else { RegionKind::ReEarlyParam(i as u32) })),
         ..definition(NllRegionVariableOrigin::FreeRegion,0)
     }).collect();
-    let regions = (0..universals).map(|i| (i,if i == 0 { Class::Global } else { Class::Local })).collect();
+    let regions = (0..universals).map(|i| (i as RegionVid,if i == 0 { Class::Global } else { Class::Local })).collect();
     let relations = UniversalRegionRelations::create(UniversalRegions::new(0,None,regions),universals,&[]);
     opaque_types::hidden_types_from_uses(tcx,prog,&mut crate::borrowck::type_check_tests::Fake::new(tcx,0),defs,&relations,constraints(edges),&[
         opaque_types::DefiningUse { key:opaque_types::test_key(crate::program::DefId(0)),hidden_type:ty,arg_regions:vec![0,1],span:(0,0) }
@@ -277,7 +277,7 @@ fn reaudit_implicit_unsizing_to_trait_object_adt_is_blamed_for_static() {
     let defs = vec![definition(NllRegionVariableOrigin::FreeRegion,0),definition(NllRegionVariableOrigin::FreeRegion,0),
         definition(NllRegionVariableOrigin::Existential,0),definition(NllRegionVariableOrigin::Existential,0)];
     let universals = [(0,Class::Global),(1,Class::Local)];
-    let run = |edges: &[(usize,usize,ConstraintCategory)], to: usize| {
+    let run = |edges: &[(RegionVid,RegionVid,ConstraintCategory)], to: RegionVid| {
         let mut set = OutlivesConstraintSet::default();
         for &(a,b,c) in edges { set.push(constraint(a,b,c)); }
         { let cx = solve(defs.clone(),set,&universals,&[],LivenessValues::new(4,0),0); cx.best_blame_constraint(&tcx,1,cx.definitions[1].origin,to).unwrap().category }
@@ -302,7 +302,7 @@ fn round13_native_const_aliases_retain_regions_in_matching_and_opaque_folding() 
     let actual = tys.intern_region(RegionKind::ReVar(1));
     let alias = |r| tys.intern_const(ConstKind::Alias(IsRigid::No,AliasConst {
         kind:AliasConstKind::Anon { def_id:crate::program::DefId(40) },
-        args:vec![GenericArg::Lifetime(r),GenericArg::Const(tys.const_usize(2))].into(),
+        args:tys.mk_list(&[GenericArg::Lifetime(r),GenericArg::Const(tys.const_usize(2))]),
     }));
     let array = |r| tys.intern(TyKind::Array(tys.u32_,alias(r)));
     assert_eq!(region_context::extract_verify_if_eq(&tcx,&crate::program::Program::new(&std::sync::Arc::new(crate::Session::default())),array(bound),bound,array(actual)),Some(actual));
@@ -310,7 +310,7 @@ fn round13_native_const_aliases_retain_regions_in_matching_and_opaque_folding() 
     assert!(errors.is_empty(),"{errors:?}");
     let TyKind::Array(_,ct) = tys.kind(hidden[0].1) else { panic!() };
     let ConstKind::Alias(_,a) = tys.const_kind(*ct) else { panic!() };
-    assert_eq!(a.args[0],GenericArg::Lifetime(tys.intern_region(RegionKind::ReEarlyParam(1))));
+    assert_eq!(tys.list(a.args)[0],GenericArg::Lifetime(tys.intern_region(RegionKind::ReEarlyParam(1))));
     let nonmember = tys.intern_region(RegionKind::ReVar(2));
     assert!(matches!(opaque_witness(&tcx,&test_prog(),array(nonmember),3,&[]).1.as_slice(),
         [opaque_types::DeferredOpaqueTypeError::UnexpectedHiddenRegion { member_region:2,.. }]));
@@ -329,7 +329,7 @@ fn defining_use_validation_and_remapping_follow_the_opaque_declaration() {
     let mut infcx = BorrowckInferCtxt::new(&tcx, &prog, owner, owner, &[]);
     let tys = &tcx.tys;
     let early = |i| tys.intern_region(RegionKind::ReEarlyParam(i));
-    let key = |a: RegionId, b: RegionId| OpaqueTypeKey { def_id: opaque, args: vec![GenericArg::Lifetime(a), GenericArg::Lifetime(b)].into() };
+    let key = |a: RegionId, b: RegionId| OpaqueTypeKey { def_id: opaque, args: tys.mk_list(&[GenericArg::Lifetime(a), GenericArg::Lifetime(b)]) };
     // Only the captured lifetime must be a parameter; the bivariant parent one is not a member.
     assert_eq!(infcx.opaque_type_has_defining_use_args(&key(early(0), early(0))), Ok(()));
     assert_eq!(infcx.opaque_type_has_defining_use_args(&key(tys.intern_region(RegionKind::ReStatic), early(0))), Ok(()));

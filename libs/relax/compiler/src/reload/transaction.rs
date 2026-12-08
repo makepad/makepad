@@ -195,6 +195,13 @@ pub(super) struct Staged {
     /// slots that take their own code back
     homes: Vec<u32>,
     rebuilt_hosts: Vec<u32>,
+    /// SPCS: (alias, the exemplar whose code it runs) of the rebuilt aliases: their frames run
+    /// that exemplar's code (pause_for_layout), the install detaches them first (commit_patch),
+    /// and a refusal leaves them aliases (rollback_refused)
+    aliases_before: Vec<(u32, u32)>,
+    /// SPCS: the rebuilt exemplars taken out of the shape pool: no new alias takes their old code
+    /// (a later instance of their key becomes its exemplar)
+    evicted_exemplars: Vec<u32>,
 }
 
 /// The pause a layout-changing patch installs under (`pause_for_layout`).
@@ -641,6 +648,12 @@ pub(super) unsafe fn apply_locked(up: *mut Unit, edits: Vec<Edit>, pre: Vec<Opti
     // (the names the checks below look up in modules the file selection deferred: a refusal's
     // `deferred`)
     let miss_mark = crate::program::missing_mark();
+    let pure_body = out.test_changes.is_some() && tables.saved_adts.is_empty()
+        && added_impls.is_empty() && removed.gone_impls.is_empty();
+    expand_aliases(up, &mut rebuild, &retarget, &reached, pure_body);
+    let freeze: Vec<_> = rebuild.slots.iter().chain(&rebuild.fresh).copied()
+        .chain(retarget.iter().map(|&(s, _)| s)).collect();
+    if let Some(line) = jit::realtime_frozen(u, &freeze) { found.errs.push(line); }
     let checked_bodies = typecheck_candidate(u, &const_defs, &reached.body_defs, &tables, &before, &mut found);
     check_sandbox_and_modules(up, &olds, module, &checked_bodies, &tables.added_defs, &mut found);
     trace_stage("typecheck");
@@ -649,7 +662,7 @@ pub(super) unsafe fn apply_locked(up: *mut Unit, edits: Vec<Edit>, pre: Vec<Opti
     out.ms[1] = (t2 - before.t1).as_secs_f64() * 1e3;
     trace_stage("gandalf");
     // 5: compile everything; nothing is installed until all of it built
-    let mut staged = stage_build(up, &reached, &consts_hit, &keys, &tables, &rebuild, &mut found);
+    let mut staged = stage_build(up, &reached, &consts_hit, &keys, &tables, &rebuild, &retarget, &mut found);
     staged.retarget = retarget;
     staged.homes = homes;
     if found.errs.is_empty() {
@@ -666,6 +679,7 @@ pub(super) unsafe fn apply_locked(up: *mut Unit, edits: Vec<Edit>, pre: Vec<Opti
     // forwarder runs the new one): rebound_hosts.
     if found.errs.is_empty() && !staged.rebind.is_empty() {
         rebuild_rebound_hosts(up, &mut rebuild, &mut staged, &mut found);
+        if let Some(line) = jit::realtime_frozen(&*up, &staged.rebuilt_hosts) { found.errs.push(line); }
     }
     trace_count("compiled_slots", staged.staged.len() + staged.pre.len());
     trace_stage("compile");

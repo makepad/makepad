@@ -42,13 +42,57 @@ const IMPLEMENTED: &[&str] = &[
 ];
 
 /// A recorded `#[expect(name)]`.
-struct Expectation {
+#[derive(Clone)]
+pub struct Expectation {
     key: AttrKey,
     pos: u32,
     name: String,
     file: u32,
     def: DefId,
     before: Vec<Attr>,
+}
+
+pub fn clear_expectations() { EXPECTATIONS.lock().unwrap_or_else(|e| e.into_inner()).clear(); }
+
+/// What `check` starts from: no expectation recorded, no lint raised (a resident check records
+/// its files' with `push_expectations` and `note_raised`).
+pub fn begin() {
+    clear_expectations();
+    RAISED.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+impl Expectation {
+    /// The file of the attribute.
+    pub fn file(&self) -> u32 { self.file }
+}
+
+/// Expectations `check_files` recorded, as `check` records them (`finish` judges them).
+pub fn push_expectations(exps: &[Expectation]) {
+    if !exps.is_empty() { EXPECTATIONS.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(exps); }
+}
+
+/// Whether the level attributes `check_files` read raised a lint (`raised`), as `check` notes it.
+pub fn note_raised(raised: bool) {
+    if raised { RAISED.store(true, std::sync::atomic::Ordering::Relaxed); }
+}
+
+/// What `check_files` found: the errors (E0453 ..) with the file each is in, the expectations
+/// recorded, and the files whose attributes raise a lint (`raised`).
+#[derive(Default)]
+pub struct LevelsOut {
+    pub errors: Vec<(u32, String)>,
+    pub expectations: Vec<Expectation>,
+    pub raised: std::collections::HashSet<u32>,
+}
+
+/// Whether `file` holds a lint level attribute that items of another file read: its inner
+/// attributes (a module file's, the crate root's), or one on a module item (its out-of-line
+/// file's items are in its scope). An expectation there is keyed by this file's tokens.
+pub fn has_module_or_root_expect(prog: &Program, file: u32) -> bool {
+    let ast = &prog.files[file as usize].ast;
+    let expect = |a: &Attr| lint::attr_text(prog, file, a).contains("expect");
+    ast.root_attrs.iter().any(expect)
+        || ast.items.iter().any(|it| matches!(it.kind, ItemKind::Mod(_)) && ast.list(it.attrs).iter().any(expect))
 }
 
 static EXPECTATIONS: Mutex<Vec<Expectation>> = Mutex::new(Vec::new());
@@ -68,22 +112,33 @@ fn is_group(n: &str) -> bool {
 /// Checks every lint attribute of the checked crates; returns the errors (E0453).
 pub fn check(prog: &Program, own: &[bool]) -> Vec<String> {
     if !lint::enabled() { return Vec::new(); }
-    EXPECTATIONS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    RAISED.store(false, std::sync::atomic::Ordering::Relaxed);
-    let mut errors = Vec::new();
+    begin();
+    let out = check_files(prog, own, None);
+    push_expectations(&out.expectations);
+    note_raised(!out.raised.is_empty());
+    out.errors.into_iter().map(|(_, e)| e).collect()
+}
+
+/// `check`'s walk over the lint attributes the files `files` hold (None: all), its expectations
+/// and whether it raised a lint returned, not recorded: a resident check keeps them by file.
+pub fn check_files(prog: &Program, own: &[bool], files: Option<&std::collections::HashSet<u32>>) -> LevelsOut {
+    let mut out = LevelsOut::default();
+    if !lint::enabled() { return out; }
+    let errors = &mut out;
     // module files' inner attributes
     let mut seen_files: Vec<u32> = Vec::new();
-    for md in prog.mods.iter() {
+    for (mi, md) in prog.mods.iter().enumerate() {
+        if !prog.is_live_mod(mi as u32) { continue; }
         if !own.get(md.krate as usize).copied().unwrap_or(false) || md.lexical_parent.is_some() { continue; }
-        if seen_files.contains(&md.file) { continue; }
+        if !lint::in_files(files, md.file) || seen_files.contains(&md.file) { continue; }
         seen_files.push(md.file);
         let ast = &prog.files[md.file as usize].ast;
         let attrs: Vec<Attr> = ast.root_attrs.iter().copied().collect();
-        check_list_at(prog, md.def, &[], &attrs, md.file, &mut errors, md.parent_mod.is_none());
+        check_list_at(prog, md.def, &[], &attrs, md.file, errors, md.parent_mod.is_none());
     }
     for i in 0..prog.defs.len() {
         let def = prog.defs[i];
-        if !own.get(def.krate as usize).copied().unwrap_or(false) { continue; }
+        if !own.get(def.krate as usize).copied().unwrap_or(false) || !lint::in_files(files, def.file) || !prog.is_live_def(DefId(i as u32)) { continue; }
         let d = DefId(i as u32);
         if matches!(def.kind, DefKind::Closure | DefKind::AnonConst | DefKind::OpaqueTy | DefKind::Prim(_) | DefKind::Field | DefKind::Variant | DefKind::MacroRules) { continue; }
         if def.kind == DefKind::Mod && def.parent == NO_DEF { continue; }
@@ -92,28 +147,28 @@ pub fn check(prog: &Program, own: &[bool]) -> Vec<String> {
         let item = *ast.item(def.item);
         // a position inside a macro expansion is not the user's attribute
         let attrs = ast.list(item.attrs).to_vec();
-        check_list(prog, d, &[], &attrs, def.file, &mut errors);
+        check_list(prog, d, &[], &attrs, def.file, errors);
         // attributes of the parts of the item
         let inner_lists = item_part_attrs(ast, &item);
-        for l in inner_lists { check_list(prog, d, &[], &l, def.file, &mut errors); }
+        for l in inner_lists { check_list(prog, d, &[], &l, def.file, errors); }
         // bodies
         match item.kind {
             ItemKind::Fn(..) => {
                 if let Ok(Some(b)) = prog.fn_body(def.file, def.item) {
-                    let mut w = Walk { prog, def: d, file: def.file, ast, stack: Vec::new(), errors: &mut errors };
+                    let mut w = Walk { prog, def: d, file: def.file, ast, stack: Vec::new(), errors: &mut *errors };
                     w.block(b);
                 }
             }
             ItemKind::Const(..) | ItemKind::Static(..) => {
                 if let Ok(Some(e)) = prog.const_body(def.file, def.item) {
-                    let mut w = Walk { prog, def: d, file: def.file, ast, stack: Vec::new(), errors: &mut errors };
+                    let mut w = Walk { prog, def: d, file: def.file, ast, stack: Vec::new(), errors: &mut *errors };
                     w.expr(e);
                 }
             }
             _ => {}
         }
     }
-    errors
+    out
 }
 
 /// The attribute lists of fields, variants, parameters and generic parameters of an item.
@@ -147,7 +202,7 @@ struct Walk<'a, 'e> {
     file: u32,
     ast: &'a Ast,
     stack: Vec<Attr>,
-    errors: &'e mut Vec<String>,
+    errors: &'e mut LevelsOut,
 }
 
 impl<'a, 'e> Visitor<'a> for Walk<'a, 'e> {
@@ -167,7 +222,13 @@ impl<'a, 'e> Visitor<'a> for Walk<'a, 'e> {
 /// name-value `deny` is a malformed attribute; inside the list every item must be a lint path
 /// (E0452 otherwise, `reason = "string"` excepted) and a scoped path must name a known tool
 /// (E0710).
-fn malformed(prog: &Program, file: u32, a: &Attr, errors: &mut Vec<String>) {
+fn malformed(prog: &Program, file: u32, a: &Attr, out: &mut LevelsOut) {
+    let mut errors = Vec::new();
+    malformed_into(prog, file, a, &mut errors);
+    out.errors.extend(errors.into_iter().map(|e| (file, e)));
+}
+
+fn malformed_into(prog: &Program, file: u32, a: &Attr, errors: &mut Vec<String>) {
     let p = prog.src(file);
     let (lo, hi) = (a.toks.lo as usize, a.toks.hi as usize);
     if hi <= lo { return; }
@@ -263,16 +324,16 @@ fn cross_body(n: &str) -> bool {
     n == "warnings" || n.starts_with("unused") || n.starts_with("dead_code") || n == "redundant_imports" || is_group(n)
 }
 
-fn check_list(prog: &Program, def: DefId, before: &[Attr], list: &[Attr], file: u32, errors: &mut Vec<String>) {
-    check_list_at(prog, def, before, list, file, errors, false)
+fn check_list(prog: &Program, def: DefId, before: &[Attr], list: &[Attr], file: u32, out: &mut LevelsOut) {
+    check_list_at(prog, def, before, list, file, out, false)
 }
 
-fn check_list_at(prog: &Program, def: DefId, before: &[Attr], list: &[Attr], file: u32, errors: &mut Vec<String>, crate_node: bool) {
+fn check_list_at(prog: &Program, def: DefId, before: &[Attr], list: &[Attr], file: u32, out: &mut LevelsOut, crate_node: bool) {
     for (ai, a) in list.iter().enumerate() {
-        malformed(prog, file, a, errors);
+        malformed(prog, file, a, out);
         let Some(la) = lint::parse_level_attr(prog, file, a) else { continue };
         if la.expect || (matches!(la.level, Level::Deny | Level::Forbid) && la.names.iter().any(|(n, _)| cross_body(lint::current_name(n)))) {
-            RAISED.store(true, std::sync::atomic::Ordering::Relaxed);
+            out.raised.insert(file);
         }
         // the attributes in force when this one is read
         let mut inner: Vec<Attr> = before.to_vec();
@@ -323,7 +384,7 @@ fn check_list_at(prog: &Program, def: DefId, before: &[Attr], list: &[Attr], fil
                     if from_group {
                         lint::emit_in(prog, def, &inner, &FORBIDDEN_LINT_GROUPS, file, *pos, &msg);
                     } else {
-                        errors.push(prog.record_error(file, *pos, "typeck", format!("E0453: {}", msg)));
+                        out.errors.push((file, prog.record_error(file, *pos, "typeck", format!("E0453: {}", msg))));
                     }
                 }
             }
@@ -332,7 +393,7 @@ fn check_list_at(prog: &Program, def: DefId, before: &[Attr], list: &[Attr], fil
                 lint::emit_in(prog, def, &inner, &UNFULFILLED_LINT_EXPECTATIONS, file, *pos, "this lint expectation is unfulfilled");
             }
             if la.expect && n != "unfulfilled_lint_expectations" {
-                EXPECTATIONS.lock().unwrap_or_else(|e| e.into_inner()).push(Expectation { key: (file, a.toks.lo, idx as u32), pos: *pos, name: n.to_string(), file, def, before: inner.clone() });
+                out.expectations.push(Expectation { key: (file, a.toks.lo, idx as u32), pos: *pos, name: n.to_string(), file, def, before: inner.clone() });
             }
         }
     }

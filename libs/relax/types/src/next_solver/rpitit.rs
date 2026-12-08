@@ -97,7 +97,7 @@ impl Tcx {
                 let trait_assoc = prog.trait_item_def_id[&def];
                 let parent = self.generic_indices_of(prog, impl_def);
                 let count = parent.lifetimes.len() + parent.types_consts.len();
-                let mut args = self.impl_trait_ref(prog, impl_def, &parent.identity_args(&self.tys)).args;
+                let mut args = self.tys.list(self.impl_trait_ref(prog, impl_def, &parent.identity_args(&self.tys)).args).to_vec();
                 args.extend_from_slice(&self.generic_indices_of(prog, def).identity_args(&self.tys)[count..]);
                 let mut clauses = self.clauses_of(prog, impl_def);
                 for p in self.own_clauses_of(prog, trait_assoc) { clauses.push(self.instantiate_predicate(prog, trait_assoc, &args, &p)); }
@@ -107,17 +107,18 @@ impl Tcx {
     }
 
     pub fn own_clauses_of(&self, prog: &Program, def: DefId) -> &[Predicate] {
-        &self.declaration_queries(prog, def).own_clauses.get_or_init_cyclic(|| crate::body_facts::item_text(prog, def, crate::body_facts::ItemCell::Declaration, || self.own_clauses_uncached(prog, def))).0
+        self.declared_own_clauses(prog, def, || crate::body_facts::item_text(prog, def, crate::body_facts::ItemCell::Declaration, || self.own_clauses_uncached(prog, def)))
     }
 
     /// The errors of lowering the definition's clauses (see `own_clauses_uncached`).
-    pub fn own_clauses_errors(&self, prog: &Program, def: DefId) -> &[String] {
-        &self.declaration_queries(prog, def).own_clauses.get_or_init_cyclic(|| crate::body_facts::item_text(prog, def, crate::body_facts::ItemCell::Declaration, || self.own_clauses_uncached(prog, def))).1
+    pub fn own_clauses_errors(&self, prog: &Program, def: DefId) -> Vec<String> {
+        let _ = self.own_clauses_of(prog, def);
+        self.declared_own_clause_errors(def)
     }
 
     /// rustc_hir_analysis/src/collect/item_bounds.rs: elaboration belongs to the provider.
     pub fn item_bounds(&self, prog: &Program, def_id: DefId) -> &[Predicate] {
-        self.declaration_queries(prog, def_id).item_bounds.get_or_init_cyclic(|| crate::body_facts::item_text(prog, def_id, crate::body_facts::ItemCell::Declaration, || self.item_bounds_uncached(prog, def_id)))
+        self.declared_item_bounds(prog, def_id, || crate::body_facts::item_text(prog, def_id, crate::body_facts::ItemCell::Declaration, || self.item_bounds_uncached(prog, def_id)))
     }
     fn item_bounds_uncached(&self, prog: &Program, def_id: DefId) -> Vec<Predicate> {
         let mut out = Vec::new();
@@ -129,7 +130,7 @@ impl Tcx {
         out
     }
     pub fn explicit_item_bounds(&self, prog: &Program, def_id: DefId) -> &[Predicate] {
-        self.declaration_queries(prog, def_id).explicit_item_bounds.get_or_init_cyclic(|| crate::body_facts::item_text(prog, def_id, crate::body_facts::ItemCell::Declaration, || self.explicit_item_bounds_uncached(prog, def_id)))
+        self.declared_explicit_item_bounds(prog, def_id, || crate::body_facts::item_text(prog, def_id, crate::body_facts::ItemCell::Declaration, || self.explicit_item_bounds_uncached(prog, def_id)))
     }
     pub(crate) fn explicit_item_bounds_uncached(&self, prog: &Program, def_id: DefId) -> Vec<Predicate> {
         match prog.impl_trait_in_trait_data.get(&def_id) {
@@ -177,7 +178,7 @@ impl Tcx {
     /// item, `for<'a> Self::Gat<'a>: Bound<'b>` becoming a bound of the GAT over its own parameters.
     fn remap_gat_vars_and_recurse_into_nested_projections(&self, prog: &Program, trait_def: DefId, assoc_item: DefId, clause: &Predicate) -> Option<Predicate> {
         let mut clause_ty = match &clause.kind {
-            PredicateKind::Clause(ClauseKind::Trait(t)) => match t.trait_ref.args.first()? { GenericArg::Type(t) => *t, _ => return None },
+            PredicateKind::Clause(ClauseKind::Trait(t)) => match self.tys.list(t.trait_ref.args).first()? { GenericArg::Type(t) => *t, _ => return None },
             PredicateKind::Clause(ClauseKind::Projection(p)) => {
                 let AliasTerm::Ty(alias) = p.projection_term else { return None };
                 let TyKind::Alias(_, a) = self.tys.kind(alias) else { return None };
@@ -216,11 +217,11 @@ impl Tcx {
             if mapping.iter().any(|(b, _)| *b == bound) { return None; }
             mapping.push((bound, mapped));
         }
-        struct MapAndCompress<'a> { tcx: &'a Tcx, mapping: Vec<(u32, GenericArg)>, still: Vec<(u32, BoundVariableKind)>, kinds: &'a [BoundVariableKind] }
+        struct MapAndCompress<'a> { tcx: &'a Tcx, mapping: Vec<(u32, GenericArg)>, still: Vec<(u32, PackedBoundVar)>, kinds: &'a [PackedBoundVar] }
         impl MapAndCompress<'_> {
             fn new_var(&mut self, old: u32) -> u32 {
                 if let Some(i) = self.still.iter().position(|(o, _)| *o == old) { return i as u32; }
-                self.still.push((old, self.kinds[old as usize].clone()));
+                self.still.push((old, self.kinds[old as usize]));
                 (self.still.len() - 1) as u32
             }
         }
@@ -246,11 +247,11 @@ impl Tcx {
                 super_fold_ty(tys, t, self, depth)
             }
         }
-        let mut folder = MapAndCompress { tcx: self, mapping, still: Vec::new(), kinds: &clause.bound_vars };
+        let mut folder = MapAndCompress { tcx: self, mapping, still: Vec::new(), kinds: self.tys.list(clause.bound_vars) };
         let _ = folder.tcx;
         let folded = fold::fold_predicate(&self.tys, clause, &mut folder);
-        let bound_vars: Vec<BoundVariableKind> = folder.still.iter().map(|(_, k)| k.clone()).collect();
-        Some(Predicate { kind: folded.kind, bound_vars: bound_vars.into() })
+        let bound_vars: Vec<PackedBoundVar> = folder.still.iter().map(|&(_, k)| k).collect();
+        Some(Predicate { kind: folded.kind, bound_vars: self.tys.mk_list(&bound_vars) })
     }
 
     /// The errors of lowering an associated type's bounds (wfcheck lowers them for every item).
@@ -295,11 +296,11 @@ impl Tcx {
         let mut collector = OpaqueTypeLifetimeCollector { tcx: self, prog, root, used: Vec::new() };
         for p in bounds {
             match &p.kind {
-                PredicateKind::Clause(ClauseKind::Trait(t)) => { for &a in &t.trait_ref.args[1..] { fold::fold_arg(&self.tys, a, &mut collector, 1); } }
+                PredicateKind::Clause(ClauseKind::Trait(t)) => { for &a in &self.tys.list(t.trait_ref.args)[1..] { fold::fold_arg(&self.tys, a, &mut collector, 1); } }
                 PredicateKind::Clause(ClauseKind::Projection(p)) => {
                     let args = match &p.projection_term {
                         AliasTerm::Ty(t) => { let TyKind::Alias(_, a) = self.tys.kind(*t) else { unreachable!() }; self.complete_args(prog, a.kind.def_id(), self.tys.list(a.args), a.regions) }
-                        AliasTerm::Const(a) => a.args.to_vec(),
+                        AliasTerm::Const { args, .. } => self.tys.list(*args).to_vec(),
                     };
                     for &a in &args[1..] { fold::fold_arg(&self.tys, a, &mut collector, 1); }
                     match p.term { Term::Ty(t) => { collector.fold_ty(&self.tys, t, 1); } Term::Const(c) => { collector.fold_const(&self.tys, c, 1); } }
@@ -368,7 +369,7 @@ impl Tcx {
         state.errors.replace(Some(Vec::new()));
         let cx = EvalCx::new(prog, self, crate::tcx::TypingEnv { param_env: Default::default(), mode: crate::tcx::TypingMode::non_body_analysis(), limit: crate::tcx::RecursionLimit::for_item(prog, owner) }, &state);
         let mut result = Vec::new();
-        match prog.def_id_to_node_id[&opaque].1 {
+        match prog.def_node(opaque).expect("opaque type definition node").1 {
             relax_front::def_collector::NodeId::OpaqueTy(ty) => {
                 let crate::ast::Ty::ImplTrait(bounds) = *ast.ty(ty) else { unreachable!() };
                 self.lower_bounds(&cx, owner, &env, target, bounds, true, super::collect::PredicateFilter::All, &mut result);
@@ -380,20 +381,20 @@ impl Tcx {
                 let crate::ast::ItemKind::Fn(sig, _, _) = ast.item(item).kind else { unreachable!() };
                 let output = ast.fn_sig(sig).ret.map_or(self.tys.unit, |ty| self.lower_ty(&cx, prog, def.file, self.item_module(prog, owner), &env, ty));
                 if let (Some(future), Some(output_def)) = (self.lang_items.get(crate::lang_items::LangItem::Future), self.lang_items.get(crate::lang_items::LangItem::FutureOutput)) {
-                    result.push(collect::trait_predicate(future, vec![GenericArg::Type(target)]));
+                    result.push(collect::trait_predicate(&self.tys, future, &[GenericArg::Type(target)]));
                     let projection = self.tys.intern(TyKind::Alias(IsRigid::No, AliasTy { kind: AliasTyKind::Projection { def_id: output_def }, args: self.tys.mk_list(&[target]), regions: crate::types::RegionArgsId::EMPTY }));
                     result.push(Predicate::dummy(PredicateKind::Clause(ClauseKind::Projection(ProjectionClause { projection_term: AliasTerm::Ty(projection), term: Term::Ty(self.tys.shift_in(output, 1)) }))));
                 }
             }
             _ => panic!("non-opaque declaration"),
         }
-        let _ = self.declaration_queries(prog, opaque).opaque_bound_errors.set(state.errors.take().unwrap_or_default());
+        self.set_opaque_bound_errors(prog, opaque, state.errors.take().unwrap_or_default());
         result
     }
 
     /// The errors of lowering an opaque type's bounds (`impl Deref<Target = Missing>`).
     pub fn opaque_bound_errors(&self, prog: &Program, opaque: DefId) -> &[String] {
         let _ = self.explicit_item_bounds(prog, opaque);
-        self.declaration_queries(prog, opaque).opaque_bound_errors.get().map_or(&[], |v| v.as_slice())
+        self.declared_opaque_bound_errors(prog, opaque)
     }
 }

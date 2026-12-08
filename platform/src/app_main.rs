@@ -78,7 +78,7 @@ pub fn run_app(app: fn()) {
     let hosted = std::relax::main_hosted();
     #[cfg(not(relax))]
     let hosted = false;
-    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "windows"))]
+    #[cfg(any(target_vendor = "apple", all(target_os = "linux", not(makepad_os)), target_os = "windows"))]
     if !hosted {
         /// Ends the main loop when the app thread is done, however it is done.
         struct Done;
@@ -210,9 +210,9 @@ pub fn hosted_by_window_manager() -> bool {
 /// executable's file name: a rebuild replaces the binary under a running app and Linux then reads
 /// it as "<path> (deleted)". Under Relax `makepad run` names its process itself.
 pub fn name_for_window_manager(crate_name: &'static str) {
-    #[cfg(all(target_os = "linux", not(relax)))]
+    #[cfg(all(target_os = "linux", not(makepad_os), not(relax)))]
     makepad_hal::wm_socket::set_client_name(crate_name);
-    #[cfg(not(all(target_os = "linux", not(relax))))]
+    #[cfg(not(all(target_os = "linux", not(makepad_os), not(relax))))]
     let _ = crate_name;
 }
 

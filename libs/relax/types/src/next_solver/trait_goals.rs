@@ -41,7 +41,7 @@ impl EvalCtxt<'_, '_> {
                 _ => {}
             }
             if matches!(goal, GoalKind::NormalizesTo(_)) { return Err(NoSolution.into()); }
-            let parts = if super::eval_ctxt::trait_is_auto(ecx.solver.prog, tr.def_id) {
+            let parts = if tcx.trait_is_auto(ecx.solver.prog, tr.def_id) {
                 if matches!(tcx.tys.kind(ty), TyKind::IntVar(_) | TyKind::FloatVar(_)) { return ecx.evaluate_added_goals_and_make_canonical_response(Certainty::AMBIGUOUS); }
                 if matches!(tcx.tys.kind(ty), TyKind::Foreign(_)) && !matches!(lang, Some(LangItem::DefaultTrait1 | LangItem::DefaultTrait2 | LangItem::DefaultTrait3 | LangItem::DefaultTrait4)) { return Err(NoSolution.into()); }
                 if tcx.is_coroutine(ty) && lang == Some(LangItem::Unpin) { return Err(NoSolution.into()); }
@@ -49,7 +49,7 @@ impl EvalCtxt<'_, '_> {
                     if let AliasTyKind::Opaque { def_id } = alias.kind {
                         for bound in tcx.item_bounds(ecx.solver.prog,def_id) {
                             if let PredicateKind::Clause(ClauseKind::Trait(t)) = &bound.kind {
-                                if t.trait_ref.def_id == tr.def_id && matches!(t.trait_ref.args.first(),Some(GenericArg::Type(t)) if matches!(tcx.tys.kind(*t),TyKind::Alias(_,a) if a.kind.def_id()==def_id)) { return Err(NoSolution.into()); }
+                                if t.trait_ref.def_id == tr.def_id && matches!(tcx.tys.list(t.trait_ref.args).first(),Some(GenericArg::Type(t)) if matches!(tcx.tys.kind(*t),TyKind::Alias(_,a) if a.kind.def_id()==def_id)) { return Err(NoSolution.into()); }
                             }
                         }
                         let args = tcx.complete_args(ecx.solver.prog,def_id,tcx.tys.list(alias.args),alias.regions);
@@ -65,17 +65,10 @@ impl EvalCtxt<'_, '_> {
                         return Ok(response);
                     }
                 }
-                let key = crate::tcx::ty_key(&tcx.tys, ty);
                 // rustc_middle/src/ty/trait_def.rs::for_each_relevant_impl uses simplify_type:
                 // in particular, `Send for &T` does not suppress the structural impl for &mut T.
-                // TyKey is coarser (also for tuple/fn arity); only matching heads or blanket impls count.
-                let simplified = super::fast_reject::simplify_type(&tcx.tys, ty);
-                for key in [key, crate::tcx::TyKey::Other] {
-                    if tcx.trait_impls.get(&(key, tr.def_id)).is_some_and(|impls| impls.iter().any(|imp| {
-                        let head = super::fast_reject::simplify_type(&tcx.tys, tcx.impl_self[imp]);
-                        head.is_none() || head == simplified
-                    })) { return Err(NoSolution.into()); }
-                }
+                // Only impls under the type's own head or blanket impls count.
+                if tcx.trait_dispatch.has_explicit_impl_for_auto(tcx, ecx.solver.prog, tr.def_id, ty) { return Err(NoSolution.into()); }
                 // We need to make sure to stall any coroutines we are inferring to avoid query cycles.
                 if tcx.is_coroutine(ty) && matches!(ecx.delegate.typing_mode.get(), crate::tcx::TypingMode::ErasedNotCoherence) {
                     // (trying to continue in the erased mode is not worth it)
@@ -115,7 +108,7 @@ impl EvalCtxt<'_, '_> {
         let Some(sig) = structural_traits::extract_tupled_inputs_and_output_from_callable(self, ty, goal_kind)? else { return self.evaluate_added_goals_and_make_canonical_response(Certainty::AMBIGUOUS); };
         let sig = self.delegate.instantiate_binder_with_infer(sig);
         let TyKind::FnPtr(params, output, _, _) = tcx.tys.kind(sig).clone() else { unreachable!() };
-        self.eq_args(env, &tr.args, &[GenericArg::Type(ty), GenericArg::Type(tcx.tys.intern(TyKind::Tuple(params)))])?;
+        self.eq_args(env, self.delegate.tcx.tys.list(tr.args), &[GenericArg::Type(ty), GenericArg::Type(tcx.tys.intern(TyKind::Tuple(params)))])?;
         // Input projections can constrain the signature's late-bound regions.
         // Resolve them before normalizing an opaque output for Sized, otherwise
         // each retry registers a new hidden type under an unconstrained region.
@@ -132,7 +125,7 @@ impl EvalCtxt<'_, '_> {
         let (sig, nested) = structural_traits::extract_tupled_inputs_and_output_from_async_callable(self, ty, goal_kind)?;
         let sig = self.delegate.instantiate_binder_with_infer(sig);
         let structural_traits::AsyncCallableRelevantTypes { tupled_inputs_ty, output_coroutine_ty, coroutine_return_ty } = structural_traits::async_callable_relevant_types(self, sig)?;
-        self.eq_args(env, &tr.args, &[GenericArg::Type(ty), GenericArg::Type(tupled_inputs_ty)])?;
+        self.eq_args(env, self.delegate.tcx.tys.list(tr.args), &[GenericArg::Type(ty), GenericArg::Type(tupled_inputs_ty)])?;
         if let Some(sized) = tcx.lang_items.get(LangItem::Sized) { self.add_trait_goal(env, sized, output_coroutine_ty)?; }
         for predicate in nested { self.add_goal(GoalSource::ImplWhereBound, Goal { param_env: env.clone(), predicate })?; }
         if let GoalKind::NormalizesTo(p) = goal {
@@ -149,7 +142,7 @@ impl EvalCtxt<'_, '_> {
     /// trait_goals.rs:443-462: `AsyncFnKindHelper<GoalKind>` for a closure kind type.
     fn consider_builtin_async_fn_kind_helper_candidate(&mut self, tr: &TraitRef) -> QueryResultOrRerunNonErased {
         let tys = &self.delegate.tcx.tys;
-        let [GenericArg::Type(closure_fn_kind_ty), GenericArg::Type(goal_kind_ty)] = tr.args[..] else { panic!("AsyncFnKindHelper arguments") };
+        let [GenericArg::Type(closure_fn_kind_ty), GenericArg::Type(goal_kind_ty)] = tys.list(tr.args)[..] else { panic!("AsyncFnKindHelper arguments") };
         let Some(closure_kind) = tys.to_opt_closure_kind(closure_fn_kind_ty) else { return Err(NoSolution.into()); };
         let goal_kind = tys.to_opt_closure_kind(goal_kind_ty).expect("goal closure kind");
         if closure_kind > goal_kind { return Err(NoSolution.into()); }
@@ -168,7 +161,7 @@ impl EvalCtxt<'_, '_> {
         self.evaluate_added_goals_and_make_canonical_response(Certainty::Yes)
     }
     pub(super) fn add_trait_goal(&mut self, env: &ParamEnvId, def: crate::program::DefId, ty: TyId) -> Result<(), NoSolutionOrRerunNonErased> {
-        self.add_goal(GoalSource::ImplWhereBound, Goal { param_env: env.clone(), predicate: collect::trait_predicate(def, vec![GenericArg::Type(ty)]) })
+        self.add_goal(GoalSource::ImplWhereBound, Goal { param_env: env.clone(), predicate: collect::trait_predicate(&self.delegate.tcx.tys, def, &[GenericArg::Type(ty)]) })
     }
 }
 

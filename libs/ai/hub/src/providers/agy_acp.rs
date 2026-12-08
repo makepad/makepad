@@ -755,6 +755,12 @@ impl AcpWorker {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(err) => {
@@ -865,7 +871,7 @@ impl AcpWorker {
         self.event_rx.try_recv().ok()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn child_pid(&self) -> Option<u32> {
         self.child.as_ref().map(Child::id)
     }

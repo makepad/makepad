@@ -8,7 +8,7 @@ use super::*;
 /// inlined any of them, is rebuilt; the fns that can handle its values were type-checked with
 /// the edit (fresh_held, above) and are rebuilt with their closures.
 pub(super) fn rebuild_fresh_users(u: &mut Unit, fresh_held: &[DefId], removed_all: &[DefId], body_defs: &[DefId], rebuild: &mut Rebuild) {
-    let Rebuild { slots, fresh, .. } = rebuild;
+    let Rebuild { slots, fresh, facts, .. } = rebuild;
     if !fresh_held.is_empty() {
         let holds = |u: &Unit, t: TyId| ty_holds(u, t, &fresh_held, 0);
         let mut users: Vec<u32> = Vec::new();
@@ -41,10 +41,11 @@ pub(super) fn rebuild_fresh_users(u: &mut Unit, fresh_held: &[DefId], removed_al
                     fresh.push(c);
                 }
             }
-            for &x in f.history().inlined_into.iter() {
+            // (what inlined it, and what was built on an answer read from its body: `hosts_of`)
+            for x in hosts_of(u, c, facts) {
                 if !in_flight_only(u, x, &removed_all) {
                     if reload_trace() && !seen.contains(&x) {
-                        eprintln!("reload: `{}` inlined `{}`, rebuilt for a struct taking its new layout", u.fns[x as usize].name, f.name);
+                        eprintln!("reload: `{}` inlined or stood on `{}`, rebuilt for a struct taking its new layout", u.fns[x as usize].name, f.name);
                     }
                     work.push(x);
                 }
@@ -62,15 +63,15 @@ pub(super) fn rebuild_fresh_users(u: &mut Unit, fresh_held: &[DefId], removed_al
 /// `T: Copy`), so the same code is rebuilt.
 pub(super) fn rebuild_drop_impls(u: &mut Unit, added_impls: &[DefId], reached: &Reached, rebuild: &mut Rebuild) {
     let Reached { visible_crates, removed: RemovedImpls { removed_all, gone_impls, empty_gone, .. }, .. } = reached;
-    let Rebuild { slots, fresh, .. } = rebuild;
+    let Rebuild { slots, fresh, flagged, facts, .. } = rebuild;
     let drop_trait = u.tcx.lang_items.get(LangItem::Drop);
     let mut dtypes: Vec<DefId> = Vec::new();
     for &imp in added_impls.iter().chain(gone_impls.iter()) {
-        let trait_of = u.tcx.impl_trait.get(&imp).copied();
+        let trait_of = u.tcx.impl_trait(&u.prog, imp);
         let empty = if gone_impls.contains(&imp) { empty_gone.contains(&imp) } else { u.prog.impls[u.prog.def(imp).sub as usize].items.is_empty() };
         let marker = trait_of.is_some() && empty;
         if marker || (drop_trait.is_some() && trait_of == drop_trait) {
-            if let Some(&st) = u.tcx.impl_self.get(&imp) {
+            if let Some(st) = u.tcx.impl_self(&u.prog, imp) {
                 if let crate::types::TyKind::Adt(d, _, _) = u.tcx.tys.kind(st) {
                     dtypes.push(*d);
                 }
@@ -79,45 +80,56 @@ pub(super) fn rebuild_drop_impls(u: &mut Unit, added_impls: &[DefId], reached: &
     }
     if !dtypes.is_empty() {
         u.unwind_drop_cache.clear();
-        let mentions = |u: &Unit, t: TyId| -> bool { ty_mentions(u, t, &dtypes, 0) };
-        let names: Vec<Vec<u8>> = dtypes.iter().map(|d| def_name(&u.prog, *d).into_bytes()).collect();
-        let nref: Vec<&[u8]> = names.iter().map(|n| n.as_slice()).collect();
-        // (not the code of a fn the edit replaced or removed: it keeps its slots, and its old
-        // text need not check against the new impls -- a removed derive's marker impl)
-        for i in 0..u.fns.len() {
-            let f = &u.fns[i];
-            if in_flight_only(u, i as u32, &removed_all) {
-                continue;
-            }
-            let hit = match &f.key {
-                FnKey::Glue(_, t) => mentions(u, *t),
-                // Exact type dependencies still rebuild instances such as Vec<Edited>
-                // and drop_in_place<Edited> defined in dependency crates. Only the
-                // conservative source-name scan requires crate visibility.
-                FnKey::Inst(d, args) => args.iter().any(|a| mentions(u, *a)) || (visible_crates[u.prog.def(*d).krate as usize] && matches!(u.prog.def(*d).kind, DefKind::Fn | DefKind::AssocFn) && !u.prog.file_paths[u.prog.def(*d).file as usize].contains("/rustlib/") && def_is_bound(&u.prog, *d) && item_mentions(&u.prog, *d, &nref)),
-                _ => false,
-            };
-            if hit && !slots.contains(&(i as u32)) && !fresh.contains(&(i as u32)) {
-                if f.compiled {
-                    slots.push(i as u32);
-                } else if f.rir.is_some() {
-                    fresh.push(i as u32);
+        let mut held = Vec::new();
+        for d in dtypes {
+            if !held.contains(&d) {
+                for h in holding_adts(u, d) {
+                    if !held.contains(&h) { held.push(h); }
                 }
             }
         }
-        let mut work: Vec<u32> = slots.iter().chain(fresh.iter()).copied().filter(|&s| matches!(u.fns[s as usize].key, FnKey::Glue(..))).collect();
-        while let Some(s) = work.pop() {
-            for c in u.fns[s as usize].history().inlined_into.clone() {
-                if slots.contains(&c) || fresh.contains(&c) || in_flight_only(u, c, &removed_all) {
-                    continue;
-                }
-                if u.fns[c as usize].compiled {
+        let holds = |t| ty_holds(u, t, &held, 0);
+        let names: Vec<Vec<u8>> = held.iter().map(|d| def_name(&u.prog, *d).into_bytes()).collect();
+        let nref: Vec<&[u8]> = names.iter().map(|n| n.as_slice()).collect();
+        let mut work = Vec::new();
+        // (not the code of a fn the edit replaced or removed: it keeps its slots, and its old
+        // text need not check against the new impls -- a removed derive's marker impl)
+        for (i, f) in u.fns.iter().enumerate() {
+            if in_flight_only(u, i as u32, removed_all) {
+                continue;
+            }
+            let hit = match &f.key {
+                FnKey::Glue(_, t) => holds(*t),
+                FnKey::Shim(sh) => sh.args.iter().any(|a| holds(*a)),
+                // Exact type dependencies still rebuild instances such as Vec<Edited>
+                // and drop_in_place<Edited> defined in dependency crates. Only the
+                // conservative source-name scan requires crate visibility.
+                FnKey::Inst(d, args) => args.iter().any(|a| holds(*a)) || (visible_crates[u.prog.def(*d).krate as usize] && matches!(u.prog.def(*d).kind, DefKind::Fn | DefKind::AssocFn) && !u.prog.file_paths[u.prog.def(*d).file as usize].contains("/rustlib/") && def_is_bound(&u.prog, *d) && item_mentions(&u.prog, *d, &nref)),
+                _ => false,
+            };
+            if hit {
+                work.push(i as u32);
+            }
+        }
+        let closures = u.closures_of_slots(work.iter().copied());
+        work.extend(closures.into_iter().filter(|&c| lowered_now(u, c)));
+        let mut marked: crate::fxhash::HashSet<u32> = flagged.iter().copied().collect();
+        // Shim copies have no patch guard (Unit::patchable). Rebuild their hosts below.
+        flagged.extend(work.iter().copied().filter(|&c| !matches!(u.fns[c as usize].key, FnKey::Shim(_)) && marked.insert(c)));
+
+        // A swept inline copy still has hosts, even if it has no code or RIR of its own.
+        let mut seen: crate::fxhash::HashSet<u32> = Default::default();
+        while let Some(c) = work.pop() {
+            if !seen.insert(c) || in_flight_only(u, c, removed_all) { continue; }
+            let f = &u.fns[c as usize];
+            if !slots.contains(&c) && !fresh.contains(&c) {
+                if f.compiled {
                     slots.push(c);
-                } else if u.fns[c as usize].rir.is_some() {
+                } else if f.rir.is_some() {
                     fresh.push(c);
                 }
-                work.push(c);
             }
+            work.extend(hosts_of(u, c, facts));
         }
     }
 }
@@ -131,9 +143,9 @@ pub(super) fn rebuild_replaced_impls(u: &mut Unit, added_impls: &[DefId], remove
     let Rebuild { slots, fresh, .. } = rebuild;
     if !impl_over.is_empty() {
         let head = |u: &Unit, imp: &DefId| -> Option<(DefId, Vec<DefId>)> {
-            let td = *u.tcx.impl_trait.get(imp)?;
+            let td = u.tcx.impl_trait(&u.prog, *imp)?;
             let mut a = Vec::new();
-            ty_adts(u, *u.tcx.impl_self.get(imp)?, &mut a, 0);
+            ty_adts(u, u.tcx.impl_self(&u.prog, *imp)?, &mut a, 0);
             Some((td, a))
         };
         let replaced = gone_impls.iter().filter_map(|imp| head(u, imp)).any(|h| added_impls.iter().any(|a| head(u, a).as_ref() == Some(&h)));
@@ -188,8 +200,8 @@ pub(super) fn refuse_copy_to_drop(u: &mut Unit, added_impls: &[DefId], gone_impl
     // its values bit for bit, and the new glue would drop every copy
     if let (Some(copy), Some(drop_trait)) = (u.tcx.lang_items.get(LangItem::Copy), u.tcx.lang_items.get(LangItem::Drop)) {
         let of = |u: &Unit, imp: &DefId, t: DefId| -> Option<DefId> {
-            if u.tcx.impl_trait.get(imp) != Some(&t) { return None; }
-            match u.tcx.tys.kind(*u.tcx.impl_self.get(imp)?) { crate::types::TyKind::Adt(d, _, _) => Some(*d), _ => None }
+            if u.tcx.impl_trait(&u.prog, *imp) != Some(t) { return None; }
+            match u.tcx.tys.kind(u.tcx.impl_self(&u.prog, *imp)?) { crate::types::TyKind::Adt(d, _, _) => Some(*d), _ => None }
         };
         for imp in gone_impls.iter() {
             if let Some(d) = of(u, imp, copy) {
@@ -211,12 +223,12 @@ pub(super) fn refuse_readded_impls(u: &mut Unit, added_impls: &[DefId], removed_
     // or an earlier one: a new coercion of the type takes the vtable this run built for it
     // (Unit::vtables) and would run the removed code. Applied by a restart.
     'readd: for &imp in added_impls.iter() {
-        let Some(&td) = u.tcx.impl_trait.get(&imp) else { continue };
+        let Some(td) = u.tcx.impl_trait(&u.prog, imp) else { continue };
         let mut adts = Vec::new();
-        if let Some(&t) = u.tcx.impl_self.get(&imp) { ty_adts(u, t, &mut adts, 0); }
+        if let Some(t) = u.tcx.impl_self(&u.prog, imp) { ty_adts(u, t, &mut adts, 0); }
         for ((src, dy), addr) in u.vtables.snapshot() {
             let crate::types::TyKind::Dyn(p, ..) = u.tcx.tys.kind(dy) else { continue };
-            if *p != td && !u.tcx.trait_closure.get(p).is_some_and(|v| v.contains(&td)) { continue; }
+            if *p != td && !u.tcx.trait_closure(&u.prog, *p).is_some_and(|v| v.contains(&td)) { continue; }
             let mut a = Vec::new();
             ty_adts(u, src, &mut a, 0);
             if !adts.is_empty() && !a.iter().any(|d| adts.contains(d)) { continue; }
@@ -235,7 +247,7 @@ pub(super) fn refuse_readded_impls(u: &mut Unit, added_impls: &[DefId], removed_
 /// Overrides added to or removed from trait impls that stay: (forwards from slot to slot, the
 /// slots that take their own code back).
 pub(super) fn retarget_overrides(u: &mut Unit, added_impls: &[DefId], removed_all: &[DefId], edited_traits: &[DefId], added_defs: &[DefId], gone_overrides: &[(DefId, DefId, DefId)], rebuild: &mut Rebuild, found: &mut Findings) -> (Vec<(u32, u32)>, Vec<u32>) {
-    let Rebuild { slots, fresh, flagged, .. } = rebuild;
+    let Rebuild { slots, fresh, flagged, facts, .. } = rebuild;
     let Findings { errs, real, as_restart, types_unapplied, .. } = found;
     // A fn added to or removed from a trait impl that stays (an override of a provided method,
     // or one replaced for a new signature): the instances of the trait's method resolve anew, as
@@ -256,7 +268,7 @@ pub(super) fn retarget_overrides(u: &mut Unit, added_impls: &[DefId], removed_al
         let mut impls: Vec<DefId> = added_overrides.iter().chain(gone_overrides.iter()).map(|x| x.1).collect();
         // (and every impl of a trait whose methods changed: E0046 for a required one added)
         for &td in edited_traits.iter() {
-            impls.extend(u.tcx.trait_impls_of.get(&td).map_or(&[][..], |v| v.as_slice()).iter().copied().filter(|imp| !removed_all.contains(imp)));
+            impls.extend(u.tcx.trait_impls_of(&u.prog, td).iter().copied().filter(|imp| !removed_all.contains(imp)));
         }
         impls.sort_unstable();
         impls.dedup();
@@ -299,7 +311,7 @@ pub(super) fn retarget_overrides(u: &mut Unit, added_impls: &[DefId], removed_al
                     let full = u.tcx.complete_args(&u.prog, imp, &args[..k], regions);
                     let tr = u.tcx.impl_trait_ref(&u.prog, imp, &full);
                     use relax_types::consts::GenericArg;
-                    let mut t: Vec<TyId> = tr.args.iter().filter_map(|a| match *a {
+                    let mut t: Vec<TyId> = u.tcx.tys.list(tr.args).iter().filter_map(|a| match *a {
                         GenericArg::Type(t) => Some(t),
                         GenericArg::Const(c) => Some(u.tcx.tys.intern(crate::types::TyKind::Const(c))),
                         GenericArg::Lifetime(_) => None,
@@ -347,11 +359,13 @@ pub(super) fn retarget_overrides(u: &mut Unit, added_impls: &[DefId], removed_al
                 twins.push((tw, u.plain_twin(t)));
             }
         }
-        // the callers that inlined a forwarded slot, and theirs
+        // the callers that inlined a forwarded slot or were built on an answer read from its body
+        // (`hosts_of`: the forwarder runs another body, of which the answer says nothing), and
+        // theirs
         let mut work: Vec<u32> = retarget.iter().map(|x| x.0).collect();
         let mut seen: std::collections::HashSet<u32> = work.iter().copied().collect();
         while let Some(s) = work.pop() {
-            for c in u.fns[s as usize].history().inlined_into.clone() {
+            for c in hosts_of(u, s, facts) {
                 if !seen.insert(c) || in_flight_only(u, c, &removed_all) {
                     continue;
                 }
@@ -437,6 +451,98 @@ pub(super) unsafe fn rekey_const_readers(up: *mut Unit, keys: &ConstKeys, rebuil
         trace_count("selected_slots_rekey", slots.len() + fresh.len());
     }
     rekeyed
+}
+
+/// SPCS (W2.2c): the aliases the edit takes apart, rebuilt with their own code. The parameter
+/// summaries are made again from the committed text (an edited body may now name a parameter's
+/// identity: `type_name::<T>()`, a trait call). An alias whose instance is not Relax std's and
+/// whose shape key no longer equals its exemplar's (its body or a callee's changed what it reads
+/// of its arguments), or a watched type's drop glue whose plan moved, builds its own code; and so
+/// does every alias of an exemplar the patch rebuilds: the exemplar's code is replaced (a layout
+/// patch retires it, invalid.rs invalidate_first), while the alias's type may not have changed at
+/// all. (Std's summaries read std alone and never change; an alias of std code over a changed
+/// type is rebuilt already, its key holding the type: rebuild_fresh_users, rebuild_drop_impls.)
+/// The callers that inlined an alias took its own lowering in: they stay.
+pub(super) unsafe fn expand_aliases(up: *mut Unit, rebuild: &mut Rebuild, retarget: &[(u32, u32)], reached: &Reached, pure_body: bool) {
+    let u = &mut *up;
+    let changed: crate::fxhash::HashSet<_> = reached.body_defs.iter().copied().collect();
+    let immutable = |d: DefId| {
+        let krate = u.prog.def(d).krate;
+        krate == u.core_crate || !reached.visible_crates[krate as usize]
+    };
+    let mut retained = crate::fxhash::HashSet::default();
+    {
+        // Shape queries run on the owner or a front end. Capture the old verdicts under
+        // the same exclusion: recomputing one pair may memoize another pair's summary.
+        let _fw = jit::front_write();
+        u.param_summaries.retain_exclusive(|&d, summary| {
+            if immutable(d) { return true; }
+            let keep = pure_body && summary.cacheable_alias && !changed.contains(&d);
+            if keep { retained.insert(d); }
+            keep
+        });
+    }
+    let stable = |d: DefId| immutable(d) || retained.contains(&d);
+    // An exemplar with no aliases yet can still lend its obsolete key to the next cold slot.
+    let evict: Vec<_> = u.shape_pool.key_of_phys.keys().copied().filter(|&p| {
+        match &u.fns[p as usize].key {
+            FnKey::Inst(d, _) => !stable(*d),
+            _ => true,
+        }
+    }).collect();
+    let seen: crate::fxhash::HashSet<_> = rebuild.slots.iter().chain(&rebuild.fresh).copied()
+        .chain(retarget.iter().map(|&(s, _)| s)).collect();
+    let mut broken = Vec::new();
+    if !pure_body { u.shape_pool.watched_plans.clear(); }
+    for (&p, aliases) in &u.aliased_by {
+        let replaced = seen.contains(&p);
+        if !replaced && matches!(&u.fns[p as usize].key, FnKey::Inst(d, _) if stable(*d)) {
+            continue;
+        }
+        for &l in aliases {
+            if !seen.contains(&l) && (replaced || !still_shares(u, l, p)) {
+                broken.push(l);
+            }
+        }
+    }
+    for p in evict { u.shape_pool.evict_phys(p); }
+    broken.sort_unstable();
+    trace_count("spcs_aliases_moved", broken.len());
+    rebuild.slots.extend(broken);
+}
+
+/// Compare both current keys; a plan's nominal ID stays fixed on a body edit, while
+/// two different plans may cease to share when their destructor starts observing its type.
+fn still_shares(u: &Unit, l: u32, p: u32) -> bool {
+    use crate::jit::{drop_plan_id, is_drop_plan_glue};
+    use crate::lower::shape::{dtor_glue_key, plan_equiv, shape_key_of};
+    let lk = &u.fns[l as usize].key;
+    let pk = &u.fns[p as usize].key;
+    let same_plan = |a, b| a == b || plan_equiv(u, a, 0) == plan_equiv(u, b, 0);
+    let asked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match (lk, pk) {
+        (FnKey::Inst(dl, al), FnKey::Inst(dp, ap)) => {
+            shape_key_of(u, *dl, al).is_some_and(|k| Some(k) == shape_key_of(u, *dp, ap))
+        }
+        (FnKey::Glue(a, _), FnKey::Glue(b, _)) if is_drop_plan_glue(*a) && is_drop_plan_glue(*b) => {
+            same_plan(drop_plan_id(*a), drop_plan_id(*b))
+        }
+        (FnKey::Glue(jit::GLUE_DROP, t), FnKey::Glue(g, pt)) => {
+            if let Some(&plan) = u.shape_pool.watched_plans.get(&l) {
+                return is_drop_plan_glue(*g) && same_plan(plan, drop_plan_id(*g));
+            }
+            match crate::lower::drop_plan::live_glue_key(u, *t) {
+                Some(FnKey::Glue(a, _)) if is_drop_plan_glue(a) && is_drop_plan_glue(*g) => same_plan(drop_plan_id(a), drop_plan_id(*g)),
+                Some(k) => k == *pk,
+                None => *g == jit::GLUE_DROP && dtor_glue_key(u, *t).is_some_and(|k| Some(k) == dtor_glue_key(u, *pt)),
+            }
+        }
+        _ => false,
+    }));
+    match asked {
+        Ok(v) => v,
+        Err(e) if e.is::<crate::preempt::OwnerBusy>() || e.is::<crate::preempt::PublishBail>() => std::panic::resume_unwind(e),
+        Err(_) => false,
+    }
 }
 
 /// Takes the superseded closures out of the build (JP-L T3c I3).

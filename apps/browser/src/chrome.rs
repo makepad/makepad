@@ -101,6 +101,80 @@ script_mod! {
 
     mod.widgets.MpToolButton = MpToolButton
 
+    // The line under the page: the address under the pointer or what is
+    // loading on the left, the engine and its numbers on the right.
+    mod.widgets.MpStatusBar = SolidView{
+        width: Fill
+        height: 22
+        flow: Right
+        align: Align{x: 0.0 y: 0.5}
+        padding: Inset{left: 10 right: 10 top: 0 bottom: 0}
+        spacing: 12
+        draw_bg +: {
+            color: mod.theme.color_bg_app
+        }
+        status_left := Label{
+            width: Fill
+            height: Fit
+            padding: Inset{left: 0 right: 0 top: 0 bottom: 0}
+            margin: Inset{left: 0 right: 0 top: 0 bottom: 0}
+            max_lines: 1
+            text_overflow: TextOverflow.Ellipsis
+            text: ""
+            draw_text +: {
+                color: mod.theme.color_text_disabled
+                text_style: theme.font_regular{
+                    font_size: 8.5
+                }
+            }
+        }
+        console_btn := ButtonFlatter{text: "Console · 0 err" height: 22}
+        status_right := Label{
+            width: Fit
+            height: Fit
+            padding: Inset{left: 0 right: 0 top: 0 bottom: 0}
+            margin: Inset{left: 0 right: 0 top: 0 bottom: 0}
+            text: ""
+            draw_text +: {
+                color: mod.theme.color_text_disabled
+                text_style: theme.font_regular{
+                    font_size: 8.5
+                }
+            }
+        }
+    }
+
+    let ConsoleLogView = set_type_default() do #(ConsoleLogView::register_widget(vm)){
+        width: Fill height: Fit flow: Down
+        padding: Inset{left: 8 right: 8}
+        draw_text +: {text_style: theme.font_code{font_size: 10} color: mod.theme.color_text}
+        draw_debug +: {text_style: theme.font_code{font_size: 10} color: mod.theme.color_text_disabled}
+        draw_warn +: {text_style: theme.font_code{font_size: 10} color: #b47719}
+        draw_error +: {text_style: theme.font_code{font_size: 10} color: #d54d52}
+        draw_echo +: {text_style: theme.font_code{font_size: 10} color: #548ad1}
+    }
+    mod.widgets.MpConsolePanel = SolidView{
+        visible: false width: Fill height: 200 flow: Down
+        padding: Inset{left: 10 right: 10 top: 3 bottom: 3}
+        draw_bg +: {color: mod.theme.color_bg_container}
+        View{width: Fill height: 27 flow: Right spacing: 8 align: Align{y: 0.5}
+            Label{text: "Console"}
+            console_summary := Label{width: Fill text: ""}
+            console_clear := ButtonFlatter{text: "Clear" height: 24}
+            console_close := ButtonFlatter{text: "×" width: 26 height: 24}
+        }
+        ScrollYView{width: Fill height: Fill flow: Down
+            scroll_bars +: {auto_tail: true}
+            console_log := ConsoleLogView{}
+        }
+        console_input := TextInputFlat{
+            width: Fill height: 28
+            margin: Inset{}
+            padding: Inset{left: 8 right: 8 top: 2 bottom: 2}
+            empty_text: "Evaluate JavaScript"
+        }
+    }
+
     // A row of the ⋮ menu.
     mod.widgets.MpMenuItem = ButtonFlatter{
         width: Fill
@@ -513,6 +587,44 @@ impl Widget for TabStrip {
         self.plus_rect = plus_rect;
 
         self.draw_bg.end(cx);
+        DrawStep::done()
+    }
+}
+
+pub fn format_ops(ops: u64) -> String {
+    if ops >= 1_000_000 {format!("{:.1}M",ops as f64/1e6)}
+    else if ops >= 1000 {format!("{:.1}k",ops as f64/1e3)} else {ops.to_string()}
+}
+
+#[derive(Script, ScriptHook, Widget)]
+pub struct ConsoleLogView {
+    #[uid] uid: WidgetUid,
+    #[source] source: ScriptObjectRef,
+    #[walk] walk: Walk,
+    #[layout] layout: Layout,
+    #[redraw] #[rust] area: Area,
+    #[live] draw_text: DrawText,
+    #[live] draw_debug: DrawText,
+    #[live] draw_warn: DrawText,
+    #[live] draw_error: DrawText,
+    #[live] draw_echo: DrawText,
+    #[rust] rows: Vec<crate::native_backend::ConsoleEntry>,
+}
+impl ConsoleLogView {
+    pub fn set_rows(&mut self,cx: &mut Cx,rows: Vec<crate::native_backend::ConsoleEntry>) {
+        self.rows=rows; self.redraw(cx);
+    }
+}
+impl Widget for ConsoleLogView {
+    fn handle_event(&mut self,_cx: &mut Cx,_event: &Event,_scope: &mut Scope) {}
+    fn draw_walk(&mut self,cx: &mut Cx2d,_scope: &mut Scope,walk: Walk) -> DrawStep {
+        cx.begin_turtle(walk,self.layout);
+        for row in &self.rows {
+            let draw=match row.level {0=>&mut self.draw_debug,2=>&mut self.draw_warn,3=>&mut self.draw_error,
+                4|5=>&mut self.draw_echo,_=>&mut self.draw_text};
+            draw.draw_walk(cx, Walk::fill_fit(), Align::default(), &row.text);
+        }
+        cx.end_turtle_with_area(&mut self.area);
         DrawStep::done()
     }
 }

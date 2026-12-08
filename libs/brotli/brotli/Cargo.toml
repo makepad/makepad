@@ -21,6 +21,7 @@ authors = [
 build = false
 include = [
     "/src/**/*.rs",
+    "/src/**/*.bin",
     "/examples/**/*.rs",
     "/Cargo.toml",
     "/README.md",

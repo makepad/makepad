@@ -52,10 +52,11 @@ use makepad_zune_core::colorspace::ColorSpace;
 use makepad_zune_core::options::DecoderOptions;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[cfg(feature = "x86")]
+#[cfg(all(feature = "x86", not(makepad_os)))]
 pub use crate::color_convert::avx::{ycbcr_to_rgb_avx2, ycbcr_to_rgba_avx2};
 use crate::decoder::ColorConvert16Ptr;
 
+#[cfg(not(makepad_os))]
 mod avx;
 mod neon64;
 mod scalar;
@@ -65,7 +66,7 @@ pub fn choose_ycbcr_to_rgb_convert_func(
     type_need: ColorSpace, options: &DecoderOptions
 ) -> Option<ColorConvert16Ptr> {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    #[cfg(feature = "x86")]
+    #[cfg(all(feature = "x86", not(makepad_os)))]
     {
         use makepad_zune_core::log::debug;
         if options.use_avx2() {

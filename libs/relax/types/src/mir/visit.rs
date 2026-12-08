@@ -71,8 +71,8 @@ pub trait Visitor {
             BodyKind::Shim(ShimKind::DropGlue(ty) | ShimKind::Clone(ty)) => self.visit_ty(ty),
             _ => {}
         }
-        for decl in &body.local_decls {
-            self.visit_local_decl(decl);
+        for i in 0..body.local_decls.len() {
+            self.visit_local_decl(&body.projs, Local(i as u32), &body.local_decls);
         }
         for scope in &body.source_scopes {
             self.visit_span(&scope.span);
@@ -88,7 +88,7 @@ pub trait Visitor {
         }
         for debug in &body.var_debug_info {
             self.visit_source_info(&debug.source_info);
-            self.visit_place(&debug.place, Non(N::VarDebugInfo), Location::default());
+            self.visit_place(&body.projs, &debug.place, Non(N::VarDebugInfo), Location::default());
         }
         if let Some(local) = &body.spread_arg {
             self.visit_local(local, Non(N::VarDebugInfo), Location::default());
@@ -98,23 +98,29 @@ pub trait Visitor {
             self.visit_ty(&coro.resume_ty);
         }
         for (i, block) in body.basic_blocks.iter().enumerate() {
-            self.visit_basic_block_data(BasicBlock(i as u32), block);
+            self.visit_basic_block_data(&body.projs, BasicBlock(i as u32), block);
         }
         for promoted in &body.promoted {
             self.visit_body(promoted);
         }
     }
-    fn visit_local_decl(&mut self, decl: &LocalDecl) {
-        self.visit_ty(&decl.ty);
-        self.visit_source_info(&decl.source_info);
-        for user in &decl.user_ty {
+    /// Visits `local`'s declaration in place: its type, source info, user types and local info.
+    fn visit_local_decl(&mut self, projs: &ProjTable, local: Local, decls: &LocalDecls) {
+        self.visit_ty(&decls.tys[local.0 as usize]);
+        let meta = decls.meta(local);
+        self.visit_source_info(&meta.source_info);
+        for user in decls.user_tys_of(local) {
             self.visit_user_type_projection(user, Location::default());
         }
-        match &decl.local_info {
-            LocalInfo::User(BindingForm::Var(VarBindingForm { opt_match_place, opt_ty_info, pat_span, introductions, .. })) => {
+        self.visit_local_info(projs, &meta.local_info);
+    }
+    fn visit_local_info(&mut self, projs: &ProjTable, info: &LocalInfo) {
+        match info {
+            LocalInfo::User(BindingForm::Var(var)) => {
+                let VarBindingForm { opt_match_place, opt_ty_info, pat_span, introductions, .. } = &**var;
                 if let Some((place, span)) = opt_match_place {
                     if let Some(place) = place {
-                        self.visit_place(place, Non(N::VarDebugInfo), Location::default());
+                        self.visit_place(projs, place, Non(N::VarDebugInfo), Location::default());
                     }
                     self.visit_span(span);
                 }
@@ -133,68 +139,68 @@ pub trait Visitor {
             LocalInfo::AggregateTemp | LocalInfo::IfThenRescopeTemp { .. } | LocalInfo::DerefTemp | LocalInfo::FakeBorrow | LocalInfo::Boring => {}
         }
     }
-    fn visit_basic_block_data(&mut self, bb: BasicBlock, data: &BasicBlockData) {
+    fn visit_basic_block_data(&mut self, projs: &ProjTable, bb: BasicBlock, data: &BasicBlockData) {
         for (i, statement) in data.statements.iter().enumerate() {
-            self.visit_statement(statement, Location { block: bb, statement_index: i });
+            self.visit_statement(projs, statement, Location { block: bb, statement_index: i });
         }
         if let Some(term) = &data.terminator {
-            self.visit_terminator(term, Location { block: bb, statement_index: data.statements.len() });
+            self.visit_terminator(projs, term, Location { block: bb, statement_index: data.statements.len() });
         }
     }
-    fn visit_statement(&mut self, statement: &Statement, at: Location) {
-        self.super_statement(statement, at);
+    fn visit_statement(&mut self, projs: &ProjTable, statement: &Statement, at: Location) {
+        self.super_statement(projs, statement, at);
     }
-    fn super_statement(&mut self, statement: &Statement, at: Location) {
+    fn super_statement(&mut self, projs: &ProjTable, statement: &Statement, at: Location) {
         self.visit_source_info(&statement.source_info);
         match &statement.kind {
             StatementKind::Assign(place, rv) => {
-                self.visit_place(place, Write(W::Store), at);
-                self.visit_rvalue(rv, at);
+                self.visit_place(projs, place, Write(W::Store), at);
+                self.visit_rvalue(projs, rv, at);
             }
-            StatementKind::FakeRead(_, place) => self.visit_place(place, Read(R::Inspect), at),
-            StatementKind::SetDiscriminant { place, .. } => self.visit_place(place, Write(W::SetDiscriminant), at),
+            StatementKind::FakeRead(_, place) => self.visit_place(projs, place, Read(R::Inspect), at),
+            StatementKind::SetDiscriminant { place, .. } => self.visit_place(projs, place, Write(W::SetDiscriminant), at),
             StatementKind::StorageLive(local) => self.visit_local(local, Non(N::StorageLive), at),
             StatementKind::StorageDead(local) => self.visit_local(local, Non(N::StorageDead), at),
-            StatementKind::PlaceMention(place) => self.visit_place(place, Read(R::PlaceMention), at),
+            StatementKind::PlaceMention(place) => self.visit_place(projs, place, Read(R::PlaceMention), at),
             StatementKind::AscribeUserType(place, user, variance) => {
-                self.visit_place(place, Non(N::AscribeUserTy(*variance)), at);
+                self.visit_place(projs, place, Non(N::AscribeUserTy(*variance)), at);
                 self.visit_user_type_projection(user, at);
             }
-            StatementKind::Intrinsic(NonDivergingIntrinsic::Assume(op)) => self.visit_operand(op, at),
+            StatementKind::Intrinsic(NonDivergingIntrinsic::Assume(op)) => self.visit_operand(projs, op, at),
             StatementKind::Intrinsic(NonDivergingIntrinsic::CopyNonOverlapping { src, dst, count }) => {
-                self.visit_operand(src, at);
-                self.visit_operand(dst, at);
-                self.visit_operand(count, at);
+                self.visit_operand(projs, src, at);
+                self.visit_operand(projs, dst, at);
+                self.visit_operand(projs, count, at);
             }
-            StatementKind::BackwardIncompatibleDropHint { place, .. } => self.visit_place(place, Non(N::BackwardIncompatibleDropHint), at),
+            StatementKind::BackwardIncompatibleDropHint { place, .. } => self.visit_place(projs, place, Non(N::BackwardIncompatibleDropHint), at),
             StatementKind::ConstEvalCounter | StatementKind::Nop => {}
         }
     }
-    fn visit_terminator(&mut self, term: &Terminator, at: Location) {
-        self.super_terminator(term, at);
+    fn visit_terminator(&mut self, projs: &ProjTable, term: &Terminator, at: Location) {
+        self.super_terminator(projs, term, at);
     }
-    fn super_terminator(&mut self, term: &Terminator, at: Location) {
+    fn super_terminator(&mut self, projs: &ProjTable, term: &Terminator, at: Location) {
         self.visit_source_info(&term.source_info);
         match &term.kind {
             TerminatorKind::Goto { target } => self.visit_target(target, false, at),
             TerminatorKind::SwitchInt { discr, targets } => {
-                self.visit_operand(discr, at);
+                self.visit_operand(projs, discr, at);
                 for target in &targets.targets {
                     self.visit_target(target, false, at);
                 }
                 self.visit_target(&targets.otherwise, false, at);
             }
             TerminatorKind::Drop { place, target, unwind, .. } => {
-                self.visit_place(place, Write(W::Drop), at);
+                self.visit_place(projs, place, Write(W::Drop), at);
                 self.visit_target(target, false, at);
                 self.visit_unwind(unwind, at);
             }
             TerminatorKind::Call { func, args, destination, target, unwind, fn_span, arg_spans, .. } => {
-                self.visit_operand(func, at);
+                self.visit_operand(projs, func, at);
                 for arg in args {
-                    self.visit_operand(arg, at);
+                    self.visit_operand(projs, arg, at);
                 }
-                self.visit_place(destination, Write(W::Call), at);
+                self.visit_place(projs, destination, Write(W::Call), at);
                 if let Some(target) = target {
                     self.visit_target(target, false, at);
                 }
@@ -205,9 +211,9 @@ pub trait Visitor {
                 }
             }
             TerminatorKind::TailCall { func, args, fn_span, arg_spans } => {
-                self.visit_operand(func, at);
+                self.visit_operand(projs, func, at);
                 for arg in args {
-                    self.visit_operand(arg, at);
+                    self.visit_operand(projs, arg, at);
                 }
                 self.visit_span(fn_span);
                 for span in arg_spans {
@@ -215,14 +221,14 @@ pub trait Visitor {
                 }
             }
             TerminatorKind::Assert { cond, msg, target, unwind, .. } => {
-                self.visit_operand(cond, at);
-                self.visit_assert(msg, at);
+                self.visit_operand(projs, cond, at);
+                self.visit_assert(projs, msg, at);
                 self.visit_target(target, false, at);
                 self.visit_unwind(unwind, at);
             }
             TerminatorKind::Yield { value, resume, resume_arg, drop } => {
-                self.visit_operand(value, at);
-                self.visit_place(resume_arg, Write(W::Yield), at);
+                self.visit_operand(projs, value, at);
+                self.visit_place(projs, resume_arg, Write(W::Yield), at);
                 self.visit_target(resume, false, at);
                 if let Some(target) = drop {
                     self.visit_target(target, false, at);
@@ -244,14 +250,14 @@ pub trait Visitor {
             | TerminatorKind::InlineAsm(_) => {}
         }
     }
-    fn visit_rvalue(&mut self, rv: &Rvalue, at: Location) {
-        self.super_rvalue(rv, at);
+    fn visit_rvalue(&mut self, projs: &ProjTable, rv: &Rvalue, at: Location) {
+        self.super_rvalue(projs, rv, at);
     }
-    fn super_rvalue(&mut self, rv: &Rvalue, at: Location) {
+    fn super_rvalue(&mut self, projs: &ProjTable, rv: &Rvalue, at: Location) {
         match rv {
-            Rvalue::Use(op) | Rvalue::UnaryOp(_, op) => self.visit_operand(op, at),
+            Rvalue::Use(op) | Rvalue::UnaryOp(_, op) => self.visit_operand(projs, op, at),
             Rvalue::Repeat(op, len) => {
-                self.visit_operand(op, at);
+                self.visit_operand(projs, op, at);
                 self.visit_const(len, at);
             }
             Rvalue::Ref(region, kind, place) => {
@@ -261,7 +267,7 @@ pub trait Visitor {
                     BorrowKind::Fake(_) => Read(R::FakeBorrow),
                     BorrowKind::Mut { .. } => Write(W::Borrow),
                 };
-                self.visit_place(place, context, at);
+                self.visit_place(projs, place, context, at);
             }
             Rvalue::RawPtr(kind, place) => {
                 let context = match kind {
@@ -269,23 +275,23 @@ pub trait Visitor {
                     RawPtrKind::Mut => Write(W::RawBorrow),
                     RawPtrKind::FakeForPtrMetadata => Read(R::Inspect),
                 };
-                self.visit_place(place, context, at)
+                self.visit_place(projs, place, context, at)
             }
-            Rvalue::Discriminant(place) => self.visit_place(place, Read(R::Inspect), at),
-            Rvalue::CopyForDeref(place) => self.visit_place(place, Read(R::Inspect), at),
+            Rvalue::Discriminant(place) => self.visit_place(projs, place, Read(R::Inspect), at),
+            Rvalue::CopyForDeref(place) => self.visit_place(projs, place, Read(R::Inspect), at),
             Rvalue::Cast(_, op, ty) => {
-                self.visit_operand(op, at);
+                self.visit_operand(projs, op, at);
                 self.visit_ty(ty);
             }
             Rvalue::BinaryOp(_, ops) => {
-                self.visit_operand(&ops.0, at);
-                self.visit_operand(&ops.1, at);
+                self.visit_operand(projs, &ops.0, at);
+                self.visit_operand(projs, &ops.1, at);
             }
             Rvalue::ThreadLocalRef(def) => self.visit_def(def),
             Rvalue::Aggregate(kind, ops) => {
                 self.visit_aggregate_kind(kind);
                 for op in ops {
-                    self.visit_operand(op, at);
+                    self.visit_operand(projs, op, at);
                 }
             }
         }
@@ -319,13 +325,13 @@ pub trait Visitor {
             AggregateKind::Tuple => {}
         }
     }
-    fn visit_operand(&mut self, op: &Operand, at: Location) {
-        self.super_operand(op, at);
+    fn visit_operand(&mut self, projs: &ProjTable, op: &Operand, at: Location) {
+        self.super_operand(projs, op, at);
     }
-    fn super_operand(&mut self, op: &Operand, at: Location) {
+    fn super_operand(&mut self, projs: &ProjTable, op: &Operand, at: Location) {
         match op {
-            Operand::Copy(place) => self.visit_place(place, Read(R::Copy), at),
-            Operand::Move(place) => self.visit_place(place, Read(R::Move), at),
+            Operand::Copy(place) => self.visit_place(projs, place, Read(R::Copy), at),
+            Operand::Move(place) => self.visit_place(projs, place, Read(R::Move), at),
             Operand::RuntimeChecks(_) => {}
             Operand::Constant(c) => {
                 self.visit_span(&c.span);
@@ -360,18 +366,24 @@ pub trait Visitor {
             }
         }
     }
-    fn visit_place(&mut self, place: &Place, context: PlaceContext, at: Location) {
-        self.super_place(place, context, at);
+    fn visit_place(&mut self, projs: &ProjTable, place: &Place, context: PlaceContext, at: Location) {
+        self.super_place(projs, place, context, at);
     }
-    fn super_place(&mut self, place: &Place, mut context: PlaceContext, at: Location) {
-        if !place.projection.is_empty() && context.is_use() {
+    fn super_place(&mut self, projs: &ProjTable, place: &Place, mut context: PlaceContext, at: Location) {
+        if place.proj.is_empty() {
+            self.visit_local(&place.local, context, at);
+            return;
+        }
+        if context.is_use() {
             context = if context.is_mutating_use() { Write(W::Projection) } else { Read(R::Projection) };
         }
         self.visit_local(&place.local, context, at);
-        let mut i = place.projection.len();
-        while i != 0 {
-            i -= 1;
-            self.visit_projection_elem(&place.projection[i], context, at);
+        // Only Field/OpaqueCast/Subtype (a type) and Index (a local) have anything to visit.
+        if projs.flags(place.proj) & (PROJ_HAS_TY | PROJ_HAS_INDEX) == 0 {
+            return;
+        }
+        for elem in projs.elems(place.proj).iter().rev() {
+            self.visit_projection_elem(elem, context, at);
         }
     }
     fn visit_projection_elem(&mut self, elem: &PlaceElem, context: PlaceContext, at: Location) {
@@ -385,15 +397,15 @@ pub trait Visitor {
         let _ = at;
         self.visit_user_type_index(&user.base);
     }
-    fn visit_assert(&mut self, msg: &AssertKind, at: Location) {
+    fn visit_assert(&mut self, projs: &ProjTable, msg: &AssertKind, at: Location) {
         match msg {
             AssertKind::BoundsCheck { len: a, index: b }
             | AssertKind::Overflow(_, a, b)
             | AssertKind::MisalignedPointerDereference { required: a, found: b } => {
-                self.visit_operand(a, at);
-                self.visit_operand(b, at);
+                self.visit_operand(projs, a, at);
+                self.visit_operand(projs, b, at);
             }
-            AssertKind::OverflowNeg(op) | AssertKind::DivisionByZero(op) | AssertKind::RemainderByZero(op) => self.visit_operand(op, at),
+            AssertKind::OverflowNeg(op) | AssertKind::DivisionByZero(op) | AssertKind::RemainderByZero(op) => self.visit_operand(projs, op, at),
             AssertKind::ResumedAfterReturn(_) | AssertKind::ResumedAfterPanic(_) | AssertKind::NullPointerDereference => {}
         }
     }
@@ -446,8 +458,17 @@ pub trait MutVisitor {
             BodyKind::Shim(ShimKind::DropGlue(ty) | ShimKind::Clone(ty)) => self.visit_ty(ty),
             _ => {}
         }
-        for decl in &mut body.local_decls {
-            self.visit_local_decl(decl);
+        let decls = &mut body.local_decls;
+        for i in 0..decls.len() {
+            self.visit_ty(&mut decls.tys[i]);
+            let meta = &mut decls.meta[i];
+            self.visit_source_info(&mut meta.source_info);
+            self.visit_local_info(&mut body.projs, &mut meta.local_info);
+            // The hooks rewrite spans, places and defs inside the info, never its variant; resync anyway.
+            decls.flags[i] = decls.flags[i].with_info(&decls.meta[i].local_info);
+        }
+        for (_, user) in decls.user_tys_mut() {
+            self.visit_user_type_projection(user, Location::default());
         }
         for scope in &mut body.source_scopes {
             self.visit_span(&mut scope.span);
@@ -463,7 +484,7 @@ pub trait MutVisitor {
         }
         for debug in &mut body.var_debug_info {
             self.visit_source_info(&mut debug.source_info);
-            self.visit_place(&mut debug.place, Non(N::VarDebugInfo), Location::default());
+            self.visit_place(&mut body.projs, &mut debug.place, Non(N::VarDebugInfo), Location::default());
         }
         if let Some(local) = &mut body.spread_arg {
             self.visit_local(local, Non(N::VarDebugInfo), Location::default());
@@ -473,23 +494,19 @@ pub trait MutVisitor {
             self.visit_ty(&mut coro.resume_ty);
         }
         for (i, block) in body.basic_blocks.iter_mut().enumerate() {
-            self.visit_basic_block_data(BasicBlock(i as u32), block);
+            self.visit_basic_block_data(&mut body.projs, BasicBlock(i as u32), block);
         }
         for promoted in &mut body.promoted {
             self.visit_body(promoted);
         }
     }
-    fn visit_local_decl(&mut self, decl: &mut LocalDecl) {
-        self.visit_ty(&mut decl.ty);
-        self.visit_source_info(&mut decl.source_info);
-        for user in &mut decl.user_ty {
-            self.visit_user_type_projection(user, Location::default());
-        }
-        match &mut decl.local_info {
-            LocalInfo::User(BindingForm::Var(VarBindingForm { opt_match_place, opt_ty_info, pat_span, introductions, .. })) => {
+    fn visit_local_info(&mut self, projs: &mut ProjTable, info: &mut LocalInfo) {
+        match info {
+            LocalInfo::User(BindingForm::Var(var)) => {
+                let VarBindingForm { opt_match_place, opt_ty_info, pat_span, introductions, .. } = &mut **var;
                 if let Some((place, span)) = opt_match_place {
                     if let Some(place) = place {
-                        self.visit_place(place, Non(N::VarDebugInfo), Location::default());
+                        self.visit_place(projs, place, Non(N::VarDebugInfo), Location::default());
                     }
                     self.visit_span(span);
                 }
@@ -508,68 +525,68 @@ pub trait MutVisitor {
             LocalInfo::AggregateTemp | LocalInfo::IfThenRescopeTemp { .. } | LocalInfo::DerefTemp | LocalInfo::FakeBorrow | LocalInfo::Boring => {}
         }
     }
-    fn visit_basic_block_data(&mut self, bb: BasicBlock, data: &mut BasicBlockData) {
+    fn visit_basic_block_data(&mut self, projs: &mut ProjTable, bb: BasicBlock, data: &mut BasicBlockData) {
         for (i, statement) in data.statements.iter_mut().enumerate() {
-            self.visit_statement(statement, Location { block: bb, statement_index: i });
+            self.visit_statement(projs, statement, Location { block: bb, statement_index: i });
         }
         if let Some(term) = &mut data.terminator {
-            self.visit_terminator(term, Location { block: bb, statement_index: data.statements.len() });
+            self.visit_terminator(projs, term, Location { block: bb, statement_index: data.statements.len() });
         }
     }
-    fn visit_statement(&mut self, statement: &mut Statement, at: Location) {
-        self.super_statement(statement, at);
+    fn visit_statement(&mut self, projs: &mut ProjTable, statement: &mut Statement, at: Location) {
+        self.super_statement(projs, statement, at);
     }
-    fn super_statement(&mut self, statement: &mut Statement, at: Location) {
+    fn super_statement(&mut self, projs: &mut ProjTable, statement: &mut Statement, at: Location) {
         self.visit_source_info(&mut statement.source_info);
         match &mut statement.kind {
             StatementKind::Assign(place, rv) => {
-                self.visit_place(place, Write(W::Store), at);
-                self.visit_rvalue(rv, at);
+                self.visit_place(projs, place, Write(W::Store), at);
+                self.visit_rvalue(projs, rv, at);
             }
-            StatementKind::FakeRead(_, place) => self.visit_place(place, Read(R::Inspect), at),
-            StatementKind::SetDiscriminant { place, .. } => self.visit_place(place, Write(W::SetDiscriminant), at),
+            StatementKind::FakeRead(_, place) => self.visit_place(projs, place, Read(R::Inspect), at),
+            StatementKind::SetDiscriminant { place, .. } => self.visit_place(projs, place, Write(W::SetDiscriminant), at),
             StatementKind::StorageLive(local) => self.visit_local(local, Non(N::StorageLive), at),
             StatementKind::StorageDead(local) => self.visit_local(local, Non(N::StorageDead), at),
-            StatementKind::PlaceMention(place) => self.visit_place(place, Read(R::PlaceMention), at),
+            StatementKind::PlaceMention(place) => self.visit_place(projs, place, Read(R::PlaceMention), at),
             StatementKind::AscribeUserType(place, user, variance) => {
-                self.visit_place(place, Non(N::AscribeUserTy(*variance)), at);
+                self.visit_place(projs, place, Non(N::AscribeUserTy(*variance)), at);
                 self.visit_user_type_projection(user, at);
             }
-            StatementKind::Intrinsic(NonDivergingIntrinsic::Assume(op)) => self.visit_operand(op, at),
+            StatementKind::Intrinsic(NonDivergingIntrinsic::Assume(op)) => self.visit_operand(projs, op, at),
             StatementKind::Intrinsic(NonDivergingIntrinsic::CopyNonOverlapping { src, dst, count }) => {
-                self.visit_operand(src, at);
-                self.visit_operand(dst, at);
-                self.visit_operand(count, at);
+                self.visit_operand(projs, src, at);
+                self.visit_operand(projs, dst, at);
+                self.visit_operand(projs, count, at);
             }
-            StatementKind::BackwardIncompatibleDropHint { place, .. } => self.visit_place(place, Non(N::BackwardIncompatibleDropHint), at),
+            StatementKind::BackwardIncompatibleDropHint { place, .. } => self.visit_place(projs, place, Non(N::BackwardIncompatibleDropHint), at),
             StatementKind::ConstEvalCounter | StatementKind::Nop => {}
         }
     }
-    fn visit_terminator(&mut self, term: &mut Terminator, at: Location) {
-        self.super_terminator(term, at);
+    fn visit_terminator(&mut self, projs: &mut ProjTable, term: &mut Terminator, at: Location) {
+        self.super_terminator(projs, term, at);
     }
-    fn super_terminator(&mut self, term: &mut Terminator, at: Location) {
+    fn super_terminator(&mut self, projs: &mut ProjTable, term: &mut Terminator, at: Location) {
         self.visit_source_info(&mut term.source_info);
         match &mut term.kind {
             TerminatorKind::Goto { target } => self.visit_target(target, false, at),
             TerminatorKind::SwitchInt { discr, targets } => {
-                self.visit_operand(discr, at);
+                self.visit_operand(projs, discr, at);
                 for target in &mut targets.targets {
                     self.visit_target(target, false, at);
                 }
                 self.visit_target(&mut targets.otherwise, false, at);
             }
             TerminatorKind::Drop { place, target, unwind, .. } => {
-                self.visit_place(place, Write(W::Drop), at);
+                self.visit_place(projs, place, Write(W::Drop), at);
                 self.visit_target(target, false, at);
                 self.visit_unwind(unwind, at);
             }
             TerminatorKind::Call { func, args, destination, target, unwind, fn_span, arg_spans, .. } => {
-                self.visit_operand(func, at);
+                self.visit_operand(projs, func, at);
                 for arg in args {
-                    self.visit_operand(arg, at);
+                    self.visit_operand(projs, arg, at);
                 }
-                self.visit_place(destination, Write(W::Call), at);
+                self.visit_place(projs, destination, Write(W::Call), at);
                 if let Some(target) = target {
                     self.visit_target(target, false, at);
                 }
@@ -580,9 +597,9 @@ pub trait MutVisitor {
                 }
             }
             TerminatorKind::TailCall { func, args, fn_span, arg_spans } => {
-                self.visit_operand(func, at);
+                self.visit_operand(projs, func, at);
                 for arg in args {
-                    self.visit_operand(arg, at);
+                    self.visit_operand(projs, arg, at);
                 }
                 self.visit_span(fn_span);
                 for span in arg_spans {
@@ -590,14 +607,14 @@ pub trait MutVisitor {
                 }
             }
             TerminatorKind::Assert { cond, msg, target, unwind, .. } => {
-                self.visit_operand(cond, at);
-                self.visit_assert(msg, at);
+                self.visit_operand(projs, cond, at);
+                self.visit_assert(projs, msg, at);
                 self.visit_target(target, false, at);
                 self.visit_unwind(unwind, at);
             }
             TerminatorKind::Yield { value, resume, resume_arg, drop } => {
-                self.visit_operand(value, at);
-                self.visit_place(resume_arg, Write(W::Yield), at);
+                self.visit_operand(projs, value, at);
+                self.visit_place(projs, resume_arg, Write(W::Yield), at);
                 self.visit_target(resume, false, at);
                 if let Some(target) = drop {
                     self.visit_target(target, false, at);
@@ -624,14 +641,14 @@ pub trait MutVisitor {
             | TerminatorKind::InlineAsm(_) => {}
         }
     }
-    fn visit_rvalue(&mut self, rv: &mut Rvalue, at: Location) {
-        self.super_rvalue(rv, at);
+    fn visit_rvalue(&mut self, projs: &mut ProjTable, rv: &mut Rvalue, at: Location) {
+        self.super_rvalue(projs, rv, at);
     }
-    fn super_rvalue(&mut self, rv: &mut Rvalue, at: Location) {
+    fn super_rvalue(&mut self, projs: &mut ProjTable, rv: &mut Rvalue, at: Location) {
         match rv {
-            Rvalue::Use(op) | Rvalue::UnaryOp(_, op) => self.visit_operand(op, at),
+            Rvalue::Use(op) | Rvalue::UnaryOp(_, op) => self.visit_operand(projs, op, at),
             Rvalue::Repeat(op, len) => {
-                self.visit_operand(op, at);
+                self.visit_operand(projs, op, at);
                 self.visit_const(len, at);
             }
             Rvalue::Ref(region, kind, place) => {
@@ -641,7 +658,7 @@ pub trait MutVisitor {
                     BorrowKind::Fake(_) => Read(R::FakeBorrow),
                     BorrowKind::Mut { .. } => Write(W::Borrow),
                 };
-                self.visit_place(place, context, at);
+                self.visit_place(projs, place, context, at);
             }
             Rvalue::RawPtr(kind, place) => {
                 let context = match kind {
@@ -649,23 +666,23 @@ pub trait MutVisitor {
                     RawPtrKind::Mut => Write(W::RawBorrow),
                     RawPtrKind::FakeForPtrMetadata => Read(R::Inspect),
                 };
-                self.visit_place(place, context, at)
+                self.visit_place(projs, place, context, at)
             }
-            Rvalue::Discriminant(place) => self.visit_place(place, Read(R::Inspect), at),
-            Rvalue::CopyForDeref(place) => self.visit_place(place, Read(R::Inspect), at),
+            Rvalue::Discriminant(place) => self.visit_place(projs, place, Read(R::Inspect), at),
+            Rvalue::CopyForDeref(place) => self.visit_place(projs, place, Read(R::Inspect), at),
             Rvalue::Cast(_, op, ty) => {
-                self.visit_operand(op, at);
+                self.visit_operand(projs, op, at);
                 self.visit_ty(ty);
             }
             Rvalue::BinaryOp(_, ops) => {
-                self.visit_operand(&mut ops.0, at);
-                self.visit_operand(&mut ops.1, at);
+                self.visit_operand(projs, &mut ops.0, at);
+                self.visit_operand(projs, &mut ops.1, at);
             }
             Rvalue::ThreadLocalRef(def) => self.visit_def(def),
             Rvalue::Aggregate(kind, ops) => {
                 self.visit_aggregate_kind(kind);
                 for op in ops {
-                    self.visit_operand(op, at);
+                    self.visit_operand(projs, op, at);
                 }
             }
         }
@@ -699,13 +716,13 @@ pub trait MutVisitor {
             AggregateKind::Tuple => {}
         }
     }
-    fn visit_operand(&mut self, op: &mut Operand, at: Location) {
-        self.super_operand(op, at);
+    fn visit_operand(&mut self, projs: &mut ProjTable, op: &mut Operand, at: Location) {
+        self.super_operand(projs, op, at);
     }
-    fn super_operand(&mut self, op: &mut Operand, at: Location) {
+    fn super_operand(&mut self, projs: &mut ProjTable, op: &mut Operand, at: Location) {
         match op {
-            Operand::Copy(place) => self.visit_place(place, Read(R::Copy), at),
-            Operand::Move(place) => self.visit_place(place, Read(R::Move), at),
+            Operand::Copy(place) => self.visit_place(projs, place, Read(R::Copy), at),
+            Operand::Move(place) => self.visit_place(projs, place, Read(R::Move), at),
             Operand::RuntimeChecks(_) => {}
             Operand::Constant(c) => {
                 self.visit_span(&mut c.span);
@@ -740,13 +757,35 @@ pub trait MutVisitor {
             }
         }
     }
-    fn visit_place(&mut self, place: &mut Place, context: PlaceContext, at: Location) {
-        self.super_place(place, context, at);
+    fn visit_place(&mut self, projs: &mut ProjTable, place: &mut Place, context: PlaceContext, at: Location) {
+        self.super_place(projs, place, context, at);
     }
-    fn super_place(&mut self, place: &mut Place, context: PlaceContext, at: Location) {
+    /// The table is append-only: a changed projection is re-interned into a new id, never
+    /// rewritten in place, so other places sharing the old id (and ids held elsewhere, such as
+    /// move paths) keep their meaning, and each occurrence gets its own rewritten elements.
+    fn super_place(&mut self, projs: &mut ProjTable, place: &mut Place, context: PlaceContext, at: Location) {
         self.visit_local(&mut place.local, context, at);
-        for elem in &mut place.projection {
+        if place.proj.is_empty() || projs.flags(place.proj) & (PROJ_HAS_TY | PROJ_HAS_INDEX) == 0 {
+            return;
+        }
+        let elems = projs.elems(place.proj);
+        let mut inline = [PlaceElem::Deref; 8];
+        let mut spilled = Vec::new();
+        let buf: &mut [PlaceElem] = if elems.len() <= inline.len() {
+            inline[..elems.len()].copy_from_slice(elems);
+            &mut inline[..elems.len()]
+        } else {
+            spilled.extend_from_slice(elems);
+            &mut spilled
+        };
+        let mut changed = false;
+        for elem in buf.iter_mut() {
+            let before = *elem;
             self.visit_projection_elem(elem, context, at);
+            changed |= *elem != before;
+        }
+        if changed {
+            place.proj = projs.intern_slice(buf);
         }
     }
     fn visit_projection_elem(&mut self, elem: &mut PlaceElem, context: PlaceContext, at: Location) {
@@ -760,15 +799,15 @@ pub trait MutVisitor {
         let _ = at;
         self.visit_user_type_index(&mut user.base);
     }
-    fn visit_assert(&mut self, msg: &mut AssertKind, at: Location) {
+    fn visit_assert(&mut self, projs: &mut ProjTable, msg: &mut AssertKind, at: Location) {
         match msg {
             AssertKind::BoundsCheck { len: a, index: b }
             | AssertKind::Overflow(_, a, b)
             | AssertKind::MisalignedPointerDereference { required: a, found: b } => {
-                self.visit_operand(a, at);
-                self.visit_operand(b, at);
+                self.visit_operand(projs, a, at);
+                self.visit_operand(projs, b, at);
             }
-            AssertKind::OverflowNeg(op) | AssertKind::DivisionByZero(op) | AssertKind::RemainderByZero(op) => self.visit_operand(op, at),
+            AssertKind::OverflowNeg(op) | AssertKind::DivisionByZero(op) | AssertKind::RemainderByZero(op) => self.visit_operand(projs, op, at),
             AssertKind::ResumedAfterReturn(_) | AssertKind::ResumedAfterPanic(_) | AssertKind::NullPointerDereference => {}
         }
     }

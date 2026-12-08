@@ -67,7 +67,7 @@ impl Fcx<'_> {
 
     fn type_is_sized_modulo_regions(&mut self, ty: TyId) -> bool {
         let Some(sized) = self.tcx.lang_items.get(crate::lang_items::LangItem::Sized) else { return true };
-        let goal = Goal { param_env: self.param_env.clone(), predicate: trait_predicate(sized, vec![GenericArg::Type(ty)]) };
+        let goal = Goal { param_env: self.param_env.clone(), predicate: trait_predicate(&self.tcx.tys, sized, &[GenericArg::Type(ty)]) };
         self.infcx.evaluate_obligation(self.prog, goal).must_apply_modulo_regions()
     }
 
@@ -133,7 +133,7 @@ impl Fcx<'_> {
         };
         let (a, d) = (self.shallow(a), self.shallow(d));
         let (TyKind::Dyn(_, _, _, _, _, _, sautos), TyKind::Dyn(td, _, _, _, _, _, tautos)) = (self.tcx.tys.kind(a).clone(), self.tcx.tys.kind(d).clone()) else { return false };
-        crate::next_solver::eval_ctxt::trait_is_auto(self.prog, td) && self.tcx.tys.list(tautos).iter().all(|t| self.tcx.tys.list(sautos).contains(t))
+        self.tcx.trait_is_auto(self.prog, td) && self.tcx.tys.list(tautos).iter().all(|t| self.tcx.tys.list(sautos).contains(t))
     }
 
     pub(super) fn can_eq(&mut self, a: TyId, b: TyId) -> bool {
@@ -343,8 +343,8 @@ impl Fcx<'_> {
             (PointerKind::VTable(src_obj), PointerKind::VTable(dst_obj)) => {
                 let (TyKind::Dyn(std_, sargs, sbinds, srs, _, sbound, sautos), TyKind::Dyn(dtd, dargs, dbinds, drs, _, dbound, dautos)) =
                     (self.tcx.tys.kind(src_obj).clone(), self.tcx.tys.kind(dst_obj).clone()) else { return Err(CastError::Reported) };
-                let src_principal = !crate::next_solver::eval_ctxt::trait_is_auto(self.prog, std_);
-                let dst_principal = !crate::next_solver::eval_ctxt::trait_is_auto(self.prog, dtd);
+                let src_principal = !self.tcx.trait_is_auto(self.prog, std_);
+                let dst_principal = !self.tcx.trait_is_auto(self.prog, dtd);
                 match (src_principal, dst_principal) {
                     (true, true) => {
                         // the same principal, generic arguments and projections
@@ -355,10 +355,10 @@ impl Fcx<'_> {
                         if !self.can_eq(s, d) { return Err(CastError::DifferingKinds); }
                         // SrcAuto (and the auto traits its principal implies) is a superset of DstAuto
                         let mut src_auto: Vec<DefId> = self.tcx.tys.list(sautos).to_vec();
-                        let pred = trait_predicate(std_, self.tcx.generic_indices_of(self.prog, std_).identity_args(&self.tcx.tys));
+                        let pred = trait_predicate(&self.tcx.tys, std_, &self.tcx.generic_indices_of(self.prog, std_).identity_args(&self.tcx.tys));
                         for p in self.tcx.supertraits(self.prog, pred) {
                             if let PredicateKind::Clause(ClauseKind::Trait(t)) = &p.kind {
-                                if crate::next_solver::eval_ctxt::trait_is_auto(self.prog, t.trait_ref.def_id) { src_auto.push(t.trait_ref.def_id); }
+                                if self.tcx.trait_is_auto(self.prog, t.trait_ref.def_id) { src_auto.push(t.trait_ref.def_id); }
                             }
                         }
                         let added: Vec<DefId> = self.tcx.tys.list(dautos).iter().copied().filter(|t| !src_auto.contains(t)).collect();

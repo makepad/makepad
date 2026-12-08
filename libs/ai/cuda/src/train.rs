@@ -1,4 +1,4 @@
-//! The training surface (kernels/train.cu): device buffers from a size-class
+//! The training surface (kernels/splash/train.splash): device buffers from a size-class
 //! pool, a row-major TF32 GEMM, and the `mkt_*` kernels (forward, backward,
 //! optimiser, STFT family, monotonic alignment) the singing model's `nn`
 //! GPU backend drives. Everything runs on the default stream, so a host copy
@@ -6,7 +6,7 @@
 
 use crate::driver::*;
 use std::collections::HashMap;
-use std::ffi::{c_int, c_void};
+use std::ffi::c_void;
 use std::sync::Mutex;
 
 /// cublas_api.h `CUBLAS_COMPUTE_32F_FAST_TF32`: f32 storage, tensor-core math.
@@ -14,65 +14,19 @@ pub const CUBLAS_COMPUTE_32F_FAST_TF32: cublasComputeType_t = 77;
 
 type St = cudaStream_t;
 
-cuda_ffi! {
-    pub fn mkt_act_fwd(x: *const f32, y: *mut f32, n: usize, op: c_int, st: St) -> cudaError_t;
-    pub fn mkt_act_bwd(x: *const f32, d: *const f32, dx: *mut f32, n: usize, op: c_int, st: St) -> cudaError_t;
-    pub fn mkt_add(a: *const f32, b: *const f32, y: *mut f32, n: usize, st: St) -> cudaError_t;
-    pub fn mkt_mul(a: *const f32, b: *const f32, y: *mut f32, n: usize, st: St) -> cudaError_t;
-    pub fn mkt_scale(x: *const f32, y: *mut f32, s: f32, n: usize, st: St) -> cudaError_t;
-    pub fn mkt_axpy(x: *const f32, y: *mut f32, s: f32, n: usize, st: St) -> cudaError_t;
-    pub fn mkt_mul_acc(x: *const f32, o: *const f32, y: *mut f32, n: usize, st: St) -> cudaError_t;
-    pub fn mkt_fill(y: *mut f32, v: f32, n: usize, st: St) -> cudaError_t;
-    pub fn mkt_axpy_scalar(x: *const f32, y: *mut f32, s: f32, st: St) -> cudaError_t;
-    pub fn mkt_log_eps(x: *const f32, y: *mut f32, eps: f32, n: usize, st: St) -> cudaError_t;
-    pub fn mkt_log_eps_bwd(x: *const f32, d: *const f32, dx: *mut f32, eps: f32, n: usize, st: St) -> cudaError_t;
-    pub fn mkt_add_row(x: *const f32, v: *const f32, y: *mut f32, rows: usize, cols: usize, st: St) -> cudaError_t;
-    pub fn mkt_mul_row(x: *const f32, v: *const f32, y: *mut f32, rows: usize, cols: usize, st: St) -> cudaError_t;
-    pub fn mkt_mul_row_bwd_x(d: *const f32, v: *const f32, dx: *mut f32, rows: usize, cols: usize, st: St) -> cudaError_t;
-    pub fn mkt_mul_col(x: *const f32, s: *const f32, y: *mut f32, rows: usize, cols: usize, st: St) -> cudaError_t;
-    pub fn mkt_mul_col_bwd_x(d: *const f32, s: *const f32, dx: *mut f32, rows: usize, cols: usize, st: St) -> cudaError_t;
-    pub fn mkt_col_dot_acc(d: *const f32, x: *const f32, dv: *mut f32, rows: usize, cols: usize, st: St) -> cudaError_t;
-    pub fn mkt_row_dot_acc(d: *const f32, x: *const f32, ds: *mut f32, rows: usize, cols: usize, st: St) -> cudaError_t;
-    pub fn mkt_copy_cols(src: *const f32, src_cols: usize, src_off: usize, dst: *mut f32, dst_cols: usize, dst_off: usize, rows: usize, width: usize, acc: c_int, st: St) -> cudaError_t;
-    pub fn mkt_gather_rows(x: *const f32, idx: *const u32, y: *mut f32, rows_out: usize, cols: usize, st: St) -> cudaError_t;
-    pub fn mkt_scatter_rows_acc(d: *const f32, idx: *const u32, dx: *mut f32, rows_out: usize, cols: usize, st: St) -> cudaError_t;
-    pub fn mkt_im2col(x: *const f32, col: *mut f32, rows: usize, c: usize, k: c_int, dil: c_int, seg: usize, st: St) -> cudaError_t;
-    pub fn mkt_col2im_acc(dcol: *const f32, dx: *mut f32, rows: usize, c: usize, k: c_int, dil: c_int, seg: usize, st: St) -> cudaError_t;
-    pub fn mkt_dwconv(x: *const f32, w: *const f32, y: *mut f32, rows: usize, c: usize, k: c_int, seg: usize, st: St) -> cudaError_t;
-    pub fn mkt_dwconv_bwd_x(d: *const f32, w: *const f32, dx: *mut f32, rows: usize, c: usize, k: c_int, seg: usize, st: St) -> cudaError_t;
-    pub fn mkt_dwconv_bwd_w(d: *const f32, x: *const f32, dw: *mut f32, rows: usize, c: usize, k: c_int, seg: usize, st: St) -> cudaError_t;
-    pub fn mkt_layer_norm(x: *const f32, xhat: *mut f32, rstd: *mut f32, rows: usize, cols: usize, st: St) -> cudaError_t;
-    pub fn mkt_layer_norm_bwd(d: *const f32, xhat: *const f32, rstd: *const f32, dx: *mut f32, rows: usize, cols: usize, st: St) -> cudaError_t;
-    pub fn mkt_rope(x: *const f32, y: *mut f32, rows: usize, c: usize, heads: c_int, seg: usize, sign: f32, acc: c_int, st: St) -> cudaError_t;
-    pub fn mkt_split_heads(x: *const f32, y: *mut f32, b: usize, t: usize, h: c_int, dh: c_int, st: St) -> cudaError_t;
-    pub fn mkt_merge_heads(x: *const f32, y: *mut f32, b: usize, t: usize, h: c_int, dh: c_int, acc: c_int, st: St) -> cudaError_t;
-    pub fn mkt_softmax_rows(s: *mut f32, rows: usize, t: usize, s_len: usize, h: c_int, key_len: *const u32, scale: f32, st: St) -> cudaError_t;
-    pub fn mkt_softmax_bwd_rows(p: *const f32, dp: *mut f32, rows: usize, s_len: usize, scale: f32, st: St) -> cudaError_t;
-    pub fn mkt_loss(x: *const f32, t: *const f32, w: *const f32, col_lim: *const u32, seg: usize, g: *mut f32, out: *mut f32, rows: usize, cols: usize, inv_denom: f32, sq: c_int, st: St) -> cudaError_t;
-    pub fn mkt_scaled_acc(g: *const f32, d: *const f32, dx: *mut f32, n: usize, st: St) -> cudaError_t;
-    pub fn mkt_bce(x: *const f32, t: *const f32, g: *mut f32, out: *mut f32, n: usize, st: St) -> cudaError_t;
-    pub fn mkt_hn_filter(gh: *const f32, gn: *const f32, pa: *const f32, pb: *const f32, hr: *const f32, hi: *const f32, nr: *const f32, ni: *const f32, y: *mut f32, rows: usize, f: usize, st: St) -> cudaError_t;
-    pub fn mkt_hn_filter_bwd(d: *const f32, gh: *const f32, gn: *const f32, pa: *const f32, pb: *const f32, hr: *const f32, hi: *const f32, nr: *const f32, ni: *const f32, dgh: *mut f32, dgn: *mut f32, dpa: *mut f32, dpb: *mut f32, rows: usize, f: usize, st: St) -> cudaError_t;
-    pub fn mkt_fft(re: *mut f32, im: *mut f32, batch: usize, n: c_int, inverse: c_int, st: St) -> cudaError_t;
-    pub fn mkt_frame(x: *const f32, gain: *const f32, win: *const f32, re: *mut f32, im: *mut f32, b: usize, len: usize, frames: usize, n: c_int, hop: c_int, st: St) -> cudaError_t;
-    pub fn mkt_half(fr: *const f32, fi: *const f32, hr: *mut f32, hi: *mut f32, rows: usize, n: c_int, scale: f32, st: St) -> cudaError_t;
-    pub fn mkt_half_c(fr: *const f32, fi: *const f32, hr: *mut f32, hi: *mut f32, rows: usize, n: c_int, c_edge: f32, c_mid: f32, st: St) -> cudaError_t;
-    pub fn mkt_hermitian(hr: *const f32, hi: *const f32, fr: *mut f32, fi: *mut f32, rows: usize, n: c_int, c_edge: f32, c_mid: f32, st: St) -> cudaError_t;
-    pub fn mkt_overlap_add(fr: *const f32, win: *const f32, norm: *const f32, y: *mut f32, b: usize, len: usize, frames: usize, n: c_int, hop: c_int, scale: f32, acc: c_int, st: St) -> cudaError_t;
-    pub fn mkt_mag(re: *const f32, im: *const f32, m: *mut f32, n: usize, st: St) -> cudaError_t;
-    pub fn mkt_mag_bwd(d: *const f32, re: *const f32, im: *const f32, m: *const f32, dre: *mut f32, dim: *mut f32, n: usize, st: St) -> cudaError_t;
-    pub fn mkt_split_ri(y: *const f32, re: *mut f32, im: *mut f32, rows: usize, f: usize, st: St) -> cudaError_t;
-    pub fn mkt_join_ri_acc(re: *const f32, im: *const f32, y: *mut f32, rows: usize, f: usize, st: St) -> cudaError_t;
-    pub fn mkt_sumsq(g: *const f32, n: usize, out: *mut f32, st: St) -> cudaError_t;
-    pub fn mkt_adamw(p: *mut f32, g: *const f32, m: *mut f32, v: *mut f32, n: usize, lr: f32, b1: f32, b2: f32, eps: f32, wd: f32, bc1: f32, bc2: f32, gscale: *const f32, st: St) -> cudaError_t;
-    pub fn mkt_clip_scale(sumsq: *const f32, max_norm: f32, scale: *mut f32, st: St) -> cudaError_t;
-    pub fn mkt_ema(e: *mut f32, p: *const f32, decay: f32, n: usize, st: St) -> cudaError_t;
-    pub fn mkt_randn(y: *mut f32, n: usize, seed: u64, st: St) -> cudaError_t;
-    pub fn mkt_mas_logp(dot: *mut f32, mu: *const f32, mel: *const f32, b: usize, n: c_int, t: c_int, d: c_int, st: St) -> cudaError_t;
-    pub fn mkt_dur_to_idx(dur: *const u32, idx: *mut u32, logdur: *mut f32, b: usize, n: c_int, t: c_int, st: St) -> cudaError_t;
-    pub fn mkt_harmonic(ph: *const f32, hz: *const f32, amp: *const f32, y: *mut f32, n: usize, top: f32, level: f32, st: St) -> cudaError_t;
-    pub fn mkt_mas(logp: *mut f32, n_tok: *const u32, n_frame: *const u32, dur: *mut u32, b: usize, n: c_int, t: c_int, st: St) -> cudaError_t;
-}
+// The kernels are Splash (kernels/splash/train.splash), compiled to PTX at first use:
+// see `crate::splash_train` for the launch rules and error codes.
+pub use crate::splash_train::{
+    mkt_act_fwd, mkt_act_bwd, mkt_add, mkt_mul, mkt_scale, mkt_axpy, mkt_mul_acc, mkt_fill,
+    mkt_axpy_scalar, mkt_log_eps, mkt_log_eps_bwd, mkt_add_row, mkt_mul_row, mkt_mul_row_bwd_x,
+    mkt_mul_col, mkt_mul_col_bwd_x, mkt_col_dot_acc, mkt_row_dot_acc, mkt_copy_cols,
+    mkt_gather_rows, mkt_scatter_rows_acc, mkt_im2col, mkt_col2im_acc, mkt_dwconv, mkt_dwconv_bwd_x,
+    mkt_dwconv_bwd_w, mkt_layer_norm, mkt_layer_norm_bwd, mkt_rope, mkt_split_heads,
+    mkt_merge_heads, mkt_softmax_rows, mkt_softmax_bwd_rows, mkt_loss, mkt_scaled_acc, mkt_bce,
+    mkt_hn_filter, mkt_hn_filter_bwd, mkt_fft, mkt_frame, mkt_half, mkt_half_c, mkt_hermitian,
+    mkt_overlap_add, mkt_mag, mkt_mag_bwd, mkt_split_ri, mkt_join_ri_acc, mkt_sumsq, mkt_adamw,
+    mkt_clip_scale, mkt_ema, mkt_randn, mkt_mas_logp, mkt_dur_to_idx, mkt_harmonic, mkt_mas,
+};
 
 /// The default stream.
 pub fn stream() -> St {

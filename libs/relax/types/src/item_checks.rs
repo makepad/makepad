@@ -42,7 +42,7 @@ pub fn duplicate_items(prog: &Program, j: Judged) -> Vec<String> {
     let mut errors = Vec::new();
     let mut top_foreign: crate::fxhash::HashSet<(u32, u32)> = Default::default();
     for (m, md) in prog.mods.iter().enumerate() {
-        if !j.has_file(prog, md.file) || md.lexical_parent.is_some() { continue; }
+        if !j.has_file(prog, md.file) || !prog.is_live_mod(m as u32) || md.lexical_parent.is_some() { continue; }
         let (file, items) = crate::lint_dead::module_items(prog, m as u32);
         let ast = &prog.files[file as usize].ast;
         for it in items {
@@ -107,10 +107,10 @@ pub fn duplicate_exported_macros(prog: &Program, own: &[bool]) -> Vec<String> {
         let mut seen: Vec<(u32, u32, u32)> = Vec::new(); // (krate, file, pos)
         let mut mine: Vec<&crate::macros::MacroDef> = defs.iter().map(|d| &**d).filter(|d| d.exported && d.builtin == 0 && !d.def_file.is_empty()).collect();
         // (source order: a macro an expansion defines counts at its call)
-        let key = |d: &crate::macros::MacroDef| prog.file_paths.iter().position(|p| *p == d.def_file).map_or(d.def_pos, |f| prog.files[f].diagnostic_pos(d.def_pos));
+        let key = |d: &crate::macros::MacroDef| prog.current_file_by_path(&d.def_file, None).map_or(d.def_pos, |f| prog.files[f].diagnostic_pos(d.def_pos));
         mine.sort_by(|a, b| (a.def_file.as_str(), key(a)).cmp(&(b.def_file.as_str(), key(b))));
         for d in mine {
-            let Some(file) = prog.file_paths.iter().position(|p| *p == d.def_file) else { continue };
+            let Some(file) = prog.current_file_by_path(&d.def_file, None) else { continue };
             let krate = prog.file_crate.get(file).copied().unwrap_or(u32::MAX);
             if !own.get(krate as usize).copied().unwrap_or(false) || d.def_pos >= prog.files[file].src_len { continue; }
             let kpos = key(d);
@@ -124,7 +124,7 @@ pub fn duplicate_exported_macros(prog: &Program, own: &[bool]) -> Vec<String> {
         // in the macro namespace (E0255)
         let sym = prog.syms.get(name);
         for d in defs.iter().map(|d| &**d).filter(|d| d.exported && d.builtin == 0 && !d.def_file.is_empty()) {
-            let Some(file) = prog.file_paths.iter().position(|p| *p == d.def_file) else { continue };
+            let Some(file) = prog.current_file_by_path(&d.def_file, None) else { continue };
             let krate = prog.file_crate.get(file).copied().unwrap_or(u32::MAX);
             if !own.get(krate as usize).copied().unwrap_or(false) || d.def_pos >= prog.files[file].src_len { continue; }
             let root = prog.crates[krate as usize].root_mod;
@@ -187,14 +187,14 @@ pub fn private_assoc_types(prog: &Program, tcx: &Tcx, judged: Judged) -> Vec<Str
     for imp in judged.defs(prog) {
         let idef = prog.def(imp);
         if idef.kind != DefKind::Impl || !judged.has_crate(idef.krate) || !written(imp) { continue; }
-        let Some(&tr) = tcx.impl_trait.get(&imp) else { continue };
+        let Some(tr) = tcx.impl_trait(prog, imp) else { continue };
         if !judged.has_crate(prog.def(tr).krate) && prog.def(tr).krate != idef.krate { /* foreign trait: its vis is public */ }
         // the impl's visibility
         let mut vis = prog.def_item_vis(tr);
         if !judged.has_crate(prog.def(tr).krate) { vis = None; }
         let mut tys: Vec<DefId> = Vec::new();
         let args = tcx.generic_indices_of(prog, imp).identity_args(&tcx.tys);
-        for a in tcx.impl_trait_ref(prog, imp, &args).args.iter() {
+        for a in tcx.tys.list(tcx.impl_trait_ref(prog, imp, &args).args).iter() {
             if let crate::consts::GenericArg::Type(t) = a { adts(prog, tcx, *t, &mut tys, 0); }
         }
         let mut known = written(tr) || !judged.has_crate(prog.def(tr).krate);
@@ -632,7 +632,7 @@ fn self_assoc_names(ast: &ast::Ast, t: ast::TyId, depth: u32, out: &mut Vec<ast:
 pub fn copy_impl(prog: &Program, tcx: &Tcx, imp: DefId) -> Vec<String> {
     use crate::consts::GenericArg;
     use crate::next_solver::Goal;
-    let Some(&td) = tcx.impl_trait.get(&imp) else { return Vec::new() };
+    let Some(td) = tcx.impl_trait(prog, imp) else { return Vec::new() };
     if tcx.copy_trait != Some(td) { return Vec::new(); }
     let def = prog.def(imp);
     let ast = &prog.files[def.file as usize].ast;
@@ -640,7 +640,7 @@ pub fn copy_impl(prog: &Program, tcx: &Tcx, imp: DefId) -> Vec<String> {
     if item.negative { return Vec::new(); }
     let indices = tcx.generic_indices_of(prog, imp);
     let trait_ref = tcx.impl_trait_ref(prog, imp, &indices.identity_args(&tcx.tys));
-    let Some(GenericArg::Type(self_ty)) = trait_ref.args.first().copied() else { return Vec::new() };
+    let Some(GenericArg::Type(self_ty)) = tcx.tys.list(trait_ref.args).first().copied() else { return Vec::new() };
     if tcx.tys.has_error(self_ty) { return Vec::new(); }
     let pos = ast.item(def.item).lo;
     let report = |code: &str, msg: &str| prog.record_error(def.file, pos, "typeck", format!("{}: {}", code, msg));
@@ -657,7 +657,7 @@ pub fn copy_impl(prog: &Program, tcx: &Tcx, imp: DefId) -> Vec<String> {
         for f in &v.fields {
             let ft = tcx.tys.subst(f.ty, &args);
             if tcx.tys.has_error(ft) { continue; }
-            let predicate = crate::next_solver::collect::trait_predicate(td, vec![GenericArg::Type(ft)]);
+            let predicate = crate::next_solver::collect::trait_predicate(&tcx.tys, td, &[GenericArg::Type(ft)]);
             if !infcx.evaluate_obligation(prog, Goal { param_env: env, predicate }).must_apply_modulo_regions() {
                 return vec![report("E0204", "the trait `Copy` cannot be implemented for this type")];
             }
@@ -831,6 +831,10 @@ fn no_main_error(prog: &Program, root: u32, file: u32) -> String {
 /// rustc_monomorphize: a binary exporting a second `main` symbol (`#[no_mangle]`, `#[export_name
 /// = "main"]` or a foreign `main` declaration) clashes with the entry symbol.
 pub fn entry_symbol_conflict(prog: &Program, own: &[bool], root: u32) -> Vec<String> {
+    entry_symbol_conflict_in(prog, own, root, (0..prog.defs.len() as u32).map(DefId))
+}
+
+pub fn entry_symbol_conflict_in(prog: &Program, own: &[bool], root: u32, defs: impl Iterator<Item = DefId>) -> Vec<String> {
     let Some(main) = entry_main(prog, root) else { return Vec::new() };
     // (`#![no_main]`: the program supplies the entry symbol itself)
     {
@@ -839,9 +843,9 @@ pub fn entry_symbol_conflict(prog: &Program, own: &[bool], root: u32) -> Vec<Str
         if pf.ast.root_attrs.iter().any(|a| a.toks.hi > a.toks.lo && pf.tok_text(a.toks.lo) == "no_main") { return Vec::new(); }
     }
     let mut clash = false;
-    for (i, def) in prog.defs.iter().enumerate() {
+    for d in defs {
+        let def = prog.def(d);
         if def.krate != root || !own.get(def.krate as usize).copied().unwrap_or(false) { continue; }
-        let d = DefId(i as u32);
         match def.kind {
             DefKind::ForeignFn => clash |= prog.name(d) == "main",
             DefKind::Fn | DefKind::AssocFn | DefKind::Static => {
@@ -1264,7 +1268,7 @@ pub fn union_fields(prog: &Program, tcx: &Tcx, d: DefId) -> Vec<String> {
             TyKind::Array(e, _) => no_drop(prog, tcx, infcx, env, copy, e, depth + 1),
             _ => {
                 let t = tcx.try_normalize_erasing_regions(prog, crate::tcx::TypingEnv::fully_monomorphized(prog), t).unwrap_or(t);
-                let predicate = crate::next_solver::collect::trait_predicate(copy, vec![GenericArg::Type(t)]);
+                let predicate = crate::next_solver::collect::trait_predicate(&tcx.tys, copy, &[GenericArg::Type(t)]);
                 infcx.evaluate_obligation(prog, Goal { param_env: env, predicate }).may_apply()
             }
         }
@@ -1644,12 +1648,15 @@ pub(crate) fn attribute_target(prog: &Program, d: DefId) -> Option<(&'static str
 /// crate and its own test harness (`--tests`: its files built twice, into binaries cargo links
 /// apart) export the same symbols and never clash.
 pub fn duplicate_symbols(prog: &Program, own: &[bool], binaries: &[u32]) -> Vec<String> {
+    duplicate_symbols_in(prog, own, binaries, (0..prog.defs.len() as u32).map(DefId))
+}
+
+pub fn duplicate_symbols_in(prog: &Program, own: &[bool], binaries: &[u32], defs: impl Iterator<Item = DefId>) -> Vec<String> {
     use crate::program::DefKind as K;
     let meet = |a: u32, b: u32| a == b || binaries.iter().any(|&bin| prog.crate_sees(bin, a) && prog.crate_sees(bin, b));
     let mut seen: crate::fxhash::HashMap<Vec<u8>, Vec<DefId>> = Default::default();
     let mut errors = Vec::new();
-    for i in 0..prog.defs.len() {
-        let d = DefId(i as u32);
+    for d in defs {
         let def = prog.def(d);
         if !own.get(def.krate as usize).copied().unwrap_or(false) || !matches!(def.kind, K::Fn | K::AssocFn | K::Static) { continue; }
         if prog.item_defs.get(&(def.file, def.item.0)) != Some(&d) { continue; }
@@ -1849,7 +1856,7 @@ pub fn precise_capture_params(prog: &Program, tcx: &Tcx, d: DefId) -> Vec<String
         // mention (a duplicated one the bounds named, or the parent's through `Self` / a projection,
         // variances_of(opaque) Invariant) must be listed; the parent's copy of a listed one is shadowed
         if matches!(ast.ty(opaque_ty), Ty::ImplTrait(_)) {
-            if let Some(&opaque) = prog.node_id_to_def_id.get(&(def.file, relax_front::def_collector::NodeId::OpaqueTy(opaque_ty))) {
+            if let Some(opaque) = prog.node_def_in_owner(None, def.file, relax_front::def_collector::NodeId::OpaqueTy(opaque_ty)) {
                 errors.extend(precise_capture_lifetimes(prog, tcx, d, opaque, &listed, def.file, ast.item(def.item).lo));
             }
         }
@@ -1884,7 +1891,7 @@ fn precise_capture_lifetimes(prog: &Program, tcx: &Tcx, owner: DefId, opaque: De
     };
     for p in tcx.item_bounds(prog, opaque) {
         match &p.kind {
-            crate::next_solver::PredicateKind::Clause(crate::next_solver::ClauseKind::Trait(t)) => t.trait_ref.args.iter().skip(1).for_each(arg),
+            crate::next_solver::PredicateKind::Clause(crate::next_solver::ClauseKind::Trait(t)) => tcx.tys.list(t.trait_ref.args).iter().skip(1).for_each(arg),
             crate::next_solver::PredicateKind::Clause(crate::next_solver::ClauseKind::Projection(pc)) => {
                 if let crate::next_solver::AliasTerm::Ty(a) = pc.projection_term {
                     if let TyKind::Alias(_, alias) = tcx.tys.kind(a) { tcx.tys.list(alias.args).iter().skip(1).for_each(|&t| visit(t)); }
@@ -1906,14 +1913,17 @@ fn precise_capture_lifetimes(prog: &Program, tcx: &Tcx, owner: DefId, opaque: De
 /// two of them each defining one is no conflict. A `#[panic_handler]` of a crate that links `std`
 /// duplicates `std`'s; `#[no_mangle]` is not for the language items.
 pub fn global_allocators_and_lang_items(prog: &Program, own: &[bool], binaries: &[u32]) -> Vec<String> {
+    global_allocators_and_lang_items_in(prog, own, binaries, (0..prog.defs.len() as u32).map(DefId))
+}
+
+pub fn global_allocators_and_lang_items_in(prog: &Program, own: &[bool], binaries: &[u32], defs: impl Iterator<Item = DefId>) -> Vec<String> {
     use crate::program::DefKind as K;
     let mut errors = Vec::new();
     // the crates the binaries link: their allocators decide the conflicts
     let linked = |k: u32| binaries.iter().any(|&b| prog.crate_sees(b, k));
     // per crate: its first allocator seen (the def), so a second in the same crate is reported
     let mut first_allocator: Vec<Option<DefId>> = vec![None; prog.crates.len()];
-    for i in 0..prog.defs.len() {
-        let d = DefId(i as u32);
+    for d in defs {
         let def = prog.def(d);
         let is_own = own.get(def.krate as usize).copied().unwrap_or(false);
         // a dependency's items are only asked whether they are its global allocator
@@ -1990,11 +2000,11 @@ pub fn gated_syntax(prog: &Program, j: Judged) -> Vec<String> {
         let pf = &prog.files[f];
         // the file's text, then its bodies a run parsed on their first need (ParsedFile::part)
         let asts = || std::iter::successors(Some(&pf.ast), |a| a.part.get().map(|p| &**p));
-        if asts().all(|a| a.gated_syntax.is_empty()) { continue; }
+        if asts().all(|a| a.gated_syntax().is_empty()) { continue; }
         let krate = prog.file_crate.get(f).copied().unwrap_or(u32::MAX);
         if !j.has_crate(krate) { continue; }
         let features = prog.crates[krate as usize].features(prog);
-        for &(feature, pos) in asts().flat_map(|a| &a.gated_syntax) {
+        for &(feature, pos) in asts().flat_map(|a| a.gated_syntax()) {
             if features.has(feature) || !matches!(pf.expansion_kind(pos), ExpnKind::Root | ExpnKind::LocalRules) { continue; }
             let msg = match feature {
                 "stmt_expr_attributes" => "attributes on expressions are experimental",
@@ -2061,7 +2071,8 @@ pub fn param_attributes(prog: &Program, j: Judged) -> Vec<String> {
         let p = prog.src(f as u32);
         // rustc_resolve: enum variants and struct fields take only non-macro attributes (struct-pattern
         // fields, match arms and struct-expression fields are the parser's)
-        for a in ast.variants.iter().flat_map(|v| ast.list(v.attrs)).chain(ast.field_defs.iter().flat_map(|fd| ast.list(fd.attrs))) {
+        let Some(cold) = ast.cold() else { continue };
+        for a in cold.variants.iter().flat_map(|v| ast.list(v.attrs)).chain(cold.field_defs.iter().flat_map(|fd| ast.list(fd.attrs))) {
             let (lo, hi) = (a.toks.lo as usize, a.toks.hi as usize);
             if hi <= lo { continue; }
             let t = p.tok(lo);
@@ -2072,7 +2083,7 @@ pub fn param_attributes(prog: &Program, j: Judged) -> Vec<String> {
                 errors.push(prog.record_uncoded_error(f as u32, t.lo, "resolve", format!("expected non-macro attribute, found attribute macro `{name}`")));
             }
         }
-        for prm in ast.params.iter() {
+        for prm in cold.params.iter() {
             for a in ast.list(prm.attrs) {
                 let (lo, hi) = (a.toks.lo as usize, a.toks.hi as usize);
                 if hi <= lo { continue; }

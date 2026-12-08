@@ -1,12 +1,12 @@
 use std::io::{self, Read, Write};
 use std::time::Duration;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 pub struct SocketStream {
     inner: crate::backend::linux::socket_stream::SocketStream,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 impl SocketStream {
     pub fn connect(
         host: &str,
@@ -21,6 +21,7 @@ impl SocketStream {
                 use_tls,
                 ignore_ssl_cert,
                 None,
+                &[],
             )?,
         })
     }
@@ -35,7 +36,7 @@ impl SocketStream {
     ) -> io::Result<Self> {
         Ok(Self {
             inner: crate::backend::linux::socket_stream::SocketStream::connect(
-                host, port, use_tls, ignore_ssl_cert, Some(timeout),
+                host, port, use_tls, ignore_ssl_cert, Some(timeout), &[],
             )?,
         })
     }
@@ -105,14 +106,14 @@ impl SocketStream {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 impl Read for SocketStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.inner.read(buf)
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 impl Write for SocketStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.inner.write(buf)
@@ -120,6 +121,109 @@ impl Write for SocketStream {
 
     fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
+    }
+}
+
+/// MakepadOS links no OpenSSL: plain TCP only, every TLS call is `Unsupported`.
+#[cfg(all(target_os = "linux", makepad_os))]
+pub struct SocketStream {
+    tcp: std::net::TcpStream,
+}
+
+#[cfg(all(target_os = "linux", makepad_os))]
+fn tls_unsupported() -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, "TLS is not available on MakepadOS")
+}
+
+#[cfg(all(target_os = "linux", makepad_os))]
+impl SocketStream {
+    pub fn connect(
+        host: &str,
+        port: &str,
+        use_tls: bool,
+        _ignore_ssl_cert: bool,
+    ) -> io::Result<Self> {
+        Self::plain(host, port, use_tls, None)
+    }
+
+    pub fn connect_timeout(
+        host: &str,
+        port: &str,
+        use_tls: bool,
+        _ignore_ssl_cert: bool,
+        timeout: Duration,
+    ) -> io::Result<Self> {
+        Self::plain(host, port, use_tls, Some(timeout))
+    }
+
+    fn plain(host: &str, port: &str, use_tls: bool, timeout: Option<Duration>) -> io::Result<Self> {
+        if use_tls {
+            return Err(tls_unsupported());
+        }
+        let port: u16 = port.parse().map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad port"))?;
+        let tcp = crate::lan::connect_host("socket stream", host, port, timeout)?;
+        let _ = tcp.set_nodelay(true);
+        Ok(Self { tcp })
+    }
+
+    pub fn connect_capture(_host: &str, _port: &str) -> io::Result<(Self, Vec<u8>)> {
+        Err(tls_unsupported())
+    }
+
+    pub fn connect_capture_resuming(_host: &str, _port: &str, _session_of: &Self) -> io::Result<(Self, Vec<u8>)> {
+        Err(tls_unsupported())
+    }
+
+    pub fn connect_capture_chain(_host: &str, _port: &str) -> io::Result<(Self, Vec<Vec<u8>>)> {
+        Err(tls_unsupported())
+    }
+
+    pub fn into_tls(self, _host: &str, _ignore_ssl_cert: bool) -> io::Result<Self> {
+        Err(tls_unsupported())
+    }
+
+    pub fn into_tls_timeout(self, host: &str, ignore_ssl_cert: bool, _timeout: Duration) -> io::Result<Self> {
+        self.into_tls(host, ignore_ssl_cert)
+    }
+
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.tcp.set_read_timeout(timeout)
+    }
+
+    pub fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.tcp.set_write_timeout(timeout)
+    }
+
+    /// A handle on the TCP socket under the stream (to wait for input on it).
+    pub fn try_clone_tcp(&self) -> io::Result<std::net::TcpStream> {
+        self.tcp.try_clone()
+    }
+
+    /// Plain TCP holds nothing back: a reader may wait on the socket.
+    pub fn buffered(&self) -> usize {
+        0
+    }
+
+    pub fn shutdown(&mut self) {
+        let _ = self.tcp.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+#[cfg(all(target_os = "linux", makepad_os))]
+impl Read for SocketStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.tcp.read(buf)
+    }
+}
+
+#[cfg(all(target_os = "linux", makepad_os))]
+impl Write for SocketStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.tcp.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.tcp.flush()
     }
 }
 
@@ -141,7 +245,7 @@ impl SocketStream {
         ignore_ssl_cert: bool,
     ) -> io::Result<Self> {
         Ok(Self {
-            inner: apple_impl::SocketStream::connect(host, port, use_tls, ignore_ssl_cert, None)?,
+            inner: apple_impl::SocketStream::connect(host, port, use_tls, ignore_ssl_cert, None, &[])?,
         })
     }
 
@@ -155,7 +259,7 @@ impl SocketStream {
     ) -> io::Result<Self> {
         Ok(Self {
             inner: apple_impl::SocketStream::connect(
-                host, port, use_tls, ignore_ssl_cert, Some(timeout),
+                host, port, use_tls, ignore_ssl_cert, Some(timeout), &[],
             )?,
         })
     }
@@ -587,6 +691,79 @@ impl Write for SocketStream {
     }
 }
 
+#[cfg(all(target_os = "linux", not(makepad_os)))]
+use crate::backend::linux::socket_stream::SocketStream as AlpnSocket;
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+use apple_impl::SocketStream as AlpnSocket;
+
+impl SocketStream {
+    /// Connect with certificate and host verification, offering application protocols in
+    /// preference order. An empty list or a backend without ALPN uses ordinary TLS.
+    /// Secure Transport supports NUL-free ASCII identifiers up to 31 bytes and
+    /// up to 255 bytes of length-prefixed protocols per offer.
+    pub fn connect_tls_alpn(host: &str, port: &str, protocols: &[&[u8]]) -> io::Result<Self> {
+        Self::tls_alpn(host, port, protocols, None)
+    }
+
+    /// Like [`Self::connect_tls_alpn`] with the deadline semantics of [`Self::connect_timeout`].
+    pub fn connect_tls_alpn_timeout(
+        host: &str, port: &str, protocols: &[&[u8]], timeout: Duration,
+    ) -> io::Result<Self> {
+        Self::tls_alpn(host, port, protocols, Some(timeout))
+    }
+
+    fn tls_alpn(host: &str, port: &str, protocols: &[&[u8]], timeout: Option<Duration>) -> io::Result<Self> {
+        // RFC 7301: the extension contains a two-byte list length, then an octet
+        // length and 1..=255 bytes per protocol. The whole extension must fit in u16.
+        let mut size = 2;
+        for protocol in protocols {
+            if protocol.is_empty() || protocol.len() > u8::MAX as usize {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid ALPN protocol length"));
+            }
+            size += 1 + protocol.len();
+            if size > u16::MAX as usize {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "ALPN list exceeds TLS extension length"));
+            }
+        }
+        #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "macos", target_os = "ios", target_os = "tvos"))]
+        {
+            Ok(Self { inner: AlpnSocket::connect(host, port, true, false, timeout, protocols)? })
+        }
+        #[cfg(not(any(all(target_os = "linux", not(makepad_os)), target_os = "macos", target_os = "ios", target_os = "tvos")))]
+        match timeout {
+            Some(limit) => Self::connect_timeout(host, port, true, false, limit),
+            None => Self::connect(host, port, true, false),
+        }
+    }
+
+    /// The application protocol selected in the TLS handshake, if any.
+    pub fn negotiated_alpn(&self) -> Option<&[u8]> {
+        #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "macos", target_os = "ios", target_os = "tvos"))]
+        { self.inner.negotiated_alpn() }
+        #[cfg(not(any(all(target_os = "linux", not(makepad_os)), target_os = "macos", target_os = "ios", target_os = "tvos")))]
+        { None }
+    }
+}
+
+// One impl for every target: each target's `SocketStream` has these inherent methods.
+impl makepad_network_api::NetworkSocket for SocketStream {
+    fn into_tls(self, host: &str, ignore_ssl_cert: bool) -> io::Result<Self> {
+        SocketStream::into_tls(self, host, ignore_ssl_cert)
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        SocketStream::set_read_timeout(self, timeout)
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        SocketStream::set_write_timeout(self, timeout)
+    }
+
+    fn shutdown(&mut self) {
+        SocketStream::shutdown(self)
+    }
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
@@ -599,6 +776,12 @@ mod tests {
         // The client's source port stays allocated and has no listener.
         let client = TcpStream::connect(listener.local_addr()?)?;
         let port = client.local_addr()?.port().to_string();
+        let large_offer = [&[0; 255][..]; 256];
+        for invalid in [&[b"".as_slice()][..], &[&[0; 256][..]], &large_offer[..]] {
+            let err = SocketStream::connect_tls_alpn("127.0.0.1", &port, invalid)
+                .err().expect("invalid ALPN offer accepted");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "expected validation before connect");
+        }
         let started = Instant::now();
         let err = SocketStream::connect_timeout("127.0.0.1", &port, false, true, Duration::from_secs(3))
             .err().expect("a port without a listener accepted a connection");

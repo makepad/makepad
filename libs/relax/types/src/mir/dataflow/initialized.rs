@@ -55,7 +55,7 @@ impl<'a> MaybeInitializedPlaces<'a> {
     pub fn exclude_inactive_in_otherwise(mut self) -> Self { self.exclude_inactive_in_otherwise = true; self }
     pub fn skipping_unreachable_unwind(mut self) -> Self { self.skip_unreachable_unwind = true; self }
     pub fn is_unwind_dead(&self, place: &Place, state: &BitSet) -> bool {
-        let LookupResult::Exact(path) = self.move_data.rev_lookup.find(place) else { return false; };
+        let LookupResult::Exact(path) = self.move_data.rev_lookup.find(&self.body.projs, place) else { return false; };
         let mut live = false;
         on_all_children_bits(self.move_data, path, &mut |child| live |= state.contains(child));
         !live
@@ -76,7 +76,7 @@ impl Analysis for MaybeInitializedPlaces<'_> {
         self.effects(state, loc);
         if self.precise_enum_drop_elaboration {
             if let StatementKind::Assign(_, Rvalue::Ref(_, BorrowKind::Mut { .. }, place) | Rvalue::RawPtr(_, place)) = &stmt.kind {
-                on_lookup_result_bits(self.move_data, self.move_data.rev_lookup.find(place), &mut |path| { state.insert(path); });
+                on_lookup_result_bits(self.move_data, self.move_data.rev_lookup.find(&self.body.projs, place), &mut |path| { state.insert(path); });
             }
         }
     }
@@ -92,7 +92,7 @@ impl Analysis for MaybeInitializedPlaces<'_> {
     }
     fn apply_call_return_effect(&self, state: &mut BitSet, _: BasicBlock, places: CallReturnPlaces<'_>) {
         let (CallReturnPlaces::Call(place) | CallReturnPlaces::Yield(place)) = places;
-        on_lookup_result_bits(self.move_data, self.move_data.rev_lookup.find(place), &mut |path| { state.insert(path); });
+        on_lookup_result_bits(self.move_data, self.move_data.rev_lookup.find(&self.body.projs, place), &mut |path| { state.insert(path); });
     }
     fn has_switch_int_edge_effect(&self, block: BasicBlock, targets: &SwitchTargets, discr: &Operand) -> bool {
         self.precise_enum_drop_elaboration && SwitchData::new(self.prog, self.tcx, self.body, block, targets, discr).is_some()
@@ -100,7 +100,7 @@ impl Analysis for MaybeInitializedPlaces<'_> {
     fn apply_switch_int_edge_effect(&self, state: &mut BitSet, block: BasicBlock, targets: &SwitchTargets, discr: &Operand, index: SwitchTargetIndex) {
         let data = SwitchData::new(self.prog, self.tcx, self.body, block, targets, discr).unwrap();
         if let Some(inactive) = data.inactive(index, self.exclude_inactive_in_otherwise) {
-            on_all_inactive_variants(self.move_data, &data.enum_place, inactive, &mut |path| { state.remove(path); });
+            on_all_inactive_variants(&self.body.projs, self.move_data, &data.enum_place, inactive, &mut |path| { state.remove(path); });
         }
     }
 }
@@ -145,7 +145,7 @@ impl Analysis for MaybeUninitializedPlaces<'_> {
     }
     fn apply_call_return_effect(&self, state: &mut BitSet, _: BasicBlock, places: CallReturnPlaces<'_>) {
         let (CallReturnPlaces::Call(place) | CallReturnPlaces::Yield(place)) = places;
-        on_lookup_result_bits(self.move_data, self.move_data.rev_lookup.find(place), &mut |path| { state.remove(path); });
+        on_lookup_result_bits(self.move_data, self.move_data.rev_lookup.find(&self.body.projs, place), &mut |path| { state.remove(path); });
     }
     fn has_switch_int_edge_effect(&self, block: BasicBlock, targets: &SwitchTargets, discr: &Operand) -> bool {
         self.precise_enum_drop_elaboration && self.mark_inactive_variants_as_uninit
@@ -154,7 +154,7 @@ impl Analysis for MaybeUninitializedPlaces<'_> {
     fn apply_switch_int_edge_effect(&self, state: &mut BitSet, block: BasicBlock, targets: &SwitchTargets, discr: &Operand, index: SwitchTargetIndex) {
         let data = SwitchData::new(self.prog, self.tcx, self.body, block, targets, discr).unwrap();
         if let Some(inactive) = data.inactive(index, self.include_inactive_in_otherwise) {
-            on_all_inactive_variants(self.move_data, &data.enum_place, inactive, &mut |path| { state.insert(path); });
+            on_all_inactive_variants(&self.body.projs, self.move_data, &data.enum_place, inactive, &mut |path| { state.insert(path); });
         }
     }
 }
@@ -205,7 +205,7 @@ impl<'a> EverInitializedPlaces<'a> {
     /// The local an init sets the bit of: only an init of a whole local (rustc `as_local`).
     fn local_of(&self, init: usize) -> Option<usize> {
         let place = &self.move_data.move_paths[self.move_data.inits[init].path].place;
-        place.projection.is_empty().then_some(place.local.0 as usize)
+        place.proj.is_empty().then_some(place.local.0 as usize)
     }
 }
 impl Analysis for EverInitializedPlaces<'_> {

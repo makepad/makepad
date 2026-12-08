@@ -68,7 +68,7 @@ impl Instance {
     pub fn resolve_for_fn_ptr(tcx: &Tcx, prog: &Program, def: DefId, args: &[TyId]) -> Result<Self, crate::next_solver::codegen::CodegenObligationError> {
         let mut instance = tcx.resolve_instance_raw(prog, crate::tcx::TypingEnv::fully_monomorphized(&prog), def, args)?;
         match instance.def {
-            InstanceKind::Item(d) if tcx.fn_sig(prog, d).is_some_and(|s| s.track_caller) => instance.def = InstanceKind::Shim(ShimKind::Reify(d, None)),
+            InstanceKind::Item(d) if tcx.fn_sig(prog, d).is_some_and(|s| s.track_caller()) => instance.def = InstanceKind::Shim(ShimKind::Reify(d, None)),
             InstanceKind::Virtual(d, _) => instance.def = InstanceKind::Shim(ShimKind::Reify(d, None)),
             _ => {}
         }
@@ -80,14 +80,14 @@ impl Instance {
         let original = tcx.fn_sig(prog, def).expect("vtable method signature");
         // instance.rs:715-722: self_kind is nonzero exactly for the
         // vtable-reachable methods whose generics include Self.
-        if original.params.first().is_some_and(|p| matches!(tcx.tys.kind(*p), TyKind::Param(0))) && original.self_kind != 0 {
+        if original.params(&tcx.tys).first().is_some_and(|p| matches!(tcx.tys.kind(*p), TyKind::Param(0))) && original.self_kind() != 0 {
             let indices = tcx.generic_indices_of(prog, def);
             let regions = tcx.tys.intern_region_args(&vec![crate::types::RegionId::ERASED; indices.lifetimes.len()]);
             return Self { def: InstanceKind::Shim(ShimKind::VTable(def)), args: tcx.complete_args(prog, def, args, regions) };
         }
         let mut instance = crate::instance::Instance::expect_resolve(tcx, prog, crate::tcx::TypingEnv::fully_monomorphized(&prog), def, args);
         match instance.def {
-            InstanceKind::Item(d) if tcx.fn_sig(prog, d).is_some_and(|s| s.track_caller) && !original.track_caller && prog.def(prog.def(d).parent).kind != DefKind::Trait => {
+            InstanceKind::Item(d) if tcx.fn_sig(prog, d).is_some_and(|s| s.track_caller()) && !original.track_caller() && prog.def(prog.def(d).parent).kind != DefKind::Trait => {
                 if prog.def(d).kind == DefKind::Closure {
                     let indices = tcx.generic_indices_of(prog, def);
                     let regions = tcx.tys.intern_region_args(&vec![crate::types::RegionId::ERASED; indices.lifetimes.len()]);
@@ -106,15 +106,15 @@ impl Instance {
     /// storage identity; the FnOnce adapter arguments are the call trait's args.
     pub fn resolve_closure(tcx: &Tcx, prog: &Program, ty: TyId, requested_kind: ClosureKind) -> Self {
         let TyKind::Closure(file, expr, closure_args) = tcx.tys.kind(ty) else { panic!("expected closure") };
+        let TyKind::FnDef(parent, args, regions) = tcx.tys.kind(closure_args.parent_args) else { panic!("closure parent args") };
         // An async body is named by its owner: file and item both from the def, which a live edit
         // moves together (the type's file is the version it was interned in, whose item numbers
         // an edit may have shifted).
         let key = if *expr & crate::tcx::ASYNC_FN_BODY != 0 {
-            let TyKind::FnDef(owner, _, _) = tcx.tys.kind(closure_args.parent_args) else { panic!("coroutine owner") };
-            let owner = prog.def(*owner);
+            let owner = prog.def(*parent);
             (owner.file, crate::def_collector::NodeId::AsyncBody(owner.item))
         } else { (*file, crate::def_collector::NodeId::Closure(crate::ast::ExprId(*expr))) };
-        let closure = prog.node_id_to_def_id[&key];
+        let closure = prog.node_def_in_owner_ensure(*parent, key.0, key.1).expect("closure definition");
         let actual_kind = tcx.tys.to_opt_closure_kind(closure_args.kind_ty()).expect("resolved closure kind");
         match needs_fn_once_adapter_shim(actual_kind, requested_kind) {
             Ok(true) => {
@@ -131,7 +131,6 @@ impl Instance {
             _ => {
                 // Synthetic closure args are the parent args followed by kind,
                 // signature and tupled upvars, as ClosureArgs::split in nightly.
-                let TyKind::FnDef(parent, args, regions) = tcx.tys.kind(closure_args.parent_args) else { panic!("closure parent args") };
                 let mut args = tcx.complete_args(prog, *parent, tcx.tys.list(*args), *regions);
                 args.push(GenericArg::Type(closure_args.kind_ty()));
                 args.push(GenericArg::Type(closure_args.sig_as_fn_ptr_ty()));
@@ -221,12 +220,12 @@ impl Instance {
                 // projection): the usual cause of an ambiguity no concrete type should have
                 let tr = prog.def(def).parent;
                 let mut blanket = Vec::new();
-                if let Some(impls) = tcx.trait_impls_of.get(&tr) {
+                if let Some(impls) = Some(tcx.trait_impls_of(prog, tr)) {
                     for imp in impls.iter() {
-                        let Some(st) = tcx.impl_self.get(imp) else { continue };
-                        if matches!(tcx.tys.kind(*st), crate::types::TyKind::Param(..) | crate::types::TyKind::Infer(..) | crate::types::TyKind::Alias(..) | crate::types::TyKind::Error) {
+                        let Some(st) = tcx.impl_self(prog, *imp) else { continue };
+                        if matches!(tcx.tys.kind(st), crate::types::TyKind::Param(..) | crate::types::TyKind::Infer(..) | crate::types::TyKind::Alias(..) | crate::types::TyKind::Error) {
                             let d = prog.def(*imp);
-                            blanket.push(format!("{} for {}", prog.file_paths.get(d.file as usize).map_or("?", |p| p.as_str()), crate::typeck::ty_to_string(false, prog, tcx, *st)));
+                            blanket.push(format!("{} for {}", prog.file_paths.get(d.file as usize).map_or("?", |p| p.as_str()), crate::typeck::ty_to_string(false, prog, tcx, st)));
                         }
                     }
                 }

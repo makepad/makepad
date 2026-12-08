@@ -1,0 +1,22 @@
+# Standalone workspace: clean-room bare-metal AMD GPU driver (GFX9 / RDNA2 / RDNA3 / RDNA3.5 / RDNA4)
+# for MakepadOS (`#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, zero external crates).
+[workspace]
+
+[package]
+name = "makepad-os-amd"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Clean-room bare-metal AMD GPU driver (GCN5/RDNA2/RDNA3/RDNA3.5/RDNA4) for MakepadOS"
+publish = false
+
+[lib]
+name = "makepad_os_amd"
+path = "src/lib.rs"
+
+[dependencies]
+makepad-os-core = { path = "../core", features = ["alloc"] }
+
+[features]
+default = []
+mock-hw = []

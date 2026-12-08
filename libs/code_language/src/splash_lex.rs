@@ -15,7 +15,7 @@ use crate::cpp_lex::LexError;
 use crate::token::{TokenRole, TokenSpan};
 
 /// Version of this lexer; part of parse and search cache identity.
-pub const SPLASH_LEXER_VERSION: u32 = 2;
+pub const SPLASH_LEXER_VERSION: u32 = 3;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 enum SplashMode {
@@ -350,67 +350,86 @@ fn scan_hash_paren(bytes: &[u8], i: &mut usize) {
     }
 }
 
+/// Integer type suffixes: all a hex, binary or octal literal takes.
+const INT_SUFFIXES: [&[u8]; 10] = [b"u8", b"u16", b"u32", b"u64", b"i8", b"i16", b"i32", b"i64", b"u", b"i"];
+/// Every type suffix and the standard units a decimal literal takes.
+const DECIMAL_SUFFIXES: [&[u8]; 24] = [
+    b"u8", b"u16", b"u32", b"u64", b"i8", b"i16", b"i32", b"i64", b"u", b"i",
+    b"f16", b"f32", b"f64", b"f", b"h", b"px", b"deg", "°".as_bytes(), b"rad", b"ms", b"s", b"m", b"cm", b"mm",
+];
+
+/// A number as the Splash tokenizer reads one: `0x`/`0b`/`0o` integers,
+/// `_` separators, a fraction (not before `.` or a name: `0.abs()`, `1..2`),
+/// an exponent, and a type suffix or standard unit as part of the number.
 fn scan_number(bytes: &[u8], i: &mut usize) {
     let start = *i;
-    let mut hex = false;
-    let mut saw_dot = false;
-    let mut saw_exp = false;
-    if bytes.get(*i) == Some(&b'.') {
-        saw_dot = true;
-        *i += 1;
-    }
-    while *i < bytes.len() {
-        let c = bytes[*i];
-        if c == b'_' {
+    let radix = match (bytes.get(start), bytes.get(start + 1)) {
+        (Some(b'0'), Some(b'x' | b'X')) => 16,
+        (Some(b'0'), Some(b'b' | b'B')) => 2,
+        (Some(b'0'), Some(b'o' | b'O')) => 8,
+        _ => 10,
+    };
+    let digits = |i: &mut usize, radix: u32| {
+        while *i < bytes.len() && (bytes[*i] == b'_' || (bytes[*i] as char).is_digit(radix)) {
             *i += 1;
-            continue;
         }
-        if hex {
-            if c.is_ascii_hexdigit() {
-                *i += 1;
-                continue;
+    };
+    let suffix = |i: &mut usize, list: &[&[u8]], is_float: bool| {
+        // The whole name run must be the suffix (`1ms`, not `1m` and `s`).
+        let run = bytes[*i..].iter().take_while(|&&c| is_ident_continue(c)).count();
+        let had_sep = *i > start && bytes[*i - 1] == b'_';
+        if let Some(s) = list.iter().find(|s| s.len() == run && bytes[*i..].starts_with(s)) {
+            *i += s.len();
+        } else if radix == 10
+            && !had_sep
+            && !bytes.get(*i + 1).is_some_and(u8::is_ascii_digit)
+            && match bytes.get(*i) {
+                Some(b'f' | b'h') => true,
+                Some(b'u' | b'i') => !is_float,
+                _ => false,
             }
-            break;
-        }
-        if c.is_ascii_digit() {
-            *i += 1;
-            continue;
-        }
-        if (c == b'x' || c == b'X')
-            && !saw_dot
-            && !saw_exp
-            && *i == start + 1
-            && bytes.get(start) == Some(&b'0')
         {
-            hex = true;
+            // `1ux`: the type letter belongs to the number, the rest is a name
+            // (as the tokenizer reads it; `4.7uF`, `1_ux`, `1u128` and
+            // `0x10ux` keep the whole run a name).
             *i += 1;
-            continue;
         }
-        if c == b'.' {
-            if bytes.get(*i + 1) == Some(&b'.') {
-                break;
-            }
-            if saw_dot || saw_exp {
-                break;
-            }
-            saw_dot = true;
-            *i += 1;
-            continue;
-        }
-        if (c == b'e' || c == b'E') && !saw_exp && !hex {
-            let mut j = *i + 1;
-            if matches!(bytes.get(j), Some(&b'+' | &b'-')) {
-                j += 1;
-            }
-            saw_exp = true;
-            *i = j;
-            continue;
-        }
-        break;
+    };
+    if radix != 10 {
+        // Hex letters are digits; only an integer type can follow, and a
+        // radix integer has no fraction (`0x10.to_f32()`, `0x0..0x10`).
+        *i += 2;
+        digits(i, radix);
+        suffix(i, &INT_SUFFIXES, false);
+        return;
     }
-    if matches!(bytes.get(*i), Some(&b'f' | &b'u' | &b'i' | &b'h')) {
+    let mut is_float = false;
+    if bytes.get(*i) == Some(&b'.') {
+        is_float = true;
         *i += 1;
     }
+    digits(i, 10);
+    if !is_float && bytes.get(*i) == Some(&b'.') && bytes.get(*i + 1).is_none_or(|&c| c != b'.' && !is_ident_start(c)) {
+        is_float = true;
+        *i += 1;
+        digits(i, 10);
+    }
+    if matches!(bytes.get(*i), Some(b'e' | b'E')) {
+        // An exponent needs a digit (`1e-5`); `1em` is a unit.
+        let mut j = *i + 1;
+        if matches!(bytes.get(j), Some(b'+' | b'-')) {
+            j += 1;
+        }
+        while bytes.get(j) == Some(&b'_') {
+            j += 1;
+        }
+        if bytes.get(j).is_some_and(u8::is_ascii_digit) {
+            is_float = true;
+            *i = j;
+            digits(i, 10);
+        }
+    }
+    suffix(i, &DECIMAL_SUFFIXES, is_float);
 }
 
 fn consume_ident(bytes: &[u8], i: &mut usize) {
@@ -805,6 +824,45 @@ pub fn document_spans(bytes: &[u8], tokens: &[SplashToken]) -> Vec<TokenSpan> {
 #[cfg(test)]
 mod raw_string_tests {
     use super::*;
+
+    /// The texts the Splash highlighter colours as numbers.
+    fn numbers(line: &str) -> Vec<&str> {
+        let (bytes, mut i, mut state) = (line.as_bytes(), 0, SplashState::default());
+        let mut out = Vec::new();
+        while i < bytes.len() {
+            let start = i;
+            match lex_one(bytes, &mut i, &mut state) {
+                Ok(t) => {
+                    if t.kind == SplashKind::Number {
+                        out.push(&line[t.start as usize..t.end as usize]);
+                    }
+                    i = (t.end as usize).max(start + 1);
+                }
+                Err(_) => i = start + 1,
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn editor_highlight_radix_and_suffixes() {
+        for whole in ["0x0f0f_0f0fu32", "0b1010u8", "0o755i16", "1_000.5_f32", "0xffff_ffff_ffff_ffffu64", "1e-5", "90°", "10px", "2.5f64", "6."] {
+            assert_eq!(numbers(whole), [whole], "{whole} is one number");
+        }
+        assert_eq!(numbers("0.abs()"), ["0"], "0.abs(): the dot is a method call");
+        assert_eq!(numbers("0x10.to_f32()"), ["0x10"], "0x10.to_f32(): a radix integer has no fraction");
+        assert_eq!(numbers("0x0..0x10"), ["0x0", "0x10"], "a radix range");
+        assert_eq!(numbers("1..2"), ["1", "2"], "a range");
+        assert_eq!(numbers("1em 1ux"), ["1", "1u"], "unknown suffixes stay names");
+        // Where the tokenizer keeps no type letter, neither does the highlighter.
+        assert_eq!(numbers("4.7uF"), ["4.7"], "4.7uF: a fraction takes no integer type letter");
+        assert_eq!(numbers("1e3ux"), ["1e3"], "1e3ux: an exponent takes no integer type letter");
+        assert_eq!(numbers("1u128"), ["1"], "1u128: a type letter run into digits is no type");
+        assert_eq!(numbers("1.5f128"), ["1.5"], "1.5f128: a type letter run into digits is no type");
+        assert_eq!(numbers("0x10ux"), ["0x10"], "0x10ux: a radix integer takes only a whole integer type");
+        assert_eq!(numbers("1_ux"), ["1_"], "1_ux: no type letter after a separator");
+        assert_eq!(numbers("2.5fx"), ["2.5f"], "2.5fx: a float letter keeps its fraction");
+    }
 
     fn roles(line: &str, state: SplashState) -> (SplashState, Vec<(usize, TokenRole)>) {
         lex_line(line, state)

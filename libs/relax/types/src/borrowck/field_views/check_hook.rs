@@ -16,13 +16,14 @@ use crate::borrowck::borrowck_errors::{FvNote, FvWho};
 
 pub(super) struct FvRun<'a> {
     pub views: &'a FieldViews<'a>,
-    /// single-use temps holding a borrow that feed a call argument or a closure capture
-    feeds: crate::fxhash::HashMap<Local, Feed>,
-    parts: crate::fxhash::HashMap<usize, Option<Vec<(Place, BorrowKind)>>>,
+    /// single-use temps holding a borrow that feed a call argument or a closure capture: found by a
+    /// walk of the body at the first conflict that asks (a body without one walks nothing)
+    pub(super) feeds: std::cell::OnceCell<crate::fxhash::HashMap<Local, Feed>>,
+    parts: crate::fxhash::HashMap<usize, Option<Vec<(OwnedPlace, BorrowKind)>>>,
 }
 impl<'a> FvRun<'a> {
-    pub(super) fn new(views: &'a FieldViews<'a>, body: &Body, _borrows: &BorrowSet) -> Self {
-        Self { views, feeds: crate::borrowck::field_views::find_feeds(body), parts: Default::default() }
+    pub(super) fn new(views: &'a FieldViews<'a>, _body: &Body, _borrows: &BorrowSet) -> Self {
+        Self { views, feeds: std::cell::OnceCell::new(), parts: Default::default() }
     }
 }
 
@@ -42,26 +43,26 @@ impl<'a> MirBorrowckCtxt<'a> {
 
     fn fv_feed(&self, li: usize) -> Option<Feed> {
         let b = &self.borrows[li];
-        if !b.assigned_place.projection.is_empty() { return None; }
-        self.fv.as_ref()?.feeds.get(&b.assigned_place.local).copied()
+        if !b.assigned_place.proj.is_empty() { return None; }
+        self.fv.as_ref()?.feeds.get_or_init(|| crate::borrowck::field_views::find_feeds(self.body)).get(&b.assigned_place.local).copied()
     }
 
     /// The parts of a borrow fed to a call / closure whose summary is known (None: the whole
     /// place): the borrowed place extended by each summary part, mutable only where both the
     /// summary and the loan are.
-    fn fv_parts(&mut self, li: usize) -> Option<Vec<(Place, BorrowKind)>> {
+    fn fv_parts(&mut self, li: usize) -> Option<Vec<(OwnedPlace, BorrowKind)>> {
         if let Some(p) = self.fv.as_ref()?.parts.get(&li) { return p.clone(); }
         let r = self.fv_parts_uncached(li);
         self.fv.as_mut()?.parts.insert(li, r.clone());
         r
     }
-    fn fv_parts_uncached(&self, li: usize) -> Option<Vec<(Place, BorrowKind)>> {
+    fn fv_parts_uncached(&self, li: usize) -> Option<Vec<(OwnedPlace, BorrowKind)>> {
         let views = self.fv.as_ref()?.views;
         let feed = self.fv_feed(li)?;
         let l = &self.borrows[li];
         // a borrow of a value reached through derefs and fields (`*self`, `*cx`, `cx.vm`, a
         // local) is narrowed; element / variant places stay whole
-        if l.borrowed_place.projection.iter().any(|p| matches!(p, PlaceElem::Index(_) | PlaceElem::ConstantIndex { .. } | PlaceElem::Subslice { .. } | PlaceElem::Downcast(..))) {
+        if self.body.projs.elems(l.borrowed_place.proj).iter().any(|p| matches!(p, PlaceElem::Index(_) | PlaceElem::ConstantIndex { .. } | PlaceElem::Subslice { .. } | PlaceElem::Downcast(..))) {
             return None;
         }
         let closures = views.closure_summaries(self.tcx);
@@ -79,7 +80,7 @@ impl<'a> MirBorrowckCtxt<'a> {
             crate::borrowck::field_views::Summary::Whole => None,
             crate::borrowck::field_views::Summary::Parts(v) => Some(
                 v.into_iter().map(|(sub, m)| {
-                    let mut q = l.borrowed_place.clone();
+                    let mut q = self.body.projs.owned(l.borrowed_place);
                     q.projection.extend(sub);
                     (q, if m && matches!(l.kind, BorrowKind::Mut { .. }) { l.kind } else { BorrowKind::Shared })
                 }).collect(),
@@ -99,15 +100,16 @@ impl<'a> MirBorrowckCtxt<'a> {
             _ => false,
         };
         if !ok_access { return false; }
-        let k = place.projection.len();
-        lplace.projection.len() <= k || lplace.projection[k..].iter().all(|x| matches!(x, PlaceElem::Field(..)))
+        let k = self.body.projs.len(place.proj);
+        let lelems = self.body.projs.elems(lplace.proj);
+        lelems.len() <= k || lelems[k..].iter().all(|x| matches!(x, PlaceElem::Field(..)))
     }
 
     pub(super) fn fv_outcome(&mut self, li: usize, place: &Place, depth: AccessDepth, access: ReadOrWrite, at: Location, span: Span) -> Option<FvOutcome> {
         self.fv.as_ref()?;
         // Dropping or deallocating storage conflicts with every part of the place.
         if matches!(access, Write(WriteKind::StorageDeadOrDrop)) { return None; }
-        let (lplace, lkind) = (self.borrows[li].borrowed_place.clone(), self.borrows[li].kind);
+        let (lplace, lkind) = (self.borrows[li].borrowed_place, self.borrows[li].kind);
         // extended two-phase borrows
         if self.fv_ext_two_phase(place, access, &lplace, lkind, li, at) {
             let reserved = self.span_at(self.borrows[li].reserve_location);
@@ -125,7 +127,7 @@ impl<'a> MirBorrowckCtxt<'a> {
         }
         // field views: the access's own parts against the loan's parts
         let own = match access { Activation(_, a) => Some(a), _ => self.fv_own };
-        let acc_parts: Option<Vec<(Place, ReadOrWrite)>> = own.and_then(|o| self.fv_parts(o)).map(|v| {
+        let acc_parts: Option<Vec<(OwnedPlace, ReadOrWrite)>> = own.and_then(|o| self.fv_parts(o)).map(|v| {
             v.into_iter().map(|(q, k)| {
                 let is_mut = matches!(k, BorrowKind::Mut { .. });
                 let r2 = match access {
@@ -140,23 +142,23 @@ impl<'a> MirBorrowckCtxt<'a> {
         let remains = if acc_parts.is_none() && loan_parts.is_none() {
             true
         } else {
-            let ap = acc_parts.unwrap_or_else(|| vec![(place.clone(), access)]);
-            let lp = loan_parts.unwrap_or_else(|| vec![(lplace.clone(), lkind)]);
+            let ap = acc_parts.unwrap_or_else(|| vec![(self.body.projs.owned(*place), access)]);
+            let lp = loan_parts.unwrap_or_else(|| vec![(self.body.projs.owned(lplace), lkind)]);
             ap.iter().any(|(aq, arw)| lp.iter().any(|(lq, lk)| self.pair_conflicts(aq, depth, *arw, lq, *lk, li, at)))
         };
         if !remains {
             // accepted only with field views. The export moves the field-level borrow (the
             // loan, or the access when the loan is the whole value) out around the statement.
             let why = self.fv_explain(own, li);
-            let (fspan, fplace) = if lplace.projection.iter().any(|x| matches!(x, PlaceElem::Field(..))) {
-                (self.span_at(self.borrows[li].reserve_location), lplace.clone())
-            } else { (span, place.clone()) };
+            let (fspan, fplace) = if self.body.projs.elems(lplace.proj).iter().any(|x| matches!(x, PlaceElem::Field(..))) {
+                (self.span_at(self.borrows[li].reserve_location), lplace)
+            } else { (span, *place) };
             let views = self.fv.as_ref()?.views;
             let fty = self.fv_place_ty(&fplace);
-            let default = views.default_trait.is_some_and(|td| {
-                self.tcx.type_implements_trait(views.prog, views.typing_env, crate::next_solver::TraitRef { def_id: td, args: vec![crate::consts::GenericArg::Type(fty)] }).must_apply_modulo_regions()
+            let default = views.default_trait().is_some_and(|td| {
+                self.tcx.type_implements_trait(views.prog, views.typing_env, crate::next_solver::TraitRef { def_id: td, args: self.tcx.tys.mk_list(&[crate::consts::GenericArg::Type(fty)]) }).must_apply_modulo_regions()
             });
-            let mut fplace = fplace;
+            let mut fplace = self.body.projs.owned(fplace);
             for elem in &mut fplace.projection {
                 if let PlaceElem::Field(_, ty) = elem {
                     *ty = self.tcx.tys.erase_regions(*ty);

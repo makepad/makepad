@@ -1,6 +1,17 @@
 //! Settling must be invisible to generated O1 code and to later closure rebuilds.
 use super::*;
 
+#[test]
+fn warm_worthwhile_skips_quiet_warm_restore_and_triggers_on_growth_or_added_crates() {
+    use settle_rebuild::{warm_worthwhile_counts, WARM_REBUILD_MIN_BUILDS};
+    const MB: u64 = 1024 * 1024;
+    assert!(!warm_worthwhile_counts(false, 250, 40 * MB, 38 * MB), "a quiet warm restore skips the rebuild");
+    assert!(warm_worthwhile_counts(true, 0, 38 * MB, 38 * MB), "a runtime-added crate needs a new image");
+    assert!(warm_worthwhile_counts(false, WARM_REBUILD_MIN_BUILDS, 38 * MB, 38 * MB), "enough fresh builds justify rebuilding");
+    assert!(warm_worthwhile_counts(false, 10, 70 * MB, 38 * MB), "32 MiB of live compiler arena growth triggers a rebuild");
+    assert!(!warm_worthwhile_counts(false, 10, 70 * MB, 0), "live compiler arena growth needs a first-present measurement");
+}
+
 /// Slot-owned allocations must never pin the front-end chunks replaced by a settle rebuild.
 #[test]
 fn settle_rebuild_segregates_slot_lifetimes() {
@@ -367,17 +378,8 @@ fn settle_rebuild_keeps_coroutines() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// Two instances of a program on one cache: the store's collected image is the other instance's,
-/// its interners grown otherwise (a game's second instance, warm: "regions running 69413,
-/// restored 69438"). The settle rebuild took that image as this program's (the warm start's
-/// counts were remembered), restored it, took the front write and failed its compare, each
-/// second, a hundred times, and the game stalled. The image is checked against the program before
-/// the front write and not taken again: the next try encodes this instance's own. A costly try
-/// that fails as the last one did ends the round.
-#[test]
-fn settle_rebuild_takes_another_instances_image_once() {
-    isolated_test!(settle_rebuild_takes_another_instances_image_once);
-    use settle_rebuild::Outcome;
+/// Independent cold loads of the same tiny crate, sharing one collected store.
+fn settle_instance_loader() -> (std::path::PathBuf, impl Fn() -> (Program, Tcx)) {
     std::env::set_var("RELAX_CACHE", "on");
     crate::borrowck::lazy::disable_gandalf();
     let dir = std::env::temp_dir().join(format!("relax-settle-instances-{}", std::process::id()));
@@ -397,9 +399,8 @@ fn settle_rebuild_takes_another_instances_image_once() {
         cfg: cfg.clone(), deps: vec![], proc_macro: false, image_deps: vec![], image_dep_names: vec![],
     }];
     settle_rebuild::remember_boot(&pre);
-    let _compiler = crate::zone_alloc::compiler();
     // an instance's program, as its load makes it
-    let load = || {
+    let load = move || {
         let mut prog = Program::new(&session);
         prog.record_front = true;
         prog.front_sink = Some(crate::cache::FrontSink::for_dir(&crate::dirs::cache_dir()));
@@ -413,7 +414,12 @@ fn settle_rebuild_takes_another_instances_image_once() {
         assert!(tcx.errors.is_empty(), "{:?}", tcx.errors);
         (prog, tcx)
     };
-    let (prog, tcx) = load();
+    (dir, load)
+}
+
+/// Remember the first instance's boot image and return a writer for the same store.
+fn store_settle_boot(prog: Program, tcx: Tcx) -> (Box<Unit>, impl FnOnce(&Program, &Tcx)) {
+    use settle_rebuild::Outcome;
     let mut u = Unit::new(prog, tcx, 0);
     let up = &mut *u as *mut Unit;
     let inputs = crate::owner::call(crate::owner::Class::Program, || {
@@ -428,18 +434,18 @@ fn settle_rebuild_takes_another_instances_image_once() {
         Outcome::Done => {}
         o => panic!("settle rebuild did not replace: {}", o.why()),
     }
-    // the other instance's over it: the same program, more region lists interned
-    let (other, other_tcx) = load();
-    let running = crate::owner::call(crate::owner::Class::Program, || u.tcx.tys.region_counts());
-    for n in 1.. {
-        if other_tcx.tys.region_counts().1 > running.1 { break; }
-        other_tcx.tys.intern_region_args(&vec![crate::types::RegionId::ERASED; n]);
-    }
-    let stop = || false;
-    match inputs.encode_now(&other, &other_tcx, &stop) {
-        crate::cache::CollectedRecord::Ready(dest, payload) => assert!(crate::cache::Cache::commit_collected(None, dest, payload, &stop).is_some(), "the other instance's image is stored"),
-        _ => panic!("the other instance's image was not encoded"),
-    }
+    let overwrite = move |other: &Program, other_tcx: &Tcx| {
+        let stop = || false;
+        match inputs.encode_now(other, other_tcx, &stop) {
+            crate::cache::CollectedRecord::Ready(dest, payload) => assert!(crate::cache::Cache::commit_collected(None, dest, payload, &stop).is_some(), "the other instance's image is stored"),
+            _ => panic!("the other instance's image was not encoded"),
+        }
+    };
+    (u, overwrite)
+}
+
+fn retry_foreign_settle_image(up: *mut Unit, expected: &str) {
+    use settle_rebuild::Outcome;
     // the tries as the run monitor makes them
     let encodes = settle_rebuild::encodes();
     let mut round = settle_rebuild::Round::default();
@@ -455,8 +461,34 @@ fn settle_rebuild_takes_another_instances_image_once() {
         }
     }
     assert_eq!(round.tries, 2, "the other instance's image is restored once, then this one's encoded: {said:?}");
-    assert!(said[0].starts_with("the store's image is not this program's"), "the image is checked before the replace: {said:?}");
+    assert!(said[0].starts_with(expected), "the image is checked before the replace: {said:?}");
     assert_eq!(settle_rebuild::encodes(), encodes + 1, "the second try encodes this instance's image");
+}
+
+/// Two instances of a program on one cache: the store's collected image is the other instance's,
+/// its interners grown otherwise (a game's second instance, warm: "regions running 69413,
+/// restored 69438"). The settle rebuild took that image as this program's (the warm start's
+/// counts were remembered), restored it, took the front write and failed its compare, each
+/// second, a hundred times, and the game stalled. The image is checked against the program before
+/// the front write and not taken again: the next try encodes this instance's own. A costly try
+/// that fails as the last one did ends the round.
+#[test]
+fn settle_rebuild_takes_another_instances_image_once() {
+    isolated_test!(settle_rebuild_takes_another_instances_image_once);
+    use settle_rebuild::Outcome;
+    let (dir, load) = settle_instance_loader();
+    let _compiler = crate::zone_alloc::compiler();
+    let (prog, tcx) = load();
+    let (mut u, overwrite) = store_settle_boot(prog, tcx);
+    // the other instance's over it: the same program, more region lists interned
+    let (other, other_tcx) = load();
+    let running = crate::owner::call(crate::owner::Class::Program, || u.tcx.tys.region_counts());
+    for n in 1.. {
+        if other_tcx.tys.region_counts().1 > running.1 { break; }
+        other_tcx.tys.intern_region_args(&vec![crate::types::RegionId::ERASED; n]);
+    }
+    overwrite(&other, &other_tcx);
+    retry_foreign_settle_image(&mut *u, "the store's image is not this program's");
     crate::owner::call(crate::owner::Class::Program, || {
         assert_eq!(u.tcx.tys.region_counts(), running, "the rebuilt interner is this program's");
     });
@@ -470,6 +502,44 @@ fn settle_rebuild_takes_another_instances_image_once() {
     assert_eq!(waits, [Some(1), Some(2), Some(4), Some(1), Some(8)]);
     assert_eq!(round.wait(&costly("stores: c", false)), None, "the same failure twice in a row ends the round");
     // The isolated process owns the runtime globals; no workers survive the child.
+    std::mem::forget((u, other, other_tcx));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A foreign boot with the same counts and two swapped IDs, both below the old live-table stride.
+#[test]
+fn settle_rebuild_rejects_foreign_boot_image_when_live_types_exceed_compare_stride() {
+    isolated_test!(settle_rebuild_rejects_foreign_boot_image_when_live_types_exceed_compare_stride);
+    let (dir, load) = settle_instance_loader();
+    let _compiler = crate::zone_alloc::compiler();
+    let (prog, tcx) = load();
+    let ty_a0 = tcx.tys.intern(TyKind::Slice(tcx.tys.u8_));
+    let ty_a1 = tcx.tys.intern(TyKind::Slice(tcx.tys.u32_));
+    let (mut u, overwrite) = store_settle_boot(prog, tcx);
+    let (boot, kinds) = crate::owner::call(crate::owner::Class::Program, || {
+        let tys = &u.tcx.tys;
+        let boot = tys.len();
+        for n in 0..20_000 { tys.mk_array(tys.u8_, tys.const_usize(n)); }
+        let kinds: Vec<_> = (0..tys.len()).map(|i| *tys.kind(TyId(i as u32))).collect();
+        (boot, kinds)
+    });
+    assert!(kinds.len() / 96 > boot, "the old compare stride must skip the swapped rows");
+
+    let (other, other_tcx) = load();
+    assert_eq!(other_tcx.tys.intern(TyKind::Slice(other_tcx.tys.u32_)), ty_a0);
+    assert_eq!(other_tcx.tys.intern(TyKind::Slice(other_tcx.tys.u8_)), ty_a1);
+    assert_eq!(other_tcx.tys.len(), boot);
+    overwrite(&other, &other_tcx);
+    retry_foreign_settle_image(&mut *u, "the store's image is not this program's: interned prefix differs");
+    crate::owner::call(crate::owner::Class::Program, || {
+        let tys = &u.tcx.tys;
+        assert!(tys.kind(ty_a0) == &TyKind::Slice(tys.u8_));
+        assert!(tys.kind(ty_a1) == &TyKind::Slice(tys.u32_));
+        assert_eq!(tys.len(), kinds.len());
+        for (i, kind) in kinds.iter().enumerate() {
+            assert!(tys.kind(TyId(i as u32)) == kind, "type {i} changed across the retry");
+        }
+    });
     std::mem::forget((u, other, other_tcx));
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -507,7 +577,7 @@ fn round47_const_fn_body_invalidates_solver_answer() {
         let infcx = crate::infer::InferCtxt::new(&u.tcx, crate::tcx::TypingMode::PostAnalysis, Default::default());
         let expected = Const::new_value(&u.tcx.tys, ValTree::from_scalar_int(&u.tcx.tys, ScalarInt::try_from_uint(bits, 4).unwrap()), u.tcx.tys.u32_);
         let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: Predicate::dummy(PredicateKind::Clause(ClauseKind::Projection(ProjectionClause {
-            projection_term: AliasTerm::Const(AliasConst { kind: AliasConstKind::Free { def_id: value }, args: vec![].into() }), term: Term::Const(expected),
+            projection_term: AliasTerm::from_const(AliasConst::new(&u.tcx.tys, AliasConstKind::Free { def_id: value }, &[])), term: Term::Const(expected),
         }))) };
         infcx.evaluate_root_goal(&u.prog, goal, None).is_ok_and(|r| r.certainty.is_yes())
     };
@@ -1256,10 +1326,10 @@ fn unrelated(x: u32) -> u32 { x + 1 }
         drop(checking);
         u.fns[id as usize].calls = saved_calls;
         u.fns[id as usize].building = false;
-        u.fns[id as usize].inflight = true;
+        u.fns[id as usize].inflight.store(true, Ordering::Release);
         unsafe { settle_drop(up) };
         assert!(u.fns[id as usize].rir.is_some());
-        u.fns[id as usize].inflight = false;
+        u.fns[id as usize].inflight.store(false, Ordering::Release);
         drop_completed_body(&mut u, id);
         assert!(u.fns[id as usize].rir.is_none(), "installation releases the completed slot immediately");
         assert!(!u.has_body(id, file));
@@ -2116,7 +2186,7 @@ fn a_preempted_check_gives_way_to_a_pause() {
                 .and_then(|c| u.install(id, &c.0, &c.2, c.1, 0).map(|_| ()).map_err(|e| format!("install: {e:?}")))
                 .and_then(|_| build_rir(up, id).map(|_| ()).map_err(|e| format!("build_rir: {e:?}")));
             let f = &u.fns[id as usize];
-            (id, built, (f.compiled, f.building, f.inflight), f.rir.is_some() && !inline_source_wanted(&u, id, false))
+            (id, built, (f.compiled, f.building, f.inflight.load(Ordering::Acquire)), f.rir.is_some() && !inline_source_wanted(&u, id, false))
         });
         built.unwrap();
         assert_eq!(state, (true, false, false), "the slot is compiled, not building, not in flight");

@@ -71,7 +71,7 @@ impl Fcx<'_> {
     }
 
     pub(super) fn body_signature(&mut self, sig: &FnSigT, args: &[TyId]) -> (Vec<TyId>, TyId) {
-        let ps: Vec<_> = sig.params.iter().map(|t| self.tcx.tys.subst_at_depth(*t, args, 1)).collect();
+        let ps: Vec<_> = sig.params(&self.tcx.tys).iter().map(|t| self.tcx.tys.subst_at_depth(*t, args, 1)).collect();
         let ret = self.tcx.tys.subst_at_depth(sig.ret, args, 1);
         let vars: Vec<_> = (0..sig.bound_regions).map(|v| self.tcx.tys.intern_region(
             RegionKind::ReLateParam(RegionScope::Item(self.b.def), LateParamKind::Anon(v)))).collect();
@@ -123,7 +123,7 @@ impl Fcx<'_> {
     /// parameters stay bound. Register the projections before checking arguments
     /// so deduction also works through blocks, borrows, and pending Self vars.
     pub(super) fn instantiate_call_signature(&mut self, d: DefId, args: &[crate::consts::GenericArg], sig: &FnSigT) -> (Vec<TyId>, TyId) {
-        let poly = self.tcx.tys.intern(TyKind::FnPtr(self.tcx.tys.mk_list(&sig.params), sig.ret, sig.header, sig.bound_regions));
+        let poly = self.tcx.tys.intern(TyKind::FnPtr(sig.params, sig.ret, sig.header, sig.bound_regions));
         let poly = self.tcx.instantiate_ty(self.prog, d, args, poly);
         let opened = self.infcx.instantiate_binder_with_infer(poly);
         let TyKind::FnPtr(ps, ret, _, _) = *self.tcx.tys.kind(opened) else { unreachable!() };
@@ -220,7 +220,7 @@ impl Fcx<'_> {
                 // nested obligations; retain a kind even without a signature.
                 let values = self.infcx.inner.borrow_mut().opaque_types().iter_lookup_table().to_vec();
                 let Some((key, _)) = values.iter().find(|(_, h)| self.infcx.shallow_resolve(h.ty) == expected) else { return (None, kind) };
-                let opaque = self.tcx.alias_ty_with_args(crate::types::AliasTyKind::Opaque { def_id: key.def_id }, &key.args);
+                let opaque = self.tcx.alias_ty_with_args(crate::types::AliasTyKind::Opaque { def_id: key.def_id }, self.tcx.tys.list(key.args));
                 let clauses = self.alias_bound_clauses(opaque);
                 let (sig, opaque_kind) = self.deduce_closure_signature_from_predicates(opaque, is_async, clauses);
                 (sig, kind.or(opaque_kind))
@@ -295,7 +295,7 @@ impl Fcx<'_> {
     /// trait-projection predicate whose self type is unified with `vid`.
     fn predicate_has_self_ty(&self, predicate: &Predicate, vid: u32) -> bool {
         let self_ty = match &predicate.kind {
-            PredicateKind::Clause(ClauseKind::Trait(c)) => match c.trait_ref.args.first() { Some(crate::consts::GenericArg::Type(t)) => *t, _ => return false },
+            PredicateKind::Clause(ClauseKind::Trait(c)) => match self.tcx.tys.list(c.trait_ref.args).first() { Some(crate::consts::GenericArg::Type(t)) => *t, _ => return false },
             PredicateKind::Clause(ClauseKind::Projection(p)) => {
                 let AliasTerm::Ty(alias) = p.projection_term else { return false };
                 match self.tcx.tys.kind(alias) {
@@ -335,7 +335,7 @@ impl Fcx<'_> {
         let mut elaborated = Vec::new();
         for clause in clauses { for p in self.tcx.supertraits(self.prog, clause) { if !elaborated.contains(&p) { elaborated.push(p); } } }
         for clause in elaborated {
-            let bound_regions = clause.bound_vars.len() as u32;
+            let bound_regions = self.tcx.tys.list(clause.bound_vars).len() as u32;
             let (trait_def, self_ty) = match &clause.kind {
                 PredicateKind::Clause(ClauseKind::Projection(p)) => {
                     let AliasTerm::Ty(alias) = p.projection_term else { continue };
@@ -374,7 +374,7 @@ impl Fcx<'_> {
                     (trait_def, self_ty)
                 }
                 PredicateKind::Clause(ClauseKind::Trait(c)) => {
-                    let Some(crate::consts::GenericArg::Type(self_ty)) = c.trait_ref.args.first().copied() else { continue };
+                    let Some(crate::consts::GenericArg::Type(self_ty)) = self.tcx.tys.list(c.trait_ref.args).first().copied() else { continue };
                     (c.trait_ref.def_id, self_ty)
                 }
                 _ => continue,
@@ -400,7 +400,7 @@ impl Fcx<'_> {
     }
 
     pub(super) fn closure_signatures(&mut self, e: ExprId, params: &[ClosureParam], ret: Option<crate::ast::TyId>, expected: Option<TyId>) -> ClosureSignatures {
-        let is_async = matches!(self.ast().expr(e).kind, ExprKind::Closure(row) if self.ast().row(row).is_async);
+        let is_async = matches!(self.ast().expr(e).kind(), ExprKind::Closure(row) if self.ast().row(row).is_async);
         self.async_expected_inner = None;
         let expected = expected.and_then(|t| {
             let (sig, kind) = self.deduce_closure_signature(t, is_async);

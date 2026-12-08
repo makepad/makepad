@@ -14,7 +14,7 @@ struct Ssl([u8; 0]);
 #[repr(C)]
 struct SslMethod([u8; 0]);
 
-#[link(name = "ssl")]
+#[cfg_attr(not(feature = "makepados"), link(name = "ssl"))]
 extern "C" {
     fn TLS_client_method() -> *const SslMethod;
     fn SSL_CTX_new(method: *const SslMethod) -> *mut SslCtx;

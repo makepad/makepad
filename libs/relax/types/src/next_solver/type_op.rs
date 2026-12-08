@@ -149,7 +149,7 @@ impl TypeOp for ParamEnvAnd<ProvePredicate> {
     fn try_fast_path(&self, infcx: &InferCtxt<'_>, prog: &Program) -> Option<()> {
         match &self.value.predicate.kind {
             PredicateKind::Clause(ClauseKind::Trait(p)) => {
-                let GenericArg::Type(ty) = p.trait_ref.args[0] else { unreachable!() };
+                let GenericArg::Type(ty) = infcx.tcx.tys.list(p.trait_ref.args)[0] else { unreachable!() };
                 sizedness_fast_path(infcx, prog, self.param_env, p, ty).then_some(())
             }
             PredicateKind::Clause(ClauseKind::WellFormed(Term::Ty(t))) if trivially_wf(infcx, prog, *t) => Some(()),
@@ -226,7 +226,7 @@ impl TypeOp for ParamEnvAnd<AscribeUserType> {
                     if let Some(self_ty) = user_args.user_self_ty {
                         ocx.register_obligation(wf(Term::Ty(self_ty.self_ty)));
                         let self_ty_n = ocx.normalize_ty(&env, self_ty.self_ty);
-                        let impl_self = tcx.impl_self.get(&self_ty.impl_def_id).copied().ok_or(NoSolution)?;
+                        let impl_self = tcx.impl_self(prog, self_ty.impl_def_id).ok_or(NoSolution)?;
                         let impl_self = tcx.instantiate_ty(prog, self_ty.impl_def_id, args, impl_self);
                         let impl_self = ocx.normalize_ty(&env, impl_self);
                         ocx.eq(&env, self_ty_n, impl_self)?;

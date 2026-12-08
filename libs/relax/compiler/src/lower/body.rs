@@ -110,7 +110,7 @@ impl<'a> Lcx<'a> {
             self.sret = Some(p);
             self.f.sret = Some(p);
         }
-        let mut param_vals: Vec<(Option<u32>, Option<PatId>, TyId, Vec<VReg>, bool)> = Vec::new();
+        let mut param_vals: Vec<(Option<u32>, Option<PatId>, TyId, SmallVRegs, bool)> = Vec::new();
         if let Some(li) = li_self {
             let t = self.monomorphize(self.b.locals[li as usize].ty);
             let (regs, by_ptr) = self.abi_param_c(t, c_abi);
@@ -124,7 +124,7 @@ impl<'a> Lcx<'a> {
             param_vals.push((None, Some(*p), t, regs, by_ptr));
         }
         // #[track_caller]: the caller's location arrives as an implicit last argument
-        if self.u.tcx.fn_sig(&self.u.prog, def).map_or(false, |s| s.track_caller) {
+        if self.u.tcx.fn_sig(&self.u.prog, def).map_or(false, |s| s.track_caller()) {
             let p = self.f.vreg(Cls::I);
             self.f.params.push(p);
             self.f.param_ints.push((p, self.u.ptr_bytes() as u8, false));
@@ -230,12 +230,12 @@ impl<'a> Lcx<'a> {
     /// rustc_ty_utils/src/abi.rs:61-73: the closure receiver precedes its inputs.
     pub fn lower_closure_body(&mut self, ce: u32) {
         let ast = self.ast();
-        if ce & crate::tcx::ASYNC_FN_BODY != 0 || matches!(ast.expr(ExprId(ce)).kind, ExprKind::Async(..)) {
+        if ce & crate::tcx::ASYNC_FN_BODY != 0 || matches!(ast.expr(ExprId(ce)).kind(), ExprKind::Async(..)) {
             self.scan_addr_taken();
             return self.lower_coroutine_body(ce);
         }
         self.scan_addr_taken();
-        let (params, body) = match &ast.expr(ExprId(ce)).kind {
+        let (params, body) = match &ast.expr(ExprId(ce)).kind() {
             ExprKind::Closure(row) => {
                 let r = ast.row(*row);
                 // a closure checks as the crate it is written in unless it is marked itself
@@ -316,8 +316,8 @@ impl<'a> Lcx<'a> {
                     self.emit(Inst::Load(pm, d, env, off));
                     d
                 };
-                self.locals[*li as usize] = Some(LocalSt::Slot(a));
-                self.foreign[*li as usize] = true;
+                self.scratch.locals[*li as usize] = Some(LocalSt::Slot(a));
+                self.scratch.foreign[*li as usize] = true;
                 if once && self.capture_by_value(ce, i, *li) {
                     self.own_capture(ce, i, *li);
                 }
@@ -356,7 +356,7 @@ impl<'a> Lcx<'a> {
             let z = self.iconst(0);
             self.emit(Inst::Store(Mem::Int(1, false), env, off, z));
         }
-        self.foreign[li as usize] = false;
+        self.scratch.foreign[li as usize] = false;
         self.own_local(li);
         // A precise capture owns only its captured paths, at any depth.
         if let Some(paths) = self.capture_paths(ce, i, li) {
@@ -412,19 +412,19 @@ impl<'a> Lcx<'a> {
             } else {
                 let a = self.place_addr(&pl, lt);
                 let pt = self.u.tcx.tys.intern(TyKind::Ptr(true, lt));
-                vals.push((Val::L(vec![a]), pt));
+                vals.push((Val::L(SmallVRegs::single(a)), pt));
             }
         }
         if self.storage_for_closure(ce).drop_flags {
             let u8_ = self.u.tcx.tys.prim(Prim::U8);
             for _ in 0..caps.len() {
                 let one = self.iconst(1);
-                vals.push((Val::L(vec![one]), u8_));
+                vals.push((Val::L(SmallVRegs::single(one)), u8_));
             }
         }
         let z = self.iconst(0);
         let tag_t = *self.u.closure_storage(up).fields.last().unwrap();
-        vals.push((Val::L(vec![z]), tag_t));
+        vals.push((Val::L(SmallVRegs::single(z)), tag_t));
         let v = self.build_record(up, 0, vals);
         let slot = self.new_slot_for(t);
         self.store_val_with_layout(slot, 0, &self.u.closure_storage_layout(up), v);
@@ -439,7 +439,7 @@ impl<'a> Lcx<'a> {
         let body = if ce & crate::tcx::ASYNC_FN_BODY != 0 {
             BlockId(ce & !crate::tcx::ASYNC_FN_BODY)
         } else {
-            match &ast.expr(ExprId(ce)).kind {
+            match &ast.expr(ExprId(ce)).kind() {
                 ExprKind::Async(_, b) => *b,
                 _ => return,
             }
@@ -522,8 +522,8 @@ impl<'a> Lcx<'a> {
                 self.emit(Inst::Load(pm, d, env, off));
                 d
             };
-            self.locals[*li as usize] = Some(LocalSt::Slot(a));
-            self.foreign[*li as usize] = true;
+            self.scratch.locals[*li as usize] = Some(LocalSt::Slot(a));
+            self.scratch.foreign[*li as usize] = true;
             if once && self.capture_by_value(ce, i, *li) {
                 self.own_capture(ce, i, *li);
             }
@@ -576,7 +576,7 @@ impl<'a> Lcx<'a> {
             }
             None => {
                 let r = self.to_leaves(v, t);
-                self.term(Term::Ret(r));
+                self.term(Term::Ret(r.into_vec()));
             }
         }
     }
@@ -683,7 +683,7 @@ impl<'a> Lcx<'a> {
         self.switch(head);
         let usize_ = self.u.tcx.tys.usize_;
         let scratch0 = self.f.slots.len() as u32;
-        let r = self.emit_instance_on(instance, vec![(Val::L(vec![slot]), usize_), (Val::L(vec![cx]), usize_)], out_poll, Some(fut_t));
+        let r = self.emit_instance_on(instance, vec![(Val::L(SmallVRegs::single(slot)), usize_), (Val::L(SmallVRegs::single(cx)), usize_)], out_poll, Some(fut_t));
         let rp = self.val_to_place(r);
         let pending = self.f.block();
         let vi_ready = self.variant_index(out_poll, LangItem::PollReady);
@@ -798,7 +798,7 @@ impl<'a> Lcx<'a> {
         }
         // the return value is computed; every live local is dropped before returning
         let v = match v {
-            Val::M(b, o) if self.scopes.iter().any(|s| !s.is_empty()) => {
+            Val::M(b, o) if !self.scope_locals.is_empty() => {
                 // keep it out of reach of the drops (it may live in a local's memory)
                 let tmp = self.new_slot_for(t);
                 self.store_val(tmp, 0, t, Val::M(b, o));
@@ -826,7 +826,7 @@ impl<'a> Lcx<'a> {
                     self.term(Term::Unreachable);
                     return;
                 }
-                self.term(Term::Ret(r));
+                self.term(Term::Ret(r.into_vec()));
             }
         }
     }
@@ -902,7 +902,7 @@ impl<'a> Lcx<'a> {
                         return Err(format!("`{}`: a reference without a value", name));
                     }
                     // a thin reference is one register, a wide one (slice, dyn) two: as the probe's `&T`
-                    args.extend(v);
+                    args.extend_from_slice(&v);
                     continue;
                 }
             }
@@ -940,7 +940,7 @@ impl<'a> Lcx<'a> {
         let n = blk.stmts().len();
         // the block span's edition, as region_scope::node_edition reads it
         let edition = self.u.prog.files[self.b.file as usize].edition_at(blk.lo);
-        let mut result = Val::L(Vec::new());
+        let mut result = Val::L(SmallVRegs::default());
         for (i, s) in ast.list(blk.stmts()).iter().enumerate() {
             if !self.probe_pts.is_empty() {
                 self.probe_before(s);
@@ -951,8 +951,8 @@ impl<'a> Lcx<'a> {
             // the depth a `let` extends its temporaries to (and a `super let`'s)
             let mut sd_extend: Option<usize> = None;
             if i + 1 == n && matches!(s, Stmt::Expr(false, _)) && edition < 2024 {
-                if let Some(t) = self.tail_marks.last_mut() {
-                    *t = Some(mark);
+                if let Some(scope) = self.scope_marks.last_mut() {
+                    scope.tail = Some(mark);
                 }
             }
             match s {
@@ -973,7 +973,7 @@ impl<'a> Lcx<'a> {
                     // belongs to the enclosing temporary scope and extends nothing
                     let extended = if super_ { self.extended_super_lets.remove(&(blk.stmts().lo + i as u32)) } else { None };
                     let extend = !super_ || extended.is_some();
-                    let depth = extended.unwrap_or(self.scopes.len() - 1);
+                    let depth = extended.unwrap_or(self.scope_marks.len() - 1);
                     if super_ {
                         sd_extend = Some(depth);
                     }
@@ -991,7 +991,7 @@ impl<'a> Lcx<'a> {
                         self.probe_scope.extend(lis.iter().copied());
                     }
                     for li in lis {
-                        self.decl_depth[li as usize] = Some(depth);
+                        self.scratch.decl_depth[li as usize] = Some(depth);
                     }
                     // a place matched against a pattern: what moves out of it is the pattern's
                     // by-value bindings (E0507/8/9 when the place is borrowed, indexed or of a
@@ -1001,7 +1001,7 @@ impl<'a> Lcx<'a> {
                     if let Some(e) = &init.get() {
                         if !plain_move && self.is_place_expr(*e) {
                             let mut x = *e;
-                            while let ExprKind::Paren(y) = ast.expr(x).kind { x = y; }
+                            while let ExprKind::Paren(y) = ast.expr(x).kind() { x = y; }
                             scrut_read = Some(x);
                             if self.pat_moves_droppable(*pat) {
                                 if let Some(msg) = self.illegal_move(x) {
@@ -1080,7 +1080,8 @@ impl<'a> Lcx<'a> {
                             if !ext.is_empty() {
                                 sd_extend = Some(depth);
                             }
-                            let sc_mark = self.scope_temps.last().map_or(0, |v| v.len());
+                            let depth_here = self.scope_marks.len() - 1;
+                            let sc_mark = self.scope_temp_range(depth_here).len();
                             let place_else = if else_.is_some()
                                 && self.is_place_expr(*e)
                                 && !self.b.coerce(e.0).is_some()
@@ -1124,13 +1125,13 @@ impl<'a> Lcx<'a> {
                                     let saved = (self.match_root, self.pat_path.take());
                                     self.match_root = Some(MatchRoot::Temp(f));
                                     self.pat_path = Some(Vec::new());
-                                    let pos = self.scopes.last().map_or(0, |s| s.len());
+                                    let pos = self.scope_local_range(depth_here).len();
                                     self.bind_pat_place(*pat, &Place::Mem(a, 0), t);
                                     self.match_root = saved.0;
                                     self.pat_path = saved.1;
                                     if self.pat_binds_by_ref(*pat) {
-                                        if !self.scope_temps.is_empty() {
-                                            let d = self.scope_temps.len() - 1;
+                                        if !self.scope_marks.is_empty() {
+                                            let d = self.scope_marks.len() - 1;
                                             self.push_scope_temp_at(d, (a, t, Some(f)), pos);
                                         }
                                     } else {
@@ -1172,13 +1173,13 @@ impl<'a> Lcx<'a> {
                                     }
                                     // so do lifetime-extended ones (`let 0 = &make().1 else`):
                                     // the failing path drops them before the else block too
-                                    let sc_len = self.scope_temps.last().map_or(0, |v| v.len());
-                                    for k in sc_mark.min(sc_len)..sc_len {
-                                        if self.scope_temps.last().unwrap()[k].2.is_none() {
+                                    let top = self.scope_temp_range(depth_here);
+                                    for k in top.skip(sc_mark) {
+                                        if self.scope_temps[k].2.is_none() {
                                             let fl = self.f.vreg(Cls::I);
                                             self.entry_inits.push(Inst::Iconst(fl, 0));
                                             self.emit(Inst::Iconst(fl, 1));
-                                            self.scope_temps.last_mut().unwrap()[k].2 = Some(fl);
+                                            self.scope_temps[k].2 = Some(fl);
                                         }
                                     }
                                     self.test_pat(*pat, &place, t, fail);
@@ -1195,9 +1196,8 @@ impl<'a> Lcx<'a> {
                                     // the else block runs after them (they stay registered for
                                     // the matching path, which drops them at the statement's end)
                                     let mut ts: Vec<(VReg, TyId, Option<VReg>)> = self.stmt_temps[mark.min(self.stmt_temps.len())..].to_vec();
-                                    if let Some(top) = self.scope_temps.last() {
-                                        ts.extend(top[sc_mark.min(top.len())..].iter().copied());
-                                    }
+                                    let top = &self.scope_temps[self.scope_temp_range(depth_here)];
+                                    ts.extend(top.iter().skip(sc_mark).copied());
                                     for (a, tt, fl) in ts.into_iter().rev() {
                                         if let Some(fl) = fl {
                                             self.drop_flagged_temp(a, tt, fl);
@@ -1267,7 +1267,7 @@ impl<'a> Lcx<'a> {
                                     self.moved_field(li, &path);
                                     true
                                 }
-                                (None, Some(Res::Local(li))) if self.foreign[li as usize] => {
+                                (None, Some(Res::Local(li))) if self.scratch.foreign[li as usize] => {
                                     self.moved_local(li);
                                     true
                                 }

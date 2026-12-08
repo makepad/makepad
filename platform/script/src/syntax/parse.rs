@@ -1,7 +1,7 @@
 //! Tokens to tree. See the module docs in `mod.rs`.
 
 use super::*;
-use crate::tokenizer::{lex_with, LexedToken, ScriptTokenTag};
+use crate::tokenizer::{lex_with, InvalidNumberKind, LexedToken, ScriptTokenTag};
 
 /// Operators that continue an expression on the same line.
 // The tokenizer recognises `...`, but the VM parser has no binary rule for it.
@@ -152,7 +152,7 @@ impl<'a> Parser<'a> {
     }
 
     fn is_number(&self, i: usize) -> bool {
-        self.tokens.get(i).is_some_and(|t| t.token().number_f64().is_some())
+        self.tokens.get(i).is_some_and(|t| t.token().is_number())
     }
 
     fn glued(&self, i: usize) -> bool {
@@ -522,6 +522,10 @@ impl<'a> Parser<'a> {
                 let text = self.text(index).trim_start_matches('#').trim_start_matches('x');
                 Ok(Node { span: token.span().clone(), kind: Kind::Color(text.to_string()) })
             }
+            ScriptTokenTag::InvalidNumber => match token.token().as_invalid_number() {
+                Some(InvalidNumberKind::IncompleteExponent | InvalidNumberKind::EmptyDigits) => self.error("isn't a complete number"),
+                kind => self.error(kind.map_or("invalid number literal", InvalidNumberKind::message)),
+            },
             _ if self.is_number(index) => {
                 self.at += 1;
                 Ok(Node { span: token.span().clone(), kind: Kind::Number(token.token().number_f64().unwrap()) })

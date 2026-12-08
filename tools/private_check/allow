@@ -2,3 +2,4 @@
 tools/arch_usb/ home-path the USB image provisions its own default user's home; not a person's
 fab/elec/sim/tests/proofs/cosim.rs node-number cycle numbers in a test's expected stops (commercial, later makepad/apps), not a machine
 fab/brep/upstream/kernel/src/hlr/tests.rs private-node a distance in a comment of an upstream solidcore test (synced code), not a machine
+os/makepad_os/docs/hw/apple/ private-gpu public Apple Silicon chip and Mac board product catalog, not dev machine inventory

@@ -47,6 +47,77 @@ pub(super) fn tls_block_alloc(size: u32, align: u32) -> u32 {
     at
 }
 
+/// `__relax_test_reset_tls` (std::relax::test): a pooled test worker between two tests. Not an
+/// `rt_fn!` (Relax std declares it `extern "C"`, the platform's C ABI).
+/// - `phase == 0`: the next test begins: the threads it starts are counted for this worker.
+/// - `phase == 2`: nothing; std asks whether this JIT has the hook (a JIT of an older tree
+///   than its std has none: std then runs a thread per test).
+/// - `phase == 1`: the test is over: its thread-locals are destroyed as at a thread's exit (each
+///   destructor inside its own recovery point, domain_threads::finish_caught), and the block
+///   and static TLS start again from zeros, as a new thread's (the runtime's words below
+///   TLS_FIRST_FREE, the thread's domain registrations and its domain heap stay). Returns bit 0:
+///   the worker is not clean (a thread the test started still runs, a destructor panicked, or
+///   runtime state of the thread was left behind: an unwind, a guard, an initializer, a watch, a
+///   format buffer, or a contained fault poisoned the process) and is retired; bit 1: a
+///   thread-local destructor panicked.
+pub extern "C" fn relax_test_reset_tls(phase: u32) -> u32 {
+    host_boundary("relax_test_reset_tls", || unsafe {
+        if phase != 1 {
+            if phase == 0 {
+                crate::domain_threads::test_worker_begin();
+            }
+            return 0;
+        }
+        // (a wasm32 program's block is in its window: such a worker is not reused)
+        if crate::web32::on() {
+            return 1;
+        }
+        let block = tls_block();
+        let words = block as *mut u64;
+        let (base, coverage, entered) = (*words, *words.add(2), *words.add(3));
+        let (registrations, dtor_panicked) = crate::domain_threads::finish_caught(block);
+        let used = TLS_USED.load(Ordering::Acquire) as usize;
+        let first = TLS_FIRST_FREE as usize;
+        if used > first {
+            std::ptr::write_bytes((block as *mut u8).add(first), 0, used - first);
+        }
+        os::tls::static_tls_clear();
+        *words = base;
+        *words.add(2) = coverage;
+        *words.add(3) = entered;
+        if !registrations.is_empty() {
+            let _kept = crate::zone_alloc::kept();
+            crate::domain_threads::data(block).registrations = registrations;
+        }
+        // (finish left the domain heap: the worker's comes back with its domain)
+        crate::domain::select(base);
+        let live_children = crate::domain_threads::test_worker_end_has_live_children();
+        let fmt_left = FMT
+            .try_with(|f| {
+                let mut v = f.borrow_mut();
+                let left = v.len() > 1 || v.iter().any(|s| !s.is_empty());
+                if left {
+                    let _kept = crate::zone_alloc::kept();
+                    v.truncate(1);
+                    if let Some(s) = v.first_mut() { s.clear(); }
+                }
+                left
+            })
+            .unwrap_or(false);
+        let dirty = dtor_panicked
+            || live_children
+            || fmt_left
+            || unwinding()
+            || GUARD_DEPTH.try_with(|c| c.get()).unwrap_or(0) != 0
+            || CONST_EVAL_DEPTH.try_with(|c| c.get()).unwrap_or(0) != 0
+            || FAULT_SAFE.try_with(|c| c.get()).unwrap_or(0) != 0
+            || WATCHDOG_EXPIRED.try_with(|c| c.get()).unwrap_or(0) != 0
+            || WATCHDOG_STACK.try_with(|s| !s.borrow().is_empty()).unwrap_or(false)
+            || POISONED.lock().map_or(true, |g| g.is_some());
+        (dirty as u32) | ((dtor_panicked as u32) << 1)
+    })
+}
+
 /// `__relax_tls_cell` (os/tls.rs, Linux x86-64 and Android): a runtime this process runs under
 /// Relax, at any depth, keeps its thread's block pointer in a word of the outermost runtime's
 /// (this native one's) thread-local block, which the JIT code it compiles reads with two loads
@@ -527,7 +598,7 @@ pub(crate) fn fork_child() {
     unsafe {
         if !cur_unit().is_null() {
             for f in (&mut *cur_unit()).fns.iter_mut() {
-                f.inflight = false;
+                f.inflight.store(false, Ordering::Release);
             }
         }
     }
@@ -674,6 +745,155 @@ pub(crate) fn precompile_from(roots: &[u32], exhaustive: bool) -> u64 {
     built
 }
 
+/// What `precompile_o3_from` did with the slots its roots reach.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrecompileO3Report {
+    /// Slots the walk reached (each once).
+    pub visited: u64,
+    /// Reached with code already installed (the startup image, an earlier link or build).
+    pub already_compiled: u64,
+    /// Linked from the disk cache: no front end, no code generation.
+    pub linked_from_cache: u64,
+    /// Built by the O3 backend first (and recorded in the disk cache).
+    pub compiled_o3: u64,
+    /// No O3 build (compiler-made glue and shims without a tier-1 body, a refused O3 build):
+    /// compiled as a lazy call would.
+    pub compiled_fallback: u64,
+}
+
+/// Slot `id`'s code linked from the disk cache, on the owner, as a lazy call's link does
+/// (compile_slot_on_stack_inner): Some(entry) when the cache had it (and installed it), None
+/// otherwise; nothing is built.
+unsafe fn link_cached_slot(up: *mut Unit, id: u32) -> Option<u64> {
+    if (&*up).cache.is_none() {
+        return None;
+    }
+    let _z = crate::zone_alloc::compiler();
+    let _job = compile_job();
+    let _signals = compiling(id);
+    let _innermost = CompileInnermost::set(true);
+    ensure_sufficient_stack(|| owner::call(owner::Class::Program, || ready_code_locked(up, id)))
+}
+
+/// Slot `id` built by the O3 backend ahead of its first call (as `#[relax(O3, always)]` builds
+/// it: compile_o3_always), on the owner. Some(entry): built, installed and recorded in the disk
+/// cache; None: O3 does not build it (no tier-1 body, no O3 tier, a refused or failed build).
+unsafe fn compile_o3_ahead(up: *mut Unit, id: u32) -> Option<u64> {
+    if (&*up).tier1.is_none() {
+        return None;
+    }
+    let _z = crate::zone_alloc::compiler();
+    let _job = compile_job();
+    let _signals = compiling(id);
+    let _innermost = CompileInnermost::set(true);
+    let built = ensure_sufficient_stack(|| owner::call(owner::Class::Program, || super::o2::compile_o3_always(up, id)));
+    crate::zone_alloc::compiler_hand_back_idle();
+    built
+}
+
+/// Compiles everything slots `roots` of unit `up` reach, ahead of any call, at O3: the walk of
+/// `precompile_from` (calls, fn-address and code references, the function pointers in reached
+/// data and static initializers), with `exhaustive` all of it, else up to FORK_PRECOMPILE_MAX
+/// slots. Each slot without code is, in this order: linked from the disk cache (its code an
+/// earlier run built, O3 included: nothing is built); else built by the O3 backend
+/// (compile_o3_always: recorded in the cache, so the next run links it); else, when O3 does not
+/// build it (glue and shims the compiler makes have no tier-1 body), compiled as a lazy call
+/// would (compile_slot). No lazy stub remains on what the roots reach.
+///
+/// # Safety
+/// `up` is a live unit; called off the owner thread (each step is an owner request).
+pub unsafe fn precompile_o3_from(up: *mut Unit, roots: &[u32], exhaustive: bool) -> PrecompileO3Report {
+    let mut report = PrecompileO3Report::default();
+    if up.is_null() {
+        return report;
+    }
+    let limit = if exhaustive { usize::MAX } else { FORK_PRECOMPILE_MAX };
+    let mut todo: Vec<_> = roots.iter().map(|&id| (id, false)).collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut seen_data = crate::fxhash::HashSet::default();
+    let mut seen_statics = crate::fxhash::HashSet::default();
+    let mut seen_static_syms = crate::fxhash::HashSet::default();
+    while !todo.is_empty() && seen.len() < limit {
+        let mut already = 0u64;
+        let frontier = owner::publish(|| {
+            let u = &*up;
+            let mut frontier = Vec::new();
+            let bodies = u.code.read().unwrap_or_else(|e| e.into_inner()).starts_by_slot();
+            while let Some((id, revisit)) = todo.pop() {
+                if seen.len() >= limit {
+                    break;
+                }
+                if (id as usize) >= u.fns.len() || !revisit && !seen.insert(id) {
+                    continue;
+                }
+                let f = &u.fns[id as usize];
+                if matches!(f.key, FnKey::Ctfe(_)) {
+                    continue;
+                }
+                if !revisit && !f.compiled {
+                    frontier.push(id);
+                    continue;
+                }
+                if !revisit {
+                    already += 1;
+                }
+                let mut next: Vec<u32> = f.calls.iter().chain(f.rir_refs.iter()).copied().collect();
+                let mut data = Vec::new();
+                let mut statics = Vec::new();
+                {
+                    let use_slots = next.is_empty();
+                    let code = u.code.read().unwrap_or_else(|e| e.into_inner());
+                    let mut collect = |at| {
+                        if let Some(refs) = code.refs_at(at) {
+                            if use_slots {
+                                next.extend_from_slice(refs.slots());
+                            }
+                            data.extend_from_slice(refs.data());
+                            statics.extend_from_slice(refs.statics());
+                        }
+                    };
+                    collect(f.code);
+                    for &at in bodies.get(&id).into_iter().flatten() {
+                        if at != f.code {
+                            collect(at);
+                        }
+                    }
+                }
+                let mut through_data = Vec::new();
+                crate::syms::obj_thunks_seen(u, data, &mut through_data, true, &mut seen_data);
+                for d in statics {
+                    if seen_statics.insert(d) {
+                        crate::syms::static_initial_thunks_seen(u, DefId(d), None, true, &mut through_data, &mut seen_static_syms);
+                    }
+                }
+                todo.extend(through_data.into_iter().filter(|c| (*c as usize) < u.fns.len() && !seen.contains(c)).map(|c| (c, false)));
+                todo.extend(next.into_iter().filter(|c| (*c as usize) < u.fns.len() && !seen.contains(c)).map(|c| (c, false)));
+            }
+            frontier
+        });
+        report.already_compiled += already;
+        if frontier.is_empty() {
+            break;
+        }
+        for &id in &frontier {
+            // linked meanwhile (a cached caller's link installs its cached callees ahead)
+            if (&*up).fns[id as usize].compiled {
+                report.already_compiled += 1;
+            } else if link_cached_slot(up, id).is_some() && (&*up).fns[id as usize].compiled {
+                report.linked_from_cache += 1;
+            } else if compile_o3_ahead(up, id).is_some() {
+                report.compiled_o3 += 1;
+            } else {
+                compile_slot(up, id);
+                report.compiled_fallback += 1;
+            }
+        }
+        todo = frontier.into_iter().map(|id| (id, true)).collect();
+    }
+    report.visited = seen.len() as u64;
+    report
+}
+
 /// A thread-local of the runtime that program code reaches (format buffers, the panic being
 /// raised). Program code runs during thread exit -- its thread-locals' destructors (tls_exit),
 /// after the host's own thread-locals are destroyed -- so std must never destroy these: the
@@ -750,7 +970,7 @@ pub(super) unsafe fn call_jit_initializer(u: *mut Unit, entry: u64, arg: u64) ->
 /// sampler) already; only the recovery context is new. A panic or fault that ends here unwound
 /// past the restores of the nested calls it crossed (`call_jit_in` into another unit or domain):
 /// their unit and domain are put back from what this point saw.
-pub(super) unsafe fn call_jit_nested(u: *mut Unit, entry: u64, arg: u64) -> Result<u64, PanicInfo> {
+pub(crate) unsafe fn call_jit_nested(u: *mut Unit, entry: u64, arg: u64) -> Result<u64, PanicInfo> {
     let _kept = crate::zone_alloc::kept();
     // RELAX_PROFILE's sampler counts the thread's entries: one native code made (a callback
     // thread) has no enclosing entry
@@ -1361,6 +1581,7 @@ pub(super) fn run_tick() {
     unsafe { ahead_o3_tick(TIER_UNIT.load(Ordering::Acquire)) };
     pgo_poll();
     queue::cleanup_ahead();
+    drain_pending_stub_arms();
     drain_slow_base();
     settle_tier_tick();
     note_startup_calls();

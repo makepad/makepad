@@ -20,11 +20,29 @@ fn a_program_request_is_not_held_behind_a_front_waiting_for_a_build() {
     let mut u = Unit::new(prog, tcx, 0);
     let f = u.fn_id(FnKey::Inst(triple, Vec::new()));
     let up = &mut *u as *mut Unit as usize;
-    // another thread's back end of `triple` runs off the unit
+    // Enter lazy_compile's owner front first (before the other builder's flight begins),
+    // then start the flight on the owner so the front waits on the owner and yields it to
+    // the program request rather than parking before the owner in ClaimGuard::acquire.
+    CODE_CACHE_EMPTY.store(true, Ordering::SeqCst);
     let builder = me();
-    crate::owner::call(crate::owner::Class::Program, || unsafe { begin_flight(up as *mut Unit, f, builder, &[f]) });
-    // an app thread calls it: its front waits on the owner for that build
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let before = LAZY_FRONT_REQUESTS.load(Ordering::Acquire);
+    crate::owner::post_queued(crate::owner::Class::Program, move || unsafe {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+        begin_flight(up as *mut Unit, f, builder, &[f]);
+        let _ = done_tx.send(());
+    });
+    entered_rx.recv().unwrap();
+    // an app thread calls it: its front queues behind the barrier, then sees the flight on the owner
     let app = std::thread::spawn(move || rt_compile_in(up, f as u64));
+    while LAZY_FRONT_REQUESTS.load(Ordering::Acquire) == before {
+        std::thread::yield_now();
+    }
+    let _ = release_tx.send(());
+    done_rx.recv().unwrap();
     let owner = crate::owner::owner_tid();
     while !crate::waits::of(owner).is_some_and(|w| w.kind == crate::waits::Kind::Build) {
         std::thread::yield_now();
@@ -34,7 +52,7 @@ fn a_program_request_is_not_held_behind_a_front_waiting_for_a_build() {
     let s = served.clone();
     let check = std::thread::spawn(move || crate::owner::call(crate::owner::Class::Program, || unsafe {
         s.store(true, Ordering::SeqCst);
-        (&*(up as *mut Unit)).fns[f as usize].inflight
+        (&*(up as *mut Unit)).fns[f as usize].inflight.load(Ordering::Acquire)
     }));
     let t0 = std::time::Instant::now();
     while !served.load(Ordering::SeqCst) {

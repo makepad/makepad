@@ -1,4 +1,5 @@
 // ported from N:rustc_infer/src/infer/type_variable.rs @8d1a764
+use crate::next_solver::scratch::recycle_vec;
 use crate::types::{TyId, UniverseIndex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +38,7 @@ pub(crate) enum UndoLog {
 
 #[derive(Clone, Default)]
 pub struct TypeVariableStorage {
+    mutations: u64,
     eq_relations: Vec<EqRelation>,
     sub_unification_table: Vec<SubRelation>,
 }
@@ -47,6 +49,16 @@ pub struct TypeVariableTable<'a> {
 }
 
 impl TypeVariableStorage {
+    pub(crate) fn new_kept() -> Self {
+        Self { mutations: 0, eq_relations: Vec::with_capacity(32), sub_unification_table: Vec::with_capacity(32) }
+    }
+
+    pub(crate) fn reset_for_pool(&mut self) {
+        self.mutations = 0;
+        recycle_vec(&mut self.eq_relations, 256);
+        recycle_vec(&mut self.sub_unification_table, 256);
+    }
+
     pub(crate) fn with_log<'a>(&'a mut self, undo_log: &'a mut super::snapshot::undo_log::InferCtxtUndoLogs) -> TypeVariableTable<'a> {
         TypeVariableTable { storage: self, undo_log }
     }
@@ -60,9 +72,16 @@ impl TypeVariableStorage {
 }
 
 impl TypeVariableTable<'_> {
+    #[cfg(test)]
+    pub(crate) fn eq_buffer(&self) -> (*const u8, usize) {
+        (self.storage.eq_relations.as_ptr().cast(), self.storage.eq_relations.capacity())
+    }
+
+    pub fn mutations(&self) -> u64 { self.storage.mutations }
     pub fn num_vars(&self) -> usize { self.storage.eq_relations.len() }
 
     pub fn new_var(&mut self, universe: UniverseIndex) -> u32 {
+        self.storage.mutations += 1;
         let vid = self.num_vars() as u32;
         self.storage.eq_relations.push(EqRelation { parent: vid, value: TypeVariableValue::Unknown { universe } });
         self.storage.sub_unification_table.push(SubRelation { parent: vid, rank: 0 });
@@ -100,6 +119,7 @@ impl TypeVariableTable<'_> {
     /// type_variable.rs:184,357: equality roots prefer the smaller TyVid;
     /// equality also joins the independent subtype component.
     pub fn equate(&mut self, a: u32, b: u32) {
+        self.storage.mutations += 1;
         let a = self.root_var(a);
         let b = self.root_var(b);
         if a == b { return; }
@@ -115,6 +135,7 @@ impl TypeVariableTable<'_> {
     }
 
     pub fn sub_unify(&mut self, a: u32, b: u32) {
+        self.storage.mutations += 1;
         assert!(self.probe(a).known().is_none() && self.probe(b).known().is_none());
         let mut a = self.sub_unification_table_root_var(a);
         let mut b = self.sub_unification_table_root_var(b);
@@ -131,6 +152,7 @@ impl TypeVariableTable<'_> {
     }
 
     pub fn instantiate(&mut self, vid: u32, ty: TyId) {
+        self.storage.mutations += 1;
         let root = self.root_var(vid);
         assert!(self.probe(root).known().is_none());
         self.log(UndoLog::EqRelation(root, self.storage.eq_relations[root as usize]));

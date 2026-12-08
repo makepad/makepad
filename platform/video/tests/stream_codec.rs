@@ -70,7 +70,7 @@ fn keyint_zero_keys_only_the_start_and_each_request() {
         fps: FPS,
         bitrate_kbps: 1_500,
         keyint: 0,
-        low_latency: true, full_chroma: false,
+        low_latency: true, full_chroma: false, constrained_baseline: false,
     })
     .expect("encoder creation");
     let mut keys = Vec::new();
@@ -94,7 +94,7 @@ fn encode_decode_round_trip_psnr_and_keyframes() {
         fps: FPS,
         bitrate_kbps: 4_000,
         keyint: FRAME_COUNT as u32, // one GOP for this test, forced keyframe below exercises a second
-        low_latency: true, full_chroma: false,
+        low_latency: true, full_chroma: false, constrained_baseline: false,
     })
     .expect("encoder creation");
 
@@ -236,7 +236,7 @@ fn an_even_width_off_the_texel_grain_streams_at_its_own_size() {
         bitrate_kbps: 2_000,
         keyint: 0,
         low_latency: true,
-        full_chroma: false,
+        full_chroma: false, constrained_baseline: false,
     }) {
         Ok(encoder) => encoder,
         Err(err) => {

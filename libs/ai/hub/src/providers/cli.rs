@@ -57,9 +57,37 @@ fn find_cli_from(provider: Option<&OsStr>, override_path: Option<OsString>, path
 
 /// [`find_cli`] past the override, with `PATH` and the home dir given.
 fn find_cli_in(path: Option<&OsStr>, home: &Path, name: &str, extra: &[&str]) -> Option<PathBuf> {
+    let local_app_data = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join("AppData").join("Local"));
+    let app_data = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join("AppData").join("Roaming"));
+    find_cli_in_dirs(path, home, &local_app_data, &app_data, name, extra)
+}
+
+fn find_cli_in_dirs(
+    path: Option<&OsStr>,
+    home: &Path,
+    local_app_data: &Path,
+    app_data: &Path,
+    name: &str,
+    extra: &[&str],
+) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = path.map(|path| std::env::split_paths(path).map(|dir| dir.join(name)).collect()).unwrap_or_default();
     let home_text = home.to_string_lossy();
-    candidates.extend(extra.iter().map(|e| PathBuf::from(e.replacen('~', &home_text, 1))));
+    let local_text = local_app_data.to_string_lossy();
+    let roaming_text = app_data.to_string_lossy();
+    candidates.extend(extra.iter().map(|e| {
+        let expanded = if let Some(rest) = e.strip_prefix("%LOCALAPPDATA%") {
+            format!("{local_text}{rest}")
+        } else if let Some(rest) = e.strip_prefix("%APPDATA%") {
+            format!("{roaming_text}{rest}")
+        } else {
+            e.replacen('~', &home_text, 1)
+        };
+        PathBuf::from(expanded)
+    }));
     candidates.push(home.join(".local/bin").join(name));
     candidates.push(PathBuf::from("/usr/local/bin").join(name));
     candidates.push(PathBuf::from("/opt/homebrew/bin").join(name));
@@ -135,11 +163,14 @@ pub fn cli_command(exe: &std::path::Path, cwd: &std::path::Path) -> Command {
     #[cfg(unix)]
     const KEEP: &[&str] = &["HOME", "PATH", "USER", "LOGNAME"];
     // Windows processes need the system set to start at all; keep the
-    // narrow standard set the loaders and the CLIs' config dirs rely on.
+    // narrow standard set the loaders, TLS/crypto stores and CLIs rely on.
     #[cfg(not(unix))]
     const KEEP: &[&str] = &[
-        "PATH", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "USERPROFILE", "APPDATA",
-        "LOCALAPPDATA", "TEMP", "TMP", "USERNAME", "HOMEDRIVE", "HOMEPATH",
+        "PATH", "PATHEXT", "OS", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC",
+        "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA", "COMMONPROGRAMFILES",
+        "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+        "USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP",
+        "USERNAME", "USERDOMAIN", "HOMEDRIVE", "HOMEPATH",
     ];
     for key in KEEP {
         if let Ok(value) = std::env::var(key) {
@@ -261,6 +292,13 @@ impl CliTurn {
             // Own process group so cancel can address CLI descendants.
             use std::os::unix::process::CommandExt;
             command.process_group(0);
+        }
+        #[cfg(windows)]
+        {
+            // Avoid flashing a console window when GUI apps spawn a CLI.
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
         }
         let child = match command.spawn() {
             Ok(child) => child,
@@ -594,6 +632,15 @@ mod tests {
         let path = std::env::join_paths([&nowhere]).unwrap();
         assert_eq!(find_cli_in(Some(&path), &home, "fake-cli", &[]), Some(local_bin.join("fake-cli.exe")));
         assert_eq!(find_cli_in(Some(&path), &nowhere, "fake-cli", &[]), None);
+        // %LOCALAPPDATA%\agy\bin\agy.exe, where the official Antigravity CLI Windows installer puts agy.
+        let local_app = root.join("local_app");
+        let agy_bin = local_app.join("agy").join("bin");
+        std::fs::create_dir_all(&agy_bin).unwrap();
+        std::fs::write(agy_bin.join("agy.exe"), b"").unwrap();
+        assert_eq!(
+            find_cli_in_dirs(Some(&path), &nowhere, &local_app, &nowhere, "agy", &["%LOCALAPPDATA%/agy/bin/agy"]),
+            Some(agy_bin.join("agy.exe")),
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

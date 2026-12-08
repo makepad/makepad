@@ -10,24 +10,9 @@
 #[macro_use(thread_local)]
 extern crate makepad_thread_local;
 
-// Diagnostics never panic (as in relax-compiler): every print is a write whose error is dropped.
-// Test builds keep std's captured macros.
-#[cfg(not(test))]
-#[allow(unused_macros)]
-macro_rules! eprintln {
-    ($($t:tt)+) => {{ use ::std::io::Write as _; let _ = ::std::io::stderr().write_all($crate::vfs::shown(&::std::fmt::format(format_args!("{}\n", format_args!($($t)+)))).as_bytes()); }};
-}
-#[cfg(not(test))]
-#[allow(unused_macros)]
-macro_rules! println {
-    () => {{ use ::std::io::Write as _; let _ = ::std::io::stdout().write_all(b"\n"); }};
-    ($($t:tt)+) => { $crate::vfs::write_out(format_args!("{}\n", format_args!($($t)+))) };
-}
-#[cfg(not(test))]
-#[allow(unused_macros)]
-macro_rules! print {
-    ($($t:tt)+) => { $crate::vfs::write_out(format_args!($($t)+)) };
-}
+#[macro_use]
+#[path = "../../print_vfs.rs"]
+mod _print;
 
 // the moved modules name the runtime as they did inside it: `crate::jit`, `super::codever`
 pub(crate) use relax_compiler::*;

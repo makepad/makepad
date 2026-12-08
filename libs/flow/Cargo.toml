@@ -67,3 +67,6 @@ makepad-zune-jpeg = { path = "../zune/zune-jpeg", optional = true }
 # The runtime's snapshots (src/runtime, native only).
 makepad-lock-free = { path = "../lock_free" }
 makepad-bounded-http = { path = "../bounded_http", optional = true }
+
+[dev-dependencies]
+makepad-ai-hub = { path = "../ai/hub", default-features = false, features = ["server"] }

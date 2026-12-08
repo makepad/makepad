@@ -340,11 +340,11 @@ impl<'a> Cx<'a> {
         let pos = Some(ast.expr(e).lo);
         let wild = |cx: &mut Self| Some(cx.push(Ctor::Wildcard, Vec::new(), 0, t, pos));
         if depth > 32 { return wild(self); }
-        let is_rest = |x: ExprId| matches!(ast.expr(x).kind, ExprKind::Range(crate::ast::OptExprId::NONE, crate::ast::OptExprId::NONE, false));
+        let is_rest = |x: ExprId| matches!(ast.expr(x).kind(), ExprKind::Range(crate::ast::OptExprId::NONE, crate::ast::OptExprId::NONE, false));
         // the fields of a positional list with an optional `..`
         let positional = |cx: &mut Self, elems: &[ExprId], ctor: &Ctor, arity: usize| -> Option<Vec<(usize, PIx)>> {
             let tys = cx.ctor_sub_tys(ctor, t);
-            let rest = elems.iter().position(|x| is_rest(*x) || matches!(ast.expr(*x).kind, ExprKind::Paren(i) if is_rest(i)));
+            let rest = elems.iter().position(|x| is_rest(*x) || matches!(ast.expr(*x).kind(), ExprKind::Paren(i) if is_rest(i)));
             let n = elems.len();
             let mut out = Vec::new();
             for (i, x) in elems.iter().enumerate() {
@@ -356,7 +356,7 @@ impl<'a> Cx<'a> {
             }
             Some(out)
         };
-        match ast.expr(e).kind {
+        match ast.expr(e).kind() {
             ExprKind::Paren(x) => self.lower_assignee(x, t, depth + 1),
             ExprKind::Tuple(elems) => {
                 let TyKind::Tuple(l) = self.kind(t) else { return wild(self) };
@@ -364,7 +364,7 @@ impl<'a> Cx<'a> {
                 let fields = positional(self, ast.list(elems), &Ctor::Struct, arity)?;
                 Some(self.push(Ctor::Struct, fields, arity, t, pos))
             }
-            ExprKind::Call(f, args) if matches!(ast.expr(f).kind, ExprKind::Path(_)) => {
+            ExprKind::Call(f, args) if matches!(ast.expr(f).kind(), ExprKind::Path(_)) => {
                 let Some(Res::Def(d)) = self.body.res.get(&e.0).copied() else { return wild(self) };
                 let Some((ctor, arity)) = self.adt_ctor(t, d) else { return wild(self) };
                 let fields = positional(self, ast.list(args), &ctor, arity)?;
@@ -610,7 +610,7 @@ impl<'a> Cx<'a> {
         let Some(td) = self.tcx.lang_items.get(crate::lang_items::LangItem::StructuralPeq) else { return true };
         let _scratch = self.tcx.tys.enter_scratch_if_none();
         let infcx = crate::infer::InferCtxt::new(self.tcx, crate::tcx::TypingMode::non_body_analysis(), self.env.limit);
-        let goal = crate::next_solver::Goal { param_env: self.env.param_env, predicate: crate::next_solver::collect::trait_predicate(td, vec![crate::consts::GenericArg::Type(t)]) };
+        let goal = crate::next_solver::Goal { param_env: self.env.param_env, predicate: crate::next_solver::collect::trait_predicate(&self.tcx.tys, td, &[crate::consts::GenericArg::Type(t)]) };
         infcx.evaluate_obligation(self.prog, goal).may_apply()
     }
 
@@ -629,7 +629,7 @@ impl<'a> Cx<'a> {
         if let Some(pe) = self.tcx.lang_items.get(crate::lang_items::LangItem::PartialEq) {
             let _scratch = self.tcx.tys.enter_scratch_if_none();
             let infcx = crate::infer::InferCtxt::new(self.tcx, crate::tcx::TypingMode::non_body_analysis(), self.env.limit);
-            let goal = crate::next_solver::Goal { param_env: self.env.param_env, predicate: crate::next_solver::collect::trait_predicate(pe, vec![crate::consts::GenericArg::Type(t), crate::consts::GenericArg::Type(t)]) };
+            let goal = crate::next_solver::Goal { param_env: self.env.param_env, predicate: crate::next_solver::collect::trait_predicate(&self.tcx.tys, pe, &[crate::consts::GenericArg::Type(t), crate::consts::GenericArg::Type(t)]) };
             if !infcx.evaluate_obligation(self.prog, goal).may_apply() { self.not_structural(t, pos); }
         }
     }
@@ -847,8 +847,8 @@ impl<'a> Cx<'a> {
         let pf = &self.prog.files[self.body.file as usize];
         let e = crate::lit::strip_paren(ast, e);
         let ex = ast.expr(e);
-        let text = || std::str::from_utf8(pf.bytes(ex.lo, ex.hi)).ok();
-        match ex.kind {
+        let text = || std::str::from_utf8(pf.bytes(ex.lo, ast.expr_hi(e))).ok();
+        match ex.kind() {
             ExprKind::Lit(LitKind::Int) => crate::const_fold::parse_int_lit(text()?),
             ExprKind::Lit(LitKind::Bool(b)) => Some(b as u128),
             ExprKind::Lit(LitKind::Char) => Some(crate::lit::unescape_str(text()?).chars().next()? as u128),
@@ -867,9 +867,9 @@ impl<'a> Cx<'a> {
         let pf = &self.prog.files[self.body.file as usize];
         let e = crate::lit::strip_paren(ast, e);
         let ex = ast.expr(e);
-        match ex.kind {
+        match ex.kind() {
             ExprKind::Lit(LitKind::Float | LitKind::Int) => {
-                let text: String = std::str::from_utf8(pf.bytes(ex.lo, ex.hi)).ok()?.chars().filter(|c| *c != '_').collect();
+                let text: String = std::str::from_utf8(pf.bytes(ex.lo, ast.expr_hi(e))).ok()?.chars().filter(|c| *c != '_').collect();
                 let text = text.trim_end_matches("f32").trim_end_matches("f64");
                 text.parse::<f64>().ok()
             }
@@ -891,17 +891,18 @@ impl<'a> Cx<'a> {
     fn lower_lit(&mut self, e: ExprId, t: TyId, pos: Option<u32>) -> Option<PIx> {
         let ast = self.ast();
         let pf = &self.prog.files[self.body.file as usize];
-        let ex = ast.expr(crate::lit::strip_paren(ast, e));
-        let ctor = match (ex.kind, self.kind(t)) {
+        let literal = crate::lit::strip_paren(ast, e);
+        let ex = ast.expr(literal);
+        let ctor = match (ex.kind(), self.kind(t)) {
             (ExprKind::Lit(LitKind::Str | LitKind::RawStr), TyKind::Ref(_, inner, _)) if matches!(self.kind(inner), TyKind::Str) => {
                 // `&str` literals: a `&` around the `str` constant
-                let s = crate::lit::unescape_str(std::str::from_utf8(pf.bytes(ex.lo, ex.hi)).ok()?);
+                let s = crate::lit::unescape_str(std::str::from_utf8(pf.bytes(ex.lo, ast.expr_hi(literal))).ok()?);
                 let f = self.push(Ctor::Str(s), Vec::new(), 0, inner, pos);
                 return Some(self.push(Ctor::Ref, vec![(0, f)], 1, t, pos));
             }
             (ExprKind::Lit(LitKind::ByteStr), TyKind::Ref(_, inner, _)) => {
                 // byte strings: `&` around an array / slice pattern of the bytes
-                let bytes = crate::lit::unescape_bytes(std::str::from_utf8(pf.bytes(ex.lo, ex.hi)).ok()?);
+                let bytes = crate::lit::unescape_bytes(std::str::from_utf8(pf.bytes(ex.lo, ast.expr_hi(literal))).ok()?);
                 let (elem, array_len) = match self.kind(inner) {
                     TyKind::Array(el, n) => (el, Some(n.try_to_target_usize(&self.tcx.tys)? as usize)),
                     TyKind::Slice(el) => (el, None),
@@ -1282,17 +1283,17 @@ impl<'a> Checker<'a> {
         for i in 0..n {
             if !typed(i) { continue; }
             let e = body.expr_at(i);
-            match ast.expr(e).kind {
+            match ast.expr(e).kind() {
                 ExprKind::If(c, b, _) => {
                     blocks.push(b);
                     let c = crate::lit::strip_paren(ast, c);
-                    if let ExprKind::Let(..) = ast.expr(c).kind { let_source.insert(c.0, LetSource::IfLet); }
+                    if let ExprKind::Let(..) = ast.expr(c).kind() { let_source.insert(c.0, LetSource::IfLet); }
                 }
                 ExprKind::While(row) => {
                     let w = ast.row(row);
                     blocks.push(w.body);
                     let c = crate::lit::strip_paren(ast, w.cond);
-                    if let ExprKind::Let(..) = ast.expr(c).kind { let_source.insert(c.0, LetSource::WhileLet); }
+                    if let ExprKind::Let(..) = ast.expr(c).kind() { let_source.insert(c.0, LetSource::WhileLet); }
                 }
                 ExprKind::Block(b, _) | ExprKind::Unsafe(b) | ExprKind::TryBlock(b) | ExprKind::Async(_, b) | ExprKind::ConstBlock(b) | ExprKind::Loop(b, _) => blocks.push(b),
                 ExprKind::For(row) => blocks.push(ast.row(row).body),
@@ -1300,7 +1301,7 @@ impl<'a> Checker<'a> {
                     for arm in ast.list(arms) {
                         let Some(g) = arm.guard.get() else { continue };
                         let g = crate::lit::strip_paren(ast, g);
-                        if let ExprKind::Let(..) = ast.expr(g).kind {
+                        if let ExprKind::Let(..) = ast.expr(g).kind() {
                             let_source.insert(g.0, LetSource::IfLetGuard);
                             guard_attrs.insert(g.0, ast.list(arm.attrs).to_vec());
                         }
@@ -1312,7 +1313,7 @@ impl<'a> Checker<'a> {
         for i in 0..n {
             if !typed(i) { continue; }
             let e = body.expr_at(i);
-            if let ExprKind::Assign(l, r) = ast.expr(e).kind { self.check_assignment_is_irrefutable(l, r); }
+            if let ExprKind::Assign(l, r) = ast.expr(e).kind() { self.check_assignment_is_irrefutable(l, r); }
         }
         let fn_arg = if self.cx.prog.def(body.def).kind == DefKind::Closure { "closure argument" } else { "function argument" };
         let item_lo = ast.item(self.cx.prog.def(body.def).item).lo;
@@ -1340,7 +1341,7 @@ impl<'a> Checker<'a> {
             if !typed(i) { continue; }
             let e = body.expr_at(i);
             let ex = ast.expr(e);
-            match ex.kind {
+            match ex.kind() {
                 ExprKind::Match(scrut, arms) => {
                     let arms: Vec<(PatId, bool, u32, List<Attr>)> = ast.list(arms).iter().map(|a| (a.pat, a.guard.is_some(), ast.expr(a.body).lo, a.attrs)).collect();
                     let mattrs = ast.list(ast.stmt_attrs(e)).to_vec();
@@ -1413,7 +1414,7 @@ impl<'a> Checker<'a> {
     fn is_known_valid_scrutinee(&self, e: ExprId) -> bool {
         let ast = self.ast();
         let body = self.cx.body;
-        match ast.expr(e).kind {
+        match ast.expr(e).kind() {
             ExprKind::Paren(x) | ExprKind::Cast(x, _) => self.is_known_valid_scrutinee(x),
             ExprKind::Unary(UnOp::Deref, _) => false,
             ExprKind::Field(lhs, _) | ExprKind::TupleField(lhs, _) => {
@@ -1559,7 +1560,7 @@ impl<'a> Checker<'a> {
     /// E0005 for a destructuring assignment `lhs = rhs` whose assignee is refutable.
     fn check_assignment_is_irrefutable(&mut self, lhs: ExprId, rhs: ExprId) {
         let ast = self.ast();
-        let destructuring = |e: ExprId| matches!(ast.expr(e).kind, ExprKind::Tuple(_) | ExprKind::Call(..) | ExprKind::Struct(_) | ExprKind::Path(_) | ExprKind::Paren(_));
+        let destructuring = |e: ExprId| matches!(ast.expr(e).kind(), ExprKind::Tuple(_) | ExprKind::Call(..) | ExprKind::Struct(_) | ExprKind::Path(_) | ExprKind::Paren(_));
         if !destructuring(lhs) { return; }
         let t = self.cx.body.ty(rhs);
         if self.cx.tcx.tys.flags(t).intersects(TypeFlags::HAS_ERROR | TypeFlags::HAS_NON_REGION_INFER) { return; }

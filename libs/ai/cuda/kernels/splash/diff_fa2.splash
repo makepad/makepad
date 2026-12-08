@@ -1,0 +1,775 @@
+// Tensor-core flash attention for the diffusion, audio and vision models,
+// CUDA-only (PTX). Register-level FlashAttention-2 on m16n8k16 MMAs:
+//
+//   - a block is 128 query rows of one head: 8 warps of 16 rows, each warp
+//     owning its rows for the whole KV loop (no cross-warp reduction);
+//   - Q lives in one 16 x d A tile, S in four 16 x 16 accumulator tiles and
+//     O in one 16 x d accumulator tile; the online softmax (row maxima, sums
+//     and rescales) runs on the tile lanes;
+//   - P goes from the S accumulators straight into A tiles (the m16n8k16
+//     C -> A layout identity), so no shared S or P tile exists;
+//   - shared memory holds only double-buffered K and V rings, filled with
+//     cp.async a tile ahead: two barriers per 64-key tile.
+//
+// The rings are vec4u arrays: every tile row is a whole number of 16-byte
+// words, so each ldmatrix address is aligned by construction (no runtime
+// alignment branch). The row pitch is the row plus 8 halves (128 halves: 17
+// words, 272 B; 64 halves: 9 words, 144 B), which spreads the 8 rows of every
+// ldmatrix over distinct bank groups.
+//
+// Numerics: f16 or bf16 MMA operands (pv_f16 / qk_f16 select the full-rate
+// f16-accumulator MMA for those products), f32 softmax and accumulators.
+// Scores are scaled by scale * log2(e) and exponentiated with exp2; a row
+// whose keys are all masked so far keeps probability 0 instead of NaN.
+//
+// Element i of a 16 x 16 accumulator tile: row lo (i & 2 == 0) or lo + 8,
+// column 2 * (lane & 3) + (i & 1) + 8 * (i >> 2); a 16 x 128 tile repeats
+// that per 8-column block (elements 4b..4b + 3). Element indices are spelled
+// out as literals so no index ladder is emitted.
+
+let Fa2Frag = {
+    max4: fn(a, b, c, d) {
+        return max(max(a, b), max(c, d))
+    }
+    sum4: fn(a, b, c, d) {
+        return (a + b) + (c + d)
+    }
+    // The exponent base per row: 0 for a row with no live key yet (its
+    // maximum is still -inf), which keeps every exp2 finite.
+    exp_base: fn(m_new) {
+        let ninf = asfloat(4286578688u)
+        var x = m_new.x
+        var y = m_new.y
+        if x == ninf {
+            x = 0.0
+        }
+        if y == ninf {
+            y = 0.0
+        }
+        return vec2f(x, y)
+    }
+    // Quad reductions: the four lanes of a quad share rows lo and hi.
+    quad_max: fn(v) {
+        let a = max(v, subgroup_shuffle_xor(v, 1u))
+        return max(a, subgroup_shuffle_xor(a, 2u))
+    }
+    quad_sum: fn(v) {
+        let a = v + subgroup_shuffle_xor(v, 1u)
+        return a + subgroup_shuffle_xor(a, 2u)
+    }
+    reciprocal: fn(l) {
+        var x = 0.0
+        var y = 0.0
+        if l.x > 0.0 {
+            x = 1.0 / l.x
+        }
+        if l.y > 0.0 {
+            y = 1.0 / l.y
+        }
+        return vec2f(x, y)
+    }
+}
+
+// ---- head_dim 128 --------------------------------------------------------------
+//
+// q [seq, hidden] and k / v [kv_len, kv_hidden] f16 or bf16, token-major;
+// out [seq, hidden] f32. Query head h reads KV head h / group (grouped-query
+// attention; group 1 is plain multi-head). causal masks key > query with
+// query i aligned to key i; windowed masks |key - query| > window when
+// window > 0. Grid: [ceil(seq / 128), heads, 1].
+let Fa2D128 = Fa2Frag{
+    workgroup_size: 256
+    causal: 0
+    windowed: 0
+    pv_f16: 0
+    qk_f16: 0
+    A_q: shader.coopmat(f16, 16, 128, shader.matrix_a)
+    A_p: shader.coopmat(f16, 16, 16, shader.matrix_a)
+    B_k: shader.coopmat(f16, 128, 16, shader.matrix_b)
+    B_v: shader.coopmat(f16, 16, 128, shader.matrix_b)
+    A_qh: shader.coopmat(f16, 16, 128, shader.matrix_a)
+    A_ph: shader.coopmat(f16, 16, 16, shader.matrix_a)
+    B_kh: shader.coopmat(f16, 128, 16, shader.matrix_b)
+    B_vh: shader.coopmat(f16, 16, 128, shader.matrix_b)
+    C: shader.coopmat(f32, 16, 16, shader.matrix_accumulator)
+    C_o: shader.coopmat(f32, 16, 128, shader.matrix_accumulator)
+    C_h: shader.coopmat(f16, 16, 16, shader.matrix_accumulator)
+    C_oh: shader.coopmat(f16, 16, 128, shader.matrix_accumulator)
+    q4: shader.buffer(vec4u)
+    k4: shader.buffer(vec4u)
+    v4: shader.buffer(vec4u)
+    out2: shader.buffer_rw(vec2f)
+    // Two stages of 64 rows x 17 words each.
+    k_ring: shader.workgroup(vec4u, 2176)
+    v_ring: shader.workgroup(vec4u, 2176)
+    seq: shader.uniform(u32)
+    kv_len: shader.uniform(u32)
+    // Row strides in elements (q / out and k / v); multiples of 128.
+    hidden: shader.uniform(u32)
+    kv_hidden: shader.uniform(u32)
+    group: shader.uniform(u32)
+    scale_log2: shader.uniform(f32)
+    window: shader.uniform(i32)
+    // 64 query rows (row0..) at ring word `slot`: 4 threads per row, four
+    // 16-byte copies each; rows past seq zero-fill.
+    copy_q: fn(slot, row0, col4) {
+        let t = local_id().x
+        let r = t >> 2u
+        let c = (t & 3u) * 4u
+        let row = row0 + r
+        var n = 16u
+        var src_row = row
+        if row >= self.seq {
+            n = 0u
+            src_row = 0u
+        }
+        let src = u64(src_row) * u64(self.hidden >> 3u) + u64(col4 + c)
+        let dst = slot + r * 17u + c
+        async_copy_16(self.k_ring[dst], self.q4[src], n)
+        async_copy_16(self.k_ring[dst + 1u], self.q4[src + u64(1)], n)
+        async_copy_16(self.k_ring[dst + 2u], self.q4[src + u64(2)], n)
+        async_copy_16(self.k_ring[dst + 3u], self.q4[src + u64(3)], n)
+    }
+    // K and V rows row0..row0+64 into both rings at `slot`.
+    copy_kv: fn(slot, row0, col4) {
+        let t = local_id().x
+        let r = t >> 2u
+        let c = (t & 3u) * 4u
+        let row = row0 + r
+        var n = 16u
+        var src_row = row
+        if row >= self.kv_len {
+            n = 0u
+            src_row = 0u
+        }
+        let src = u64(src_row) * u64(self.kv_hidden >> 3u) + u64(col4 + c)
+        let dst = slot + r * 17u + c
+        async_copy_16(self.k_ring[dst], self.k4[src], n)
+        async_copy_16(self.k_ring[dst + 1u], self.k4[src + u64(1)], n)
+        async_copy_16(self.k_ring[dst + 2u], self.k4[src + u64(2)], n)
+        async_copy_16(self.k_ring[dst + 3u], self.k4[src + u64(3)], n)
+        async_copy_16(self.v_ring[dst], self.v4[src], n)
+        async_copy_16(self.v_ring[dst + 1u], self.v4[src + u64(1)], n)
+        async_copy_16(self.v_ring[dst + 2u], self.v4[src + u64(2)], n)
+        async_copy_16(self.v_ring[dst + 3u], self.v4[src + u64(3)], n)
+    }
+    // One scaled score, or -inf when the key is past kv_len or masked.
+    masked: fn(x, key, row) {
+        var live = key < self.kv_len
+        if self.causal != 0 {
+            live = live && key <= row
+        }
+        if self.windowed != 0 {
+            let w = self.window
+            let d = i32(key) - i32(row)
+            live = live && (w <= 0 || (d <= w && 0 - d <= w))
+        }
+        var r = asfloat(4286578688u)
+        if live {
+            r = x * self.scale_log2
+        }
+        return r
+    }
+    main: fn() {
+        let q0 = group_id().x * 128u
+        if q0 >= self.seq {
+            return
+        }
+        let head = group_id().y
+        let col4 = head * 16u
+        let kv_col4 = (head / self.group) * 16u
+        let warp = local_id().x >> 5u
+        let lane = subgroup_lane()
+        // Prologue: Q rows q0..q0+128 through both K stages, then into the
+        // warp's A tile.
+        self.copy_q(0u, q0, col4)
+        self.copy_q(1088u, q0 + 64u, col4)
+        async_commit()
+        async_wait(0u)
+        workgroup_barrier()
+        let qb = (warp >> 2u) * 1088u + (warp & 3u) * 272u
+        let qa = coopmat_load(self.A_q, self.k_ring[qb], 17u, shader.row_major)
+        let qh = coopmat_convert(self.A_qh, qa)
+        workgroup_barrier()
+
+        var o = coopmat_fill(self.C_o, 0.0)
+        let ninf = asfloat(4286578688u)
+        var m = vec2f(ninf, ninf)
+        var l = vec2f(0.0, 0.0)
+        let lo = q0 + warp * 16u + (lane >> 2u)
+        let hi = lo + 8u
+        // Only tiles with a live key for some row of the block: a masked
+        // tile would add exp2(-inf) = 0 to every sum and rescale by 1.
+        var tiles = (self.kv_len + 63u) >> 6u
+        var first = 0u
+        if self.causal != 0 {
+            tiles = min(tiles, (q0 + 191u) >> 6u)
+        }
+        if self.windowed != 0 {
+            if self.window > 0 {
+                let w = u32(self.window)
+                if q0 > w {
+                    first = (q0 - w) >> 6u
+                }
+                tiles = min(tiles, (q0 + 191u + w) >> 6u)
+            }
+        }
+        self.copy_kv((first & 1u) * 1088u, first * 64u, kv_col4)
+        async_commit()
+        var tile = first
+        while tile < tiles {
+            let k0 = tile * 64u
+            let stage = (tile & 1u) * 1088u
+            if tile + 1u < tiles {
+                self.copy_kv(1088u - stage, k0 + 64u, kv_col4)
+                async_commit()
+                async_wait(1u)
+            } else {
+                async_wait(0u)
+            }
+            workgroup_barrier()
+
+            // S = Q K^T, 16 keys per tile: K rows are the B columns.
+            var s0 = coopmat_fill(self.C, 0.0)
+            var s1 = coopmat_fill(self.C, 0.0)
+            var s2 = coopmat_fill(self.C, 0.0)
+            var s3 = coopmat_fill(self.C, 0.0)
+            if self.qk_f16 != 0 {
+                let z = coopmat_fill(self.C_h, 0.0)
+                s0 = coopmat_convert(self.C, coopmat_mul_add(qh, coopmat_convert(self.B_kh, coopmat_load(self.B_k, self.k_ring[stage], 17u, shader.column_major)), z))
+                s1 = coopmat_convert(self.C, coopmat_mul_add(qh, coopmat_convert(self.B_kh, coopmat_load(self.B_k, self.k_ring[stage + 272u], 17u, shader.column_major)), z))
+                s2 = coopmat_convert(self.C, coopmat_mul_add(qh, coopmat_convert(self.B_kh, coopmat_load(self.B_k, self.k_ring[stage + 544u], 17u, shader.column_major)), z))
+                s3 = coopmat_convert(self.C, coopmat_mul_add(qh, coopmat_convert(self.B_kh, coopmat_load(self.B_k, self.k_ring[stage + 816u], 17u, shader.column_major)), z))
+            } else {
+                s0 = coopmat_mul_add(qa, coopmat_load(self.B_k, self.k_ring[stage], 17u, shader.column_major), s0)
+                s1 = coopmat_mul_add(qa, coopmat_load(self.B_k, self.k_ring[stage + 272u], 17u, shader.column_major), s1)
+                s2 = coopmat_mul_add(qa, coopmat_load(self.B_k, self.k_ring[stage + 544u], 17u, shader.column_major), s2)
+                s3 = coopmat_mul_add(qa, coopmat_load(self.B_k, self.k_ring[stage + 816u], 17u, shader.column_major), s3)
+            }
+
+            // A tile live for every row of the block is only scaled.
+            var whole = k0 + 64u <= self.kv_len
+            if self.causal != 0 {
+                whole = whole && k0 + 63u <= q0
+            }
+            if self.windowed != 0 {
+                let w = self.window
+                whole = whole && (w <= 0 || (i32(k0 + 63u) - i32(q0) <= w && i32(q0 + 127u) - i32(k0) <= w))
+            }
+            if whole {
+                s0 = coopmat_scale(s0, self.scale_log2)
+                s1 = coopmat_scale(s1, self.scale_log2)
+                s2 = coopmat_scale(s2, self.scale_log2)
+                s3 = coopmat_scale(s3, self.scale_log2)
+            } else {
+                let key0 = k0 + (lane & 3u) * 2u
+                let key1 = key0 + 16u
+                let key2 = key0 + 32u
+                let key3 = key0 + 48u
+                s0 = coopmat_set(s0, 0u, self.masked(coopmat_get(s0, 0u), key0, lo))
+                s0 = coopmat_set(s0, 1u, self.masked(coopmat_get(s0, 1u), key0 + 1u, lo))
+                s0 = coopmat_set(s0, 2u, self.masked(coopmat_get(s0, 2u), key0, hi))
+                s0 = coopmat_set(s0, 3u, self.masked(coopmat_get(s0, 3u), key0 + 1u, hi))
+                s0 = coopmat_set(s0, 4u, self.masked(coopmat_get(s0, 4u), key0 + 8u, lo))
+                s0 = coopmat_set(s0, 5u, self.masked(coopmat_get(s0, 5u), key0 + 9u, lo))
+                s0 = coopmat_set(s0, 6u, self.masked(coopmat_get(s0, 6u), key0 + 8u, hi))
+                s0 = coopmat_set(s0, 7u, self.masked(coopmat_get(s0, 7u), key0 + 9u, hi))
+                s1 = coopmat_set(s1, 0u, self.masked(coopmat_get(s1, 0u), key1, lo))
+                s1 = coopmat_set(s1, 1u, self.masked(coopmat_get(s1, 1u), key1 + 1u, lo))
+                s1 = coopmat_set(s1, 2u, self.masked(coopmat_get(s1, 2u), key1, hi))
+                s1 = coopmat_set(s1, 3u, self.masked(coopmat_get(s1, 3u), key1 + 1u, hi))
+                s1 = coopmat_set(s1, 4u, self.masked(coopmat_get(s1, 4u), key1 + 8u, lo))
+                s1 = coopmat_set(s1, 5u, self.masked(coopmat_get(s1, 5u), key1 + 9u, lo))
+                s1 = coopmat_set(s1, 6u, self.masked(coopmat_get(s1, 6u), key1 + 8u, hi))
+                s1 = coopmat_set(s1, 7u, self.masked(coopmat_get(s1, 7u), key1 + 9u, hi))
+                s2 = coopmat_set(s2, 0u, self.masked(coopmat_get(s2, 0u), key2, lo))
+                s2 = coopmat_set(s2, 1u, self.masked(coopmat_get(s2, 1u), key2 + 1u, lo))
+                s2 = coopmat_set(s2, 2u, self.masked(coopmat_get(s2, 2u), key2, hi))
+                s2 = coopmat_set(s2, 3u, self.masked(coopmat_get(s2, 3u), key2 + 1u, hi))
+                s2 = coopmat_set(s2, 4u, self.masked(coopmat_get(s2, 4u), key2 + 8u, lo))
+                s2 = coopmat_set(s2, 5u, self.masked(coopmat_get(s2, 5u), key2 + 9u, lo))
+                s2 = coopmat_set(s2, 6u, self.masked(coopmat_get(s2, 6u), key2 + 8u, hi))
+                s2 = coopmat_set(s2, 7u, self.masked(coopmat_get(s2, 7u), key2 + 9u, hi))
+                s3 = coopmat_set(s3, 0u, self.masked(coopmat_get(s3, 0u), key3, lo))
+                s3 = coopmat_set(s3, 1u, self.masked(coopmat_get(s3, 1u), key3 + 1u, lo))
+                s3 = coopmat_set(s3, 2u, self.masked(coopmat_get(s3, 2u), key3, hi))
+                s3 = coopmat_set(s3, 3u, self.masked(coopmat_get(s3, 3u), key3 + 1u, hi))
+                s3 = coopmat_set(s3, 4u, self.masked(coopmat_get(s3, 4u), key3 + 8u, lo))
+                s3 = coopmat_set(s3, 5u, self.masked(coopmat_get(s3, 5u), key3 + 9u, lo))
+                s3 = coopmat_set(s3, 6u, self.masked(coopmat_get(s3, 6u), key3 + 8u, hi))
+                s3 = coopmat_set(s3, 7u, self.masked(coopmat_get(s3, 7u), key3 + 9u, hi))
+            }
+
+            let x0 = vec2f(self.max4(coopmat_get(s0, 0u), coopmat_get(s0, 1u), coopmat_get(s0, 4u), coopmat_get(s0, 5u)), self.max4(coopmat_get(s0, 2u), coopmat_get(s0, 3u), coopmat_get(s0, 6u), coopmat_get(s0, 7u)))
+            let x1 = vec2f(self.max4(coopmat_get(s1, 0u), coopmat_get(s1, 1u), coopmat_get(s1, 4u), coopmat_get(s1, 5u)), self.max4(coopmat_get(s1, 2u), coopmat_get(s1, 3u), coopmat_get(s1, 6u), coopmat_get(s1, 7u)))
+            let x2 = vec2f(self.max4(coopmat_get(s2, 0u), coopmat_get(s2, 1u), coopmat_get(s2, 4u), coopmat_get(s2, 5u)), self.max4(coopmat_get(s2, 2u), coopmat_get(s2, 3u), coopmat_get(s2, 6u), coopmat_get(s2, 7u)))
+            let x3 = vec2f(self.max4(coopmat_get(s3, 0u), coopmat_get(s3, 1u), coopmat_get(s3, 4u), coopmat_get(s3, 5u)), self.max4(coopmat_get(s3, 2u), coopmat_get(s3, 3u), coopmat_get(s3, 6u), coopmat_get(s3, 7u)))
+            let m_new = max(m, self.quad_max(max(max(x0, x1), max(x2, x3))))
+            let base = self.exp_base(m_new)
+            let rescale = vec2f(exp2(m.x - base.x), exp2(m.y - base.y))
+            s0 = coopmat_set(s0, 0u, exp2(coopmat_get(s0, 0u) - base.x))
+            s0 = coopmat_set(s0, 1u, exp2(coopmat_get(s0, 1u) - base.x))
+            s0 = coopmat_set(s0, 2u, exp2(coopmat_get(s0, 2u) - base.y))
+            s0 = coopmat_set(s0, 3u, exp2(coopmat_get(s0, 3u) - base.y))
+            s0 = coopmat_set(s0, 4u, exp2(coopmat_get(s0, 4u) - base.x))
+            s0 = coopmat_set(s0, 5u, exp2(coopmat_get(s0, 5u) - base.x))
+            s0 = coopmat_set(s0, 6u, exp2(coopmat_get(s0, 6u) - base.y))
+            s0 = coopmat_set(s0, 7u, exp2(coopmat_get(s0, 7u) - base.y))
+            s1 = coopmat_set(s1, 0u, exp2(coopmat_get(s1, 0u) - base.x))
+            s1 = coopmat_set(s1, 1u, exp2(coopmat_get(s1, 1u) - base.x))
+            s1 = coopmat_set(s1, 2u, exp2(coopmat_get(s1, 2u) - base.y))
+            s1 = coopmat_set(s1, 3u, exp2(coopmat_get(s1, 3u) - base.y))
+            s1 = coopmat_set(s1, 4u, exp2(coopmat_get(s1, 4u) - base.x))
+            s1 = coopmat_set(s1, 5u, exp2(coopmat_get(s1, 5u) - base.x))
+            s1 = coopmat_set(s1, 6u, exp2(coopmat_get(s1, 6u) - base.y))
+            s1 = coopmat_set(s1, 7u, exp2(coopmat_get(s1, 7u) - base.y))
+            s2 = coopmat_set(s2, 0u, exp2(coopmat_get(s2, 0u) - base.x))
+            s2 = coopmat_set(s2, 1u, exp2(coopmat_get(s2, 1u) - base.x))
+            s2 = coopmat_set(s2, 2u, exp2(coopmat_get(s2, 2u) - base.y))
+            s2 = coopmat_set(s2, 3u, exp2(coopmat_get(s2, 3u) - base.y))
+            s2 = coopmat_set(s2, 4u, exp2(coopmat_get(s2, 4u) - base.x))
+            s2 = coopmat_set(s2, 5u, exp2(coopmat_get(s2, 5u) - base.x))
+            s2 = coopmat_set(s2, 6u, exp2(coopmat_get(s2, 6u) - base.y))
+            s2 = coopmat_set(s2, 7u, exp2(coopmat_get(s2, 7u) - base.y))
+            s3 = coopmat_set(s3, 0u, exp2(coopmat_get(s3, 0u) - base.x))
+            s3 = coopmat_set(s3, 1u, exp2(coopmat_get(s3, 1u) - base.x))
+            s3 = coopmat_set(s3, 2u, exp2(coopmat_get(s3, 2u) - base.y))
+            s3 = coopmat_set(s3, 3u, exp2(coopmat_get(s3, 3u) - base.y))
+            s3 = coopmat_set(s3, 4u, exp2(coopmat_get(s3, 4u) - base.x))
+            s3 = coopmat_set(s3, 5u, exp2(coopmat_get(s3, 5u) - base.x))
+            s3 = coopmat_set(s3, 6u, exp2(coopmat_get(s3, 6u) - base.y))
+            s3 = coopmat_set(s3, 7u, exp2(coopmat_get(s3, 7u) - base.y))
+            let y0 = vec2f(self.sum4(coopmat_get(s0, 0u), coopmat_get(s0, 1u), coopmat_get(s0, 4u), coopmat_get(s0, 5u)), self.sum4(coopmat_get(s0, 2u), coopmat_get(s0, 3u), coopmat_get(s0, 6u), coopmat_get(s0, 7u)))
+            let y1 = vec2f(self.sum4(coopmat_get(s1, 0u), coopmat_get(s1, 1u), coopmat_get(s1, 4u), coopmat_get(s1, 5u)), self.sum4(coopmat_get(s1, 2u), coopmat_get(s1, 3u), coopmat_get(s1, 6u), coopmat_get(s1, 7u)))
+            let y2 = vec2f(self.sum4(coopmat_get(s2, 0u), coopmat_get(s2, 1u), coopmat_get(s2, 4u), coopmat_get(s2, 5u)), self.sum4(coopmat_get(s2, 2u), coopmat_get(s2, 3u), coopmat_get(s2, 6u), coopmat_get(s2, 7u)))
+            let y3 = vec2f(self.sum4(coopmat_get(s3, 0u), coopmat_get(s3, 1u), coopmat_get(s3, 4u), coopmat_get(s3, 5u)), self.sum4(coopmat_get(s3, 2u), coopmat_get(s3, 3u), coopmat_get(s3, 6u), coopmat_get(s3, 7u)))
+            l = l * rescale + self.quad_sum((y0 + y1) + (y2 + y3))
+            m = m_new
+            o = coopmat_row_scale(o, rescale)
+
+            // O += P V, 16 keys per product: V rows are the B rows.
+            if self.pv_f16 != 0 {
+                var oh = coopmat_convert(self.C_oh, o)
+                oh = coopmat_mul_add(coopmat_repack_c_to_a(self.A_ph, s0), coopmat_convert(self.B_vh, coopmat_load(self.B_v, self.v_ring[stage], 17u, shader.row_major)), oh)
+                oh = coopmat_mul_add(coopmat_repack_c_to_a(self.A_ph, s1), coopmat_convert(self.B_vh, coopmat_load(self.B_v, self.v_ring[stage + 272u], 17u, shader.row_major)), oh)
+                oh = coopmat_mul_add(coopmat_repack_c_to_a(self.A_ph, s2), coopmat_convert(self.B_vh, coopmat_load(self.B_v, self.v_ring[stage + 544u], 17u, shader.row_major)), oh)
+                oh = coopmat_mul_add(coopmat_repack_c_to_a(self.A_ph, s3), coopmat_convert(self.B_vh, coopmat_load(self.B_v, self.v_ring[stage + 816u], 17u, shader.row_major)), oh)
+                o = coopmat_convert(self.C_o, oh)
+            } else {
+                o = coopmat_mul_add(coopmat_repack_c_to_a(self.A_p, s0), coopmat_load(self.B_v, self.v_ring[stage], 17u, shader.row_major), o)
+                o = coopmat_mul_add(coopmat_repack_c_to_a(self.A_p, s1), coopmat_load(self.B_v, self.v_ring[stage + 272u], 17u, shader.row_major), o)
+                o = coopmat_mul_add(coopmat_repack_c_to_a(self.A_p, s2), coopmat_load(self.B_v, self.v_ring[stage + 544u], 17u, shader.row_major), o)
+                o = coopmat_mul_add(coopmat_repack_c_to_a(self.A_p, s3), coopmat_load(self.B_v, self.v_ring[stage + 816u], 17u, shader.row_major), o)
+            }
+            // All warps are done with this stage before it is refilled.
+            workgroup_barrier()
+            tile += 1u
+        }
+
+        o = coopmat_row_scale(o, self.reciprocal(l))
+        // Columns head * 128 + 2 * (lane & 3) + 8b, as f32 pairs.
+        let c2 = u64(head * 64u + (lane & 3u))
+        let stride = u64(self.hidden >> 1u)
+        if lo < self.seq {
+            let at = u64(lo) * stride + c2
+                self.out2[at + u64(0)] = vec2f(coopmat_get(o, 0u), coopmat_get(o, 1u))
+                self.out2[at + u64(4)] = vec2f(coopmat_get(o, 4u), coopmat_get(o, 5u))
+                self.out2[at + u64(8)] = vec2f(coopmat_get(o, 8u), coopmat_get(o, 9u))
+                self.out2[at + u64(12)] = vec2f(coopmat_get(o, 12u), coopmat_get(o, 13u))
+                self.out2[at + u64(16)] = vec2f(coopmat_get(o, 16u), coopmat_get(o, 17u))
+                self.out2[at + u64(20)] = vec2f(coopmat_get(o, 20u), coopmat_get(o, 21u))
+                self.out2[at + u64(24)] = vec2f(coopmat_get(o, 24u), coopmat_get(o, 25u))
+                self.out2[at + u64(28)] = vec2f(coopmat_get(o, 28u), coopmat_get(o, 29u))
+                self.out2[at + u64(32)] = vec2f(coopmat_get(o, 32u), coopmat_get(o, 33u))
+                self.out2[at + u64(36)] = vec2f(coopmat_get(o, 36u), coopmat_get(o, 37u))
+                self.out2[at + u64(40)] = vec2f(coopmat_get(o, 40u), coopmat_get(o, 41u))
+                self.out2[at + u64(44)] = vec2f(coopmat_get(o, 44u), coopmat_get(o, 45u))
+                self.out2[at + u64(48)] = vec2f(coopmat_get(o, 48u), coopmat_get(o, 49u))
+                self.out2[at + u64(52)] = vec2f(coopmat_get(o, 52u), coopmat_get(o, 53u))
+                self.out2[at + u64(56)] = vec2f(coopmat_get(o, 56u), coopmat_get(o, 57u))
+                self.out2[at + u64(60)] = vec2f(coopmat_get(o, 60u), coopmat_get(o, 61u))
+        }
+        if hi < self.seq {
+            let at = u64(hi) * stride + c2
+                self.out2[at + u64(0)] = vec2f(coopmat_get(o, 2u), coopmat_get(o, 3u))
+                self.out2[at + u64(4)] = vec2f(coopmat_get(o, 6u), coopmat_get(o, 7u))
+                self.out2[at + u64(8)] = vec2f(coopmat_get(o, 10u), coopmat_get(o, 11u))
+                self.out2[at + u64(12)] = vec2f(coopmat_get(o, 14u), coopmat_get(o, 15u))
+                self.out2[at + u64(16)] = vec2f(coopmat_get(o, 18u), coopmat_get(o, 19u))
+                self.out2[at + u64(20)] = vec2f(coopmat_get(o, 22u), coopmat_get(o, 23u))
+                self.out2[at + u64(24)] = vec2f(coopmat_get(o, 26u), coopmat_get(o, 27u))
+                self.out2[at + u64(28)] = vec2f(coopmat_get(o, 30u), coopmat_get(o, 31u))
+                self.out2[at + u64(32)] = vec2f(coopmat_get(o, 34u), coopmat_get(o, 35u))
+                self.out2[at + u64(36)] = vec2f(coopmat_get(o, 38u), coopmat_get(o, 39u))
+                self.out2[at + u64(40)] = vec2f(coopmat_get(o, 42u), coopmat_get(o, 43u))
+                self.out2[at + u64(44)] = vec2f(coopmat_get(o, 46u), coopmat_get(o, 47u))
+                self.out2[at + u64(48)] = vec2f(coopmat_get(o, 50u), coopmat_get(o, 51u))
+                self.out2[at + u64(52)] = vec2f(coopmat_get(o, 54u), coopmat_get(o, 55u))
+                self.out2[at + u64(56)] = vec2f(coopmat_get(o, 58u), coopmat_get(o, 59u))
+                self.out2[at + u64(60)] = vec2f(coopmat_get(o, 62u), coopmat_get(o, 63u))
+        }
+    }
+}
+
+// ---- head_dim 64 (and the 64 / 128 split-V SDPA) -----------------------------------
+//
+// Every tensor is addressed as batch * batch_stride + head * head_stride +
+// row * row_stride; the q, k and v strides come in 16-byte words (multiples
+// of 8 halves), the output strides in elements. Token-major [rows, heads * 64]
+// is batch 0, head stride 64, row stride hidden. wide_v: V rows are 128 halves
+// (the RA SDPA's d_v = 128); output columns 0..64 go to `oa`, 64..128 to `ob`,
+// both at the output strides. Output: f32 pairs (out_f16 0) or f16 (out_f16 1;
+// as packed pairs when `packed`: even strides and 4-byte aligned bases).
+// Grid: [ceil(q_len / 128), heads, batch].
+let Fa2D64 = Fa2Frag{
+    workgroup_size: 256
+    out_f16: 0
+    wide_v: 0
+    A_q: shader.coopmat(f16, 16, 64, shader.matrix_a)
+    A_p: shader.coopmat(f16, 16, 16, shader.matrix_a)
+    B_k: shader.coopmat(f16, 64, 16, shader.matrix_b)
+    B_v: shader.coopmat(f16, 16, 64, shader.matrix_b)
+    C: shader.coopmat(f32, 16, 16, shader.matrix_accumulator)
+    C_o: shader.coopmat(f32, 16, 64, shader.matrix_accumulator)
+    q4: shader.buffer(vec4u)
+    k4: shader.buffer(vec4u)
+    v4: shader.buffer(vec4u)
+    oa2: shader.buffer_rw(vec2f)
+    oa32: shader.buffer_rw(u32)
+    oa16: shader.buffer_rw(u16)
+    ob32: shader.buffer_rw(u32)
+    ob16: shader.buffer_rw(u16)
+    // Two stages of 64 rows x 9 words; the V ring (two stages of 9 or, when
+    // wide, 17 words per row) is declared by the variants: a shared array
+    // takes its first declaration, so a variant cannot resize it.
+    k_ring: shader.workgroup(vec4u, 1152)
+    q_len: shader.uniform(u32)
+    kv_len: shader.uniform(u32)
+    q_bs: shader.uniform(u32)
+    q_hs: shader.uniform(u32)
+    q_rs: shader.uniform(u32)
+    k_bs: shader.uniform(u32)
+    k_hs: shader.uniform(u32)
+    k_rs: shader.uniform(u32)
+    v_bs: shader.uniform(u32)
+    v_hs: shader.uniform(u32)
+    v_rs: shader.uniform(u32)
+    o_bs: shader.uniform(u32)
+    o_hs: shader.uniform(u32)
+    o_rs: shader.uniform(u32)
+    packed: shader.uniform(u32)
+    scale_log2: shader.uniform(f32)
+    // 64 rows of 64 halves from word `base` (row stride `rs` words) into
+    // the K ring at `slot`: 4 threads per row, two copies each; rows past
+    // `rows` zero-fill. `from_q` selects the Q tensor (prologue).
+    copy_k: fn(from_q, slot, base, row0, rows, rs) {
+        let t = local_id().x
+        let r = t >> 2u
+        let c = (t & 3u) * 2u
+        let row = row0 + r
+        var n = 16u
+        var src_row = row
+        if row >= rows {
+            n = 0u
+            src_row = 0u
+        }
+        let src = base + u64(src_row) * u64(rs) + u64(c)
+        let dst = slot + r * 9u + c
+        if from_q != 0u {
+            async_copy_16(self.k_ring[dst], self.q4[src], n)
+            async_copy_16(self.k_ring[dst + 1u], self.q4[src + u64(1)], n)
+        } else {
+            async_copy_16(self.k_ring[dst], self.k4[src], n)
+            async_copy_16(self.k_ring[dst + 1u], self.k4[src + u64(1)], n)
+        }
+    }
+    // V rows: 8 words at pitch 9, or 16 words at pitch 17 when wide.
+    copy_v: fn(slot, base, row0) {
+        let t = local_id().x
+        let r = t >> 2u
+        let row = row0 + r
+        var n = 16u
+        var src_row = row
+        if row >= self.kv_len {
+            n = 0u
+            src_row = 0u
+        }
+        if self.wide_v != 0 {
+            let c = (t & 3u) * 4u
+            let src = base + u64(src_row) * u64(self.v_rs) + u64(c)
+            let dst = slot + r * 17u + c
+            async_copy_16(self.v_ring[dst], self.v4[src], n)
+            async_copy_16(self.v_ring[dst + 1u], self.v4[src + u64(1)], n)
+            async_copy_16(self.v_ring[dst + 2u], self.v4[src + u64(2)], n)
+            async_copy_16(self.v_ring[dst + 3u], self.v4[src + u64(3)], n)
+        } else {
+            let c = (t & 3u) * 2u
+            let src = base + u64(src_row) * u64(self.v_rs) + u64(c)
+            let dst = slot + r * 9u + c
+            async_copy_16(self.v_ring[dst], self.v4[src], n)
+            async_copy_16(self.v_ring[dst + 1u], self.v4[src + u64(1)], n)
+        }
+    }
+    masked: fn(x, key) {
+        var r = asfloat(4286578688u)
+        if key < self.kv_len {
+            r = x * self.scale_log2
+        }
+        return r
+    }
+    // One output pair at element offset `at` of oa (to_b 0) or ob.
+    put: fn(to_b, at, x, y) {
+        if self.out_f16 == 0 {
+            self.oa2[at >> u64(1)] = vec2f(x, y)
+        } else {
+            let word = pack_half2(vec2f(x, y))
+            if self.packed != 0u {
+                if to_b != 0u {
+                    self.ob32[at >> u64(1)] = word
+                } else {
+                    self.oa32[at >> u64(1)] = word
+                }
+            } else {
+                let first = u16(word & 65535u)
+                let second = u16(word >> 16u)
+                if to_b != 0u {
+                    self.ob16[at] = first
+                    self.ob16[at + u64(1)] = second
+                } else {
+                    self.oa16[at] = first
+                    self.oa16[at + u64(1)] = second
+                }
+            }
+        }
+    }
+    main: fn() {
+        let q0 = group_id().x * 128u
+        if q0 >= self.q_len {
+            return
+        }
+        let head = u64(group_id().y)
+        let batch = u64(group_id().z)
+        let q_base = batch * u64(self.q_bs) + head * u64(self.q_hs)
+        let k_base = batch * u64(self.k_bs) + head * u64(self.k_hs)
+        let v_base = batch * u64(self.v_bs) + head * u64(self.v_hs)
+        let warp = local_id().x >> 5u
+        let lane = subgroup_lane()
+        self.copy_k(1u, 0u, q_base, q0, self.q_len, self.q_rs)
+        self.copy_k(1u, 576u, q_base, q0 + 64u, self.q_len, self.q_rs)
+        async_commit()
+        async_wait(0u)
+        workgroup_barrier()
+        let qa = coopmat_load(self.A_q, self.k_ring[(warp >> 2u) * 576u + (warp & 3u) * 144u], 9u, shader.row_major)
+        workgroup_barrier()
+
+        var o = coopmat_fill(self.C_o, 0.0)
+        let ninf = asfloat(4286578688u)
+        var m = vec2f(ninf, ninf)
+        var l = vec2f(0.0, 0.0)
+        let tiles = (self.kv_len + 63u) >> 6u
+        // V ring stage size in words.
+        var vstage = 576u
+        if self.wide_v != 0 {
+            vstage = 1088u
+        }
+        self.copy_k(0u, 0u, k_base, 0u, self.kv_len, self.k_rs)
+        self.copy_v(0u, v_base, 0u)
+        async_commit()
+        var tile = 0u
+        while tile < tiles {
+            let k0 = tile * 64u
+            let odd = tile & 1u
+            let ks = odd * 576u
+            let vs = odd * vstage
+            if tile + 1u < tiles {
+                self.copy_k(0u, 576u - ks, k_base, k0 + 64u, self.kv_len, self.k_rs)
+                self.copy_v(vstage - vs, v_base, k0 + 64u)
+                async_commit()
+                async_wait(1u)
+            } else {
+                async_wait(0u)
+            }
+            workgroup_barrier()
+
+            var s0 = coopmat_mul_add(qa, coopmat_load(self.B_k, self.k_ring[ks], 9u, shader.column_major), coopmat_fill(self.C, 0.0))
+            var s1 = coopmat_mul_add(qa, coopmat_load(self.B_k, self.k_ring[ks + 144u], 9u, shader.column_major), coopmat_fill(self.C, 0.0))
+            var s2 = coopmat_mul_add(qa, coopmat_load(self.B_k, self.k_ring[ks + 288u], 9u, shader.column_major), coopmat_fill(self.C, 0.0))
+            var s3 = coopmat_mul_add(qa, coopmat_load(self.B_k, self.k_ring[ks + 432u], 9u, shader.column_major), coopmat_fill(self.C, 0.0))
+            if k0 + 64u <= self.kv_len {
+                s0 = coopmat_scale(s0, self.scale_log2)
+                s1 = coopmat_scale(s1, self.scale_log2)
+                s2 = coopmat_scale(s2, self.scale_log2)
+                s3 = coopmat_scale(s3, self.scale_log2)
+            } else {
+                let key0 = k0 + (lane & 3u) * 2u
+                let key1 = key0 + 16u
+                let key2 = key0 + 32u
+                let key3 = key0 + 48u
+                s0 = coopmat_set(s0, 0u, self.masked(coopmat_get(s0, 0u), key0))
+                s0 = coopmat_set(s0, 1u, self.masked(coopmat_get(s0, 1u), key0 + 1u))
+                s0 = coopmat_set(s0, 2u, self.masked(coopmat_get(s0, 2u), key0))
+                s0 = coopmat_set(s0, 3u, self.masked(coopmat_get(s0, 3u), key0 + 1u))
+                s0 = coopmat_set(s0, 4u, self.masked(coopmat_get(s0, 4u), key0 + 8u))
+                s0 = coopmat_set(s0, 5u, self.masked(coopmat_get(s0, 5u), key0 + 9u))
+                s0 = coopmat_set(s0, 6u, self.masked(coopmat_get(s0, 6u), key0 + 8u))
+                s0 = coopmat_set(s0, 7u, self.masked(coopmat_get(s0, 7u), key0 + 9u))
+                s1 = coopmat_set(s1, 0u, self.masked(coopmat_get(s1, 0u), key1))
+                s1 = coopmat_set(s1, 1u, self.masked(coopmat_get(s1, 1u), key1 + 1u))
+                s1 = coopmat_set(s1, 2u, self.masked(coopmat_get(s1, 2u), key1))
+                s1 = coopmat_set(s1, 3u, self.masked(coopmat_get(s1, 3u), key1 + 1u))
+                s1 = coopmat_set(s1, 4u, self.masked(coopmat_get(s1, 4u), key1 + 8u))
+                s1 = coopmat_set(s1, 5u, self.masked(coopmat_get(s1, 5u), key1 + 9u))
+                s1 = coopmat_set(s1, 6u, self.masked(coopmat_get(s1, 6u), key1 + 8u))
+                s1 = coopmat_set(s1, 7u, self.masked(coopmat_get(s1, 7u), key1 + 9u))
+                s2 = coopmat_set(s2, 0u, self.masked(coopmat_get(s2, 0u), key2))
+                s2 = coopmat_set(s2, 1u, self.masked(coopmat_get(s2, 1u), key2 + 1u))
+                s2 = coopmat_set(s2, 2u, self.masked(coopmat_get(s2, 2u), key2))
+                s2 = coopmat_set(s2, 3u, self.masked(coopmat_get(s2, 3u), key2 + 1u))
+                s2 = coopmat_set(s2, 4u, self.masked(coopmat_get(s2, 4u), key2 + 8u))
+                s2 = coopmat_set(s2, 5u, self.masked(coopmat_get(s2, 5u), key2 + 9u))
+                s2 = coopmat_set(s2, 6u, self.masked(coopmat_get(s2, 6u), key2 + 8u))
+                s2 = coopmat_set(s2, 7u, self.masked(coopmat_get(s2, 7u), key2 + 9u))
+                s3 = coopmat_set(s3, 0u, self.masked(coopmat_get(s3, 0u), key3))
+                s3 = coopmat_set(s3, 1u, self.masked(coopmat_get(s3, 1u), key3 + 1u))
+                s3 = coopmat_set(s3, 2u, self.masked(coopmat_get(s3, 2u), key3))
+                s3 = coopmat_set(s3, 3u, self.masked(coopmat_get(s3, 3u), key3 + 1u))
+                s3 = coopmat_set(s3, 4u, self.masked(coopmat_get(s3, 4u), key3 + 8u))
+                s3 = coopmat_set(s3, 5u, self.masked(coopmat_get(s3, 5u), key3 + 9u))
+                s3 = coopmat_set(s3, 6u, self.masked(coopmat_get(s3, 6u), key3 + 8u))
+                s3 = coopmat_set(s3, 7u, self.masked(coopmat_get(s3, 7u), key3 + 9u))
+            }
+
+            let x0 = vec2f(self.max4(coopmat_get(s0, 0u), coopmat_get(s0, 1u), coopmat_get(s0, 4u), coopmat_get(s0, 5u)), self.max4(coopmat_get(s0, 2u), coopmat_get(s0, 3u), coopmat_get(s0, 6u), coopmat_get(s0, 7u)))
+            let x1 = vec2f(self.max4(coopmat_get(s1, 0u), coopmat_get(s1, 1u), coopmat_get(s1, 4u), coopmat_get(s1, 5u)), self.max4(coopmat_get(s1, 2u), coopmat_get(s1, 3u), coopmat_get(s1, 6u), coopmat_get(s1, 7u)))
+            let x2 = vec2f(self.max4(coopmat_get(s2, 0u), coopmat_get(s2, 1u), coopmat_get(s2, 4u), coopmat_get(s2, 5u)), self.max4(coopmat_get(s2, 2u), coopmat_get(s2, 3u), coopmat_get(s2, 6u), coopmat_get(s2, 7u)))
+            let x3 = vec2f(self.max4(coopmat_get(s3, 0u), coopmat_get(s3, 1u), coopmat_get(s3, 4u), coopmat_get(s3, 5u)), self.max4(coopmat_get(s3, 2u), coopmat_get(s3, 3u), coopmat_get(s3, 6u), coopmat_get(s3, 7u)))
+            let m_new = max(m, self.quad_max(max(max(x0, x1), max(x2, x3))))
+            let base = self.exp_base(m_new)
+            let rescale = vec2f(exp2(m.x - base.x), exp2(m.y - base.y))
+            s0 = coopmat_set(s0, 0u, exp2(coopmat_get(s0, 0u) - base.x))
+            s0 = coopmat_set(s0, 1u, exp2(coopmat_get(s0, 1u) - base.x))
+            s0 = coopmat_set(s0, 2u, exp2(coopmat_get(s0, 2u) - base.y))
+            s0 = coopmat_set(s0, 3u, exp2(coopmat_get(s0, 3u) - base.y))
+            s0 = coopmat_set(s0, 4u, exp2(coopmat_get(s0, 4u) - base.x))
+            s0 = coopmat_set(s0, 5u, exp2(coopmat_get(s0, 5u) - base.x))
+            s0 = coopmat_set(s0, 6u, exp2(coopmat_get(s0, 6u) - base.y))
+            s0 = coopmat_set(s0, 7u, exp2(coopmat_get(s0, 7u) - base.y))
+            s1 = coopmat_set(s1, 0u, exp2(coopmat_get(s1, 0u) - base.x))
+            s1 = coopmat_set(s1, 1u, exp2(coopmat_get(s1, 1u) - base.x))
+            s1 = coopmat_set(s1, 2u, exp2(coopmat_get(s1, 2u) - base.y))
+            s1 = coopmat_set(s1, 3u, exp2(coopmat_get(s1, 3u) - base.y))
+            s1 = coopmat_set(s1, 4u, exp2(coopmat_get(s1, 4u) - base.x))
+            s1 = coopmat_set(s1, 5u, exp2(coopmat_get(s1, 5u) - base.x))
+            s1 = coopmat_set(s1, 6u, exp2(coopmat_get(s1, 6u) - base.y))
+            s1 = coopmat_set(s1, 7u, exp2(coopmat_get(s1, 7u) - base.y))
+            s2 = coopmat_set(s2, 0u, exp2(coopmat_get(s2, 0u) - base.x))
+            s2 = coopmat_set(s2, 1u, exp2(coopmat_get(s2, 1u) - base.x))
+            s2 = coopmat_set(s2, 2u, exp2(coopmat_get(s2, 2u) - base.y))
+            s2 = coopmat_set(s2, 3u, exp2(coopmat_get(s2, 3u) - base.y))
+            s2 = coopmat_set(s2, 4u, exp2(coopmat_get(s2, 4u) - base.x))
+            s2 = coopmat_set(s2, 5u, exp2(coopmat_get(s2, 5u) - base.x))
+            s2 = coopmat_set(s2, 6u, exp2(coopmat_get(s2, 6u) - base.y))
+            s2 = coopmat_set(s2, 7u, exp2(coopmat_get(s2, 7u) - base.y))
+            s3 = coopmat_set(s3, 0u, exp2(coopmat_get(s3, 0u) - base.x))
+            s3 = coopmat_set(s3, 1u, exp2(coopmat_get(s3, 1u) - base.x))
+            s3 = coopmat_set(s3, 2u, exp2(coopmat_get(s3, 2u) - base.y))
+            s3 = coopmat_set(s3, 3u, exp2(coopmat_get(s3, 3u) - base.y))
+            s3 = coopmat_set(s3, 4u, exp2(coopmat_get(s3, 4u) - base.x))
+            s3 = coopmat_set(s3, 5u, exp2(coopmat_get(s3, 5u) - base.x))
+            s3 = coopmat_set(s3, 6u, exp2(coopmat_get(s3, 6u) - base.y))
+            s3 = coopmat_set(s3, 7u, exp2(coopmat_get(s3, 7u) - base.y))
+            let y0 = vec2f(self.sum4(coopmat_get(s0, 0u), coopmat_get(s0, 1u), coopmat_get(s0, 4u), coopmat_get(s0, 5u)), self.sum4(coopmat_get(s0, 2u), coopmat_get(s0, 3u), coopmat_get(s0, 6u), coopmat_get(s0, 7u)))
+            let y1 = vec2f(self.sum4(coopmat_get(s1, 0u), coopmat_get(s1, 1u), coopmat_get(s1, 4u), coopmat_get(s1, 5u)), self.sum4(coopmat_get(s1, 2u), coopmat_get(s1, 3u), coopmat_get(s1, 6u), coopmat_get(s1, 7u)))
+            let y2 = vec2f(self.sum4(coopmat_get(s2, 0u), coopmat_get(s2, 1u), coopmat_get(s2, 4u), coopmat_get(s2, 5u)), self.sum4(coopmat_get(s2, 2u), coopmat_get(s2, 3u), coopmat_get(s2, 6u), coopmat_get(s2, 7u)))
+            let y3 = vec2f(self.sum4(coopmat_get(s3, 0u), coopmat_get(s3, 1u), coopmat_get(s3, 4u), coopmat_get(s3, 5u)), self.sum4(coopmat_get(s3, 2u), coopmat_get(s3, 3u), coopmat_get(s3, 6u), coopmat_get(s3, 7u)))
+            l = l * rescale + self.quad_sum((y0 + y1) + (y2 + y3))
+            m = m_new
+            o = coopmat_row_scale(o, rescale)
+            if self.wide_v != 0 {
+                o = coopmat_mul_add(coopmat_repack_c_to_a(self.A_p, s0), coopmat_load(self.B_v, self.v_ring[vs], 17u, shader.row_major), o)
+                o = coopmat_mul_add(coopmat_repack_c_to_a(self.A_p, s1), coopmat_load(self.B_v, self.v_ring[vs + 272u], 17u, shader.row_major), o)
+                o = coopmat_mul_add(coopmat_repack_c_to_a(self.A_p, s2), coopmat_load(self.B_v, self.v_ring[vs + 544u], 17u, shader.row_major), o)
+                o = coopmat_mul_add(coopmat_repack_c_to_a(self.A_p, s3), coopmat_load(self.B_v, self.v_ring[vs + 816u], 17u, shader.row_major), o)
+            } else {
+                o = coopmat_mul_add(coopmat_repack_c_to_a(self.A_p, s0), coopmat_load(self.B_v, self.v_ring[vs], 9u, shader.row_major), o)
+                o = coopmat_mul_add(coopmat_repack_c_to_a(self.A_p, s1), coopmat_load(self.B_v, self.v_ring[vs + 144u], 9u, shader.row_major), o)
+                o = coopmat_mul_add(coopmat_repack_c_to_a(self.A_p, s2), coopmat_load(self.B_v, self.v_ring[vs + 288u], 9u, shader.row_major), o)
+                o = coopmat_mul_add(coopmat_repack_c_to_a(self.A_p, s3), coopmat_load(self.B_v, self.v_ring[vs + 432u], 9u, shader.row_major), o)
+            }
+            workgroup_barrier()
+            tile += 1u
+        }
+
+        o = coopmat_row_scale(o, self.reciprocal(l))
+        let lo = q0 + warp * 16u + (lane >> 2u)
+        let hi = lo + 8u
+        let col = u64((lane & 3u) * 2u)
+        let o_base = batch * u64(self.o_bs) + head * u64(self.o_hs) + col
+        let rs = u64(self.o_rs)
+        if lo < self.q_len {
+            let at = o_base + u64(lo) * rs
+            self.put(0u, at + u64(0), coopmat_get(o, 0u), coopmat_get(o, 1u))
+            self.put(0u, at + u64(8), coopmat_get(o, 4u), coopmat_get(o, 5u))
+            self.put(0u, at + u64(16), coopmat_get(o, 8u), coopmat_get(o, 9u))
+            self.put(0u, at + u64(24), coopmat_get(o, 12u), coopmat_get(o, 13u))
+            self.put(0u, at + u64(32), coopmat_get(o, 16u), coopmat_get(o, 17u))
+            self.put(0u, at + u64(40), coopmat_get(o, 20u), coopmat_get(o, 21u))
+            self.put(0u, at + u64(48), coopmat_get(o, 24u), coopmat_get(o, 25u))
+            self.put(0u, at + u64(56), coopmat_get(o, 28u), coopmat_get(o, 29u))
+            if self.wide_v != 0 {
+                self.put(1u, at + u64(0), coopmat_get(o, 32u), coopmat_get(o, 33u))
+                self.put(1u, at + u64(8), coopmat_get(o, 36u), coopmat_get(o, 37u))
+                self.put(1u, at + u64(16), coopmat_get(o, 40u), coopmat_get(o, 41u))
+                self.put(1u, at + u64(24), coopmat_get(o, 44u), coopmat_get(o, 45u))
+                self.put(1u, at + u64(32), coopmat_get(o, 48u), coopmat_get(o, 49u))
+                self.put(1u, at + u64(40), coopmat_get(o, 52u), coopmat_get(o, 53u))
+                self.put(1u, at + u64(48), coopmat_get(o, 56u), coopmat_get(o, 57u))
+                self.put(1u, at + u64(56), coopmat_get(o, 60u), coopmat_get(o, 61u))
+            }
+        }
+        if hi < self.q_len {
+            let at = o_base + u64(hi) * rs
+            self.put(0u, at + u64(0), coopmat_get(o, 2u), coopmat_get(o, 3u))
+            self.put(0u, at + u64(8), coopmat_get(o, 6u), coopmat_get(o, 7u))
+            self.put(0u, at + u64(16), coopmat_get(o, 10u), coopmat_get(o, 11u))
+            self.put(0u, at + u64(24), coopmat_get(o, 14u), coopmat_get(o, 15u))
+            self.put(0u, at + u64(32), coopmat_get(o, 18u), coopmat_get(o, 19u))
+            self.put(0u, at + u64(40), coopmat_get(o, 22u), coopmat_get(o, 23u))
+            self.put(0u, at + u64(48), coopmat_get(o, 26u), coopmat_get(o, 27u))
+            self.put(0u, at + u64(56), coopmat_get(o, 30u), coopmat_get(o, 31u))
+            if self.wide_v != 0 {
+                self.put(1u, at + u64(0), coopmat_get(o, 34u), coopmat_get(o, 35u))
+                self.put(1u, at + u64(8), coopmat_get(o, 38u), coopmat_get(o, 39u))
+                self.put(1u, at + u64(16), coopmat_get(o, 42u), coopmat_get(o, 43u))
+                self.put(1u, at + u64(24), coopmat_get(o, 46u), coopmat_get(o, 47u))
+                self.put(1u, at + u64(32), coopmat_get(o, 50u), coopmat_get(o, 51u))
+                self.put(1u, at + u64(40), coopmat_get(o, 54u), coopmat_get(o, 55u))
+                self.put(1u, at + u64(48), coopmat_get(o, 58u), coopmat_get(o, 59u))
+                self.put(1u, at + u64(56), coopmat_get(o, 62u), coopmat_get(o, 63u))
+            }
+        }
+    }
+}
+
+let Fa2D64Narrow = Fa2D64{v_ring: shader.workgroup(vec4u, 1152)}
+
+{
+    // f16 operands: plain, cross and causal attention.
+    fa2_d128_f16: Fa2D128{}
+    fa2_d128_f16_causal: Fa2D128{causal: 1}
+    // bf16 operands: cross / GQA, causal, sliding window and the f16 MMA
+    // precisions of the GQA path (1: P V on f16, 2: Q K and P V on f16).
+    fa2_d128_bf16: Fa2D128{A_q: shader.coopmat(shader.bf16, 16, 128, shader.matrix_a) A_p: shader.coopmat(shader.bf16, 16, 16, shader.matrix_a) B_k: shader.coopmat(shader.bf16, 128, 16, shader.matrix_b) B_v: shader.coopmat(shader.bf16, 16, 128, shader.matrix_b)}
+    fa2_d128_bf16_causal: Fa2D128{causal: 1 A_q: shader.coopmat(shader.bf16, 16, 128, shader.matrix_a) A_p: shader.coopmat(shader.bf16, 16, 16, shader.matrix_a) B_k: shader.coopmat(shader.bf16, 128, 16, shader.matrix_b) B_v: shader.coopmat(shader.bf16, 16, 128, shader.matrix_b)}
+    fa2_d128_bf16_window: Fa2D128{windowed: 1 A_q: shader.coopmat(shader.bf16, 16, 128, shader.matrix_a) A_p: shader.coopmat(shader.bf16, 16, 16, shader.matrix_a) B_k: shader.coopmat(shader.bf16, 128, 16, shader.matrix_b) B_v: shader.coopmat(shader.bf16, 16, 128, shader.matrix_b)}
+    fa2_d128_bf16_pv16: Fa2D128{pv_f16: 1 A_q: shader.coopmat(shader.bf16, 16, 128, shader.matrix_a) A_p: shader.coopmat(shader.bf16, 16, 16, shader.matrix_a) B_k: shader.coopmat(shader.bf16, 128, 16, shader.matrix_b) B_v: shader.coopmat(shader.bf16, 16, 128, shader.matrix_b)}
+    fa2_d128_bf16_pv16_causal: Fa2D128{causal: 1 pv_f16: 1 A_q: shader.coopmat(shader.bf16, 16, 128, shader.matrix_a) A_p: shader.coopmat(shader.bf16, 16, 16, shader.matrix_a) B_k: shader.coopmat(shader.bf16, 128, 16, shader.matrix_b) B_v: shader.coopmat(shader.bf16, 16, 128, shader.matrix_b)}
+    fa2_d128_bf16_qkpv16: Fa2D128{qk_f16: 1 pv_f16: 1 A_q: shader.coopmat(shader.bf16, 16, 128, shader.matrix_a) A_p: shader.coopmat(shader.bf16, 16, 16, shader.matrix_a) B_k: shader.coopmat(shader.bf16, 128, 16, shader.matrix_b) B_v: shader.coopmat(shader.bf16, 16, 128, shader.matrix_b)}
+    fa2_d128_bf16_qkpv16_causal: Fa2D128{causal: 1 qk_f16: 1 pv_f16: 1 A_q: shader.coopmat(shader.bf16, 16, 128, shader.matrix_a) A_p: shader.coopmat(shader.bf16, 16, 16, shader.matrix_a) B_k: shader.coopmat(shader.bf16, 128, 16, shader.matrix_b) B_v: shader.coopmat(shader.bf16, 16, 128, shader.matrix_b)}
+    // head_dim 64: f16 -> f32 (SAM3), bf16 -> f32 (SkinTokens), the f16
+    // SDPA and the d_v 128 SDPA.
+    fa2_d64_f16: Fa2D64Narrow{}
+    fa2_d64_bf16: Fa2D64Narrow{A_q: shader.coopmat(shader.bf16, 16, 64, shader.matrix_a) A_p: shader.coopmat(shader.bf16, 16, 16, shader.matrix_a) B_k: shader.coopmat(shader.bf16, 64, 16, shader.matrix_b) B_v: shader.coopmat(shader.bf16, 16, 64, shader.matrix_b)}
+    sdpa_d64_f16: Fa2D64Narrow{out_f16: 1}
+    sdpa_d64v128_f16: Fa2D64{out_f16: 1 wide_v: 1 B_v: shader.coopmat(f16, 16, 128, shader.matrix_b) C_o: shader.coopmat(f32, 16, 128, shader.matrix_accumulator) v_ring: shader.workgroup(vec4u, 2176)}
+}

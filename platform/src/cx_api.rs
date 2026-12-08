@@ -447,6 +447,18 @@ pub enum CxOsOp {
         op: crate::storage::StorageOp,
         error: crate::storage::StorageError,
     },
+    /// Bytes for the page that hosts this web app, on `channel` (its `hostBridge`; the
+    /// answer side of `Event::WebHostBytes`). `Cx::send_web_host_bytes` queues it.
+    #[cfg(target_arch = "wasm32")]
+    SendWebHostBytes { channel: u32, bytes: Vec<u8> },
+    /// The picture the hosting page holds for `slot` (a decoded video frame it handed to the
+    /// WebGL host) goes into the texture; `Cx::bind_external_video_frame` queues it.
+    #[cfg(target_arch = "wasm32")]
+    BindExternalVideoFrame { slot: u32, texture_id: TextureId },
+    /// The picture the hosting page holds for `slot` is let go unshown;
+    /// `Cx::release_external_video_slot` queues it.
+    #[cfg(target_arch = "wasm32")]
+    ReleaseExternalVideoSlot { slot: u32 },
 
     PrepareVideoPlayback(
         LiveId,
@@ -603,6 +615,12 @@ impl CxOsOp {
             Self::StorageRequest(..) => "StorageRequest",
             #[cfg(target_arch = "wasm32")]
             Self::StorageRequestError { .. } => "StorageRequestError",
+            #[cfg(target_arch = "wasm32")]
+            Self::SendWebHostBytes { .. } => "SendWebHostBytes",
+            #[cfg(target_arch = "wasm32")]
+            Self::BindExternalVideoFrame { .. } => "BindExternalVideoFrame",
+            #[cfg(target_arch = "wasm32")]
+            Self::ReleaseExternalVideoSlot { .. } => "ReleaseExternalVideoSlot",
 
             Self::NativeLayerCreate { .. } => "NativeLayerCreate",
             Self::NativeLayerOp { .. } => "NativeLayerOp",
@@ -1665,7 +1683,7 @@ impl Cx {
         was_handled
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "macos", target_os = "windows"))]
     pub(crate) fn handle_termination_signal(&mut self) {
         if crate::os::termination_signal::take_requested() {
             self.request_quit(QuitReason::Signal);
@@ -1936,10 +1954,16 @@ impl Cx {
             self.keyboard.is_text_ime_hide_deferred = false;
             self.ime_area = area;
             self.ime_area_scope = self.ime_scope;
+            // An in-app soft keyboard reads this mirror; a read-only field or one that asks for
+            // no keyboard (`InputMode::None`) shows the caret only, as on the OS keyboards.
+            let visible = !config.is_read_only
+                && config.soft_keyboard.input_mode != crate::ime::InputMode::None;
+            self.keyboard.ime_visible = visible;
+            self.keyboard.ime_config = config;
+            self.keyboard.ime_cursor_rect = cursor_rect;
             let rect = area.rect(self);
             self.publish_hosted_ime(crate::ime::HostedImeState {
-                visible: !config.is_read_only
-                    && config.soft_keyboard.input_mode != crate::ime::InputMode::None,
+                visible,
                 input_mode: config.soft_keyboard.input_mode,
                 return_key: config.soft_keyboard.return_key_type,
                 multiline: config.is_multiline,
@@ -1948,6 +1972,11 @@ impl Cx {
                 width: rect.size.x,
                 height: rect.size.y,
             });
+            // On the web the in-app keyboard is the only soft keyboard: the browser's never opens.
+            #[cfg(target_arch = "wasm32")]
+            if self.keyboard.uses_renderstack_keyboard() {
+                return;
+            }
             self.platform_ops
                 .push_back(CxOsOp::ShowTextIME(area, cursor_rect, config));
         }
@@ -1959,6 +1988,28 @@ impl Cx {
         selection: Range<CharOffset>,
         composition: Option<Range<CharOffset>>,
     ) {
+        // `Hit::KeyFocus` syncs before the focused widget's draw calls `show_text_ime_with_config`,
+        // when `key_focus` is already the new field and `ime_area` still holds the previous one.
+        // Fall back to `ime_area` for callers that show the IME without setting key focus.
+        let owner = if !self.keyboard.key_focus.is_empty() {
+            self.keyboard.key_focus
+        } else {
+            self.ime_area
+        };
+        // The mirror's revision moves only when what it holds changes: a field syncs on every
+        // draw, and a keyboard that resets its prediction on a new revision must not on a redraw.
+        let state = &mut self.keyboard.ime_text_state;
+        if state.text != text
+            || state.selection != selection
+            || state.composition != composition
+            || self.keyboard.ime_text_synced_area != owner
+        {
+            state.text.clone_from(&text);
+            state.selection = selection.clone();
+            state.composition = composition.clone();
+            state.revision += 1;
+            self.keyboard.ime_text_synced_area = owner;
+        }
         self.platform_ops.push_back(CxOsOp::SyncImeState {
             text,
             selection,
@@ -1992,9 +2043,32 @@ impl Cx {
     fn flush_text_ime_hide(&mut self) {
         if self.keyboard.is_text_ime_hide_deferred && !self.fingers.is_touch_press_held() {
             self.keyboard.is_text_ime_hide_deferred = false;
+            self.keyboard.ime_visible = false;
             self.publish_hosted_ime(crate::ime::HostedImeState::default());
             self.platform_ops.push_back(CxOsOp::HideTextIME);
         }
+    }
+
+    /// Forces the in-app (renderstack) soft keyboard on or off as the input path, or with `None`
+    /// leaves it to the platform (a touch browser, `MAKEPAD_VIRTUAL_KEYBOARD=1`). For tests and
+    /// for trying the keyboard on a desktop.
+    pub fn set_virtual_keyboard_override(&mut self, enabled: Option<bool>) {
+        self.keyboard.renderstack_keyboard_override = enabled;
+    }
+
+    /// The app's own words (mentions, channels, recent words) for the in-app soft keyboard's
+    /// predictions. Its revision moves only when the words change.
+    pub fn set_ime_vocabulary(&mut self, vocabulary: crate::ime::ImeVocabulary) {
+        if self.keyboard.ime_vocabulary != vocabulary {
+            self.keyboard.ime_vocabulary = vocabulary;
+            self.keyboard.ime_vocabulary_revision += 1;
+        }
+    }
+
+    /// Queues `event` to be dispatched as if the platform sent it, right after the event being
+    /// handled (and its actions' handlers) return: an in-app soft keyboard types with it.
+    pub fn push_synthetic_event(&mut self, event: Event) {
+        self.pending_synthetic_events.push_back(event);
     }
 
     /// Ends a touch update after it was dispatched.
@@ -2015,6 +2089,7 @@ impl Cx {
     pub fn text_ime_was_dismissed(&mut self) {
         self.publish_hosted_ime(crate::ime::HostedImeState::default());
         self.keyboard.is_text_ime_hide_deferred = false;
+        self.keyboard.ime_visible = false;
         self.keyboard.set_text_ime_dismissed();
         // A focused TextInput re-pushes ShowTextIME on every draw, so a show op
         // queued by a frame drawn just before this dismissal landed can still be
@@ -3091,6 +3166,16 @@ impl Cx {
         self.ime_area_scope
     }
 
+    /// The area that last showed the text IME (`show_text_ime` / `show_text_ime_with_config`).
+    pub fn ime_area(&self) -> Area {
+        self.ime_area
+    }
+
+    /// Whether `keyboard.ime_text_state()` was synced by the current non-empty `ime_area`.
+    pub fn is_ime_text_synced(&self) -> bool {
+        !self.ime_area.is_empty() && self.keyboard.ime_text_synced_area == self.ime_area
+    }
+
     pub fn update_area_refs(&mut self, old_area: Area, new_area: Area) -> Area {
         if old_area == Area::Empty {
             return new_area;
@@ -3112,6 +3197,18 @@ impl Cx {
     /// Like [`Self::set_key_focus`], for focus the user gave, e.g., by pressing on `focus_area` or tabbing to it.
     pub fn set_key_focus_from_user(&mut self, focus_area: Area) {
         self.keyboard.set_key_focus_from_user(focus_area);
+        // A finger that gives a field its focus wants the in-app soft keyboard back, also after a
+        // hardware keyboard took over (an iPad's keyboard case, a Bluetooth one): its next key says
+        // it is there again.
+        if self.keyboard.uses_renderstack_keyboard()
+            && self.fingers.has_touch_capture()
+            && self.keyboard.has_physical_keyboard
+        {
+            self.keyboard.has_physical_keyboard = false;
+            self.push_synthetic_event(Event::PhysicalKeyboard(crate::event::PhysicalKeyboardEvent {
+                connected: false,
+            }));
+        }
     }
 
     /// Gives `focus_area` the key focus back, as the user's if `is_from_user`,
@@ -3681,83 +3778,15 @@ pub fn can_play_type(mime: &str) -> &'static str {
 }
 
 #[cfg(test)]
-mod stale_window_tests {
-    use super::*;
-    use crate::window::WindowHandle;
+#[path = "cx_api_stale_window_tests.rs"]
+mod stale_window_tests;
 
-    #[test]
-    fn immutable_global_accessor_is_optional_and_preserves_the_value() {
-        let mut cx = Cx::new(Box::new(|_cx: &mut Cx, _event: &Event| {}));
-        assert_eq!(cx.get_global_ref::<u64>(), None);
-        cx.set_global(41_u64);
-        assert_eq!(cx.get_global_ref::<u64>(), Some(&41));
-    }
-
-    /// A window the HAL reports at 930×848 points and dpi 2 whose app
-    /// shrank its own dpi to 1.6: it lays out 1.25× larger, and a host
-    /// pointer at (100, 100) must land at (125, 125) in its points.
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn a_hosted_window_with_a_dpi_override_lays_out_larger_and_remaps_the_host_pointer() {
-        let mut cx = Cx::new(Box::new(|_cx: &mut Cx, _event: &Event| {}));
-        let window = WindowHandle::new(&mut cx);
-        let window_id = window.window_id();
-        cx.windows[window_id].is_created = true;
-        let restore = makepad_hal::window_state::RESTORE;
-        cx.hal_window_geom(window_id, dvec2(0.0, 0.0), dvec2(930.0, 848.0), 2.0, restore);
-        assert_eq!(cx.windows[window_id].window_geom.inner_size, dvec2(930.0, 848.0));
-        cx.windows[window_id].dpi_override = Some(1.6);
-        cx.hal_window_geom(window_id, dvec2(0.0, 0.0), dvec2(930.0, 848.0), 2.0, restore);
-        let again = cx.windows[window_id].window_geom.clone();
-        assert!(
-            (again.inner_size.x - 1162.5).abs() < 1e-9,
-            "{:?}",
-            again.inner_size
-        );
-        assert!((again.inner_size.y - 1060.0).abs() < 1e-9);
-        assert_eq!(again.dpi_factor, 1.6);
-        let mut pos = dvec2(100.0, 100.0);
-        cx.dpi_override_scale(&mut pos, window_id);
-        assert!(
-            (pos.x - 125.0).abs() < 1e-9 && (pos.y - 125.0).abs() < 1e-9,
-            "{pos:?}"
-        );
-        // The host's point (900, 800) is still inside the window: containment is in host points.
-        let (hit, origin) = cx.windows.window_id_contains(dvec2(900.0, 800.0));
-        assert_eq!(hit, window_id);
-        assert_eq!(origin, dvec2(0.0, 0.0));
-    }
-
-    #[test]
-    fn dpi_override_ignores_closed_and_out_of_range_windows() {
-        let mut cx = Cx::new(Box::new(|_cx: &mut Cx, _event: &Event| {}));
-        let window = WindowHandle::new(&mut cx);
-        let window_id = window.window_id();
-        cx.windows[window_id].is_created = true;
-        cx.windows[window_id].os_dpi_factor = Some(2.0);
-        cx.windows[window_id].dpi_override = Some(1.0);
-
-        let mut live_pos = dvec2(12.0, 8.0);
-        cx.dpi_override_scale(&mut live_pos, window_id);
-        assert_eq!(live_pos, dvec2(24.0, 16.0));
-
-        cx.windows[window_id].is_created = false;
-        let mut closed_pos = dvec2(12.0, 8.0);
-        cx.dpi_override_scale(&mut closed_pos, window_id);
-        assert_eq!(closed_pos, dvec2(12.0, 8.0));
-
-        let mut stale_pos = dvec2(12.0, 8.0);
-        cx.dpi_override_scale(&mut stale_pos, WindowId(usize::MAX, u64::MAX));
-        assert_eq!(stale_pos, dvec2(12.0, 8.0));
-    }
-}
-
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "windows", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", all(target_os = "linux", not(makepad_os)), target_os = "windows", target_os = "android"))]
 fn can_play_type_impl(mime: &str) -> &'static str {
     makepad_hal::can_play_type(mime)
 }
 
-#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "windows", target_os = "android")))]
+#[cfg(not(any(target_vendor = "apple", all(target_os = "linux", not(makepad_os)), target_os = "windows", target_os = "android")))]
 fn can_play_type_impl(_mime: &str) -> &'static str { "" }
 
 #[macro_export]
@@ -3799,111 +3828,8 @@ macro_rules! register_component_factory {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn app_badge_coalesces_to_last_label() {
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        cx.take_platform_ops();
-        cx.set_app_badge(Some("1".into()));
-        cx.set_app_badge(Some("2".into()));
-        assert_eq!(cx.take_platform_ops(), vec![CxOsOp::SetAppBadge(Some("2".into()))]);
-    }
-
-    #[test]
-    fn attention_requests_coalesce_to_one() {
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        cx.take_platform_ops();
-        cx.request_attention();
-        cx.request_attention();
-        assert_eq!(cx.take_platform_ops(), vec![CxOsOp::RequestAttention]);
-
-        cx.script_data.std.set_grants(HostGrants::ALL.without(HostGrants::DESKTOP_SHELL));
-        cx.request_attention();
-        assert!(cx.take_platform_ops().is_empty(), "attention requires the desktop shell grant");
-    }
-
-    /// A cached view (the WM's whole desk, `WmScene`) is drawn back at the rect its pass renders:
-    /// whole device pixels at every scale, and a draw-back at that rect snaps to itself. At 1.75 the
-    /// desk sits 26 pt (45.5 px) below the top; drawn there its texture was resampled half a pixel
-    /// off and squeezed a pixel, and every window and glyph of the WM blurred (WMSYNC).
-    #[test]
-    fn a_cached_pass_is_drawn_back_on_whole_pixels_at_its_own_rect() {
-        for step in 100..=300 {
-            let dpi = step as f64 / 100.0;
-            for (x, y, w, h) in [(0.0, 26.0, 2194.2857142857, 1208.2857142857), (976.15, 458.46, 1000.77, 699.23), (0.3, 0.7, 333.3, 77.7)] {
-                let rect = Rect { pos: dvec2(x, y), size: dvec2(w, h) };
-                let snapped = Cx::pass_device_rect(rect, dpi);
-                for v in [snapped.pos.x, snapped.pos.y, snapped.size.x, snapped.size.y] {
-                    let px = v * dpi;
-                    assert!((px - px.round()).abs() < 1e-6, "{rect:?} at {dpi}: {snapped:?} is not on whole pixels");
-                }
-                assert_eq!(Cx::pass_device_rect(snapped, dpi), snapped, "{rect:?} at {dpi}: snapping is not idempotent");
-                let (tw, th) = Cx::pass_pixel_size(rect.size, dpi);
-                assert_eq!(((snapped.size.x * dpi).round() as usize, (snapped.size.y * dpi).round() as usize), (tw, th));
-            }
-        }
-    }
-
-    /// A texture pass and its render target come out the same pixel size for every scale and
-    /// window size: the target sized with `pass_pixel_size` of the logical size the pass is set
-    /// to, the pass by `get_pass_rect` (snapped to `pass_logical_size`) and then the frame's
-    /// pass size (`pass_pixel_size` again). A target floored where the pass was ceiled was a
-    /// pixel short at 1.25 / 1.41 / 1.75 and the GPU refused the pass (a node, an app's Glass).
-    #[test]
-    fn a_pass_is_exactly_its_target_at_every_scale_and_size() {
-        let sizes = [1.0, 7.0, 99.5, 333.0, 640.0, 875.25, 876.0, 1179.0, 1180.0, 1235.7, 1920.0, 2559.0, 4097.3];
-        let mut checked = 0;
-        for step in 100..=250 {
-            let dpi = step as f64 / 100.0;
-            for &w in &sizes {
-                for &h in &sizes {
-                    for logical in [dvec2(w, h), dvec2(w, h) * (1.0 - 1e-12)] {
-                        let target = Cx::pass_pixel_size(logical, dpi);
-                        // the pass: snapped in points, then the frame's pass size from that
-                        let pass = Cx::pass_pixel_size(Cx::pass_logical_size(logical, dpi), dpi);
-                        assert_eq!(pass, target, "logical {logical:?} at dpi {dpi}");
-                        checked += 1;
-                    }
-                }
-            }
-        }
-        assert_eq!(checked, 151 * 13 * 13 * 2);
-    }
-
-    #[test]
-    fn nested_overlay_locks_unwind_one_level_at_a_time() {
-        let mut cx = Cx::new(Box::new(|_cx: &mut Cx, _event: &Event| {}));
-        let list = cx.draw_lists.alloc();
-        let area = |rect_id| {
-            Area::Rect(crate::area::RectArea {
-                draw_list_id: list.id(),
-                rect_id,
-                redraw_id: 0,
-            })
-        };
-        let (dialog, popover) = (area(0), area(1));
-
-        cx.sweep_lock(dialog);
-        cx.block_scrolling_except_within(dialog);
-        cx.sweep_lock(popover);
-        cx.block_scrolling_except_within(popover);
-        assert_eq!(cx.sweep_lock_area(), Some(popover));
-        assert_eq!(cx.fingers.blocked_scrolling_exception_area(), Some(popover));
-
-        cx.sweep_unlock(popover);
-        cx.unblock_scrolling_within_area(popover);
-        assert_eq!(cx.sweep_lock_area(), Some(dialog));
-        assert_eq!(cx.fingers.blocked_scrolling_exception_area(), Some(dialog));
-
-        cx.sweep_unlock(dialog);
-        cx.unblock_scrolling();
-        assert_eq!(cx.sweep_lock_area(), None);
-        assert_eq!(cx.fingers.blocked_scrolling_exception_area(), None);
-    }
-
-}
+#[path = "cx_api_tests.rs"]
+mod tests;
 
 /// How many asynchronous loads of one kind a subsystem still has in flight:
 /// work started on a worker or the network whose result will change what
@@ -4214,795 +4140,17 @@ impl Cx {
 }
 
 #[cfg(test)]
-mod grant_sink_tests {
-    use super::*;
-    use crate::{
-        area::RectArea,
-        draw_list::{CxRectArea, DrawList},
-        event::{DragOut, Hit},
-        native_layer::{NativeContent, NativeLayerMode, NativeLayerOperation},
-        notification::Notification,
-        permission::Permission,
-        tray::TrayIcon,
-        window::WindowHandle,
-    };
-    use makepad_script_std::ScriptStd;
-
-    const DESKTOP_BITS: [HostGrants; 8] = [
-        HostGrants::CLIPBOARD, HostGrants::OPEN_URL, HostGrants::BROWSER_NAV,
-        HostGrants::DESKTOP_SHELL, HostGrants::DRAG, HostGrants::NATIVE_LAYERS,
-        HostGrants::FILE_DIALOGS, HostGrants::DEVICE_IO,
-    ];
-
-    fn context(grants: HostGrants) -> Cx {
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        cx.script_data.std.set_grants(grants);
-        cx.platform_ops.clear();
-        cx
-    }
-
-    #[test]
-    fn host_grants_blocks_desktop_capture_without_grant() {
-        use crate::desktop_capture::{DesktopCaptureOptions, DesktopSource};
-        let mut cx = context(HostGrants::ALL.without(HostGrants::SCREEN_CAPTURE));
-        assert_eq!(cx.list_desktop_sources(true), 0);
-        let opts = DesktopCaptureOptions { source: DesktopSource::Display(1), max_fps: 30,
-            max_width: 1920, max_height: 1080, show_cursor: true, capture_audio: true, exclude_self: true };
-        let result = cx.start_desktop_capture(opts, Box::new(|_| panic!("denied stream called sink")));
-        assert_eq!(result.err().as_deref(), Some("SCREEN_CAPTURE host grant required"));
-
-        // An impossible size exercises the granted native entry and its discard thunk
-        // without enumerating a screen or asking the user for permission.
-        cx.script_data.std.set_grants(HostGrants::SCREEN_CAPTURE);
-        let owner = std::sync::Arc::new(());
-        let held = owner.clone();
-        let result = cx.start_desktop_capture(
-            DesktopCaptureOptions { max_width: 1, ..opts },
-            Box::new(move |_| { let _ = &held; panic!("invalid capture called sink"); }),
-        );
-        assert!(result.is_err());
-        assert_ne!(result.err().as_deref(), Some("SCREEN_CAPTURE host grant required"));
-        assert_eq!(std::sync::Arc::strong_count(&owner), 1, "failed start must release the app's sink");
-    }
-
-    #[test]
-    fn host_grants_bit_layout_and_algebra() {
-        let mut all = HostGrants::NONE;
-        let mut desktop = HostGrants::NONE;
-        for (index, bit) in [HostGrants::NETWORK, HostGrants::LOCAL_RESOURCES].into_iter()
-            .chain(DESKTOP_BITS).enumerate()
-        {
-            assert_eq!(bit.bits(), 1 << index, "wrong grant at bit {index}");
-            all = all.union(bit);
-            if index >= 2 {
-                desktop = desktop.union(bit);
-            }
-        }
-        assert_eq!(desktop, HostGrants::DESKTOP_ALL, "desktop mask covers exactly the desktop bits");
-        assert_eq!(HostGrants::SCREEN_CAPTURE.bits(), 1 << 10);
-        assert!(!desktop.contains(HostGrants::SCREEN_CAPTURE));
-        all = all.union(HostGrants::SCREEN_CAPTURE);
-        assert_eq!(all, HostGrants::ALL, "host mask covers every bit");
-        assert!(all.without(all).is_empty(), "removing all grants leaves the empty mask");
-        assert_eq!(all.without(HostGrants::CLIPBOARD).bits(), 0b111_1111_1011, "only clipboard is removed");
-
-        let cx = Cx::new(Box::new(|_, _| {}));
-        let mut std = ScriptStd::with_network_runtime(cx.net.clone());
-        assert_eq!(std.grants(), HostGrants::ALL, "the main host starts fully granted");
-        std.restrict_grants(HostGrants::NETWORK);
-        assert!(std.net.is_some(), "retaining NETWORK keeps its installed runtime");
-        std.restrict_grants(HostGrants::ALL);
-        assert_eq!(std.grants(), HostGrants::NETWORK, "restriction cannot add a bit");
-        std.set_grants(HostGrants::NONE);
-        assert!(std.net.is_none(), "revoking NETWORK drops its installed runtime");
-    }
-
-    fn check_clipboard_hits(cx: &mut Cx, allowed: bool) {
-        let list = DrawList::new(cx);
-        let draw_list = &mut cx.draw_lists[list.id()];
-        draw_list.rect_areas.push(CxRectArea { rect: Rect::default(), draw_clip: Default::default() });
-        let area = Area::Rect(RectArea { draw_list_id: list.id(), rect_id: 0, redraw_id: draw_list.redraw_id });
-        cx.set_key_focus(area);
-        cx.keyboard.cycle_key_focus_changed();
-        assert!(area.is_valid(cx) && cx.keyboard.has_key_focus(area), "clipboard target must be live and focused");
-        let copy = Event::TextCopy(Default::default()).hits(cx, area);
-        let cut = Event::TextCut(Default::default()).hits(cx, area);
-        if allowed {
-            assert!(matches!(copy, Hit::TextCopy(_)), "a focused clipboard grantee receives copy");
-            assert!(matches!(cut, Hit::TextCut(_)), "a focused clipboard grantee receives cut");
-        } else {
-            assert!(matches!(copy, Hit::Nothing), "copy reached a focused widget without CLIPBOARD");
-            assert!(matches!(cut, Hit::Nothing), "cut reached a focused widget without CLIPBOARD");
-        }
-    }
-
-    // Check each operation at its call site, including its payload and any unexpected queued op.
-    fn expect_op(cx: &mut Cx, allowed: bool, op: CxOsOp) {
-        let name = op.name();
-        let grants = cx.script_data.std.grants();
-        assert_eq!(cx.platform_ops.pop_front(), allowed.then_some(op), "{name} under {grants:?}");
-    }
-
-    #[test]
-    fn notice_ops_need_the_desktop_shell_grant() {
-        let mut cx = context(HostGrants::ALL.without(HostGrants::DESKTOP_SHELL));
-        let mut window = WindowHandle::new(&mut cx);
-        let id = window.window_id();
-        window.configure_notice(&mut cx);
-        assert!(!cx.windows[id].notice, "configuring requires the desktop shell grant");
-        let place = NoticePlace { corner: crate::ScreenCorner::TopRight, size: dvec2(100.0, 50.0), margin: 4.0 };
-        cx.script_data.std.set_grants(HostGrants::DESKTOP_SHELL);
-        window.configure_notice(&mut cx);
-        assert!(cx.windows[id].notice, "the desktop shell grant permits configuring");
-        cx.script_data.std.set_grants(HostGrants::NONE);
-        window.show_notice(&mut cx, place);
-        assert!(cx.platform_ops.is_empty(), "showing a configured notice still requires the grant");
-    }
-
-    fn check_desktop_families(cx: &mut Cx, grants: HostGrants) {
-        let clipboard = grants.contains(HostGrants::CLIPBOARD);
-        check_clipboard_hits(cx, clipboard);
-        cx.copy_to_clipboard("selection");
-        expect_op(cx, clipboard, CxOsOp::CopyToClipboard(ClipboardWrite::text("selection")));
-        let read = cx.read_clipboard();
-        assert_eq!(read, if clipboard { 1 } else { 0 }, "clipboard read ID under {grants:?}");
-        #[cfg(not(target_arch = "wasm32"))]
-        expect_op(cx, clipboard, CxOsOp::ReadClipboard(read));
-
-        let open = grants.contains(HostGrants::OPEN_URL);
-        let url = "https://example.invalid/";
-        cx.open_url(url, OpenUrlInPlace::Yes);
-        expect_op(cx, open, CxOsOp::OpenUrl { url: url.into(), in_place: OpenUrlInPlace::Yes });
-        <Cx as CxOsApi>::open_url(cx, url, OpenUrlInPlace::No);
-        expect_op(cx, open, CxOsOp::OpenUrl { url: url.into(), in_place: OpenUrlInPlace::No });
-
-        let nav = grants.contains(HostGrants::BROWSER_NAV);
-        cx.browser_update_url("/one", false);
-        expect_op(cx, nav, CxOsOp::BrowserUpdateUrl { url: "/one".into(), replace: false });
-        <Cx as CxOsApi>::browser_update_url(cx, "/two", true);
-        expect_op(cx, nav, CxOsOp::BrowserUpdateUrl { url: "/two".into(), replace: true });
-        cx.browser_history_go(1);
-        expect_op(cx, nav, CxOsOp::BrowserHistoryGo(1));
-        <Cx as CxOsApi>::browser_history_go(cx, -1);
-        expect_op(cx, nav, CxOsOp::BrowserHistoryGo(-1));
-        cx.browser_history_go(0);
-        assert!(cx.platform_ops.is_empty(), "zero history delta queued an op under {grants:?}");
-
-        let shell = grants.contains(HostGrants::DESKTOP_SHELL);
-        let id = LiveId(7);
-        cx.update_macos_menu(MacosMenu::Line);
-        expect_op(cx, shell, CxOsOp::UpdateMacosMenu(MacosMenu::Line));
-        let tray = TrayIcon { id, image: Default::default(), tooltip: "tray".into(), menu: vec![], dropdown: false };
-        cx.set_tray(tray.clone());
-        expect_op(cx, shell, CxOsOp::SetTray(tray));
-        cx.remove_tray(id);
-        expect_op(cx, shell, CxOsOp::RemoveTray(id));
-        let note = Notification { id, title: "title".into(), body: "body".into() };
-        cx.post_notification(note.clone());
-        expect_op(cx, shell, CxOsOp::PostNotification(note));
-        cx.remove_notification(id);
-        expect_op(cx, shell, CxOsOp::RemoveNotification(id));
-        cx.show_in_dock(false);
-        expect_op(cx, shell, CxOsOp::ShowInDock(false));
-        cx.lock_mouse_pointer(true);
-        expect_op(cx, shell, CxOsOp::LockMousePointer(true));
-        cx.cancel_quit();
-        expect_op(cx, shell, CxOsOp::CancelQuit);
-        cx.os_type = OsType::Ios(Default::default());
-        cx.defer_system_gestures(ScreenEdges::BOTTOM);
-        expect_op(cx, shell, CxOsOp::DeferSystemGestures(ScreenEdges::BOTTOM));
-        cx.set_screen_orientation(ScreenOrientation::Portrait);
-        expect_op(cx, shell, CxOsOp::SetScreenOrientation(ScreenOrientation::Portrait));
-        cx.set_keep_screen_on(true);
-        expect_op(cx, shell, CxOsOp::SetKeepScreenOn(true));
-        cx.os_type = OsType::Macos;
-        let mut window = WindowHandle::new(cx);
-        let wid = window.window_id();
-        expect_op(cx, shell, CxOsOp::CreateWindow(wid));
-        cx.windows[wid].is_created = true;
-        window.set_title(cx, "New title".into());
-        expect_op(cx, shell, CxOsOp::SetWindowTitle(wid, crate::window::badge_window_title("New title".into())));
-        let visuals = WindowVisuals { transparent: true, ..WindowVisuals::default() };
-        window.set_window_visuals(cx, visuals);
-        expect_op(cx, shell, CxOsOp::SetWindowVisuals(wid, visuals));
-        cx.set_window_dpi_override(wid, Some(2.0));
-        expect_op(cx, shell, CxOsOp::SetWindowDpiOverride(wid, Some(2.0)));
-        assert_eq!(cx.windows[wid].dpi_override, shell.then_some(2.0), "window DPI under {grants:?}");
-
-        let drag = grants.contains(HostGrants::DRAG);
-        cx.start_dragging(vec![DragItem::String { value: "item".into(), internal_id: None }]);
-        assert_eq!(cx.drag_drop.has_internal_drag(), drag, "internal drag under {grants:?}");
-        cx.start_external_dragging(wid, DragOut { items: vec![], image: None });
-        expect_op(cx, drag, CxOsOp::StartExternalDragging { window_id: wid, items: vec![], image: None });
-
-        let native = grants.contains(HostGrants::NATIVE_LAYERS);
-        let content = NativeContent::Web { url: url.into() };
-        let layer = cx.native_layer_new(content.clone());
-        expect_op(cx, native, CxOsOp::NativeLayerCreate { id: layer.id(), content });
-        let mode = if native { NativeLayerMode::Pending } else { NativeLayerMode::Unsupported };
-        assert_eq!(layer.mode(cx), mode, "native-layer creation mode under {grants:?}");
-        cx.native_layer(layer.id()).navigate(url, true);
-        expect_op(cx, native, CxOsOp::NativeLayerOp { id: layer.id(), op: NativeLayerOperation::Navigate { url: url.into(), replace: true } });
-        if native {
-            cx.script_data.std.restrict_grants(grants.without(HostGrants::NATIVE_LAYERS));
-            cx.native_layer(layer.id()).navigate(url, false);
-            assert!(cx.platform_ops.is_empty(), "revoking NATIVE_LAYERS stops operations on a live layer");
-            cx.native_layer(layer.id()).close();
-            expect_op(cx, true, CxOsOp::NativeLayerDestroy { id: layer.id() });
-            cx.script_data.std.set_grants(grants);
-        }
-
-        let dialogs = grants.contains(HostGrants::FILE_DIALOGS);
-        cx.open_select_file_dialog(FileDialog::new());
-        expect_op(cx, dialogs, CxOsOp::SelectFileDialog(FileDialog::new()));
-        let device = grants.contains(HostGrants::DEVICE_IO);
-        let req = cx.request_permission(Permission::Location);
-        assert_eq!(req, if device { 1 } else { 0 }, "permission request ID under {grants:?}");
-        expect_op(cx, device, CxOsOp::RequestPermission { request_id: req, permission: Permission::Location });
-        cx.open_permission_settings(Permission::Camera);
-        expect_op(cx, device, CxOsOp::OpenPermissionSettings(Permission::Camera));
-        let capture = grants.contains(HostGrants::SCREEN_CAPTURE);
-        let id = cx.request_permission(Permission::ScreenCapture);
-        assert_eq!(id != 0, capture);
-        expect_op(cx, capture, CxOsOp::RequestPermission { request_id: id, permission: Permission::ScreenCapture });
-        let id = cx.check_permission(Permission::ScreenCapture);
-        assert_eq!(id != 0, capture);
-        expect_op(cx, capture, CxOsOp::CheckPermission { request_id: id, permission: Permission::ScreenCapture });
-        cx.open_permission_settings(Permission::ScreenCapture);
-        expect_op(cx, capture, CxOsOp::OpenPermissionSettings(Permission::ScreenCapture));
-        cx.start_location_updates();
-        expect_op(cx, device, CxOsOp::StartLocationUpdates);
-        assert!(cx.platform_ops.is_empty(), "unexpected trailing ops under {grants:?}: {:?}", cx.platform_ops);
-    }
-
-    #[test]
-    fn each_grant_bit_enables_only_its_own_sink_family() {
-        for bit in DESKTOP_BITS.into_iter().chain([HostGrants::SCREEN_CAPTURE]) {
-            for grants in [bit, HostGrants::ALL.without(bit)] {
-                let mut cx = context(grants);
-                check_desktop_families(&mut cx, grants);
-            }
-        }
-    }
-
-    fn prepare_media(cx: &mut Cx, source: &VideoSource) {
-        cx.prepare_video_playback_with_permission(
-            LiveId(1), source.clone(), CameraPreviewMode::Auto, 0, cx.null_texture().texture_id(),
-            false, false, Permission::Camera,
-        );
-        cx.prepare_audio_playback(LiveId(2), source.clone(), false, false);
-    }
-
-    #[test]
-    fn none_grants_refuse_every_desktop_sink() {
-        let mut cx = context(HostGrants::NONE);
-        check_desktop_families(&mut cx, HostGrants::NONE);
-        cx.copy_to_clipboard_flavours(ClipboardWrite { html: Some("selection".into()), ..Default::default() });
-        cx.set_primary_selection("selection");
-        cx.share_text("share");
-        cx.repin_mouse_pointer();
-        cx.set_native_appearance(NativeAppearance::Dark);
-        assert_ne!(cx.display_context.native_appearance, Some(NativeAppearance::Dark), "denied appearance changed host state");
-        #[cfg(not(target_os = "linux"))]
-        assert!(!cx.activate_process(1), "denied process activation reported success");
-        cx.quit();
-        assert!(!cx.request_quit(QuitReason::App), "denied quit request reported handled");
-
-        let mut parent = WindowHandle::new(&mut cx);
-        let id = parent.window_id();
-        let pos = dvec2(1., 2.);
-        let size = dvec2(3., 4.);
-        let mut popup = WindowHandle::new_popup(&mut cx, id, pos, size);
-        parent.show_at_tray(&mut cx, LiveId(1), size);
-        parent.show(&mut cx);
-        cx.windows[id].is_created = true;
-        parent.minimize(&mut cx);
-        parent.maximize(&mut cx);
-        parent.fullscreen(&mut cx);
-        parent.normal(&mut cx);
-        parent.set_topmost(&mut cx, true);
-        parent.set_chromeless_when_maximized(&mut cx, true);
-        parent.resize(&mut cx, size);
-        parent.reposition(&mut cx, pos);
-        parent.restore(&mut cx);
-        parent.request_close(&mut cx);
-        parent.set_visible(&mut cx, false);
-        popup.close(&mut cx);
-
-        cx.open_system_savefile_dialog();
-        cx.open_system_openfile_dialog();
-        cx.open_save_file_dialog(FileDialog::new());
-        cx.open_system_savefolder_dialog();
-        cx.open_system_openfolder_dialog();
-        cx.open_select_folder_dialog(FileDialog::new());
-        let limits = cx.virtual_file_limits();
-        cx.set_virtual_file_limits(1, 2);
-        assert_eq!(cx.virtual_file_limits(), limits, "denied picker limits changed host state");
-        let print = cx.print_pdf(PrintJob { pdf: Default::default(), title: "document".into() });
-        assert_ne!(print.0, 0, "denied print still returns its request ID");
-
-        for source in [VideoSource::InMemory(Rc::default()), VideoSource::Network("https://example.invalid/".into()),
-            VideoSource::Filesystem("clip".into()), VideoSource::Camera(Default::default(), Default::default())]
-        {
-            prepare_media(&mut cx, &source);
-        }
-        assert!(cx.pending_camera_playbacks.is_empty(), "denied camera was scheduled");
-        assert_eq!(cx.check_permission(Permission::Location), 0, "denied permission check consumed an ID");
-        assert_eq!(cx.permissions_request_id, 0, "denied device requests advanced the counter");
-        cx.stop_location_updates();
-        assert!(cx.platform_ops.is_empty(), "denied sinks queued {:?}", cx.platform_ops);
-        cx.script_data.std.set_grants(HostGrants::CLIPBOARD);
-        assert_eq!(cx.read_clipboard(), 1, "denied clipboard reads consumed an ID");
-    }
-
-    #[test]
-    fn media_playback_requires_both_device_io_and_source_grant() {
-        use crate::{playback_session::MediaPlaybackSessionId, video_session::VideoFrameSessionId};
-        let mut cx = context(HostGrants::NONE);
-        let device = HostGrants::DEVICE_IO;
-        let net = HostGrants::NETWORK;
-        let local = HostGrants::LOCAL_RESOURCES;
-        for grants in [device, device.union(net), device.union(local), net, local] {
-            cx.script_data.std.set_grants(grants);
-            for (source, needed) in [
-                (VideoSource::InMemory(Rc::default()), device),
-                (VideoSource::Network("https://example.invalid/clip".into()), device.union(net)),
-                (VideoSource::Filesystem("clip".into()), device.union(local)),
-                (VideoSource::PlaybackSession(MediaPlaybackSessionId(1)), device),
-                (VideoSource::Session(VideoFrameSessionId(1)), device),
-            ] {
-                prepare_media(&mut cx, &source);
-                if grants.contains(needed) {
-                    let texture = cx.null_texture().texture_id();
-                    assert_eq!(cx.platform_ops.pop_front(), Some(CxOsOp::PrepareVideoPlayback(
-                        LiveId(1), source.clone(), CameraPreviewMode::Auto, 0, texture, false, false,
-                    )), "video source {source:?} under {grants:?}");
-                    assert_eq!(cx.platform_ops.pop_front(), Some(CxOsOp::PrepareAudioPlayback(
-                        LiveId(2), source.clone(), false, false,
-                    )), "audio source {source:?} under {grants:?}");
-                }
-                assert!(cx.platform_ops.is_empty(), "unexpected ops for {source:?} under {grants:?}: {:?}", cx.platform_ops);
-            }
-        }
-    }
-}
+#[path = "cx_api_grant_sink_tests.rs"]
+mod grant_sink_tests;
 
 #[cfg(test)]
-mod host_io_tests {
-    use super::*;
-
-    /// A read asked right after a copy goes out after it, so it answers with the copied text
-    /// (the read used to go straight to the platform, ahead of the turn's copy).
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn a_clipboard_read_goes_out_after_the_copy_before_it() {
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        cx.copy_to_clipboard("copied");
-        let request = cx.read_clipboard();
-        let ops: Vec<&CxOsOp> = cx.platform_ops.iter().filter(|op| matches!(op, CxOsOp::CopyToClipboard(_) | CxOsOp::ReadClipboard(_))).collect();
-        assert!(matches!(ops.as_slice(), [CxOsOp::CopyToClipboard(w), CxOsOp::ReadClipboard(r)] if w.text == "copied" && *r == request), "{:?}", ops.iter().map(|op| op.name()).collect::<Vec<_>>());
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[derive(Default)]
-    struct ClipboardField {
-        text: String,
-        paste_request: u64,
-        replies: Vec<crate::clipboard_read::ClipboardEvent>,
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn clipboard_field(text: &str) -> Cx {
-        let mut cx = Cx::new(Box::new(|cx, event| match event {
-            Event::TextCopy(e) => e.answer(ClipboardWrite::text(cx.global::<ClipboardField>().text.clone())),
-            Event::TextCut(e) => e.answer(ClipboardWrite::text(std::mem::take(&mut cx.global::<ClipboardField>().text))),
-            Event::KeyDown(e) if e.modifiers.logo && e.key_code == crate::event::KeyCode::KeyV => {
-                let request = cx.read_clipboard();
-                cx.global::<ClipboardField>().paste_request = request;
-            }
-            Event::Clipboard(reply) => {
-                let field = cx.global::<ClipboardField>();
-                if field.paste_request == reply.request {
-                    if let Some(text) = &reply.content.text {
-                        field.text.push_str(text);
-                    }
-                }
-                field.replies.push(reply.clone());
-            }
-            _ => {}
-        }));
-        cx.global::<ClipboardField>().text = text.into();
-        cx
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn clipboard_key(cx: &mut Cx, key: crate::event::KeyCode) {
-        cx.hal_intake(0, makepad_hal::HalEvent::KeyDown {
-            window: makepad_hal::Id::default(), key: key.to_index(), repeat: false, mods: makepad_hal::input::MOD_LOGO,
-        });
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn hal_has_clipboard_write(cx: &Cx) -> bool {
-        let writer = &cx.hal.frames.w;
-        writer.cmds().iter().any(|cmd| matches!(cmd.decode(writer.arena()), Some(makepad_hal::HalCmd::ClipSet { .. })))
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn remote_hal_refusal_names_the_injected_window() {
-        use makepad_hal::{input, HalCmd, HalEvent, Id};
-        let mut cx = Cx::new(Box::new(|cx, event| {
-            if matches!(event, Event::TextInput(_) | Event::KeyDown(_)) { cx.refuse_injected_input("declined"); }
-        }));
-        let first = Id::new(0, 2);
-        let other = Id::new(1, 4);
-        cx.hal_intake(0, HalEvent::KeyDown {
-            window: other, key: crate::event::KeyCode::ReturnKey.to_index(), repeat: false, mods: input::MOD_INJECTED,
-        });
-        for flags in [0, input::MOD_INJECTED] {
-            cx.hal_intake(0, HalEvent::Text { window: first, kind: input::text::TYPED, text: b"x", flags });
-        }
-        let writer = &cx.hal.frames.w;
-        let refusals: Vec<_> = writer.cmds().iter().filter_map(|cmd| match cmd.decode(writer.arena())? {
-            HalCmd::InputRefused { window, reason } => Some((window, reason)),
-            _ => None,
-        }).collect();
-        assert_eq!(refusals, [(other, "declined".as_bytes()), (first, "declined".as_bytes())]);
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn hosted_hal_flagged_copy_keeps_the_selection_in_the_injected_clipboard() {
-        use makepad_hal::{input, HalEvent, Id};
-        let mut cx = clipboard_field("x");
-        cx.hal_intake(0, HalEvent::KeyDown {
-            window: Id::default(), key: crate::event::KeyCode::KeyC.to_index(), repeat: false,
-            mods: input::MOD_CONTROL | input::MOD_INJECTED,
-        });
-        assert!(!hal_has_clipboard_write(&cx), "a flagged Ctrl+C wrote to the HAL clipboard");
-        assert_eq!(cx.injected_clipboards.len(), 1);
-        assert_eq!(cx.injected_clipboards.values().next().unwrap().text, "x");
-        assert_eq!(cx.injected_by(), None, "the input scope must end with the key");
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn hosted_clipboard_chords_keep_injected_and_local_replies_separate() {
-        use crate::studio::{KeyCode, KeyEvent, KeyModifiers, StudioToApp};
-        use crate::web_socket::TEST_CLIPBOARD_MESSAGES;
-        let mut cx = clipboard_field("x");
-        let window = crate::window::CxWindowPool::id_zero();
-        let dispatch = |cx: &mut Cx, msgs: Vec<StudioToApp>| {
-            for msg in msgs {
-                cx.dispatch_studio_msg(msg, window, dvec2(0.0, 0.0));
-            }
-        };
-        let open = || StudioToApp::InputOrigin { by: Some("watcher".into()) };
-        let close = || StudioToApp::InputOrigin { by: None };
-        TEST_CLIPBOARD_MESSAGES.with(|messages| messages.replace(Some(Vec::new())));
-        dispatch(&mut cx, vec![open(), StudioToApp::TextCopy, close()]);
-        TEST_CLIPBOARD_MESSAGES.with_borrow(|sent| assert!(sent.as_ref().unwrap().is_empty(),
-            "the injected selection was sent to the host"));
-        dispatch(&mut cx, vec![open(), StudioToApp::KeyDown(KeyEvent {
-            key_code: KeyCode::KeyV, modifiers: KeyModifiers { logo: true, ..Default::default() }, ..Default::default()
-        }), close()]);
-        cx.call_next_frame_event(0.0);
-        let replies = &cx.global::<ClipboardField>().replies;
-        assert_eq!(replies.len(), 1);
-        assert_eq!(replies[0].content.text.as_deref(), Some("x"), "the watcher must get its own copy");
-        cx.global::<ClipboardField>().text = "local".into();
-        dispatch(&mut cx, vec![StudioToApp::TextCopy]);
-        assert_eq!(TEST_CLIPBOARD_MESSAGES.with(|sent| sent.take()).unwrap(), ["local"]);
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn injected_copy_leaves_the_system_clipboard_for_a_local_paste() {
-        use crate::{event::KeyCode, remote::remote_input_scope_by};
-        let mut cx = clipboard_field("selection");
-        {
-            let _sender = remote_input_scope_by(&cx, "first");
-            clipboard_key(&mut cx, KeyCode::KeyC);
-        }
-        assert!(!hal_has_clipboard_write(&cx), "injected copy queued a system clipboard write in the HAL");
-        assert!(!cx.platform_ops.iter().any(|op| matches!(op, CxOsOp::CopyToClipboard(_))),
-            "injected copy queued a platform clipboard write");
-
-        clipboard_key(&mut cx, KeyCode::KeyV);
-        let request = cx.global::<ClipboardField>().paste_request;
-        assert!(cx.platform_ops.contains(&CxOsOp::ReadClipboard(request)), "local paste must read the system clipboard");
-        let data = makepad_hal::clipboard::ClipboardData { text: "local".into(), ..Default::default() };
-        cx.hal_intake(0, makepad_hal::HalEvent::Clipboard { req: request, supported: true, content: &data.pack() });
-        assert_eq!(cx.global::<ClipboardField>().text, "selectionlocal");
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn injected_paste_after_local_copy_reads_an_empty_sender_clipboard() {
-        let mut cx = clipboard_field("");
-        cx.copy_to_clipboard("local");
-        assert!(cx.platform_ops.contains(&CxOsOp::CopyToClipboard(ClipboardWrite::text("local"))));
-        {
-            let _sender = crate::remote::remote_input_scope_by(&cx, "first");
-            clipboard_key(&mut cx, crate::event::KeyCode::KeyV);
-        }
-        assert!(!cx.platform_ops.iter().any(|op| matches!(op, CxOsOp::ReadClipboard(_))),
-            "injected paste queued a system clipboard read");
-        assert!(cx.global::<ClipboardField>().replies.is_empty(), "paste answered before the next frame");
-        cx.call_next_frame_event(0.0);
-        let field = cx.global::<ClipboardField>();
-        assert_eq!(field.replies.len(), 1, "empty clipboard must still answer the request");
-        let reply = &field.replies[0];
-        assert_ne!(field.paste_request, 0);
-        assert_eq!(reply.request, field.paste_request);
-        let content = &reply.content;
-        assert!(content.supported && content.text.is_none() && content.html.is_none() && content.markdown.is_none()
-            && content.image.is_none() && content.files.is_empty(), "new sender must receive an empty clipboard");
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn injected_clipboard_reads_only_return_their_senders_copy() {
-        use crate::remote::remote_input_scope_by;
-        let mut cx = clipboard_field("");
-        let first = {
-            let _sender = remote_input_scope_by(&cx, "first");
-            cx.copy_to_clipboard_flavours(ClipboardWrite {
-                text: "one".into(), html: Some("<b>one</b>".into()), markdown: Some("**one**".into()),
-            });
-            {
-                let _second = remote_input_scope_by(&cx, "second");
-                cx.copy_to_clipboard("two");
-            }
-            cx.read_clipboard()
-        };
-        let second = {
-            let _sender = remote_input_scope_by(&cx, "second");
-            let request = cx.read_clipboard();
-            cx.copy_to_clipboard("three");
-            request
-        };
-        cx.call_next_frame_event(0.0);
-        let replies = &cx.global::<ClipboardField>().replies;
-        assert_eq!(replies.len(), 2, "both senders must receive their own clipboard reply");
-        assert_ne!(first, second);
-        assert_eq!((replies[0].request, replies[1].request), (first, second));
-        let one = &replies[0].content;
-        assert_eq!((one.text.as_deref(), one.html.as_deref(), one.markdown.as_deref()),
-            (Some("one"), Some("<b>one</b>"), Some("**one**")));
-        let two = &replies[1].content;
-        assert_eq!((two.text.as_deref(), two.html.as_deref(), two.markdown.as_deref()), (Some("two"), None, None));
-        assert!(!cx.platform_ops.iter().any(|op| matches!(op, CxOsOp::CopyToClipboard(_) | CxOsOp::ReadClipboard(_))),
-            "a sender's clipboard request reached the system clipboard queue");
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn injected_cut_returns_its_text_on_the_same_senders_clipboard_paste() {
-        use crate::{event::KeyCode, remote::remote_input_scope_by};
-        let mut cx = clipboard_field("cut text");
-        {
-            let _sender = remote_input_scope_by(&cx, "first");
-            clipboard_key(&mut cx, KeyCode::KeyX);
-        }
-        assert!(cx.global::<ClipboardField>().text.is_empty(), "cut must remove the selected text");
-        {
-            let _sender = remote_input_scope_by(&cx, "first");
-            clipboard_key(&mut cx, KeyCode::KeyV);
-        }
-        cx.call_next_frame_event(0.0);
-        assert_eq!(cx.global::<ClipboardField>().text, "cut text", "paste must restore this sender's cut text");
-        assert!(!hal_has_clipboard_write(&cx), "injected cut wrote to the system clipboard");
-    }
-
-    #[test]
-    fn host_io_native_widget_paths_do_not_enqueue_external_operations() {
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        cx.script_data.std.set_grants(HostGrants::NONE);
-        let before = cx.platform_ops.len();
-        cx.copy_to_clipboard("private");
-        cx.set_primary_selection("private");
-        cx.open_system_savefile_dialog();
-        cx.open_system_openfile_dialog();
-        cx.open_system_openfolder_dialog();
-        cx.open_system_savefolder_dialog();
-        let layer = cx.native_layer_new(crate::native_layer::NativeContent::Web {
-            url: "https://example.invalid/private".to_string(),
-        });
-        cx.native_layer(layer.id()).navigate("https://example.invalid/private", false);
-        cx.prepare_audio_playback(LiveId::unique(), VideoSource::Network("https://example.invalid/private".into()), false, false);
-        cx.prepare_audio_playback(LiveId::unique(), VideoSource::Filesystem("/etc/passwd".into()), false, false);
-        assert_eq!(cx.platform_ops.len(), before);
-    }
-}
+#[path = "cx_api_host_io_tests.rs"]
+mod host_io_tests;
 
 #[cfg(test)]
-mod readback_routing_tests {
-    use super::*;
-    use crate::draw_pass::{DrawPass, DrawPassClearColor};
-    use crate::texture::{ReadbackError, ReadbackRequest, TextureFormat, TextureSize, TEXTURE_READBACK_MAX_BYTES, TEXTURE_READBACK_MAX_REQUESTS};
-
-    /// A render target with a pass that has yet to paint it, so a
-    /// readback stays pending without submitting a GPU copy.
-    fn pending_target(cx: &mut Cx, (width, height): (usize, usize)) -> (Texture, DrawPass) {
-        let texture = Texture::new_with_format(
-            cx,
-            TextureFormat::RenderBGRAu8 {
-                size: TextureSize::Fixed { width, height },
-                initial: true,
-            },
-        );
-        let pass = DrawPass::new(cx);
-        pass.add_color_texture(cx, &texture, DrawPassClearColor::ClearWith(crate::makepad_math::vec4(0.0, 0.0, 0.0, 1.0)));
-        pass.set_size(cx, dvec2(width as f64, height as f64));
-        cx.passes[pass.draw_pass_id()].dpi_factor = Some(1.0);
-        cx.passes[pass.draw_pass_id()].paint_dirty = true;
-        (texture, pass)
-    }
-
-    #[test]
-    fn readbacks_go_to_the_requester_holding_the_ticket() {
-        // Two consumers in one process: each takes only its own tickets,
-        // once; the take-all API still drains whatever is left.
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        let targets: Vec<_> = (0..3).map(|_| pending_target(&mut cx, (8, 8))).collect();
-        let tickets: Vec<_> = targets
-            .iter()
-            .map(|(texture, _)| texture.read_back(&mut cx, ReadbackRequest::default()).unwrap())
-            .collect();
-        assert!(cx.try_take_texture_readbacks_for(&tickets).is_empty(), "still pending");
-        // Cancellation finishes a ticket without a GPU: its result is final.
-        for ticket in &tickets {
-            assert!(cx.cancel_texture_readback(*ticket));
-        }
-        let first = cx.try_take_texture_readbacks_for(&tickets[..1]);
-        assert_eq!(first.len(), 1);
-        assert_eq!(first[0].ticket, tickets[0]);
-        assert!(matches!(first[0].data, Err(ReadbackError::Cancelled)));
-        assert!(cx.try_take_texture_readbacks_for(&tickets[..1]).is_empty(), "taken once");
-        let second = cx.try_take_texture_readbacks_for(&tickets[1..2]);
-        assert_eq!(second.iter().map(|r| r.ticket).collect::<Vec<_>>(), vec![tickets[1]]);
-        assert!(cx.try_take_texture_readbacks_for(&[]).is_empty());
-        let rest = cx.try_take_texture_readbacks();
-        assert_eq!(rest.iter().map(|r| r.ticket).collect::<Vec<_>>(), vec![tickets[2]]);
-        assert_eq!(cx.texture_readback_usage().reserved_bytes, 0);
-
-        let small_targets: Vec<_> = (0..3).map(|_| pending_target(&mut cx, (8, 8))).collect();
-        let small_tickets: Vec<_> = small_targets
-            .iter()
-            .map(|(texture, _)| texture.read_back(&mut cx, ReadbackRequest::default()).expect("small requests receive tickets"))
-            .collect();
-        let small_usage = cx.texture_readback_usage();
-        assert!(small_usage.reserved_bytes > 0, "the three small requests reserve bytes immediately");
-        assert_eq!(small_usage.waiting, 0, "small requests that fit do not wait for room");
-
-        let (big_target, _big_pass) = pending_target(&mut cx, (4096, 2100));
-        let big_reservation = 4096 * 2100 * 4;
-        assert!(big_reservation > TEXTURE_READBACK_MAX_BYTES, "the big request exceeds the byte bound");
-        let big_ticket = big_target.read_back(&mut cx, ReadbackRequest::default()).expect("an oversized request receives a waiting ticket");
-        assert_eq!(cx.texture_readback_usage().waiting, 1, "the oversized request waits for existing reservations");
-        assert_eq!(cx.texture_readback_usage().reserved_bytes, small_usage.reserved_bytes, "the waiting oversized request is uncharged");
-
-        let (later_target, _later_pass) = pending_target(&mut cx, (8, 8));
-        let later_ticket = later_target.read_back(&mut cx, ReadbackRequest::default()).expect("a later small request receives a waiting ticket");
-        assert_eq!(cx.texture_readback_usage().waiting, 2, "the later small request waits behind the oversized request");
-        assert_eq!(cx.texture_readback_usage().reserved_bytes, small_usage.reserved_bytes, "the later small request cannot overtake the oversized request");
-
-        for ticket in &small_tickets {
-            assert!(cx.cancel_texture_readback(*ticket), "each admitted small request can be cancelled");
-        }
-        let small_results = cx.try_take_texture_readbacks_for(&small_tickets);
-        assert_eq!(small_results.len(), 3, "taking the three small requests returns all their charges");
-        assert!(small_results.iter().all(|result| matches!(result.data, Err(ReadbackError::Cancelled))), "cancelled small requests finish with Cancelled");
-        assert_eq!(cx.texture_readback_usage().reserved_bytes, big_reservation, "the oversized head is admitted alone when the small charges return");
-        assert_eq!(cx.texture_readback_usage().waiting, 1, "the later small request still waits while the oversized request holds its charge");
-
-        assert!(cx.cancel_texture_readback(big_ticket), "the admitted oversized request can be cancelled");
-        let big_results = cx.try_take_texture_readbacks_for(&[big_ticket]);
-        assert_eq!(big_results.len(), 1, "taking the oversized request returns its charge");
-        assert!(matches!(big_results[0].data, Err(ReadbackError::Cancelled)), "the cancelled oversized request finishes with Cancelled");
-        assert_eq!(cx.texture_readback_usage().waiting, 0, "the later small request is admitted after the oversized charge returns");
-        assert_eq!(cx.texture_readback_usage().reserved_bytes, small_usage.reserved_bytes / 3, "only the later small request holds a reservation");
-
-        assert!(cx.cancel_texture_readback(later_ticket), "the later admitted small request can be cancelled");
-        let later_results = cx.try_take_texture_readbacks_for(&[later_ticket]);
-        assert_eq!(later_results.len(), 1, "taking the later small request returns its charge");
-        assert!(matches!(later_results[0].data, Err(ReadbackError::Cancelled)), "the cancelled later request finishes with Cancelled");
-        assert_eq!(cx.texture_readback_usage().reserved_bytes, 0, "taking all results returns every admitted reservation");
-
-        let (first_target, _first_pass) = pending_target(&mut cx, (2048, 2048));
-        let (second_target, _second_pass) = pending_target(&mut cx, (2048, 1536));
-        let first_ticket = first_target.read_back(&mut cx, ReadbackRequest::default()).expect("the 16 MiB request receives a ticket");
-        let second_ticket = second_target.read_back(&mut cx, ReadbackRequest::default()).expect("the 12 MiB request receives a ticket");
-        let near_full = cx.texture_readback_usage();
-        assert_eq!(near_full.reserved_bytes, 28 * 1024 * 1024, "the first two requests reserve 28 MiB");
-        assert_eq!(near_full.waiting, 0, "both requests fit and are admitted immediately");
-
-        let (medium_target, _medium_pass) = pending_target(&mut cx, (2048, 1024));
-        let medium_ticket = medium_target.read_back(&mut cx, ReadbackRequest::default()).expect("a within-bound request that cannot fit receives a ticket");
-        assert_eq!(cx.texture_readback_usage().waiting, 1, "the 8 MiB request waits for room");
-        assert_eq!(cx.texture_readback_usage().reserved_bytes, near_full.reserved_bytes, "the waiting within-bound request is uncharged");
-
-        let (small_target, _small_pass) = pending_target(&mut cx, (8, 8));
-        let small_reservation = 4096 * 8;
-        assert!(small_reservation <= TEXTURE_READBACK_MAX_BYTES - near_full.reserved_bytes, "the later small request would fit the remaining room");
-        let small_ticket = small_target.read_back(&mut cx, ReadbackRequest::default()).expect("the later small request receives a waiting ticket");
-        assert_eq!(cx.texture_readback_usage().waiting, 2, "the small request waits behind the within-bound head");
-        assert_eq!(cx.texture_readback_usage().reserved_bytes, near_full.reserved_bytes, "the small request cannot overtake the within-bound head");
-
-        assert!(cx.cancel_texture_readback(first_ticket), "the 16 MiB request can be cancelled");
-        let first_results = cx.try_take_texture_readbacks_for(&[first_ticket]);
-        assert_eq!(first_results.len(), 1, "taking the 16 MiB request returns its reservation");
-        assert!(matches!(first_results[0].data, Err(ReadbackError::Cancelled)), "the cancelled 16 MiB request finishes with Cancelled");
-        assert_eq!(cx.texture_readback_usage().waiting, 0, "the medium head and then the small request are admitted when room frees");
-        assert_eq!(cx.texture_readback_usage().reserved_bytes, 20 * 1024 * 1024 + small_reservation, "the 12 MiB, 8 MiB and small requests hold the remaining reservations");
-
-        let remaining = [second_ticket, medium_ticket, small_ticket];
-        for ticket in remaining {
-            assert!(cx.cancel_texture_readback(ticket), "each remaining admitted request can be cancelled");
-        }
-        let remaining_results = cx.try_take_texture_readbacks_for(&remaining);
-        assert_eq!(remaining_results.len(), remaining.len(), "all remaining admitted requests return their results");
-        assert!(remaining_results.iter().all(|result| matches!(result.data, Err(ReadbackError::Cancelled))), "all remaining cancelled requests finish with Cancelled");
-        assert_eq!(cx.texture_readback_usage().reserved_bytes, 0, "taking the remaining results returns every reservation");
-
-        let limit_targets: Vec<_> = (0..TEXTURE_READBACK_MAX_REQUESTS).map(|_| pending_target(&mut cx, (8, 8))).collect();
-        let mut limit_tickets: Vec<_> = limit_targets.iter()
-            .map(|(texture, _)| texture.read_back(&mut cx, ReadbackRequest::default()).expect("every request below the ticket limit receives a ticket"))
-            .collect();
-        assert_eq!(cx.texture_readback_usage().requests, TEXTURE_READBACK_MAX_REQUESTS, "all outstanding tickets count toward the request limit");
-        let (extra_target, _extra_pass) = pending_target(&mut cx, (8, 8));
-        assert_eq!(extra_target.read_back(&mut cx, ReadbackRequest::default()), Err(ReadbackError::Backpressure), "the request limit returns Backpressure without a ticket");
-        assert_eq!(cx.texture_readback_usage().requests, TEXTURE_READBACK_MAX_REQUESTS, "a rejected request adds no outstanding ticket");
-        let taken_ticket = limit_tickets.remove(0);
-        assert!(cx.cancel_texture_readback(taken_ticket), "an outstanding ticket at the limit can be cancelled");
-        let taken_results = cx.try_take_texture_readbacks_for(&[taken_ticket]);
-        assert_eq!(taken_results.len(), 1, "taking a cancelled ticket frees a request slot");
-        assert!(matches!(taken_results[0].data, Err(ReadbackError::Cancelled)), "the ticket taken to free a slot finishes with Cancelled");
-        let retry_ticket = extra_target.read_back(&mut cx, ReadbackRequest::default()).expect("a request receives a ticket after an outstanding result is taken");
-        limit_tickets.push(retry_ticket);
-        for ticket in &limit_tickets {
-            assert!(cx.cancel_texture_readback(*ticket), "each ticket remaining after the retry can be cancelled");
-        }
-        let limit_results = cx.try_take_texture_readbacks_for(&limit_tickets);
-        assert_eq!(limit_results.len(), limit_tickets.len(), "every ticket remaining after the retry returns a result");
-        assert!(limit_results.iter().all(|result| matches!(result.data, Err(ReadbackError::Cancelled))), "all tickets remaining after the retry finish with Cancelled");
-        assert_eq!(cx.texture_readback_usage().requests, 0, "taking all request-limit results leaves no outstanding tickets");
-        assert_eq!(cx.texture_readback_usage().reserved_bytes, 0, "taking all request-limit results returns every reservation");
-        assert_eq!(cx.texture_readback_usage().waiting, 0, "taking all request-limit results leaves no waiting tickets");
-    }
-}
+#[path = "cx_api_readback_routing_tests.rs"]
+mod readback_routing_tests;
 
 #[cfg(test)]
-mod async_load_tests {
-    use super::*;
-
-    #[test]
-    fn pending_async_loads_sum_registered_probes_by_kind() {
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        assert!(cx.pending_async_loads().is_empty());
-        cx.register_async_load_probe("image", |_| 2);
-        cx.register_async_load_probe("glyph", |_| 0);
-        assert_eq!(cx.pending_async_loads(), vec![("image", 2)]);
-        // registering a kind again replaces its probe
-        cx.register_async_load_probe("image", |_| 0);
-        cx.register_async_load_probe("glyph", |_| 5);
-        assert_eq!(cx.pending_async_loads(), vec![("glyph", 5)]);
-    }
-
-    #[test]
-    fn frame_requests_count_next_frames_and_redraws_outside_a_draw() {
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        let start = cx.frame_requests();
-        cx.new_next_frame();
-        cx.redraw_all();
-        assert_eq!(cx.frame_requests(), start + 2);
-        // a redraw asked inside a draw is spent by that draw: no request
-        let list = crate::draw_list::DrawList::new(&mut cx);
-        cx.in_draw_event = true;
-        cx.redraw_list(list.id());
-        cx.in_draw_event = false;
-        assert_eq!(cx.frame_requests(), start + 2);
-    }
-}
+#[path = "cx_api_async_load_tests.rs"]
+mod async_load_tests;

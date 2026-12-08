@@ -38,12 +38,14 @@ makepad-micro-serde = { path = "../../libs/micro_serde", version = "1.0.0" }
 # media.rs: every backend's audio entry slot (the device thread never locks)
 makepad-lock-free = { path = "../../libs/lock_free", version = "0.1.0" }
 
-[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+[target.'cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))'.dependencies]
 makepad-vulkan = { path = "../../libs/vulkan", version = "0.1.0" }
 # the Vulkan pipeline compiles run inside the process CPU budget (backend/vulkan/device.rs Compilers)
 makepad-cpu-budget = { workspace = true }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+# MakepadOS (`--cfg makepad_os`, set only by its resident JIT image) is a Linux x86-64 build with no
+# desktop under it: it takes the HAL's core and the headless backend, none of these.
+[target.'cfg(all(target_os = "linux", not(makepad_os)))'.dependencies]
 makepad-dbus-wire = { path = "../../libs/dbus_wire", version = "0.1.0" }
 makepad-atspi = { path = "../../libs/atspi", version = "0.1.0" }
 makepad-zune-jpeg = { path = "../../libs/zune/zune-jpeg", version = "0.5.15" }
@@ -59,6 +61,9 @@ makepad-studio-protocol = { path = "../studio", version = "0.1.0" }
 makepad-apple-sys = { path = "../../libs/apple_sys", version = "1.0.0" }
 makepad-objc-sys = { path = "../../libs/objc-sys", version = "1.0.0" }
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }
+
 [features]
 # the #[relax_api] wrappers and table entries; only the `makepad` loader enables it
 host-shims = []
@@ -67,12 +72,12 @@ host-shims = []
 # tests/entries.rs reads the generated #[relax_api] table
 relax-api = { path = "../../libs/relax_api", version = "1.0.0", features = ["host-shims"] }
 
-[target.'cfg(any(target_os = "linux", target_os = "android"))'.dev-dependencies]
+[target.'cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))'.dev-dependencies]
 makepad-shader = { path = "../shader", version = "1.0.0" }
 
 # Native inspection reads the HAL ledger directly, including when Cx runs under Relax.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-makepad-remote = { path = "../../libs/remote", version = "0.1.0" }
+makepad-remote-core = { path = "../../libs/remote_core", version = "0.1.0" }
 makepad-core-util = { path = "../../libs/core_util", version = "0.1.0" }
 makepad-gpu-trace = { path = "../../libs/gpu_trace", version = "1.0.0" }
 

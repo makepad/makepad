@@ -3,11 +3,10 @@
 //! and std::env::current_exe() name. A spawn of that path runs this program again (std
 //! process_unix.rs / process_windows.rs `self_exec_args`: RELAX_SELF_EXEC starts with it); a spawn
 //! of the loader by any other name (RELAX_LOADER, an installed `makepad`) runs the loader's command
-//! line as written, whatever its first word. A hard link, not a symlink or a copy: canonicalize
-//! keeps its name, the OS runs it as the loader (the same file, so the same code signature on
-//! macOS), and it takes no space beyond a directory entry while the loader file exists. A run dir
-//! on another volume than the loader's links a copy of the loader there instead, one per loader
-//! file (`link_loader`).
+//! line as written, whatever its first word. The hard link keeps its name through canonicalize.
+//! On macOS the link is made from a copy-on-write clone where supported, so adding or removing a
+//! program name leaves the original loader inode alone. Across volumes the links share a local
+//! copy of the loader (`link_loader`).
 //!
 //! The link is made once per loader file and program name, and every run of that program shares
 //! it. The loader key names the folder (`loader_key`: the file's volume, number, length and last
@@ -62,13 +61,22 @@ static NAME: OnceLock<String> = OnceLock::new();
 static RELAUNCH: OnceLock<(u32, Option<(i32, u64, u64)>, bool)> = OnceLock::new();
 /// The links runs start from (`launch_link`), in a loader key's folder: a name no link has
 const LAUNCH: &str = crate::dirs::LAUNCH_DIR;
-/// The loader's copies the links are made of where the loader is on another volume
-/// (`link_loader`), beside the loader keys' folders: a name no key has
+/// The loader's clones and cross-volume copies (`link_loader`), beside the loader keys' folders
 const COPIES: &str = "+copy";
+const COPIES_LOCK: &str = "+copy.lock";
 /// The runs of the links in a folder (`set_line`): a name no link has
 const RUNS: &str = crate::dirs::RUN_ENTRIES;
 /// The folder of a run's executable in its loader key's folder (a test's is `t-<key>`)
 const RUN_DIR: &str = "run";
+
+/// A process started from a run link uses the original loader's key and copy name.
+fn real_loader(loader: &Path) -> PathBuf {
+    if crate::dirs::is_run_link(loader) {
+        crate::dirs::recorded_loader(loader).or_else(|| crate::dirs::loader_exe().ok().filter(|p| p.is_file())).unwrap_or_else(|| loader.to_path_buf())
+    } else {
+        loader.to_path_buf()
+    }
+}
 
 /// Writes the loader a link in `dir` was made of beside it (dirs::RUN_LOADER): a process that
 /// runs from the link and was not told the loader (RELAX_LOADER: a program that relaunched itself
@@ -132,6 +140,8 @@ fn private_dirs(dir: &Path) -> std::io::Result<()> {
 /// cargo puts it (`test_key`). A `loader` that is a link of ours (an exec of the program's own
 /// executable, a restart from its launch link) is the loader's file, so it finds the same link.
 pub fn link(loader: &Path, name: &str, test: Option<&str>) -> Result<PathBuf, String> {
+    let real = real_loader(loader);
+    let loader = real.as_path();
     let root = crate::dirs::relax_dir().join("exe");
     let of = file_id(loader).ok_or_else(|| format!("{}: the loader's file is not there", loader.display()))?;
     let key = key_of(&of);
@@ -182,7 +192,7 @@ fn is_link_of(link: &Path, of: &FileId, loader: &Path, copies: &Path) -> bool {
     copy_name(loader).and_then(|n| file_id(&copies.join(n))).is_some_and(|c| c.volume == l.volume && c.index == l.index)
 }
 
-/// The name of the loader file's copy on another volume (`link_loader`): its length and
+/// The name of the loader file's clone or copy (`link_loader`): its length and
 /// modification time, and its file name.
 fn copy_name(loader: &Path) -> Option<String> {
     let m = std::fs::metadata(loader).ok()?;
@@ -190,37 +200,106 @@ fn copy_name(loader: &Path) -> Option<String> {
     Some(format!("{:x}-{modified:x}-{}", m.len(), loader.file_name().unwrap_or_default().to_string_lossy()))
 }
 
-/// A hard link of `loader` at `to`. Where the file system cannot hold one because the loader is
-/// on another volume (Windows' ERROR_NOT_SAME_DEVICE, Unix's EXDEV), a hard link of the loader's
-/// copy in `copies`, a folder on `to`'s volume: a copy made once per loader file (`copy_name`),
-/// which every later link shares. The copies of other loader files go (a link keeps the file it
-/// was made of, and Windows keeps one in use). Before, a target dir on another drive than
-/// relax.exe left the run without its own executable (relax issue 163: "hard link ... (os error
-/// 17)").
-fn link_loader(loader: &Path, to: &Path, copies: &Path) -> std::io::Result<()> {
-    match std::fs::hard_link(loader, to) {
-        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
-            let name = copy_name(loader).ok_or(e)?;
-            let copy = copies.join(&name);
-            if !copy.is_file() {
-                private_dirs(copies)?;
-                let part = copies.join(format!(".{}.{name}", std::process::id()));
-                std::fs::copy(loader, &part)?;
-                // (another run's copy of the same loader may have got there first)
-                if std::fs::rename(&part, &copy).is_err() {
-                    let _ = std::fs::remove_file(&part);
-                }
-                for e in std::fs::read_dir(copies).into_iter().flatten().flatten() {
-                    let other = e.file_name().to_string_lossy().into_owned();
-                    // a copy being made: `.<pid>.<name>` of a process that is still there
-                    let making = other.strip_prefix('.').and_then(|o| o.split('.').next()?.parse::<u32>().ok()).is_some_and(alive);
-                    if other != name && !making {
-                        let _ = std::fs::remove_file(e.path());
-                    }
-                }
-            }
-            std::fs::hard_link(&copy, to)
+#[cfg(target_os = "macos")]
+fn clone_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::ffi::{c_char, CString};
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn clonefile(src: *const c_char, dst: *const c_char, flags: u32) -> i32;
+    }
+    let src = CString::new(from.as_os_str().as_bytes())?;
+    let dst = CString::new(to.as_os_str().as_bytes())?;
+    if unsafe { clonefile(src.as_ptr(), dst.as_ptr(), 0) } == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+/// One lock for publishers and sweepers. Its name stays outside the directory they prune.
+fn lock_copies(copies: &Path) -> std::io::Result<std::fs::File> {
+    if copies.as_os_str().is_empty() {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    }
+    let lock = copies.with_file_name(COPIES_LOCK);
+    if let Some(parent) = lock.parent().filter(|p| !p.as_os_str().is_empty()) {
+        private_dirs(parent)?;
+    }
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&lock)?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Remove dead publishers' partials first so their links do not keep unused copies alive.
+fn prune_copies_locked(copies: &Path, keep: Option<&str>) {
+    let Ok(entries) = std::fs::read_dir(copies) else { return };
+    let mut rest = Vec::new();
+    for e in entries.flatten() {
+        let other = e.file_name().to_string_lossy().into_owned();
+        if keep == Some(other.as_str()) { continue; }
+        if let Some(pid) = other.strip_prefix('.').and_then(|o| o.split('.').next()?.parse::<u32>().ok()) {
+            if !alive(pid) { let _ = std::fs::remove_file(e.path()); }
+        } else {
+            rest.push(e.path());
         }
+    }
+    for p in rest {
+        if file_id(&p).is_some_and(|id| id.links <= 1) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn prune_copies(copies: &Path, keep: Option<&str>) {
+    if !copies.is_dir() { return; }
+    let Ok(_lock) = lock_copies(copies) else { return };
+    prune_copies_locked(copies, keep);
+}
+
+/// Share one complete clone or copy on the target volume across program names.
+fn link_via_copy(loader: &Path, to: &Path, copies: &Path, clone_only: bool) -> std::io::Result<()> {
+    let name = copy_name(loader).ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+    let _lock = lock_copies(copies)?;
+    let copy = copies.join(&name);
+    let mut published = false;
+    if !copy.is_file() {
+        private_dirs(copies)?;
+        let part = copies.join(format!(".{}.{name}", std::process::id()));
+        let _ = std::fs::remove_file(&part);
+        #[cfg(target_os = "macos")]
+        let made = clone_file(loader, &part).or_else(|e| if clone_only { Err(e) } else { std::fs::copy(loader, &part).map(|_| ()) });
+        #[cfg(not(target_os = "macos"))]
+        let made = {
+            let _ = clone_only;
+            std::fs::copy(loader, &part).map(|_| ())
+        };
+        if let Err(e) = made {
+            let _ = std::fs::remove_file(&part);
+            return Err(e);
+        }
+        let publish = std::fs::hard_link(&part, &copy);
+        let _ = std::fs::remove_file(&part);
+        match publish {
+            Ok(()) => published = true,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let linked = std::fs::hard_link(&copy, to);
+    if published {
+        prune_copies_locked(copies, linked.is_ok().then_some(name.as_str()));
+    }
+    linked
+}
+
+/// On macOS a new hard link of the original loader changes its ctime, making the OS recheck
+/// the loader at the next exec. Link from an APFS clone when possible. A run directory on a
+/// different volume still gets a local copy when a direct hard link fails with EXDEV.
+fn link_loader(loader: &Path, to: &Path, copies: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    match link_via_copy(loader, to, copies, true) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e),
+        Err(_) => {}
+    }
+    match std::fs::hard_link(loader, to) {
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => link_via_copy(loader, to, copies, false),
         linked => linked,
     }
 }
@@ -252,6 +331,8 @@ pub fn launch_link(loader: &Path, name: &str) -> Option<PathBuf> {
 /// The launch link of `loader`'s file named `name` (`launch_link`), made when it is not there.
 #[cfg(unix)]
 fn launch_path(loader: &Path, name: &str) -> Option<PathBuf> {
+    let real = real_loader(loader);
+    let loader = real.as_path();
     let root = crate::dirs::relax_dir().join("exe");
     let of = file_id(loader)?;
     let key = key_of(&of);
@@ -276,6 +357,7 @@ struct FileId {
     index: u64,
     len: u64,
     written: u128,
+    links: u64,
 }
 
 #[cfg(unix)]
@@ -283,7 +365,7 @@ fn file_id(path: &Path) -> Option<FileId> {
     use std::os::unix::fs::MetadataExt;
     let m = std::fs::metadata(path).ok()?;
     let written = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    Some(FileId { volume: m.dev(), index: m.ino(), len: m.len(), written })
+    Some(FileId { volume: m.dev(), index: m.ino(), len: m.len(), written, links: m.nlink() })
 }
 
 #[cfg(windows)]
@@ -303,6 +385,7 @@ fn file_id(path: &Path) -> Option<FileId> {
         index: high(i.nFileIndexHigh, i.nFileIndexLow),
         len: high(i.nFileSizeHigh, i.nFileSizeLow),
         written: high(w.dwHighDateTime, w.dwLowDateTime) as u128,
+        links: i.nNumberOfLinks as u64,
     })
 }
 
@@ -832,7 +915,7 @@ fn sweep(root: &Path, keep: &str) {
     let Ok(entries) = std::fs::read_dir(root) else { return };
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if name == keep || name == COPIES {
+        if name == keep || name == COPIES || name == COPIES_LOCK {
             continue;
         }
         let used = match name.parse::<u32>() {
@@ -843,6 +926,7 @@ fn sweep(root: &Path, keep: &str) {
             let _ = std::fs::remove_dir_all(e.path());
         }
     }
+    prune_copies(&root.join(COPIES), None);
 }
 
 /// Whether a run or a starter of the loader key folder `dir` is alive: an entry in a `+run` of any
@@ -1002,6 +1086,143 @@ mod tests {
         let linked = (is_link_of(&link, &of, &loader, &copies), is_link_of(&other, &of, &loader, &copies), is_link_of(&loader, &of, &loader, &copies));
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(linked, (true, false, true), "the copy's link is the loader's; another file with the same content is not; the loader is its own link");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_link_loader_preserves_loader_inode_and_reuses_clone() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("relax-loader-clone-{}", std::process::id()));
+        let copies = dir.join(COPIES);
+        let run = dir.join(RUN_DIR);
+        private_dirs(&run.join(RUNS)).unwrap();
+        let loader = dir.join("loader");
+        std::fs::write(&loader, b"the loader").unwrap();
+        let stamp = || {
+            let m = std::fs::metadata(&loader).unwrap();
+            (m.ctime(), m.ctime_nsec(), m.nlink())
+        };
+        let before = stamp();
+        assert_eq!(before.2, 1);
+        let (a, b) = (run.join("a"), run.join("b"));
+        record_loader(&run, &loader);
+        link_loader(&loader, &a, &copies).unwrap();
+        link_loader(&loader, &b, &copies).unwrap();
+        assert_eq!(stamp(), before, "creating the links changed the original loader");
+        assert!(same_file(&a, &b) && is_link_of(&a, &file_id(&loader).unwrap(), &loader, &copies));
+        assert_eq!(real_loader(&a), loader);
+        assert_eq!(std::fs::read_dir(&copies).unwrap().count(), 1);
+        let copy = copies.join(copy_name(&loader).unwrap());
+        assert!(same_file(&a, &copy));
+        assert_eq!(std::fs::metadata(copy).unwrap().nlink(), 3);
+        std::fs::remove_dir_all(run).unwrap();
+        assert_eq!(stamp(), before, "removing the links changed the original loader");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_link_via_copy_publishes_one_inode_without_clobber() {
+        use std::sync::Barrier;
+        const N: usize = 8;
+        let dir = std::env::temp_dir().join(format!("relax-publish-copy-{}", std::process::id()));
+        let root = dir.join("exe");
+        let copies = root.join(COPIES);
+        private_dirs(&dir).unwrap();
+        let loader = dir.join("loader");
+        std::fs::write(&loader, b"one loader").unwrap();
+        let of = file_id(&loader).unwrap();
+        let key = key_of(&of);
+        let run = root.join(&key).join(RUN_DIR);
+        private_dirs(&run).unwrap();
+        #[cfg(target_os = "macos")]
+        let stamp = || {
+            use std::os::unix::fs::MetadataExt;
+            let m = std::fs::metadata(&loader).unwrap();
+            (m.ctime(), m.ctime_nsec(), m.nlink())
+        };
+        #[cfg(target_os = "macos")]
+        let before = stamp();
+
+        let start = Barrier::new(N);
+        std::thread::scope(|scope| {
+            for i in 0..N {
+                let target = run.join(format!("p{i}"));
+                let (loader, copies, start) = (&loader, &copies, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    link_via_copy(loader, &target, copies, cfg!(target_os = "macos")).unwrap();
+                });
+            }
+        });
+        let copy = copies.join(copy_name(&loader).unwrap());
+        let first = run.join("p0");
+        for i in 0..N {
+            let target = run.join(format!("p{i}"));
+            assert!(same_file(&first, &target) && is_link_of(&target, &of, &loader, &copies), "p{i} must share the published inode");
+        }
+        assert_eq!(file_id(&copy).unwrap().links, 1 + N as u64);
+
+        let start = Barrier::new(4);
+        let shared = run.join("shared");
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    make_link(&root, &key, &loader, &[&run], &shared).unwrap();
+                });
+            }
+        });
+        assert!(is_link_of(&shared, &of, &loader, &copies));
+        assert_eq!(std::fs::read_dir(&copies).unwrap().count(), 1, "only the published copy remains");
+        #[cfg(target_os = "macos")]
+        {
+            assert!(same_file(&shared, &copy));
+            assert_eq!(file_id(&copy).unwrap().links, 2 + N as u64);
+            assert_eq!(stamp(), before, "publishing links must preserve the loader inode");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn multi_loader_cleanup_preserves_referenced_copy_and_sweeps_unreferenced() {
+        let dir = std::env::temp_dir().join(format!("relax-multi-loader-copy-{}", std::process::id()));
+        private_dirs(&dir).unwrap();
+        let loader1 = dir.join("loader1");
+        let loader2 = dir.join("loader2");
+        std::fs::write(&loader1, b"loader-one").unwrap();
+        std::fs::write(&loader2, b"loader-two-longer").unwrap();
+        let root = dir.join("exe");
+        let copies = root.join(COPIES);
+        let of1 = file_id(&loader1).unwrap();
+        let key1 = key_of(&of1);
+        let dir1 = root.join(&key1);
+        let dir2 = root.join(loader_key(&loader2).unwrap());
+        let run1 = dir1.join(RUN_DIR);
+        let run2 = dir2.join(RUN_DIR);
+        private_dirs(&run1).unwrap();
+        private_dirs(&run2).unwrap();
+        record_loader(&dir1, &loader1);
+        record_loader(&dir2, &loader2);
+        let a1 = run1.join("a1");
+        let a2 = run2.join("a2");
+        link_via_copy(&loader1, &a1, &copies, cfg!(target_os = "macos")).unwrap();
+        link_via_copy(&loader2, &a2, &copies, cfg!(target_os = "macos")).unwrap();
+
+        let copy1 = copies.join(copy_name(&loader1).unwrap());
+        let name2 = copy_name(&loader2).unwrap();
+        let copy2 = copies.join(&name2);
+        assert!(copy1.is_file() && is_link_of(&a1, &of1, &loader1, &copies));
+        make_link(&root, &key1, &loader1, &[&run1], &a1).unwrap();
+        std::fs::remove_file(&a1).unwrap();
+        assert_eq!(file_id(&copy1).unwrap().links, 1);
+        prune_copies(&copies, Some(&name2));
+        assert!(!copy1.exists() && same_file(&copy2, &a2));
+
+        std::fs::remove_file(&loader2).unwrap();
+        sweep(&root, &key1);
+        assert!(!dir2.exists() && !copy2.exists(), "sweeping the old loader also removes its last copy");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     // (Linux: /dev/shm is a volume of its own a test can write to; the Mac and the Windows node

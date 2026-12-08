@@ -8,6 +8,7 @@ pub mod gpu_types;
 #[cfg(target_os = "macos")]
 pub mod gpu_tensor;
 pub mod runtime;
+pub mod splash_library;
 pub mod shim;
 pub mod rife;
 

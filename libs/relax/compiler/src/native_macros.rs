@@ -342,7 +342,7 @@ mod tests {
         let before = SOURCE_READS.load(std::sync::atomic::Ordering::Relaxed);
         assert!(graph.find(&entry).err().unwrap().contains("source bytes differ"));
         assert_eq!(SOURCE_READS.load(std::sync::atomic::Ordering::Relaxed), before);
-        assert!(mismatch.to_string().contains("the proc macros in this tree differ from those built into relax: rebuild relax by starting it through cargo: cargo run --release -p makepad-run --bin makepad --"));
+        assert!(mismatch.to_string().contains("the proc macros in this tree differ from those built into relax: rebuild relax by starting it through cargo: cargo run --profile host -p makepad-run --bin makepad --"));
         std::fs::write(&helper, &original).unwrap();
         let before = SOURCE_READS.load(std::sync::atomic::Ordering::Relaxed);
         graph.reload(&[(helper.to_str().unwrap(), None), (helper.to_str().unwrap(), None)]);

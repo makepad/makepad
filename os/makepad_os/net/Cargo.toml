@@ -1,0 +1,15 @@
+[package]
+name = "makepad-os-net"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS network stack: TCP/IPv4, TLS 1.3 (and a TLS 1.2 server arm) and its crypto, pure Rust; also compiled on the device as the makepad_net domain"
+publish = false
+
+[lib]
+name = "makepad_os_net"
+path = "src/lib.rs"
+
+# Zero dependencies, by rule: the same sources are compiled on the device from the store,
+# where nothing but Relax's std is there. (No dev-dependencies either.)
+[dependencies]

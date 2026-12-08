@@ -1,0 +1,36 @@
+# agent_vm: runs a coding agent (agy, codex, claude) inside a hardware-isolated
+# Linux micro-VM and shows it in a Makepad window: the agent's terminal, the
+# egress firewall log and the workspace diff gate.
+#
+# The VM, the egress proxy and the copy-on-write workspace are
+# libs/agent_vm; this crate is the UI and the worker that drives them.
+#
+# On macOS a hardware VM needs the binary signed with the entitlement in
+# resources/agent_vm.entitlements. Without it (and wherever no guest kernel
+# is found) the app runs the labelled preview driver, which starts `sh` only.
+
+[package]
+name = "makepad-app-agent-vm"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+default-run = "makepad-app-agent-vm"
+
+[lib]
+name = "makepad_app_agent_vm"
+path = "src/lib.rs"
+
+[[bin]]
+name = "makepad-app-agent-vm"
+path = "src/main.rs"
+
+[features]
+default = ["tweaker"]
+# The design overlay (Shift+F10 with the dev overlays on). On for development
+# builds; the Runner's releases build without it (--no-default-features).
+tweaker = ["dep:makepad-widgets-tweaker", "makepad-widgets/data", "makepad-widgets/dock", "makepad-widgets/fab"]
+
+[dependencies]
+makepad-widgets = { path = "../../widgets", default-features = false }
+makepad-widgets-tweaker = { path = "../../widgets/families/tweaker", optional = true }
+makepad-agent-vm = { path = "../../libs/agent_vm" }

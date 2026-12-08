@@ -825,3 +825,83 @@ fn material_growth_and_writes_replay_and_restore_while_touching() {
         destroy_world(world);
     }
 }
+
+// PORT EXTENSION: a box set contact with one manifold solves on the 4-wide solver. Its
+// yield cap must be the scalar solver's, alone and when it shares a budget.
+#[test]
+fn test_yield_fast_path_exact_parity() {
+    const FORCE: f32 = 8.0;
+    // A yielding box set driven into a rigid floor hard enough to saturate its allowance.
+    // Returns each contact's (manifold count, 4-wide flag), the loads sorted, and the
+    // body's final vertical speed.
+    let run = |wide: bool, feet: &[(f32, f32)], split_floor: bool| {
+        let mut world = impact_world(1);
+        world.enable_wide_set_contacts = wide;
+        let floor = floor_body(&mut world);
+        if split_floor {
+            // Two shapes on the floor body: two contacts against the one yielding material.
+            for (lo, hi) in [(-2.0, 0.0), (0.0, 2.0)] {
+                create_box_set_shape(&mut world, floor, &ShapeDef { base_material: material(0.0, 0.0), ..default_shape_def() },
+                    &create_box_set(&[SetBox {
+                        bounds: AABB { lower_bound: vec3(lo, -0.5, -2.0), upper_bound: vec3(hi, 0.5, 2.0) },
+                        material: 0,
+                        user_data: 0,
+                    }]));
+            }
+        } else {
+            floor_shape(&mut world, floor, Ground::Hull, material(0.0, 0.0));
+        }
+        let body = create_body(&mut world, &BodyDef { body_type: BodyType::Dynamic, ..default_body_def() });
+        // Each foot has its own material slot, so each is its own patch and manifold.
+        let boxes: Vec<_> = feet.iter().enumerate().map(|(slot, &(lo, hi))| SetBox {
+            bounds: AABB { lower_bound: vec3(lo, 0.0, -0.5), upper_bound: vec3(hi, 0.5, 0.5) },
+            material: slot as u32,
+            user_data: 0,
+        }).collect();
+        create_box_set_shape(&mut world, body, &ShapeDef {
+            base_material: material(FORCE, 0.0),
+            materials: vec![material(FORCE, 0.0); feet.len()],
+            ..default_shape_def()
+        }, &create_box_set(&boxes));
+        body_set_mass_data(&mut world, body, MassData { mass: 1.0, ..Default::default() });
+        world_step(&mut world, H, 1);
+        world_step(&mut world, H, 1);
+        body_set_linear_velocity(&mut world, body, vec3(0.0, -0.25, 0.0));
+        world_step(&mut world, H, 1);
+        let mut contacts = Vec::new();
+        body_get_contact_data(&world, body, &mut contacts, 4);
+        let layout: Vec<_> = contacts.iter().map(|c| {
+            let flags = world.contacts[(c.contact_id.index1 - 1) as usize].flags;
+            (c.manifolds.len(), flags & contact::SIM_WIDE_SOLVER != 0)
+        }).collect();
+        let mut loads: Vec<_> = contacts.iter().flat_map(|c| c.manifolds).map(normal_load).collect();
+        loads.sort_by(f64::total_cmp);
+        let speed = body_get_linear_velocity(&world, body).y;
+        destroy_world(world);
+        (layout, loads, speed)
+    };
+    let budget = f64::from(FORCE * H);
+
+    // One manifold: the whole allowance, on the 4-wide solver.
+    let (layout, loads, speed) = run(true, &[(-0.5, 0.5)], false);
+    assert_eq!(layout, [(1, true)], "a single-manifold set contact must solve 4-wide");
+    assert_eq!(loads, [budget], "the lone manifold must carry exactly F h");
+    let (reference_layout, reference_loads, reference_speed) = run(false, &[(-0.5, 0.5)], false);
+    assert_eq!(reference_layout, [(1, false)], "the reference must solve scalar");
+    assert_eq!((loads, speed.to_bits()), (reference_loads, reference_speed.to_bits()), "one manifold: 4-wide differs from scalar");
+
+    // Two manifolds of one contact stay scalar, each material slot with its own allowance.
+    let (layout, loads, _) = run(true, &[(-1.0, -0.5), (0.5, 1.0)], false);
+    assert_eq!(layout, [(2, false)], "a two-manifold set contact must stay on the scalar solver");
+    assert_eq!(loads, [budget; 2], "each slot's manifold must carry exactly its own F h");
+
+    // Two single-manifold contacts of one yielding material share the allowance too,
+    // both on the 4-wide solver: a contact cannot take a full F h on its own count alone.
+    let (layout, loads, speed) = run(true, &[(-0.5, 0.5)], true);
+    assert_eq!(layout, [(1, true), (1, true)], "both floor shapes must hold a 4-wide contact");
+    let total: f64 = loads.iter().sum();
+    assert!(total <= budget && total > 0.999 * budget, "two contacts carried {total} of {budget}");
+    let (reference_layout, reference_loads, reference_speed) = run(false, &[(-0.5, 0.5)], true);
+    assert_eq!(reference_layout, [(1, false), (1, false)], "the reference must solve scalar");
+    assert_eq!((loads, speed.to_bits()), (reference_loads, reference_speed.to_bits()), "two contacts: 4-wide differs from scalar");
+}

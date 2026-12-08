@@ -8,7 +8,9 @@ use super::{
     glyph_outline::{Command, GlyphOutline},
 };
 
-pub const CUBIC_TO_QUAD_TOLERANCE: f32 = 0.05;
+/// How far (in ems: the outline is scaled by `1 / units_per_em` first) a quadratic may stray
+/// from the cubic it stands for: half a unit of a 1000-unit em, under 0.01 px at 16 px.
+pub const CUBIC_TO_QUAD_TOLERANCE: f32 = 0.0005;
 pub const MAX_CUBIC_SPLIT_DEPTH: usize = 12;
 /// Floats per curve in the curve texture (two RGBA texels).
 pub const CURVE_FLOATS: usize = 8;
@@ -320,3 +322,42 @@ fn cubic_to_quads_recursive(
     cubic_to_quads_recursive(p0123, p123, p23, p3, depth + 1, bounds, inv_w, inv_h, out);
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::glyph_outline::Builder;
+    use crate::rustybuzz::ttf_parser::OutlineBuilder;
+
+    #[test]
+    fn cubic_to_quad_deviation_within_half_unit_per_1000_upm() {
+        // An S-curve in a 1000-unit em, left open so the curves are only the cubic's quads.
+        let (c0, c1, c2, c3) = ((0.0, 0.0), (0.0, 800.0), (1000.0, -200.0), (1000.0, 1000.0));
+        let mut builder = Builder::new();
+        builder.move_to(c0.0, c0.1);
+        builder.curve_to(c1.0, c1.1, c2.0, c2.1, c3.0, c3.1);
+        let outline = builder.finish(1000.0).unwrap();
+        let bounds = outline.bounds_in_ems();
+        let curves = outline_to_normalized_quads(&outline, bounds, 1000.0);
+        assert!((2..=16).contains(&curves.len()), "{} quads for one cubic", curves.len());
+
+        // Back from the normalised Y-down box to ems, Y up.
+        let to_em = |p: P2| P2 {
+            x: bounds.origin.x + p.x * bounds.size.width,
+            y: bounds.origin.y + bounds.size.height - p.y * bounds.size.height,
+        };
+        let em = |p: (f32, f32)| P2 { x: p.0 / 1000.0, y: p.1 / 1000.0 };
+        let (p0, p1, p2, p3) = (em(c0), em(c1), em(c2), em(c3));
+        let mut chain = Vec::new();
+        for q in &curves {
+            let (a, b, c) = (to_em(q.p0), to_em(q.p1), to_em(q.p2));
+            chain.extend((0..=32).map(|i| eval_quad(a, b, c, i as f32 / 32.0)));
+        }
+        let mut max_em_deviation = 0.0f32;
+        for i in 0..=64 {
+            let on_cubic = eval_cubic(p0, p1, p2, p3, i as f32 / 64.0);
+            let nearest = chain.iter().map(|&p| distance(p, on_cubic)).fold(f32::MAX, f32::min);
+            max_em_deviation = max_em_deviation.max(nearest);
+        }
+        assert!(max_em_deviation <= 0.001, "the quads stray {max_em_deviation} em from the cubic");
+    }
+}

@@ -231,7 +231,7 @@ impl<'a> Lcx<'a> {
 
     /// The value of a literal / constant pattern expression of integer-like type `ty`.
     fn dt_const_int(&mut self, e: ExprId, ty: TyId) -> Option<i128> {
-        if let ExprKind::Unary(UnOp::Neg, inner) = self.ast().expr(e).kind {
+        if let ExprKind::Unary(UnOp::Neg, inner) = self.ast().expr(e).kind() {
             return self.dt_const_int(inner, ty).map(|v| -v);
         }
         let v = self.lower_expr_coerced(e, ty);

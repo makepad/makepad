@@ -348,3 +348,367 @@ fn minmax_select_uses_the_values_compared_at_the_branch() {
         }
     }
 }
+
+/// `fn(out: *mut f64, input: *const f64, fresh: f64)`: a 24-byte stack point `p` filled from
+/// `input`, and two results stored to a second slot `n` (then to `out`), each the difference of
+/// two 16-step chains over `p`'s fields: the lanes start from `p[0]` and `p[2]` and take
+/// `* p[1]`, `+ p[2]`, `* p[1]`, `+ 0.0` in turn, so a packed tree broadcasts `p[1]`, `p[2]`
+/// and zero. With `rewrite`, `p[1] = fresh` between the two results.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn two_trees_over_a_point(rewrite: bool) -> Func {
+    let mut f = Func::new("two_trees".into(), 0);
+    let [out, input, pa, na] = std::array::from_fn(|_| f.vreg(Cls::I));
+    let [fresh, zero] = std::array::from_fn(|_| f.vreg(Cls::F64));
+    f.params.extend([out, input, fresh]);
+    let (p, n) = (f.slot(24, 8), f.slot(24, 8));
+    f.block();
+    f.blocks[0].insts.extend([Inst::SlotAddr(pa, p), Inst::SlotAddr(na, n), Inst::Fconst(zero, 0, true)]);
+    for k in 0..3 {
+        let t = f.vreg(Cls::F64);
+        f.blocks[0].insts.extend([Inst::Load(Mem::F64, t, input, 8 * k), Inst::Store(Mem::F64, pa, 8 * k, t)]);
+    }
+    for j in 0..2 {
+        let field: [VReg; 3] = std::array::from_fn(|_| f.vreg(Cls::F64));
+        for (k, &d) in field.iter().enumerate() {
+            f.blocks[0].insts.push(Inst::Load(Mem::F64, d, pa, 8 * k as i32));
+        }
+        let mut lanes = [field[0], field[2]];
+        for lane in &mut lanes {
+            for step in 0..16 {
+                let d = f.vreg(Cls::F64);
+                let (op, with) = [(FOp::Mul, field[1]), (FOp::Add, field[2]), (FOp::Mul, field[1]), (FOp::Add, zero)][step % 4];
+                f.blocks[0].insts.push(Inst::FBin(op, true, d, *lane, with));
+                *lane = d;
+            }
+        }
+        let result = f.vreg(Cls::F64);
+        f.blocks[0].insts.extend([Inst::FBin(FOp::Sub, true, result, lanes[0], lanes[1]), Inst::Store(Mem::F64, na, 8 * j, result)]);
+        if rewrite && j == 0 {
+            f.blocks[0].insts.push(Inst::Store(Mem::F64, pa, 8, fresh));
+        }
+    }
+    for j in 0..2 {
+        let t = f.vreg(Cls::F64);
+        f.blocks[0].insts.extend([Inst::Load(Mem::F64, t, na, 8 * j), Inst::Store(Mem::F64, out, 8 * j, t)]);
+    }
+    f.blocks[0].term = Term::Ret(vec![]);
+    let len = f.blocks[0].insts.len();
+    f.blocks[0].pos.resize(len, 0);
+    f
+}
+
+/// What `two_trees_over_a_point` computes for one result, in the same order of operations.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn chain_difference(p: [f64; 3]) -> f64 {
+    let mut lanes = [p[0], p[2]];
+    for lane in &mut lanes {
+        for step in 0..16 {
+            *lane = match step % 4 { 0 | 2 => *lane * p[1], 1 => *lane + p[2], _ => *lane + 0.0 };
+        }
+    }
+    lanes[0] - lanes[1]
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn count(f: &Func, test: fn(&Inst) -> bool) -> usize {
+    f.blocks.iter().flat_map(|b| &b.insts).filter(|i| test(i)).count()
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn run_two_trees(options: &Options, f: &Func, input: [f64; 3], fresh: f64) -> [Option<u64>; 2] {
+    let code = relax_backend::standalone::emit(options, f, relax_backend::standalone::Alloc::Thorough, &|_| None).unwrap();
+    let run: relax_backend::host_fn_ptr!(fn(*mut f64, *const f64, f64)) = unsafe { std::mem::transmute(code.code.ptr()) };
+    let mut out = [0.0; 2];
+    unsafe { run(out.as_mut_ptr(), input.as_ptr(), fresh) };
+    out.map(exact)
+}
+
+/// A result's bits; any NaN is one value (which NaN an operation makes is the CPU's choice).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn exact(v: f64) -> Option<u64> {
+    (!v.is_nan()).then(|| v.to_bits())
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn pack_double_trees_shares_vconst_and_scalar_splats_across_disjoint_slot_stores() {
+    let options = Options::default();
+    let mut f = two_trees_over_a_point(false);
+    assert!(vectorize_reductions(&options, &mut f));
+    f.verify().unwrap();
+    assert_eq!(count(&f, |i| matches!(i, Inst::VX(VX::FMul(VW::D, _), ..))), 16, "both results are packed:\n{}", f.dump());
+    // the store of the first result goes to `n`: `p`'s fields and their broadcasts stay current
+    assert_eq!(count(&f, |i| matches!(i, Inst::VConst(_, 0))), 1, "{}", f.dump());
+    assert_eq!(count(&f, |i| matches!(i, Inst::VX(VX::Splat(VW::D), ..))), 2, "p[1] and p[2] are broadcast once:\n{}", f.dump());
+    // RELAX_OPT=-vecsplat: each tree makes its own
+    let mut off = Options::default();
+    off.opt = vec!["-vecsplat".into()];
+    let mut plain = two_trees_over_a_point(false);
+    assert!(vectorize_reductions(&off, &mut plain));
+    assert_eq!((count(&plain, |i| matches!(i, Inst::VConst(_, 0))), count(&plain, |i| matches!(i, Inst::VX(VX::Splat(VW::D), ..)))), (2, 4));
+    for input in [[1.5, 0.75, -2.25], [-0.0, 1.0000001, 3.0e-7], [f64::MAX, 2.0, f64::NAN], [5.0, -0.0, f64::INFINITY]] {
+        let want = exact(chain_difference(input));
+        assert_eq!(run_two_trees(&options, &f, input, 9.0), [want; 2], "{input:?}");
+        assert_eq!(run_two_trees(&off, &plain, input, 9.0), [want; 2], "{input:?} without sharing");
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn pack_double_trees_invalidates_slot_cache_on_same_slot_store() {
+    let options = Options::default();
+    let mut f = two_trees_over_a_point(true);
+    assert!(vectorize_reductions(&options, &mut f));
+    f.verify().unwrap();
+    assert_eq!(count(&f, |i| matches!(i, Inst::VX(VX::FMul(VW::D, _), ..))), 16, "both results are packed:\n{}", f.dump());
+    // the store between the results writes `p`: the second one reads its fields again
+    assert_eq!(count(&f, |i| matches!(i, Inst::VX(VX::Splat(VW::D), ..))), 4, "{}", f.dump());
+    for (input, fresh) in [([1.5, 0.75, -2.25], 0.5), ([3.0, 1.0, 2.0], f64::NAN), ([-4.0, 2.0, 0.125], -0.0)] {
+        let want = [chain_difference(input), chain_difference([input[0], fresh, input[2]])].map(exact);
+        assert_eq!(run_two_trees(&options, &f, input, fresh), want, "{input:?} {fresh}: the second result uses the new p[1]");
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn packed_trees_rematerialize_constants_and_scalar_splats_after_a_call() {
+    let options = Options::default();
+    for bits in [0, 1.5f64.to_bits()] {
+        let mut f = two_trees_over_a_point(true);
+        let scalar = f.params[2];
+        for i in &mut f.blocks[0].insts {
+            match i {
+                Inst::Fconst(_, n, _) => *n = bits,
+                Inst::FBin(FOp::Mul, true, _, _, rhs) => *rhs = scalar,
+                Inst::Store(_, _, _, v) if *v == scalar => *i = Inst::Call(Callee::Fn(7), vec![], vec![]),
+                _ => {}
+            }
+        }
+        assert!(vectorize_reductions(&options, &mut f));
+        f.verify().unwrap();
+        let insts = &f.blocks[0].insts;
+        let call = insts.iter().position(|i| matches!(i, Inst::Call(..))).unwrap();
+        for region in [&insts[..call], &insts[call + 1..]] {
+            assert!(region.iter().any(|i| matches!(i, Inst::VX(VX::FMul(VW::D, _), ..))), "each tree was packed");
+            assert!(region.iter().any(|i| matches!(i, Inst::Conv(Conv::FToBits(true), _, s) if *s == scalar)), "each tree broadcasts the scalar");
+            assert!(region.iter().any(|i| match *i {
+                Inst::VConst(_, 0) => bits == 0,
+                Inst::Iconst(_, n) => n as u64 == bits && bits != 0,
+                _ => false,
+            }), "each tree makes the constant {bits:#x}");
+        }
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn pack_double_trees_hoists_const_splat_only_with_headroom_and_respects_toggle() {
+    // b0: a packed tree (the pass has work in this function), then into the loop b1:
+    // `[ptr] = [ptr] * 1.5 + 0.0` on two doubles per step, the constants made inside the loop;
+    // `busy` more vectors are loaded and stored back in it
+    let build = |busy: usize| {
+        let mut f = two_trees_over_a_point(false);
+        let [ptr, left, bits] = std::array::from_fn(|_| f.vreg(Cls::I));
+        let [zero, scale, a, m] = std::array::from_fn(|_| f.vreg(Cls::V128));
+        f.params.extend([ptr, left]);
+        f.block();
+        f.block();
+        f.blocks[0].term = Term::Jump(1);
+        f.blocks[1].insts.extend([
+            Inst::VConst(zero, 0),
+            Inst::Iconst(bits, 1.5f64.to_bits() as i64),
+            Inst::VX(VX::Splat(VW::D), scale, bits, bits),
+            Inst::VLoad(a, ptr, 0),
+            Inst::VX(VX::FMul(VW::D, NanBits::Host), m, a, scale),
+            Inst::VX(VX::FAdd(VW::D, NanBits::Host), a, m, zero),
+            Inst::VStore(ptr, 0, a),
+        ]);
+        for k in 0..busy {
+            let v = f.vreg(Cls::V128);
+            f.blocks[1].insts.extend([Inst::VLoad(v, ptr, 16 + 16 * k as i32), Inst::VStore(ptr, 16 + 16 * k as i32, v)]);
+        }
+        f.blocks[1].insts.extend([Inst::IBinI(IOp::Add, U64, ptr, ptr, 16), Inst::IBinI(IOp::Sub, U64, left, left, 1)]);
+        f.blocks[1].term = Term::Branch(left, 1, 2);
+        f.blocks[2].term = Term::Ret(vec![]);
+        for b in &mut f.blocks { b.pos.resize(b.insts.len(), 0); }
+        f
+    };
+    // the constants of block `b`: (zero vectors, broadcasts of 1.5)
+    let made = |f: &Func, b: usize| {
+        let insts = &f.blocks[b].insts;
+        let literal = |r: VReg| insts.iter().any(|i| matches!(i, Inst::Iconst(d, n) if *d == r && *n as u64 == 1.5f64.to_bits()));
+        (insts.iter().filter(|i| matches!(i, Inst::VConst(_, 0))).count(),
+         insts.iter().filter(|i| matches!(i, Inst::VX(VX::Splat(VW::D), _, r, _) if literal(*r))).count())
+    };
+    let mut off = Options::default();
+    off.opt = vec!["-vecsplat".into()];
+    let mut kept = build(0);
+    assert!(vectorize_reductions(&off, &mut kept));
+    let before = made(&kept, 0);
+    assert_eq!(made(&kept, 1), (1, 1), "RELAX_OPT=-vecsplat: the constants stay in the loop");
+    // four float registers in the loop: both constants move in front of it
+    let mut roomy = build(0);
+    assert!(vectorize_reductions(&Options::default(), &mut roomy));
+    roomy.verify().unwrap();
+    assert_eq!(made(&roomy, 1), (0, 0), "{}", roomy.dump());
+    assert_eq!(made(&roomy, 0).1, before.1 + 1, "the broadcast is in the block in front:\n{}", roomy.dump());
+    assert!(matches!(roomy.blocks[0].insts.last(), Some(Inst::VConst(_, 0) | Inst::VX(VX::Splat(VW::D), ..))));
+    let mut empty_pre = build(0);
+    let pre = empty_pre.block();
+    empty_pre.blocks[0].term = Term::Jump(pre);
+    empty_pre.blocks[pre as usize].term = Term::Jump(1);
+    empty_pre.blocks[1].pos[..3].copy_from_slice(&[11, 12, 13]);
+    assert!(vectorize_reductions(&Options::default(), &mut empty_pre));
+    let mut positions = empty_pre.blocks[pre as usize].pos.clone();
+    positions.sort_unstable();
+    assert_eq!(positions, [11, 12, 13], "an empty preheader preserves each hoisted instruction's position");
+    let mut calls = build(0);
+    let latch = calls.block();
+    calls.blocks[latch as usize].insts.push(Inst::Call(Callee::Fn(7), vec![], vec![]));
+    calls.blocks[latch as usize].pos.push(0);
+    calls.blocks[latch as usize].term = Term::Jump(1);
+    calls.blocks[1].term.map_succs(|s| if s == 1 { latch } else { s });
+    assert!(vectorize_reductions(&Options::default(), &mut calls));
+    assert_eq!(made(&calls, 1), (1, 1), "a call in another loop block keeps both constants local");
+    // twenty more live in it: a constant held across the loop would cost a spill, none moves
+    let mut full = build(20);
+    assert!(vectorize_reductions(&Options::default(), &mut full));
+    full.verify().unwrap();
+    assert_eq!(made(&full, 1), (1, 1), "{}", full.dump());
+}
+
+#[test]
+fn min_max_non_nan_finite_bounds_ieee754_matrix() {
+    use relax_codegen::opt::min_max_non_nan;
+    const I32: IntTy = IntTy { bits: 32, signed: true };
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Case { Scaled, Length, Overflow, DivZero, DivSubnormal, DivNan, DivParam, SqrtSigned, CubeNarrow, Recurrence, UnknownSecond, Converted }
+    // `lhs.max(operand)` with `lhs` an unknown parameter: is it one compare-and-select
+    // (`MaxGt`), and with which operands? `wide`: f64 (else f32) arithmetic.
+    let rewritten = |case: Case, wide: bool, target: &str, opt: &[&str]| -> (FOp, bool) {
+        let cls = if wide { Cls::F64 } else { Cls::F32 };
+        let mut f = Func::new("bounds".into(), 0);
+        let [n, m, again] = std::array::from_fn(|_| f.vreg(Cls::I));
+        let [lhs, unknown, d] = std::array::from_fn(|_| f.vreg(cls));
+        f.params.extend([n, m, again, lhs, unknown]);
+        for _ in 0..3 { f.block(); }
+        let k = |f: &mut Func, v: f64| {
+            let r = f.vreg(cls);
+            f.blocks[0].insts.push(Inst::Fconst(r, if wide { v.to_bits() } else { u64::from((v as f32).to_bits()) }, wide));
+            r
+        };
+        let bin = |f: &mut Func, b: usize, op, x, y| {
+            let r = f.vreg(cls);
+            f.blocks[b].insts.push(Inst::FBin(op, wide, r, x, y));
+            r
+        };
+        let int = |f: &mut Func, ty, v| {
+            let r = f.vreg(cls);
+            f.blocks[0].insts.push(Inst::Conv(Conv::IntToF(ty, wide), r, v));
+            r
+        };
+        let largest = if wide { f64::MAX } else { f64::from(f32::MAX) };
+        let (mut first, mut block) = (lhs, 0);
+        let operand = match case {
+            Case::Scaled => {
+                // a grid coordinate: `n as f64 / 12.0 - 1.0`
+                let (x, twelve, one) = (int(&mut f, U64, n), k(&mut f, 12.0), k(&mut f, 1.0));
+                let q = bin(&mut f, 0, FOp::Div, x, twelve);
+                bin(&mut f, 0, FOp::Sub, q, one)
+            }
+            Case::Length => {
+                // `(x * x + y * y).sqrt()` of two signed integers: squares are not negative
+                let (x, y) = (int(&mut f, I32, n), int(&mut f, I32, m));
+                let (xx, yy) = (bin(&mut f, 0, FOp::Mul, x, x), bin(&mut f, 0, FOp::Mul, y, y));
+                let sum = bin(&mut f, 0, FOp::Add, xx, yy);
+                let r = f.vreg(cls);
+                f.blocks[0].insts.push(Inst::FUnary(FUn::Sqrt, wide, r, sum));
+                r
+            }
+            Case::Overflow => {
+                // `MAX + MAX` and `MAX * 2.0` are both infinite: their difference is NaN
+                let (max, two) = (k(&mut f, largest), k(&mut f, 2.0));
+                let (sum, product) = (bin(&mut f, 0, FOp::Add, max, max), bin(&mut f, 0, FOp::Mul, max, two));
+                bin(&mut f, 0, FOp::Sub, sum, product)
+            }
+            Case::DivZero | Case::DivSubnormal | Case::DivNan | Case::DivParam => {
+                let x = int(&mut f, U64, n);
+                let by = match case {
+                    Case::DivZero => k(&mut f, 0.0),
+                    // read as zero when the CPU treats denormals as zero
+                    Case::DivSubnormal => k(&mut f, if wide { f64::from_bits(1) } else { f64::from(f32::from_bits(1)) }),
+                    Case::DivNan => k(&mut f, f64::NAN),
+                    _ => unknown,
+                };
+                bin(&mut f, 0, FOp::Div, x, by)
+            }
+            Case::SqrtSigned => {
+                let x = int(&mut f, I32, n);
+                let r = f.vreg(cls);
+                f.blocks[0].insts.push(Inst::FUnary(FUn::Sqrt, wide, r, x));
+                r
+            }
+            Case::CubeNarrow => {
+                // (2^64)^3 is finite as f64 and infinite as f32
+                let x = int(&mut f, U64, n);
+                let xx = bin(&mut f, 0, FOp::Mul, x, x);
+                let cube = bin(&mut f, 0, FOp::Mul, xx, x);
+                let zero = k(&mut f, 0.0);
+                bin(&mut f, 0, FOp::Mul, cube, zero)
+            }
+            Case::Recurrence => {
+                // `x = 0.0; loop { x = x + 1.0 }`: no bound holds for every iteration
+                let (x, one) = (k(&mut f, 0.0), k(&mut f, 1.0));
+                f.blocks[1].insts.push(Inst::FBin(FOp::Add, wide, x, x, one));
+                block = 1;
+                x
+            }
+            Case::UnknownSecond => {
+                // a bounded value that is no constant, first: equal zeros give the second operand
+                first = int(&mut f, U64, n);
+                unknown
+            }
+            // one of the kinds known before bounds were: an integer conversion itself
+            Case::Converted => int(&mut f, U64, n),
+        };
+        f.blocks[block].insts.push(Inst::FBin(FOp::Max, wide, d, first, operand));
+        f.blocks[0].term = Term::Jump(1);
+        f.blocks[1].term = Term::Branch(again, 1, 2);
+        f.blocks[2].term = Term::Ret(vec![]);
+        for b in &mut f.blocks { b.pos.resize(b.insts.len(), 0); }
+        let mut options = Options::default();
+        options.target = target.into();
+        options.opt = opt.iter().map(|t| t.to_string()).collect();
+        let changed = min_max_non_nan(&options, &mut f);
+        f.verify().unwrap();
+        let Some(&Inst::FBin(op, _, _, a, b)) = f.blocks[block].insts.last() else { panic!() };
+        assert_eq!(changed, op != FOp::Max, "{case:?}");
+        assert_eq!((a, b), (first, operand), "{case:?}: the operands keep their order");
+        (op, changed)
+    };
+    let x64 = "x86_64-unknown-linux-gnu";
+    for wide in [false, true] {
+        for (case, expect) in [
+            (Case::Scaled, FOp::MaxGt),
+            (Case::Length, FOp::MaxGt),
+            (Case::Overflow, FOp::Max),
+            (Case::DivZero, FOp::Max),
+            (Case::DivSubnormal, FOp::Max),
+            (Case::DivNan, FOp::Max),
+            (Case::DivParam, FOp::Max),
+            (Case::SqrtSigned, FOp::Max),
+            (Case::CubeNarrow, if wide { FOp::MaxGt } else { FOp::Max }),
+            (Case::Recurrence, FOp::Max),
+            (Case::UnknownSecond, FOp::Max),
+            (Case::Converted, FOp::MaxGt),
+        ] {
+            assert_eq!(rewritten(case, wide, x64, &[]).0, expect, "{case:?} wide {wide}");
+            // AArch64's min/max order the zeros: nothing is rewritten there
+            assert_eq!(rewritten(case, wide, "aarch64-apple-darwin", &[]).0, FOp::Max, "{case:?} wide {wide}");
+        }
+        // RELAX_OPT=-finiteminmax: only what needs no bound
+        for (case, expect) in [(Case::Scaled, FOp::Max), (Case::Length, FOp::Max), (Case::CubeNarrow, FOp::Max), (Case::Converted, FOp::MaxGt)] {
+            assert_eq!(rewritten(case, wide, x64, &["-finiteminmax"]).0, expect, "{case:?} wide {wide} without bounds");
+        }
+    }
+}

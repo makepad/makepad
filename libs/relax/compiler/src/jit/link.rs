@@ -469,6 +469,30 @@ impl Unit {
         // refer to each other's addresses, also cyclically): record the address first, then run
         // the initializer, so `static A: &T = &B; static B: &T = &A;` and `static mut S = &S as ..`
         // see the final addresses instead of recursing.
+        let provided = self.provided.iter().any(|(k, _)| *k == self.prog.def(d).krate);
+        if !provided {
+            let t0 = crate::jit::wall_ns();
+            if let Some((initial, size, align)) = unsafe { crate::cache::const_value_preplaced(self.self_ptr.0, d) } {
+                let t1 = crate::jit::wall_ns();
+                let buf = self.rw_data(size.max(1), align.max(8));
+                crate::zone_alloc::kept_with(|| {
+                    self.statics.insert(d, buf);
+                    self.rt_static_initials.insert(d, initial);
+                });
+                self.syms.insert_static_span(buf, d, size);
+                unsafe { std::ptr::copy_nonoverlapping(initial as *const u8, buf as *mut u8, size as usize) };
+                let sym = self.syms.intern(crate::syms::SymKind::Static(d), buf);
+                crate::domain::capture_static_sized(self, sym, size as usize);
+                crate::domain::materialize(self, sym);
+                if let Some(c) = self.cache.as_ref().map(|c| c.get()) {
+                    let st = unsafe { &mut (*c).stats.static_value_ns };
+                    st[0] += t1 - t0;
+                    st[1] += crate::jit::wall_ns() - t1;
+                    st[2] += 1;
+                }
+                return buf;
+            }
+        }
         let t = match self.tcx.const_ty(&self.prog, d) {
             Some(t) => t,
             None => {
@@ -478,9 +502,9 @@ impl Unit {
         };
         // Shared statics are reached through Provided symbols, never JIT-owned storage.
         // Report here too: callers such as global_asm and the initializer check can ignore 0.
-        let refused = match crate::provided::static_use(self, d, t) {
-            crate::provided::StaticUse::Shared(_) => Some(format!("could not evaluate static `{}`: its storage belongs to the loader and must be reached through its provided static symbol", self.prog.def_path(d))),
-            crate::provided::StaticUse::Refused(msg) => Some(msg),
+        let refused = match provided.then(|| crate::provided::static_use(self, d, t)) {
+            Some(crate::provided::StaticUse::Shared(_)) => Some(format!("could not evaluate static `{}`: its storage belongs to the loader and must be reached through its provided static symbol", self.prog.def_path(d))),
+            Some(crate::provided::StaticUse::Refused(msg)) => Some(msg),
             _ => None,
         };
         if let Some(msg) = refused {
@@ -534,7 +558,7 @@ impl Unit {
             self.validate_final(d, t, buf);
         }
         let sym = self.syms.intern(crate::syms::SymKind::Static(d), buf);
-        crate::domain::capture_static(self, sym);
+        crate::domain::capture_static_sized(self, sym, size as usize);
         // every other live domain gets its own copy of the new static (none: nothing to do)
         crate::domain::materialize(self, sym);
         buf
@@ -718,6 +742,13 @@ impl Unit {
         let initial = self.data(&bytes, l.align.max(8) as u64, crate::syms::DataKind::Typed(t));
         crate::ctfe::zero_undefined(self, t, initial);
         crate::zone_alloc::kept_with(|| self.rt_static_initials.insert(d, initial));
+        // During the startup image's prelink the entry waits for the next flush: its
+        // certificate's walk (the dependency graph's load) stays off the start.
+        if self.cache.as_ref().is_some_and(|c| c.in_prelink) {
+            let c = self.cache.as_ref().map(|c| c.get()).unwrap();
+            unsafe { (*c).defer_const_record(self, d, initial, cert.clone()); }
+            return;
+        }
         if let Some(mut cache) = self.cache.take() {
             cache.record_const(self, d, &[], initial, cert);
             self.cache = Some(cache);
@@ -892,6 +923,7 @@ pub(crate) fn loader_symbol(name: &[u8]) -> Option<usize> {
         b"relax_app_main" => Some(relax_app_main as *const () as usize),
         b"relax_confine_roots" => Some(crate::run::relax_confine_roots as *const () as usize),
         b"relax_first_present" => Some(relax_first_present as *const () as usize),
+        b"relax_report_present" => Some(relax_report_present as *const () as usize),
         b"relax_frame_done" => Some(crate::postframe::relax_frame_done as *const () as usize),
         b"relax_frame_patch" => Some(crate::postframe::relax_frame_patch as *const () as usize),
         b"relax_quit_requested" => Some(crate::run::relax_quit_requested as *const () as usize),
@@ -974,6 +1006,8 @@ pub(crate) fn loader_symbol(name: &[u8]) -> Option<usize> {
         b"__relax_test_inherit" => Some(crate::harness::reach::inherit as *const () as usize),
         b"__relax_test_adopt" => Some(crate::harness::reach::adopt as *const () as usize),
         b"__relax_test_cancel" => Some(crate::harness::reach::cancel as *const () as usize),
+        // a pooled test worker between two tests (std::relax::test)
+        b"__relax_test_reset_tls" => Some(relax_test_reset_tls as *const () as usize),
         // a runtime under Relax keeps its block pointer in a word of the outermost runtime's block
         b"__relax_tls_cell" => Some(relax_tls_cell as *const () as usize),
         b"__relax_host_jit_code" => Some(relax_host_jit_code as *const () as usize),
@@ -1614,5 +1648,43 @@ impl Unit {
             crate::zone_alloc::kept_with(|| set.extend(shared));
             let _ = self.provided_shared.set(set);
         }
+    }
+}
+
+#[cfg(test)]
+mod preplaced_tests {
+    use crate::cache::{tests::{open_test_cache, snapshot_def, snapshot_dir, std_snapshot_unit}, CacheCell};
+
+    #[test]
+    fn static_addr_preplaced_skips_const_ty_and_preserves_cyclic_and_zst() {
+        isolated_test!(static_addr_preplaced_skips_const_ty_and_preserves_cyclic_and_zst);
+        let dir = snapshot_dir("static_preplaced", r#"
+            #[repr(align(64))] struct Aligned(u64);
+            static ALIGNED: Aligned = Aligned(37);
+            static Z: () = ();
+            struct Link(&'static Link);
+            static A: Link = Link(&B);
+            static B: Link = Link(&A);
+        "#);
+        let (mut cold, app) = std_snapshot_unit(&dir);
+        let defs = ["Z", "ALIGNED", "A", "B"].map(|name| snapshot_def(&cold, app, name));
+        cold.cache = Some(Box::new(CacheCell::new(open_test_cache(&cold, &dir.join("cache")))));
+        for &d in &defs { assert_ne!(cold.static_addr(d), 0); }
+        cold.cache.as_mut().unwrap().flush().unwrap();
+        let (mut u, _) = std_snapshot_unit(&dir);
+        u.cache = Some(Box::new(CacheCell::new(open_test_cache(&u, &dir.join("cache")))));
+        for (d, size, align) in [(defs[0], 0, 8), (defs[1], 64, 64)] {
+            assert!(unsafe { crate::cache::const_value_preplaced(&mut *u, d) }.is_none());
+            let initial = unsafe { crate::cache::const_value(&mut *u, d, &[]) }.unwrap();
+            assert_eq!(unsafe { crate::cache::const_value_preplaced(&mut *u, d) }, Some((initial, size, align)));
+            let at = u.static_addr(d);
+            assert_eq!(at % align, 0);
+            assert_eq!(u.syms.static_span_containing(at).unwrap().0, at);
+            if size > 0 { assert_eq!(unsafe { *(at as *const u64) }, 37); }
+        }
+        let (a, b) = (u.static_addr(defs[2]), u.static_addr(defs[3]));
+        assert_eq!(unsafe { *(a as *const u64) }, b);
+        assert_eq!(unsafe { *(b as *const u64) }, a);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

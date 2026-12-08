@@ -589,7 +589,7 @@ impl Builder<'_> {
     pub fn schedule_drop(&mut self, span: Span, region_scope: ScopeId, local: Local, drop_kind: DropKind) -> BuildResult<()> {
         let needs_drop = match drop_kind {
             DropKind::Value | DropKind::ForLint => {
-                if !self.needs_drop(self.local_decls[local.0 as usize].ty) {
+                if !self.needs_drop(self.local_decls.ty(local)) {
                     return Ok(());
                 }
                 true
@@ -669,7 +669,7 @@ impl Builder<'_> {
         // look for moves of a local variable, like `MOVE(_X)`
         let locals_moved = operands.iter().flat_map(|operand| match operand {
             Operand::Copy(_) | Operand::Constant(_) | Operand::RuntimeChecks(_) => None,
-            Operand::Move(place) => place.projection.is_empty().then_some(place.local),
+            Operand::Move(place) => place.proj.is_empty().then_some(place.local),
         });
         for local in locals_moved {
             // check if we have a Drop for this operand and -- if so -- add it to the list of moved operands. Note

@@ -623,7 +623,7 @@ mod probe {
                     bitrate_kbps: want,
                     keyint: 0,
                     low_latency: true,
-                    full_chroma: false,
+                    full_chroma: false, constrained_baseline: false,
                 };
                 match VideoStreamEncoder::new(options) {
                     Ok(e) => {

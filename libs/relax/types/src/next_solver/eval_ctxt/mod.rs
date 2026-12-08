@@ -20,7 +20,7 @@ pub struct EvalCtxt<'a, 'tcx> {
     pub(super) solver: &'a mut SolverDelegate<'tcx>,
     pub(super) search_graph: &'a mut SearchGraph,
     pub(super) var_values: Vec<GenericArg>,
-    pub(super) var_kinds: Vec<CanonicalVarKind>,
+    pub(super) var_kinds: crate::types::List<super::canonical::PackedCanonicalVarKind>,
     pub(super) max_input_universe: UniverseIndex,
     pub(super) initial_opaque_types_storage_num_entries: OpaqueTypeStorageEntries,
     pub(super) current_goal_kind: CurrentGoalKind,
@@ -36,19 +36,35 @@ impl InferCtxt<'_> {
     pub(crate) fn enter_root<T>(&self, prog: &crate::program::Program, f: impl FnOnce(&mut EvalCtxt<'_, '_>) -> T) -> T {
         self.enter_root_with_depth(prog, self.recursion_limit(prog), f)
     }
-    fn enter_root_with_depth<T>(&self, prog: &crate::program::Program, root_depth: usize, f: impl FnOnce(&mut EvalCtxt<'_, '_>) -> T) -> T {
-        let mut graph = SearchGraph::new(SearchGraphConfig { recursion_limit: root_depth, ..Default::default() });
+    pub(crate) fn enter_root_with_depth<T>(&self, prog: &crate::program::Program, root_depth: usize, f: impl FnOnce(&mut EvalCtxt<'_, '_>) -> T) -> T {
+        let mut graph = super::scratch::SearchGraphGuard::new(SearchGraphConfig { recursion_limit: root_depth, ..Default::default() });
         let mut solver = SolverDelegate::new(self.tcx, prog);
         solver.cause = self.cause; solver.limit = self.recursion_limit;
         let mut ecx = EvalCtxt { inspect: Default::default(), delegate: self, solver: &mut solver, search_graph: &mut graph,
-            var_values: Vec::new(), var_kinds: Vec::new(), max_input_universe: UniverseIndex::ROOT,
+            var_values: Vec::new(), var_kinds: crate::types::List::EMPTY, max_input_universe: UniverseIndex::ROOT,
             initial_opaque_types_storage_num_entries: Default::default(), current_goal_kind: CurrentGoalKind::Misc,
             nested_goals: Vec::new(), opaque_accesses: Default::default(), tainted: Ok(()) };
         let result = f(&mut ecx);
         assert!(!ecx.opaque_accesses.might_rerun());
         assert!(ecx.nested_goals.is_empty());
-        assert!(graph.is_empty());
         result
+    }
+    pub(super) fn verify_summary(&self, prog: &crate::program::Program, goal: &Goal, depth: usize) {
+        adt_summary::with_verifier(|| {
+            let result = self.reference_goal(prog, goal, depth);
+            assert!(matches!(result, Ok((Certainty::Yes, false))),
+                "summary disagrees with full solver at depth {depth}: {goal:?}, env={:?}, result={result:?}",
+                self.tcx.param_env_by_id(goal.param_env));
+        });
+    }
+
+    fn reference_goal(&self, prog: &crate::program::Program, goal: &Goal, depth: usize)
+        -> Result<(Certainty, bool), NoSolutionOrRerunNonErased> {
+        self.probe(|_| self.enter_root_with_depth(prog, depth, |ecx| {
+            let (nested, result) = ecx.evaluate_goal_raw(GoalSource::Misc, goal.clone())?;
+            assert!(nested.is_empty());
+            Ok((result.certainty, result.has_changed))
+        }))
     }
     /// rustc_next_trait_solver/src/solve/eval_ctxt/mod.rs:302-313.
     pub fn root_goal_may_hold_with_depth(&self, prog: &crate::program::Program, depth: usize, goal: Goal) -> bool {
@@ -110,25 +126,26 @@ impl InferCtxt<'_> {
 impl<'a, 'tcx> EvalCtxt<'a, 'tcx> {
     pub(super) fn enter_canonical(solver: &mut SolverDelegate<'tcx>, graph: &mut SearchGraph, input: &CanonicalQueryInput, proof_tree: &mut super::inspect::ProofTreeBuilder) -> (QueryResult, AccessedOpaques) {
         let _scratch = solver.tcx.tys.enter_scratch_if_none();
-        let mut infcx = InferCtxt::new(solver.tcx, input.typing_mode.0, solver.limit);
-        infcx.coherence_crate = input.coherence_crate;
-        infcx.impl_view = input.impl_view;
+        let mut infcx = InferCtxt::new_pooled(solver.tcx, input.typing_mode.0, solver.limit);
+        infcx.coherence_crate = input.coherence_crate();
+        infcx.impl_view = input.impl_view();
 
         infcx.cause = solver.cause;
-        let values = instantiate_canonical_vars(&infcx, input.canonical.max_universe, &input.canonical.var_kinds);
+        let values = instantiate_canonical_vars(&infcx, input.canonical.max_universe, solver.tcx.tys.list(input.canonical.var_kinds));
         let instantiated = instantiate_query_input(infcx.tcx, &input.canonical.value, &values);
-        for (key, ty) in instantiated.predefined_opaques_in_body {
-            infcx.inner.borrow_mut().opaque_types().register(key, ProvisionalHiddenType::new(ty));
+        for o in infcx.tcx.tys.list(instantiated.predefined_opaques_in_body) {
+            infcx.inner.borrow_mut().opaque_types().register(o.key, ProvisionalHiddenType::new(o.ty));
         }
         let initial = infcx.inner.borrow_mut().opaque_types().num_entries();
         let kind = match &instantiated.goal.predicate.kind {
             PredicateKind::Clause(ClauseKind::Trait(p)) if [crate::lang_items::LangItem::Sized, crate::lang_items::LangItem::MetaSized, crate::lang_items::LangItem::PointeeSized].iter().any(|&item| solver.tcx.lang_items.get(item) == Some(p.trait_ref.def_id))
-                || trait_is_auto(solver.prog, p.trait_ref.def_id) => CurrentGoalKind::CoinductiveTrait,
+                || solver.tcx.trait_is_auto(solver.prog, p.trait_ref.def_id) => CurrentGoalKind::CoinductiveTrait,
             PredicateKind::NormalizesTo(_) => CurrentGoalKind::NormalizesTo,
             _ => CurrentGoalKind::Misc,
         };
-        let mut ecx = EvalCtxt { inspect: proof_tree.new_evaluation_step(values.clone()), delegate: &infcx, solver, search_graph: graph, var_values: values,
-            var_kinds: input.canonical.var_kinds.clone(), max_input_universe: input.canonical.max_universe,
+        let inspect = if proof_tree.is_noop() { Default::default() } else { proof_tree.new_evaluation_step(values.clone()) };
+        let mut ecx = EvalCtxt { inspect, delegate: &infcx, solver, search_graph: graph, var_values: values,
+            var_kinds: input.canonical.var_kinds, max_input_universe: input.canonical.max_universe,
             initial_opaque_types_storage_num_entries: initial, current_goal_kind: kind,
             nested_goals: Vec::new(), opaque_accesses: Default::default(), tainted: Ok(()) };
         let result = ecx.compute_goal(instantiated.goal);
@@ -136,9 +153,11 @@ impl<'a, 'tcx> EvalCtxt<'a, 'tcx> {
             Ok(r) => Ok(r), Err(NoSolutionOrRerunNonErased::NoSolution) => Err(NoSolution),
             Err(NoSolutionOrRerunNonErased::RerunNonErased) => { assert!(ecx.opaque_accesses.should_bail().is_err()); Err(NoSolution) }
         };
-        ecx.inspect.probe_kind(super::inspect::ProbeKind::Root { result: super::inspect::ProbeResult::new(&result) });
-        ecx.inspect.probe_final_state(&infcx, ecx.max_input_universe);
-        proof_tree.finish_evaluation_step(ecx.inspect);
+        if !proof_tree.is_noop() {
+            ecx.inspect.probe_kind(super::inspect::ProbeKind::Root { result: super::inspect::ProbeResult::new(&result) });
+            ecx.inspect.probe_final_state(&infcx, ecx.max_input_universe);
+            proof_tree.finish_evaluation_step(ecx.inspect);
+        }
         (result, ecx.opaque_accesses)
     }
     /// rustc_next_trait_solver/src/solve/eval_ctxt/mod.rs:296-333: the cycle step kind of a
@@ -183,6 +202,11 @@ impl<'a, 'tcx> EvalCtxt<'a, 'tcx> {
         if mode.is_erased_not_coherence() { assert!(opaque_types.is_empty()); }
         let skip_erased = matches!(mode, crate::tcx::TypingMode::Coherence | crate::tcx::TypingMode::Reflection) ||
             (matches!(goal.predicate.kind, PredicateKind::Clause(ClauseKind::Trait(_))) && opaque_types.iter().any(|(_, t)| matches!(self.delegate.tcx.tys.kind(self.delegate.shallow_resolve(*t)), crate::types::TyKind::Infer(_))));
+        let verify_budget = if self.delegate.tcx.queries.solver.verify && !adt_summary::in_verifier()
+            && !skip_erased && opaque_types.is_empty()
+            && canonical::can_strip_env(self.delegate, &goal, crate::tcx::TypingMode::ErasedNotCoherence) {
+            self.search_graph.fast_path_depth_budget()
+        } else { None };
         let (original, response, previously_succeeded_in_erased, num_opaques_in_storage) = 'canonicalize: {
             if skip_erased {
                 if matches!(mode, crate::tcx::TypingMode::ErasedNotCoherence) { return Err(self.opaque_accesses.rerun_always()); }
@@ -190,7 +214,17 @@ impl<'a, 'tcx> EvalCtxt<'a, 'tcx> {
                 let (original, input) = canonicalize_goal(self.delegate, &goal, &[], crate::tcx::TypingMode::ErasedNotCoherence);
                 let (result, accesses) = self.evaluate_in_search_graph(step, input);
                 match typing_mode::should_rerun_after_erased_canonicalization(self.delegate.tcx, &accesses.rerun, mode, &opaque_types) {
-                    typing_mode::RerunDecision::No => break 'canonicalize (original, result.as_ref().map_err(|e| *e)?, SucceededInErased::Yes { accessed_opaques: accesses.clone() }, 0),
+                    typing_mode::RerunDecision::No => {
+                        if let Some(depth) = verify_budget {
+                            adt_summary::with_verifier(|| {
+                                let original = self.delegate.reference_goal(self.solver.prog, &goal, depth);
+                                let stripped = Goal { param_env: ParamEnvId::EMPTY, predicate: goal.predicate.clone() };
+                                assert_eq!(original, self.delegate.reference_goal(self.solver.prog, &stripped, depth),
+                                    "stripping changed {goal:?}, env={:?}", self.delegate.tcx.param_env_by_id(goal.param_env));
+                            });
+                        }
+                        break 'canonicalize (original, result.as_ref().map_err(|e| *e)?, SucceededInErased::Yes { accessed_opaques: accesses.clone() }, 0);
+                    }
                     typing_mode::RerunDecision::EagerlyPropagateToParent => { self.opaque_accesses.update(accesses.clone())?; break 'canonicalize (original, result.as_ref().map_err(|e| *e)?, SucceededInErased::No, 0); }
                     typing_mode::RerunDecision::Yes => {},
                 }
@@ -211,14 +245,14 @@ impl<'a, 'tcx> EvalCtxt<'a, 'tcx> {
     fn evaluate_in_search_graph(&mut self, step: PathKind, input: CanonicalQueryInput) -> &'tcx (QueryResult, AccessedOpaques) {
         let lower_depth = match &input.canonical.value.goal.predicate.kind {
             PredicateKind::NormalizesTo(_) => LowerAvailableDepth::No,
-            PredicateKind::Clause(ClauseKind::Trait(p)) if trait_is_auto(self.solver.prog, p.trait_ref.def_id) => {
-                let GenericArg::Type(ty) = p.trait_ref.args[0] else { unreachable!() };
+            PredicateKind::Clause(ClauseKind::Trait(p)) if self.delegate.tcx.trait_is_auto(self.solver.prog, p.trait_ref.def_id) => {
+                let GenericArg::Type(ty) = self.delegate.tcx.tys.list(p.trait_ref.args)[0] else { unreachable!() };
                 if let crate::types::TyKind::Alias(crate::consts::IsRigid::Yes, alias) = self.delegate.tcx.tys.kind(ty) {
                     if let crate::types::AliasTyKind::Opaque { def_id } = alias.kind {
                         // eval_ctxt/mod.rs:645-713: revealing an opaque for an auto
                         // trait consumes no depth unless an item bound proves it.
                         let has_bound = self.delegate.tcx.item_bounds(self.solver.prog, def_id).iter().any(|bound| {
-                            matches!(&bound.kind, PredicateKind::Clause(ClauseKind::Trait(t)) if t.trait_ref.def_id == p.trait_ref.def_id && matches!(t.trait_ref.args.first(), Some(GenericArg::Type(t)) if matches!(self.delegate.tcx.tys.kind(*t), crate::types::TyKind::Alias(_, a) if a.kind.def_id() == def_id)))
+                            matches!(&bound.kind, PredicateKind::Clause(ClauseKind::Trait(t)) if t.trait_ref.def_id == p.trait_ref.def_id && matches!(self.delegate.tcx.tys.list(t.trait_ref.args).first(), Some(GenericArg::Type(t)) if matches!(self.delegate.tcx.tys.kind(*t), crate::types::TyKind::Alias(_, a) if a.kind.def_id() == def_id)))
                         });
                         if has_bound { LowerAvailableDepth::Yes } else { LowerAvailableDepth::No }
                     } else { LowerAvailableDepth::Yes }
@@ -230,15 +264,28 @@ impl<'a, 'tcx> EvalCtxt<'a, 'tcx> {
         let id = self.search_graph.evaluate_goal(self.solver, id, step, lower_depth, &mut Default::default());
         self.solver.result(id)
     }
+    fn fast_path(&mut self, goal: &Goal) -> Option<GoalEvaluation> {
+        let budget = self.search_graph.fast_path_depth_budget();
+        let (result, depth) = fast_path::compute_goal_fast_path_with_depth(self.delegate, self.solver.prog, goal, budget)?;
+        if let Some(d) = depth { self.search_graph.note_fast_path_depth(d); }
+        Some(result)
+    }
     pub(super) fn evaluate_goal(&mut self, source: GoalSource, goal: Goal) -> Result<GoalEvaluation, NoSolutionOrRerunNonErased> {
-        if let Some(result) = fast_path::compute_goal_fast_path(self.delegate, self.solver.prog, &goal) { return Ok(result); }
+        if let Some(result) = self.fast_path(&goal) { return Ok(result); }
         let (nested, result) = self.evaluate_goal_raw(source, goal)?;
         assert!(nested.is_empty());
         Ok(result)
     }
-    pub(super) fn add_goal(&mut self, source: GoalSource, mut goal: Goal) -> Result<(), NoSolutionOrRerunNonErased> { goal.predicate = self.normalize_predicate_for_source(source, &goal.param_env, &goal.predicate)?; self.inspect.add_goal(self.delegate, self.max_input_universe, source, goal.clone()); if let Some(result) = fast_path::compute_goal_fast_path(self.delegate, self.solver.prog, &goal) {
+    pub(super) fn add_goal(&mut self, source: GoalSource, mut goal: Goal) -> Result<(), NoSolutionOrRerunNonErased> {
+        goal.predicate = self.normalize_predicate_for_source(source, &goal.param_env, &goal.predicate)?;
+        if !self.inspect.is_noop() {
+            self.inspect.add_goal(self.delegate, self.max_input_universe, source, goal.clone());
+        }
+        if let Some(result) = self.fast_path(&goal) {
             if !result.certainty.is_yes() { self.nested_goals.push((source, goal, result.stalled_on)); }
-        } else { self.nested_goals.push((source, goal, None)); } Ok(()) }
+        } else { self.nested_goals.push((source, goal, None)); }
+        Ok(())
+    }
     pub(super) fn add_goals(&mut self, source: GoalSource, goals: Vec<Goal>) -> Result<(), NoSolutionOrRerunNonErased> {
         for goal in goals { self.add_goal(source, goal)?; }
         Ok(())
@@ -315,19 +362,17 @@ impl<'a, 'tcx> EvalCtxt<'a, 'tcx> {
     }
     pub(super) fn make_ambiguous_response_no_constraints(&self, maybe: MaybeInfo) -> Canonical<Response> {
         response_no_constraints_raw(&self.delegate.tcx.tys, self.max_input_universe,
-            &self.var_kinds, Certainty::Maybe(maybe))
+            self.var_kinds, Certainty::Maybe(maybe))
     }
-}
-
-pub(crate) fn trait_is_auto(prog: &crate::program::Program, def: crate::program::DefId) -> bool {
-    let def = prog.def(def);
-    { let ast = &prog.files[def.file as usize].ast; ast.as_trait(&ast.item(def.item).kind).is_some_and(|t| t.auto) }
 }
 
 impl EvalCtxt<'_, '_> {
     pub(super) fn fresh_args_for_item(&mut self, def: crate::program::DefId) -> Vec<GenericArg> {
         let args = self.delegate.fresh_args_for_item(self.solver.prog, def);
-        for &arg in &args { self.inspect.add_var_value(arg); } args
+        if !self.inspect.is_noop() {
+            for &arg in &args { self.inspect.add_var_value(arg); }
+        }
+        args
     }
 }
 impl InferCtxt<'_> {
@@ -378,10 +423,59 @@ impl InferCtxt<'_> {
         let mut resolver = crate::infer::resolve::DeepVariableResolver::new(self);
         let mut result = Vec::new();
         for (key, hidden) in entries {
-            let mut args = Vec::with_capacity(key.args.len());
-            for &arg in &*key.args { args.push(fold::fold_arg(&self.tcx.tys, arg, &mut resolver, 0)); }
-            result.push((crate::infer::opaque_types::OpaqueTypeKey { def_id: key.def_id, args: args.into() }, resolver.fold_ty(&self.tcx.tys, hidden.ty, 0)));
+            let args = fold::fold_generic_args(&self.tcx.tys, key.args, &mut resolver, 0);
+            result.push((crate::infer::opaque_types::OpaqueTypeKey { def_id: key.def_id, args }, resolver.fold_ty(&self.tcx.tys, hidden.ty, 0)));
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mir::build::pattern::tests::{named, program};
+    use crate::next_solver::inspect::{Probe, ProbeKind, ProbeStep, ProofTreeBuilder};
+    use crate::tcx::TypingMode;
+
+    #[test]
+    fn eval_ctxt_noop_vs_active_proof_tree_and_borrowed_var_kinds() {
+        let (prog, tcx) = program("trait Marker {} impl Marker for u32 {} trait Outer<T> {} impl<T> Outer<T> for u32 where u32: Marker {}");
+        let infcx = InferCtxt::new(&tcx, TypingMode::PostAnalysis, Default::default());
+        let goal = Goal {
+            param_env: ParamEnvId::EMPTY,
+            predicate: collect::trait_predicate(&tcx.tys, named(&prog, "Outer"), &[GenericArg::Type(tcx.tys.u32_), GenericArg::Type(infcx.next_ty_var())]),
+        };
+        let (_, input) = canonicalize_goal(&infcx, &goal, &[], infcx.typing_mode.get());
+        assert_eq!(tcx.tys.list(input.canonical.var_kinds).len(), 1);
+        let mut solver = SolverDelegate::new(&tcx, &prog);
+        let input = solver.input(input);
+        let mut noop = ProofTreeBuilder::default();
+        let mut active = ProofTreeBuilder::new();
+        assert!(noop.is_noop());
+        assert!(!active.is_noop());
+        for builder in [&noop, &active] {
+            let mut step = builder.new_evaluation_step(Vec::new());
+            assert_eq!(step.is_noop(), builder.is_noop());
+            let nested = step.take_and_enter_probe();
+            assert!(step.is_noop());
+            assert_eq!(nested.is_noop(), builder.is_noop());
+            assert_eq!(nested.finish_probe().is_noop(), builder.is_noop());
+        }
+        let depth = infcx.recursion_limit(&prog);
+        let (plain, _) = SearchGraph::evaluate_root_goal_for_proof_tree(&mut solver, depth, input, &mut noop);
+        let (traced, _) = SearchGraph::evaluate_root_goal_for_proof_tree(&mut solver, depth, input, &mut active);
+        assert_eq!(solver.result(plain).0, solver.result(traced).0);
+        assert!(solver.result(plain).0.as_ref().unwrap().value.certainty.is_yes());
+
+        fn candidate_added_goal(probe: &Probe) -> bool {
+            probe.steps.iter().any(|step| match step {
+                ProbeStep::AddGoal(..) => matches!(probe.kind, ProbeKind::TraitCandidate { .. }),
+                ProbeStep::NestedProbe(child) => candidate_added_goal(child),
+                _ => false,
+            })
+        }
+        let root = active.unwrap();
+        assert!(matches!(root.kind, ProbeKind::Root { .. }));
+        assert!(candidate_added_goal(&root), "the impl candidate must record its where clause");
     }
 }

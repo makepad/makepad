@@ -32,7 +32,7 @@ impl EvalCtxt<'_, '_> {
                 GenericArg::Type(t) => { let Term::Ty(t) = self.structurally_normalize_term(env, Term::Ty(t))? else { unreachable!() }; GenericArg::Type(t) }
                 GenericArg::Const(c) => { let Term::Const(c) = self.structurally_normalize_term(env, Term::Const(c))? else { unreachable!() }; GenericArg::Const(c) }
             }); }
-            let key = OpaqueTypeKey { def_id: def, args: normalized_args.clone().into() };
+            let key = OpaqueTypeKey { def_id: def, args: self.delegate.tcx.tys.mk_list(&normalized_args) };
             let previous = self.delegate.inner.borrow_mut().opaque_types().register(key, ProvisionalHiddenType::new(expected));
             if let Some(prev) = previous { self.eq(env, p.term, Term::Ty(prev))?; }
             else if matches!(self.delegate.typing_mode.get(), TypingMode::PostTypeckUntilBorrowck { .. }) {
@@ -81,12 +81,12 @@ impl EvalCtxt<'_, '_> {
         }
         {
             for key in opaque_types {
-                let alias = tcx.alias_ty_with_args(AliasTyKind::Opaque { def_id: key.def_id }, &key.args);
+                let alias = tcx.alias_ty_with_args(AliasTyKind::Opaque { def_id: key.def_id }, self.delegate.tcx.tys.list(key.args));
                 for p in tcx.item_bounds(self.solver.prog, key.def_id) {
-                    let p = tcx.instantiate_predicate(self.solver.prog, key.def_id, &key.args, &p);
+                    let p = tcx.instantiate_predicate(self.solver.prog, key.def_id, self.delegate.tcx.tys.list(key.args), &p);
                     let subject = match &p.kind {
-                        PredicateKind::Clause(ClauseKind::Trait(t)) => t.trait_ref.args.first().copied(),
-                        PredicateKind::Clause(ClauseKind::Projection(p)) => self.alias_trait_ref(&p.projection_term).args.first().copied(),
+                        PredicateKind::Clause(ClauseKind::Trait(t)) => self.delegate.tcx.tys.list(t.trait_ref.args).first().copied(),
+                        PredicateKind::Clause(ClauseKind::Projection(p)) => self.delegate.tcx.tys.list(self.alias_trait_ref(&p.projection_term).args).first().copied(),
                         _ => None,
                     };
                     if !matches!(subject, Some(GenericArg::Type(t)) if matches!((tcx.tys.kind(t), tcx.tys.kind(alias)), (TyKind::Alias(_, a), TyKind::Alias(_, b)) if a == b)) { continue; }
@@ -101,14 +101,11 @@ impl EvalCtxt<'_, '_> {
             }
             if matches!(from, AssembleCandidatesFrom::All) {
                 // assembly/mod.rs:1210-1245: only blanket impls, with forced ambiguity.
-                if let Some(impls) = tcx.trait_impls.get(&(crate::tcx::TyKey::Other, goal.trait_ref(self).def_id)) {
-                    for &imp in impls {
-                        if !matches!(tcx.tys.kind(tcx.impl_self[&imp]), TyKind::Param(_)) { continue; }
-                        if let Some(candidate) = self.consider_impl_candidate(env, goal, imp, |ecx| {
-                            if !matches!(tcx.tys.kind(ecx.delegate.shallow_resolve(self_ty)), TyKind::Infer(_)) { return Err(NoSolution.into()); }
-                            ecx.evaluate_added_goals_and_make_canonical_response(Certainty::AMBIGUOUS)
-                        })? { candidates.push(candidate); }
-                    }
+                for imp in tcx.trait_dispatch.blanket_param_impls(tcx, self.solver.prog, goal.trait_ref(self).def_id) {
+                    if let Some(candidate) = self.consider_impl_candidate(env, goal, imp, |ecx| {
+                        if !matches!(tcx.tys.kind(ecx.delegate.shallow_resolve(self_ty)), TyKind::Infer(_)) { return Err(NoSolution.into()); }
+                        ecx.evaluate_added_goals_and_make_canonical_response(Certainty::AMBIGUOUS)
+                    })? { candidates.push(candidate); }
                 }
             }
         }

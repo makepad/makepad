@@ -178,6 +178,30 @@ pub(crate) fn reporting() -> bool {
     REPORT_FILE.lock().unwrap().is_some()
 }
 
+/// The program's first frame is on glass (`relax_report_present`, called by the platform at its
+/// first present): the launcher's lines `pid <pid> 0` and `present`, as the platform writes them
+/// (its `report_first_present`), in one write, by the loader itself. No code of the program runs
+/// for it, and the launcher does not wait for the monitor's next look at the platform's own
+/// report (up to MONITOR_TICK later). False with no report file, or once it was reported this run
+/// (here, or by the monitor forwarding the platform's): the caller then reports as it always did.
+/// FIRST_PRESENT_WALL is the once-mark, the one the monitor sets when it sees the platform's
+/// report, so its watch ends either way.
+pub(crate) fn report_present() -> bool {
+    let mut g = REPORT_FILE.lock().unwrap();
+    write_present(g.as_mut(), &FIRST_PRESENT_WALL, jit::wall_ns(), std::process::id())
+}
+
+/// `report_present` on its parts: the report (None: no launcher follows this run), the run's
+/// once-mark (0: not reported yet; set to `now`) and the process to name.
+fn write_present<W: std::io::Write>(report: Option<&mut W>, reported_at: &AtomicU64, now: u64, pid: u32) -> bool {
+    let Some(report) = report else { return false };
+    if reported_at.compare_exchange(0, now.max(1), Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return false;
+    }
+    let _ = report.write_all(format!("pid\t{}\t0\npresent\n", pid).as_bytes());
+    true
+}
+
 fn usage() -> i32 {
     eprintln!("usage: {tool} run [--units <unit-graph.json>] [--ahead] [--ahead=minimal|balanced|aot-max|aot-min] [--quiet] [--verbose] [--no-asm] [--allow-c] [--no-live] [--unattended] <package> [cargo flags] [-- program args]", tool = crate::tool_name());
     2
@@ -327,10 +351,10 @@ pub fn cmd_run(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> i32 {
         (host.run)(Box::new(move || {
             let _boot = Boot::on();
             start_console(&args);
-            cmd_run_inner(&sess, &args, None)
+            cmd_run_inner(&sess, &args, None, None)
         }))
     } else {
-        cmd_run_inner(sess, args, None)
+        cmd_run_inner(sess, args, None, None)
     };
     run_ended(code, json, args, start)
 }
@@ -386,7 +410,7 @@ pub fn cmd_run_app(package: &str, args: Vec<String>, mut prepare: Box<dyn FnMut(
         }
         let sess = sess.as_ref().expect("the prepared session");
         start_console(&words);
-        cmd_run_inner(sess, &words, None)
+        cmd_run_inner(sess, &words, None, None)
     }));
     Some(run_ended(code, false, &args, start))
 }
@@ -425,7 +449,7 @@ fn run_ended(code: i32, json: bool, args: &[String], start: Instant) -> i32 {
         if code != 0 && crate::diag::emitted_errors() == 0 {
             crate::diag::emit(&crate::diag::Diagnostic::new("run", "", 0, 0, "check could not load or initialize the package"));
         }
-        println!("{{\"type\":\"summary\",\"errors\":{},\"warnings\":0,\"ms\":{}}}", crate::diag::emitted_errors(), start.elapsed().as_millis());
+        println!("{{\"type\":\"summary\",\"errors\":{},\"warnings\":{},\"ms\":{}}}", crate::diag::emitted_errors(), crate::diag::emitted_warnings(), start.elapsed().as_millis());
     }
     code
 }
@@ -437,33 +461,88 @@ fn run_ended(code: i32, json: bool, args: &[String], start: Instant) -> i32 {
 /// runs on the process's main thread with its output on the terminal, as its rustc build does.
 /// The graph resolved here is the boot's (BOOT_UNITS): the resolve does not run twice.
 fn hosted_program(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> bool {
+    let (package, flags, workspace, run_dir) = match hosted_args(args) {
+        HostedArgs::Decided(hosted) => return hosted,
+        HostedArgs::Resolve { package, flags, workspace, run_dir } => (package, flags, workspace, run_dir),
+    };
+    // resolved already by the runner's preflight (preflight_hosted), for the boot to take
+    if let Some((p, f, w, _, hal)) = BOOT_UNITS.lock().unwrap().as_ref() {
+        if *p == package && *f == flags && *w == workspace {
+            return *hal;
+        }
+    }
+    resolve_hosted(sess, package, flags, workspace, run_dir).unwrap_or(false)
+}
+
+/// What `hosted_program` reads of a run's words: a decision they make alone, or the package to
+/// resolve, with its flags, workspace and run dir.
+enum HostedArgs {
+    Decided(bool),
+    Resolve { package: String, flags: Vec<String>, workspace: String, run_dir: Option<std::path::PathBuf> },
+}
+
+fn hosted_args(args: &[String]) -> HostedArgs {
     let mut i = 0;
     let mut flags = Vec::new();
     let mut workspace = workspace_dir();
+    let mut run_dir = None;
     while i < args.len() && args[i].starts_with("--") {
         match args[i].as_str() {
             // a build script's child (a saved graph) or a re-run: not a host decision made here
-            "--units" => return true,
+            "--units" => return HostedArgs::Decided(true),
             "--offline" | "--frozen" => { flags.push(args[i].clone()); i += 1; }
-            "--workspace-dir" => { let Some(dir) = args.get(i + 1) else { return false }; workspace = dir.clone(); i += 2; }
-            "--report-to" | "--run-dir" | "--cfg" | "--boundary" | "--known-refused" => i += 2,
+            "--workspace-dir" => { let Some(dir) = args.get(i + 1) else { return HostedArgs::Decided(false) }; workspace = dir.clone(); i += 2; }
+            "--run-dir" => { run_dir = args.get(i + 1).map(std::path::PathBuf::from); i += 2; }
+            "--report-to" | "--cfg" | "--boundary" | "--known-refused" => i += 2,
             _ => i += 1,
         }
     }
-    let Some(package) = args.get(i).cloned() else { return false };
+    let Some(package) = args.get(i).cloned() else { return HostedArgs::Decided(false) };
     let mut words = args[i + 1..].iter().take_while(|a| a.as_str() != "--");
     while let Some(w) = words.next() {
         match w.as_str() {
-            "--domain" => return true,
+            "--domain" => return HostedArgs::Decided(true),
             "--cfg" => { words.next(); }
             _ if w.starts_with("--cfg=") => {}
             _ => flags.push(w.clone()),
         }
     }
-    let Ok(units) = unitgraph::unit_graph(sess, &workspace, &package, &flags, false, &unify_for(sess, &package, false)) else { return false };
+    HostedArgs::Resolve { package, flags, workspace, run_dir }
+}
+
+/// Resolves the boot's unit graph (into BOOT_UNITS) and whether it links a window host. None:
+/// it did not resolve.
+fn resolve_hosted(sess: &std::sync::Arc<crate::Session>, package: String, flags: Vec<String>, workspace: String, run_dir: Option<std::path::PathBuf>) -> Option<bool> {
+    let dir = run_dir.unwrap_or_else(|| if workspace == workspace_dir() { crate::dirs::relax_dir() }
+        else { crate::dirs::override_dir().unwrap_or_else(|| crate::dirs::relax_dir_for(&workspace)) });
+    let cache = (!crate::vfs::is_virtual(&workspace))
+        .then(|| crate::pack::unit_graph_cache(&dir))
+        .flatten();
+    let units = unitgraph::unit_graph_cached(
+        sess, &workspace, &package, &flags, false, &unify_for(sess, &package, false), cache,
+    ).ok()?;
     let hal = units.units.iter().any(|u| unitgraph::window_host(&unitgraph::manifest_dir_of(&u.src_path)));
-    *BOOT_UNITS.lock().unwrap() = Some((package, flags, units));
-    hal
+    *BOOT_UNITS.lock().unwrap() = Some((package, flags, workspace, units, hal));
+    Some(hal)
+}
+
+/// The runner's preflight for `run <package>` (`args`: the words after `run`), on the main thread
+/// once the provided crates are registered: resolves the unit graph `hosted_program` would (only
+/// when the run may go on the main-thread host, as cmd_run asks it then), so the boot takes it,
+/// and returns the package's manifest folder when the workspace is the current folder -- what
+/// `resolve::package_dir` finds there for the run-env, without reading every manifest of the
+/// workspace. None: the runner looks the package up itself.
+pub fn preflight_hosted(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> Option<String> {
+    run_host(sess.runtime.boot_only, args)?;
+    let HostedArgs::Resolve { package, flags, workspace, run_dir } = hosted_args(args) else { return None };
+    let cwd = std::env::current_dir().ok()?.display().to_string();
+    let here = workspace == cwd;
+    resolve_hosted(sess, package, flags, workspace, run_dir)?;
+    if !here { return None; }
+    let boot = BOOT_UNITS.lock().unwrap();
+    let (_, _, _, units, _) = boot.as_ref()?;
+    let dir = units.roots.first().and_then(|&idx| units.units.get(idx)).map(|u| unitgraph::manifest_dir_of(&u.src_path))?;
+    (!dir.is_empty()).then_some(dir)
 }
 
 /// The manifest folders of the app's crates as the last build of this run knew them (the app scope's
@@ -481,7 +560,8 @@ pub(crate) fn watch_test_package(dir: &str) {
 }
 
 /// The unit graph `hosted_program` resolved for the boot, taken by the boot's resolve.
-static BOOT_UNITS: relax_session::sync::Mutex<Option<(String, Vec<String>, unitgraph::Units)>> = relax_session::sync::Mutex::new(None);
+/// (package, flags, workspace, the graph, whether it links a window host)
+static BOOT_UNITS: relax_session::sync::Mutex<Option<(String, Vec<String>, String, unitgraph::Units, bool)>> = relax_session::sync::Mutex::new(None);
 
 /// A warm check session runs with the disk cache off (unless RELAX_CACHE says otherwise): with
 /// cached code installed, constant evaluation in a session crashed (makepad-platform's
@@ -493,11 +573,13 @@ fn session_cache_off() {
 }
 
 /// Load the same front end as `makepad check`, transferring ownership to a warm caller.
+/// It loads with the disk cache as one-shot `makepad check` does (the collected image restores the
+/// crates before its own; the front images are shared), but installs no cached code: the session
+/// returns before the check's cache opens (`u.cache` stays `None`).
 pub fn load_check_session(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> Result<crate::serve::Session, String> {
-    session_cache_off();
     let mut a = vec!["--check".to_string()]; a.extend_from_slice(args);
     let mut session = None;
-    let code = cmd_run_inner(sess, &a, Some(&mut session));
+    let code = cmd_run_inner(sess, &a, Some(&mut session), None);
     session.ok_or_else(|| format!("check could not load or initialize the package (status {})", code))
 }
 
@@ -505,8 +587,8 @@ pub fn load_check_session(sess: &std::sync::Arc<crate::Session>, args: &[String]
 /// unit (domain.rs `start`). The domain's graph is registered with the macro host additively and
 /// binds no provided crate (the unit's are bound).
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ResolveFor {
-    Boot,
+pub(crate) enum ResolveFor<'a> {
+    Boot { session: bool, subject: Option<&'a str> },
     Domain(crate::domain::DomainId),
 }
 
@@ -621,7 +703,15 @@ pub(crate) struct Resolved {
     /// per crate: its cfg set (features, relax, the build script's cfgs)
     pub cfgs: Vec<crate::cfg::CfgSet>,
     /// the files a live session watches (boot only)
-    pub live_inputs: Option<crate::reload::Inputs>,
+    pub live_inputs: Option<crate::reload::PendingInputs>,
+    scripts: Option<unitgraph::ScriptStream>,
+    pending_script_crates: Vec<bool>,
+    profile_checks: Vec<Option<crate::resolve::ProfileChecks>>,
+    host_checks: Vec<Vec<String>>,
+    /// the app scope's crate roots (`gandalf_app_roots`, which canonicalizes every path unit and
+    /// reads its manifest): taken once per resolve, for the load order, the host's app folders
+    /// and the run's app-crate rule
+    pub app_roots: Vec<String>,
 }
 
 pub(crate) enum ResolveError {
@@ -642,10 +732,10 @@ impl From<crate::provided::SourceCheckError> for ResolveError {
     }
 }
 
-/// A boot that cannot bind its provided libraries keeps the run window for the update offer,
-/// when someone can take it there: a visible window of a live session (the run window waits on
-/// the offer). Else the update is applied before the program runs (`apply_at_boot`): a run that
-/// ran nothing never ends with 0.
+/// A boot that cannot bind its provided libraries keeps the run window when someone sees it: a
+/// visible window of a live session. The loader then rebuilds itself at the boot field and the
+/// run goes on in it (`boot_auto_update`; the update offer when it cannot). Else the update is
+/// applied before the program runs (`apply_at_boot`): a run that ran nothing never ends with 0.
 fn offer_boot_update(package: &str, change: crate::provided::ProvidedChange) -> i32 {
     if let Err(e) = finish_window() {
         report_failed(&e, 1);
@@ -657,7 +747,9 @@ fn offer_boot_update(package: &str, change: crate::provided::ProvidedChange) -> 
     if !seen {
         return crate::reload::host::apply_at_boot(&change);
     }
-    crate::reload::host::offer_provided(change, None);
+    // nothing runs yet and nothing can before the loader is current: it builds by itself, at
+    // the boot field (the offer and its click are for a running app: reload_host.rs)
+    crate::reload::host::boot_auto_update(change);
     0
 }
 
@@ -741,6 +833,37 @@ pub(crate) fn unify_for(sess: &std::sync::Arc<crate::Session>, package: &str, ch
     }
 }
 
+fn can_stream_build_scripts(who: ResolveFor<'_>, sess: &crate::Session, g: &unitgraph::Graph) -> bool {
+    let ResolveFor::Boot { session: false, subject } = who else { return false };
+    if sess.options.no_codegen || g.build_scripts.is_empty()
+        || std::env::var("RELAX_STREAM_BUILD_SCRIPTS").is_ok_and(|v| v == "0")
+        || std::env::var("RELAX_COLLECTED_VERIFY").is_ok_and(|v| v == "1") { return false; }
+    let ci = match subject {
+        Some(path) => {
+            let Some(ci) = g.bins.iter().copied().find(|&ci| crate::vfs::canonical(&g.crates[ci].src_path) == crate::vfs::canonical(path)) else { return false };
+            ci
+        }
+        None => g.root,
+    };
+    let c = &g.crates[ci];
+    let key = (c.name.clone(), c.src_path.clone(), g.cfgs[ci].iter().any(|cfg| cfg == "test"));
+    let script_can_set_test = !key.2 && g.build_scripts.iter().any(|bs| !bs.host && (bs.krate == ci || bs.also.contains(&ci)));
+    let t = Instant::now();
+    let cold = crate::cache::FrontImages::has_no_stored_graph_for(&crate::dirs::relax_dir().join("cache"), &key, script_can_set_test);
+    if sess.options.verbose { verbose!("relax: build-script graph probe {:.3} ms, cold={cold}", t.elapsed().as_secs_f64() * 1e3); }
+    cold
+}
+
+fn build_crate_cfg(sess: &std::sync::Arc<crate::Session>, features: &[String], script_cfgs: &[String],
+    checks: Option<crate::resolve::ProfileChecks>) -> crate::cfg::CfgSet {
+    let mut cfg = crate::program_cfg(sess, features);
+    cfg.set.extend(script_cfgs.iter().map(|x| x.replace('"', "")));
+    for check in checks.into_iter().flat_map(|p| p.cfgs()) {
+        if !cfg.set.iter().any(|x| x == check) { cfg.set.push(check.to_owned()); }
+    }
+    cfg
+}
+
 pub(crate) fn resolve_package(
     sess: &std::sync::Arc<crate::Session>,
     workspace: &str,
@@ -749,13 +872,13 @@ pub(crate) fn resolve_package(
     units_json: &str,
     target_dir: &str,
     std_dir: &str,
-    who: ResolveFor,
+    who: ResolveFor<'_>,
     check_only: bool,
 ) -> Result<Resolved, ResolveError> {
-    let boot = who == ResolveFor::Boot;
+    let boot = matches!(who, ResolveFor::Boot { .. });
     let checkpoint = |name: &str| match who {
         ResolveFor::Domain(id) => crate::domain::compile_phase(id, name),
-        ResolveFor::Boot => Ok(()),
+        ResolveFor::Boot { .. } => Ok(()),
     };
     checkpoint("resolve")?;
     let options = &sess.options;
@@ -767,10 +890,15 @@ pub(crate) fn resolve_package(
         BOOT_UNITS.lock().unwrap().take()
     } else { None };
     let unify = unify_for(sess, package, check_only);
-    let units = if let Some((_, _, units)) = pre.filter(|(p, f, _)| units_json.is_empty() && p == package && f == cargo_flags) {
+    let units = if let Some((_, _, _, units, _)) = pre.filter(|(p, f, ..)| units_json.is_empty() && p == package && f == cargo_flags) {
         Ok(units)
     } else if units_json.is_empty() {
-        unitgraph::unit_graph(sess, workspace, package, cargo_flags, check_only, &unify)
+        unitgraph::unit_graph_cached(
+            sess, workspace, package, cargo_flags, check_only, &unify,
+            (boot && !crate::vfs::is_virtual(workspace))
+                .then(|| crate::pack::unit_graph_cache(std::path::Path::new(target_dir)))
+                .flatten(),
+        )
     } else {
         std::fs::read(units_json).map_err(|e| format!("{}: {}", units_json, e)).and_then(|d| unitgraph::Units::from_json(&d))
     }?;
@@ -787,12 +915,21 @@ pub(crate) fn resolve_package(
     let units = with_sysroot_proc_macro(units, std_dir);
     let t_load = Instant::now();
     let mut g = unitgraph::load(&units, check_only, options.allow_c)?;
+    let t_graph = Instant::now();
+    // the launched package's manifest folder (the graph's, else the walk up from its source)
+    let root_dir = match g.pkg[g.root].0.as_str() {
+        "" => unitgraph::manifest_dir_of(&g.crates[g.root].src_path),
+        d => d.to_string(),
+    };
+    // (the sysroot's proc_macro unit added above is never an app root)
+    let app_roots = crate::reload::gandalf_app_roots(&units, &root_dir);
+    let t_roots = Instant::now();
     // the app crates' folders, for the host that waits for a fix after a failed build or check
     // (`app_dirs`), recorded before anything is parsed or compiled: the same crates as the app
     // scope (`gandalf_app_roots`), each by its manifest folder, and the launched package's
     if boot {
-        let root_dir = unitgraph::manifest_dir_of(&g.crates[g.root].src_path);
-        let mut dirs: Vec<std::path::PathBuf> = crate::reload::gandalf_app_roots(&resolved_units, &root_dir).iter()
+        let root_dir = root_dir.clone();
+        let mut dirs: Vec<std::path::PathBuf> = app_roots.iter()
             .map(|r| unitgraph::manifest_dir_of(r)).chain(std::iter::once(root_dir)).filter(|d| !d.is_empty())
             .map(std::path::PathBuf::from).collect();
         dirs.sort_unstable();
@@ -850,10 +987,10 @@ pub(crate) fn resolve_package(
         .collect();
     let watches = boot || matches!(who, ResolveFor::Domain(id) if app_domain() == Some(id));
     let t_inputs = Instant::now();
+    let (bind, only) = binds(sess, package, check_only);
+    let pkgs = std::sync::Arc::new(pkgs);
     let live_inputs = (watches && options.live).then(|| {
-        let mut inputs = crate::reload::Inputs::collect(&g, std_dir, workspace);
-        inputs.set_graph(workspace, package, cargo_flags, &resolved_units, unify);
-        inputs
+        crate::reload::PendingInputs::start(&g, std_dir, workspace, package, cargo_flags, &resolved_units, unify, bind.then(|| (pkgs.clone(), only)))
     });
     let t_subst = Instant::now();
     // Validate native macros before any overlapping provided-crate identity error.
@@ -886,10 +1023,10 @@ pub(crate) fn resolve_package(
             bs.profile = p.script(dir, name, version, c.registry, bs.host || c.host_only || c.proc_macro);
         }
     }
+    let stream;
     {
         // The loader's provided crates are host code built for the machine: their shims bind
         // where `binds` says, and their sources must be what the loader was built from.
-        let (bind, only) = binds(sess, package, check_only);
         // The sources are hashed while the build scripts run (and, for a run's boot, while the
         // program loads): they share nothing (the hash reads the provided packages, the scripts
         // write the graph's cfgs and env).
@@ -900,7 +1037,6 @@ pub(crate) fn resolve_package(
         // built before the hash has passed (`finish_sources` below). A check, a domain's own
         // resolve and a failing hash all end here.
         let later = bind && boot && !check_only;
-        let pkgs = std::sync::Arc::new(pkgs);
         // a run that does not bind them all reads the identity files only for the read log (`pack-src`):
         // a test harness or a check would hash every provided crate's closure for nothing
         if (!bind || only.is_some()) && crate::vfs::recording() { crate::provided::read_identity_files(&pkgs); }
@@ -951,7 +1087,17 @@ pub(crate) fn resolve_package(
             };
             // (what runs the scripts: read only when there are any, its std walk is a millisecond)
             let tool = if g.build_scripts.is_empty() { 0 } else { crate::std_source::script_tool() };
-            let scripts = unitgraph::run_build_scripts(sess, &mut g, target_dir, tool, native_mode, check_only, inherit, hook);
+            let scripts = if can_stream_build_scripts(who, sess, &g) {
+                let checks = host_checks.clone();
+                let session = sess.clone();
+                let world: unitgraph::MacroClosureDone = Box::new(move |g| {
+                    crate::macro_reg::set_build_outputs(&session, &g.crates, &g.cfgs, &g.env, &checks);
+                    crate::macro_reg::prewarm(&session)
+                });
+                unitgraph::start_build_scripts_streaming(sess, &mut g, target_dir, tool, native_mode, check_only, inherit, hook, Some(world))
+            } else {
+                unitgraph::run_build_scripts(sess, &mut g, target_dir, tool, native_mode, check_only, inherit, hook).map(|r| (r, None))
+            };
             let scripts_ms = t_scripts.elapsed().as_secs_f64() * 1e3;
             let t_wait = Instant::now();
             (sources.map(|h| h.join().expect("provided source check")), scripts, scripts_ms, t_wait.elapsed().as_secs_f64() * 1e3)
@@ -969,7 +1115,9 @@ pub(crate) fn resolve_package(
         // this program again takes it (a program or a test harness that starts its own
         // executable), as cargo's child is the binary built: it compiled and linked the native
         // packages again, with a C compiler the built program need not have (relax issue 177)
-        if let Some(r) = scripts? {
+        let (receipt, running) = scripts?;
+        stream = running;
+        if let Some(r) = receipt {
             // (the run's own package: a domain's build is not the program's)
             if boot {
                 crate::progenv::set_run_fact("RELAX_RUN_NATIVE", &r);
@@ -990,11 +1138,12 @@ pub(crate) fn resolve_package(
                 std::env::set_var(unitgraph::BIN_NATIVE_RECEIPT, r);
             }
         }
-        crate::macro_reg::set_build_outputs(sess, &g.crates, &g.cfgs, &g.env, &host_checks);
+        if stream.is_none() { crate::macro_reg::set_build_outputs(sess, &g.crates, &g.cfgs, &g.env, &host_checks); }
     }
     if crate::preload::trace() {
-        eprintln!("boot-trace: unit graph (resolve) {:.1} ms, graph {:.1} ms (load {:.1}, watch inputs {:.1}, substitutes {:.1})", (t_load - t).as_secs_f64() * 1e3, t_load.elapsed().as_secs_f64() * 1e3,
-            (t_loaded - t_load).as_secs_f64() * 1e3, (t_subst - t_inputs).as_secs_f64() * 1e3, t_subst_done.duration_since(t_subst).as_secs_f64() * 1e3);
+        eprintln!("boot-trace: unit graph (resolve) {:.1} ms, graph {:.1} ms (load {:.1}: graph {:.1}, app roots {:.1}, the rest {:.1}; watch inputs {:.1}, substitutes {:.1})", (t_load - t).as_secs_f64() * 1e3, t_load.elapsed().as_secs_f64() * 1e3,
+            (t_loaded - t_load).as_secs_f64() * 1e3, (t_graph - t_load).as_secs_f64() * 1e3, (t_roots - t_graph).as_secs_f64() * 1e3, (t_loaded - t_roots).as_secs_f64() * 1e3,
+            (t_subst - t_inputs).as_secs_f64() * 1e3, t_subst_done.duration_since(t_subst).as_secs_f64() * 1e3);
     }
     checkpoint("loading crates")?;
     if boot {
@@ -1011,40 +1160,22 @@ pub(crate) fn resolve_package(
         *CRATE_DIRS.lock().unwrap() = g.crates.iter().zip(g.pkg.iter()).map(|(c, (dir, _, _))| (c.name.clone(), dir.clone())).collect();
     }
     // every crate's cfg set (its env!() environment is set when it is loaded: `set_crate_env`)
-    // the root package's crates, and whatever depends on them, load last: the crates an edit
-    // of the app reaches are a suffix from the first start on (FrontImages::load_order keeps
+    // the crates load by how often they change (tiered_order), std ahead of them all: the
+    // published crates (1: never), the path crates outside the app (2: the framework), the app's
+    // own crates and the ones a check checks with them (3), the root package's crates (4), each
+    // with whatever depends on it. The crates an edit reaches are a suffix from the first start
+    // on, and the ones no edit reaches lead the collected image (FrontImages::load_order keeps
     // that for the crates edited later)
-    let order = {
-        let topo = crate::crates::topo_order(&g.crates);
-        let root_dir = &g.pkg[g.root].0;
-        let mut late: Vec<bool> = g.pkg.iter().map(|(dir, _, _)| dir == root_dir).collect();
-        for &ci in &topo { if !late[ci] && g.crates[ci].deps.iter().any(|(d, _)| late.get(*d).copied().unwrap_or(false)) { late[ci] = true; } }
-        let (mut first, last): (Vec<usize>, Vec<usize>) = topo.into_iter().partition(|&ci| !late[ci]);
-        first.extend(last);
-        first
-    };
-    let mut cfgs: Vec<crate::cfg::CfgSet> = Vec::with_capacity(g.crates.len());
-    // the profile's checks as each crate's cfg (relax issue 141: every test ran release,
-    // cfg(debug_assertions) off); a crate only the host builds (a proc macro, what only macros and
-    // build scripts use) has its host checks
-    for (ci, c) in g.crates.iter().enumerate() {
-        let mut cs = crate::program_cfg(sess, &c.features);
-        for x in &g.cfgs[ci] {
-            cs.set.push(x.replace('"', ""));
-        }
-        let (dir, name, version) = &g.pkg[ci];
-        if let Some(p) = profile.as_ref().or(run_profile.as_ref()).filter(|_| ours(dir)) {
-            for x in p.checks(dir, name, version, c.registry, c.host_only || c.proc_macro).cfgs() {
-                if !cs.set.iter().any(|y| y == x) {
-                    cs.set.push(x.to_string());
-                }
-            }
-        }
-        cfgs.push(cs);
-    }
+    let order = tiered_order(&crate::crates::topo_order(&g.crates), &graph_deps(&g), load_tiers(&g, &app_roots, &[]));
+    let profile_checks: Vec<_> = g.crates.iter().zip(&g.pkg).map(|(c, (dir, name, version))| {
+        profile.as_ref().or(run_profile.as_ref()).filter(|_| ours(dir))
+            .map(|p| p.checks(dir, name, version, c.registry, c.host_only || c.proc_macro))
+    }).collect();
+    let cfgs = g.crates.iter().enumerate().map(|(ci, c)| build_crate_cfg(sess, &c.features, &g.cfgs[ci], profile_checks[ci])).collect();
+    let pending_script_crates = stream.as_ref().map(|s| s.pending_crates().to_vec()).unwrap_or_else(|| vec![false; g.crates.len()]);
     // The window is still opening: the load goes on beside it and `finish_window` joins it where
     // the run needs the host (before the program starts).
-    Ok(Resolved { units, g, order, cfgs, live_inputs })
+    Ok(Resolved { units, g, order, cfgs, live_inputs, scripts: stream, pending_script_crates, host_checks, profile_checks, app_roots })
 }
 
 /// The warm front end: the program and type context restored from this launch's collected
@@ -1136,7 +1267,113 @@ fn loads_eagerly(watch: bool, env: Option<&str>, lazy_verify: bool, lazy_defer: 
     }
 }
 
-fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session: Option<&mut Option<crate::serve::Session>>) -> i32 {
+/// The derive expansions that failed so far, said on stderr (and to an observer): a failed derive
+/// leaves its generated items out of the program.
+fn report_derive_failures() -> Vec<String> {
+    let derive_failures = crate::macro_reg::derive_failures();
+    if !derive_failures.is_empty() {
+        if crate::run_state::observed() {
+            for m in &derive_failures { crate::run_state::diagnostic(None, crate::diag::from_legacy(m, "macro")); }
+        }
+        eprintln!("relax: derive failures: {} (their generated items are missing)", derive_failures.len());
+        for m in derive_failures.iter().take(std::env::var("RELAX_ERRORS").ok().and_then(|v| v.parse().ok()).unwrap_or(20)) {
+            eprintln!("  {}", m);
+        }
+    }
+    derive_failures
+}
+
+/// Whether a crate of `parsed` declares, inside a body (a block's module, or a module written in
+/// one), something declaration collection lowers and can refuse: a struct, enum, union, trait,
+/// associated type or type alias, or a `#[lang]` item. Such an item is in a hole of its crate's
+/// interface (cache/items.rs), so an unchanged interface does not say its signature is sound.
+/// `first`: the first definition the load added to the collected image's.
+fn body_local_declarations(prog: &crate::program::Program, first: usize, parsed: &[u32]) -> bool {
+    prog.defs.iter().skip(first).any(|def| {
+        if !parsed.contains(&def.krate) { return false; }
+        let mut module = prog.mods.get(def.scope as usize);
+        let in_body = loop {
+            let Some(m) = module else { break false };
+            if m.lexical_parent.is_some() { break true; }
+            module = m.parent_mod.and_then(|p| prog.mods.get(p as usize));
+        };
+        if !in_body { return false; }
+        if matches!(def.kind, DefKind::Struct | DefKind::Enum | DefKind::Union | DefKind::Trait | DefKind::AssocTy | DefKind::TypeAlias) { return true; }
+        // (lang_items collect: the definitions that have an item's attributes)
+        if def.parent == crate::program::NO_DEF || matches!(def.kind, DefKind::Prim(_) | DefKind::AnonConst | DefKind::OpaqueTy | DefKind::Closure | DefKind::Field) { return false; }
+        let ast = &prog.files[def.file as usize].ast;
+        let attrs = if def.kind == DefKind::Variant {
+            let Some(en) = ast.as_enum(&ast.item(prog.def(def.parent).item).kind) else { return false };
+            ast.list(ast.list(en.variants)[def.sub as usize].attrs)
+        } else { ast.list(ast.item(def.item).attrs) };
+        crate::lang_items::has_attr(prog, def.file, attrs, "lang")
+    })
+}
+
+/// The load order's stability tiers made monotonic over the dependencies (a crate's tier is at
+/// least each dependency's) and `topo` (dependencies first) stably ordered by them: still a
+/// dependency order, with every crate of a lower tier before every crate of a higher one. Tiers
+/// that follow how often a crate changes (cmd_run_inner) put the crates no edit reaches at the
+/// front of the collected image from the first load on, where a restore keeps them.
+pub(crate) fn tiered_order(topo: &[usize], deps: &[Vec<usize>], mut tier: Vec<u8>) -> Vec<usize> {
+    for &ci in topo {
+        let below = deps[ci].iter().filter_map(|&d| tier.get(d).copied()).max().unwrap_or(0);
+        tier[ci] = tier[ci].max(below);
+    }
+    let mut order = topo.to_vec();
+    order.sort_by_key(|&ci| tier[ci]);
+    order
+}
+
+/// The crates' stability tiers for the load order (tiered_order, where resolve_package names
+/// them). `also`: the crates a check checks beside the app's (`--also`).
+fn load_tiers(g: &unitgraph::Graph, app_roots: &[String], also: &[usize]) -> Vec<u8> {
+    let root_dir = &g.pkg[g.root].0;
+    g.crates.iter().enumerate().map(|(ci, c)| {
+        if g.pkg[ci].0 == *root_dir { 4 }
+        else if c.registry { 1 }
+        else if also.contains(&ci) || app_roots.contains(&crate::vfs::normalize_path(&c.src_path)) { 3 }
+        else { 2 }
+    }).collect()
+}
+
+/// Each crate's dependencies in the graph, by index.
+fn graph_deps(g: &unitgraph::Graph) -> Vec<Vec<usize>> {
+    g.crates.iter().map(|c| c.deps.iter().map(|(d, _)| *d).collect()).collect()
+}
+
+/// `makepad test`'s single harness target in its own process (test_pkg.rs), as `cmd_run` runs
+/// it in a child: `args` are the run's words after `run`, `argv` the command line the child
+/// would have had (argv[0] first, the grants among its words): the program's self-spawns run that
+/// again (RELAX_SELF_EXEC), never `makepad test`'s line. Returns the run's exit status.
+pub fn cmd_run_harness_in_process(sess: &std::sync::Arc<crate::Session>, args: &[String], argv: Vec<Vec<u8>>) -> i32 {
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    crate::run_end::leftovers::mark();
+    let start = std::time::Instant::now();
+    start_console(args);
+    let code = cmd_run_inner(sess, args, None, Some(&argv));
+    run_ended(code, false, args, start)
+}
+
+/// The run's command line, argv[0] first: an in-process harness run's own `argv` (never
+/// `makepad test`'s line, which a self-spawn could not run), else this process's `process`.
+pub(crate) fn run_line(argv: Option<&[Vec<u8>]>, process: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    argv.map_or(process, <[Vec<u8>]>::to_vec)
+}
+
+/// The program's words, after the `--` of this process's command line `process` (bytes as given;
+/// an in-process harness run's are `makepad test`'s, the same words), else after the `--` of the
+/// run's `argv`.
+pub(crate) fn program_words(argv: Option<&[Vec<u8>]>, process: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let line = match argv {
+        Some(argv) if !process.iter().any(|a| a == b"--") => argv.to_vec(),
+        _ => process,
+    };
+    line.iter().position(|a| a == b"--").map_or_else(Vec::new, |d| line[d + 1..].to_vec())
+}
+
+/// `argv`: the run's command line in place of this process's (an in-process harness run).
+fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session: Option<&mut Option<crate::serve::Session>>, argv: Option<&[Vec<u8>]>) -> i32 {
     let boot_start = std::time::SystemTime::now();
     // Restore before resolution so a failed replacement compile is a JIT verdict too.
     if crate::run_end::run_input("RELAX_JIT_RECOVERY").is_some() {
@@ -1191,7 +1428,11 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     // be the sources it started with, never a hot reload of an edit made meanwhile)
     let mut no_live = false;
     let mut check = false;
-    let mut watch = session.is_some();
+    // a warm check session (serve, `load_check_session`): it loads as `makepad check` does (eager,
+    // from the collected image), keeps editable parse failures, the proc-macro world and every
+    // file, and returns its unit before the check runs. `watch` is `--watch` alone.
+    let session_load = session.is_some();
+    let mut watch = false;
     let mut deep = false;
     let mut boundary: Option<Vec<String>> = None;
     // `--boundary statics`: the statics the runtime refuses on purpose (boundary::read_allowed)
@@ -1400,6 +1641,10 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     // the boot progress line (tui.rs): a terminal run of a program, with nothing asking for plain output
     unsafe { std::env::remove_var("RELAX_PROGRESS") };
     if (live_tests && ((!harness && !plain_test) || no_live || check)) || (test_restart.is_some() && !live_tests) { return usage(); }
+    let oneshot_test = HARNESS_RUN.load(Ordering::Acquire) && !live_tests;
+    let test_startup = oneshot_test && std::env::var_os("RELAX_TEST_O3").is_none_or(|v| v != "1");
+    // Checks and warm prelinking can install code before the harness enters main.
+    TEST_HARNESS_MODE.store(test_startup, Ordering::Relaxed);
     let test_save = live_tests.then(|| crate::reload::host::TestSave::at_boot(boot_start));
     if live_tests {
         if let Err(e) = crate::harness::live::start(test_restart) {
@@ -1542,13 +1787,10 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         cargo_flags.push("--bins".to_string());
     }
     if k < args.len() {
-        // the program's arguments as given (bytes; `args` is Relax's lossy view)
-        let raw: Vec<Vec<u8>> = crate::os::proc::args_bytes();
-        if let Some(d) = raw.iter().position(|a| a == b"--") {
-            for a in &raw[d + 1..] {
-                prog_args.push(a.clone());
-            }
-        }
+        // the program's arguments as given (bytes; `args` is Relax's lossy view): this process's
+        // own after its `--` (an in-process harness run's are `makepad test`'s, the same words),
+        // else the run's
+        prog_args.extend(program_words(argv, crate::os::proc::args_bytes()));
     }
     // the program's argv[0] / current_exe() is its own executable, a hard link of the Relax binary
     // in this run's folder (selfexe.rs); spawning it (`Command::new(env::current_exe()?)`,
@@ -1581,7 +1823,8 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     }
     if let Some(Ok(exe)) = own {
         crate::selfexe::name_process(&exe);
-        let mut pre: Vec<String> = crate::os::proc::args_bytes().iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+        // the run's command line: this process's, or the one an in-process harness run was given
+        let mut pre: Vec<String> = run_line(argv, crate::os::proc::args_bytes()).iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect();
         if let Some(d) = pre.iter().position(|a| a == "--") {
             pre.truncate(d);
         }
@@ -1686,7 +1929,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         }
         code
     };
-    let Resolved { units, g, order, cfgs, live_inputs } = match resolve_package(sess, &workspace, &package, &cargo_flags, &units_json, &target_dir, &std_dir, ResolveFor::Boot, check) {
+    let Resolved { units, mut g, order, mut cfgs, live_inputs, mut scripts, pending_script_crates, profile_checks, host_checks, app_roots: resolved_app_roots } = match resolve_package(sess, &workspace, &package, &cargo_flags, &units_json, &target_dir, &std_dir, ResolveFor::Boot { session: session_load || watch, subject: subject.as_deref().filter(|_| harness || plain_test) }, check) {
         Ok(r) => r,
         Err(ResolveError::ProvidedChanged(change)) => return offer_boot_update(&package, change),
         Err(ResolveError::Failed(e)) => {
@@ -1697,6 +1940,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
             return compile_failure(1, &[e]);
         }
     };
+    if crate::preload::trace() { eprintln!("boot-trace: package resolved at t={:.1} ms", crate::clock::ms_since_start()); }
     // a test's package binaries where cargo puts them, above its own executable's `deps/`
     if harness || plain_test {
         let mut launchers: Vec<String> = g.env.iter().flatten().filter(|(k, _)| k.starts_with("CARGO_BIN_EXE_")).map(|(_, v)| v.clone()).collect();
@@ -1733,16 +1977,6 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     } else {
         g.root
     };
-    // what cargo gives the process of the target it runs (set at main): its package's variables,
-    // and a test's folder (cargo test runs one in its package's folder, cargo run where it was
-    // started); a virtual package (a git run) has no folder to go to, a shared workspace's goes to
-    // its checkout's. A build script's run has its
-    // environment from the run that started it (cargo's build-script variables of its package):
-    // its own graph's package is the script's.
-    // A run of a binary the run prepared (a test's CARGO_BIN_EXE) or of this program again: cargo
-    // execs that binary and gives it nothing, so its program has the environment it was started
-    // with (progenv program_start, relax issue 168), not the package's variables and `[env]`.
-    let program_env = if std::env::var_os("RELAX_SCRIPT_DEPTH").is_some() || crate::progenv::program_start().is_some() { Vec::new() } else { program_env(&g, subject_ci) };
     let program_dir = (harness || plain_test).then(|| g.pkg[subject_ci].0.clone()).filter(|d| !crate::vfs::in_store(d)).map(|d| crate::vfs::on_disk(&d).into_owned());
     let mut also_graph = Vec::new();
     for name in &also {
@@ -1760,400 +1994,617 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         }
         also_graph.extend(crates);
     }
-    let mem_g = crate::memstat::tag(crate::memstat::Tag::Load);
-    // fn bodies a later parse can do alone are parsed lazily only when requested explicitly
-    // (`RELAX_LAZY_BODIES=1`) or when the demand plan is active (`!options.source_eager`); unifying
-    // ordinary `makepad check` and `makepad run` on eager parsing lets both share one `front_run`
-    // and one `collected_graph` instead of duplicating ~1.4 GB on disk.
-    let lazy_bodies_explicit = std::env::var("RELAX_LAZY_BODIES").ok().as_deref() == Some("1");
-    if !check && options.lazy_bodies && (lazy_bodies_explicit || !options.source_eager) {
-        crate::parser::LAZY_AUTO.store(true, Ordering::Relaxed);
-    }
-    // ---- load + parse + collect items, crate by crate in dependency order
-    let t = Instant::now();
-    let load_profile = crate::load_profile::span(sess.runtime.profile, "load-parse", "main");
-    let mut prog = crate::program::Program::new(sess);
-    if sess.runtime.parse_verify { let _ = crate::preload::VERIFY.set(crate::front::verify_file); }
-    // every crate's cfg set and env!() environment, then all of them scanned and parsed ahead
-    // (preload.rs) while the loop below collects them in order
-    for (ci, c) in g.crates.iter().enumerate() {
-        crate::crates::set_crate_env(&c.name, g.env[ci].clone());
-    }
-    prog.std_simd = crate::std_simd_wanted(g.crates.iter().map(|c| c.src_path.as_str()));
-    // the program's checks are its root crate's (its profile's, above): std is compiled for them
-    prog.std_overflow_checks = cfgs.get(subject_ci).is_some_and(|c| c.holds("overflow_checks"));
-    let mut pre = crate::std_pre_crates(sess, prog.std_simd, prog.std_overflow_checks);
-    let std_count = pre.len();
-    let std_names: Vec<_> = pre.iter().map(|c| (c.name.clone(), c.name.clone())).collect();
-    let mut pre_index = vec![usize::MAX; g.crates.len()];
-    for &ci in &order {
-        let c = &g.crates[ci];
-        let deps: Vec<_> = c.deps.iter().filter_map(|(d, e)| g.crates.get(*d).map(|x| (e.clone(), x.name.clone()))).collect();
-        let mut image_dep_names = std_names.clone();
-        image_dep_names.extend(deps.iter().cloned());
-        let mut image_deps: Vec<_> = (0..std_count).collect();
-        image_deps.extend(c.deps.iter().map(|(d, _)| pre_index[*d]));
-        pre_index[ci] = pre.len();
-        pre.push(crate::preload::PreCrate { is_bin: c.bin, harness: c.harness, name: c.name.clone(), root: c.src_path.clone(), edition: c.edition, cfg: cfgs[ci].clone(), deps,  proc_macro: c.proc_macro, image_deps, image_dep_names });
-    }
-    let front_images = crate::cache::FrontImages::open(options);
-    // `makepad check` of an app (not a watch or warm session, a selftest or a workspace check):
-    // the crates it checks load again, every crate before them comes from the collected image
-    // as a run's does -- their resolution and expansion record what the check's lints read
-    // (import and macro uses). The others parse every crate.
-    let check_restore = check && !watch && !root_only && !selftest && !workspace_check && session.is_none();
-    // `makepad test`: the crate under test loads again too, for the same uses. In a graph of
-    // several test targets that is each of them, not only the graph's root: every process's
-    // subject is one of them, and the one image they share keeps them last. A target restored
-    // from the image has its imports resolved already, so the uses that resolution made (a fn's
-    // `use Matrix as M`, through the file's `use ..::Matrix`) were recorded nowhere, and its
-    // lint read those imports as unused
-    if check_restore || test_lints {
-        let mut roots: Vec<String> = vec![crate::vfs::normalize_path(&g.crates[subject_ci].src_path)];
-        if test_lints { roots.extend(g.bins.iter().map(|&ci| crate::vfs::normalize_path(&g.crates[ci].src_path))); }
-        if check_restore {
-            roots.extend(crate::reload::gandalf_app_roots(&units, &crate::unitgraph::manifest_dir_of(&g.crates[g.root].src_path)));
-            let own_dir = &g.pkg[g.root].0;
-            roots.extend((0..g.crates.len()).filter(|&c| g.pkg[c].0 == *own_dir).map(|c| crate::vfs::normalize_path(&g.crates[c].src_path)));
-            // These crates' lints need fresh import and macro uses too.
-            roots.extend(also_graph.iter().map(|&c| crate::vfs::normalize_path(&g.crates[c].src_path)));
+    // (the crates checked beside the app's load with them: tiered_order, tier 3)
+    let base_order = if also_graph.is_empty() { order } else { tiered_order(&order, &graph_deps(&g), load_tiers(&g, &resolved_app_roots, &also_graph)) };
+    // A one-shot app check's loads. Its first keeps the unchanged checked crates from the
+    // collected image when the verdict store is warm (check_reuse::store_warm_for_env): a crate
+    // whose verdict is reused runs no lint, so nothing reads the import and macro uses only a load
+    // records. A kept crate whose verdict turns out not to be reused (a late input one of its
+    // bodies reads changed, its last check failed) has no such uses: the load starts again and
+    // loads `load_again` (name, root) again too (`pass` 1), and should another kept crate miss
+    // then, every checked crate (`pass` 2, the load of a cold store). No lint runs over a crate
+    // whose load did not record its uses. Every pass starts from `base_order`, with nothing of
+    // the pass before it: the package is resolved once, above.
+    let mut pass = 0u8;
+    let mut load_again: Vec<(String, String)> = Vec::new();
+    let (mut prog, core, order, crate_of, _front_images, _cold_front, early, early_next, restored_crates, collected_restored, collected_suffix, mut collected_tcx, collected_definitions,
+        verification_graph, front_why, watch_load_errors, root_dir, root, max_err, checked, mut reuse, parsed_crates, mem_g) = loop {
+        let streaming = scripts.is_some();
+        let order = base_order.clone();
+        let mem_g = crate::memstat::tag(crate::memstat::Tag::Load);
+        // fn bodies a later parse can do alone are parsed lazily only when requested explicitly
+        // (`RELAX_LAZY_BODIES=1`) or when the demand plan is active (`!options.source_eager`); unifying
+        // ordinary `makepad check` and `makepad run` on eager parsing lets both share one `front_run`
+        // and one `collected_graph` instead of duplicating ~1.4 GB on disk.
+        let lazy_bodies_explicit = std::env::var("RELAX_LAZY_BODIES").ok().as_deref() == Some("1");
+        if !check && options.lazy_bodies && (lazy_bodies_explicit || !options.source_eager) {
+            crate::parser::LAZY_AUTO.store(true, Ordering::Relaxed);
         }
-        let checked: Vec<(String, String)> = pre.iter().filter(|c| roots.contains(&crate::vfs::normalize_path(&c.root))).map(|c| (c.name.clone(), c.root.clone())).collect();
-        if let Some(images) = front_images.as_ref() { images.reload_crates(checked); }
-    }
-    // the load order the stored image was recorded in, with the changed crates and their
-    // dependents last (FrontImages::load_order): the restore keeps every crate before them
-    let order = match front_images.as_ref().filter(|_| !check || check_restore).and_then(|images| images.load_order(&pre, std_count)) {
-        Some(perm) => match crate::preload::reorder(&pre, &perm) {
-            Some(reordered) => {
-                let order: Vec<usize> = perm[std_count..].iter().map(|&k| order[k - std_count]).collect();
-                for (k, &ci) in order.iter().enumerate() { pre_index[ci] = std_count + k; }
-                pre = reordered;
-                order
-            }
-            None => order,
-        },
-        None => order,
-    };
-    // a one-shot check whose load's graph certificate is current, as a check of the same command
-    // line found it that printed only stored verdicts: what that check printed, with no load
-    // (check_reuse.rs Early). Otherwise the certificate is validated for the load here.
-    let early = if check && !watch && session.is_none() && !selftest && boundary.is_none() && crate::check::reuse_allowed(options) {
-        front_images.as_ref().and_then(|images| crate::check_reuse::Early::open(&prog, images, &pre, crate::check_reuse::graph_key(&g), args))
-    } else { None };
-    if let Some(code) = early.as_ref().and_then(|e| e.replay()) {
-        phase("early check record", t);
-        crate::relaxed::finish_check();
-        return code;
-    }
-    // a check that checks some crates (cold, after an edit) and stores the verdicts of all of them
-    // stores its output as the early record of the next check too, under the certificate of the
-    // graph its load writes (record_early): the next check of the same inputs needs no load
-    let early_next = (check && !watch && session.is_none() && !selftest && boundary.is_none() && crate::check::reuse_allowed(options))
-        .then(|| (pre.clone(), crate::check_reuse::graph_key(&g)));
-    let tp = Instant::now();
-    let root_dir = crate::unitgraph::manifest_dir_of(&g.crates[g.root].src_path);
-    // the one app-crate rule (borrowck::event): check, serve and run share it
-    let mut app_roots = crate::reload::gandalf_app_roots(&units, &root_dir);
-    // a check of a package with several bins checks each of them
-    app_roots.extend(g.bins.iter().map(|&b| crate::vfs::normalize_path(&g.crates[b].src_path)));
-    // a check of a package checks its lib too, wherever the package lives: the root of a package
-    // with bins is a bin, and a lib under libs/ is no app crate of its own
-    if check {
-        let own_dir = &g.pkg[g.root].0;
-        app_roots.extend((0..g.crates.len()).filter(|&c| g.pkg[c].0 == *own_dir).map(|c| crate::vfs::normalize_path(&g.crates[c].src_path)));
-    }
-    if crate::borrowck::lazy::gandalf_enabled(options) {
-        verbose!("relax: gandalf app scope ({} crates): {}", app_roots.len(), app_roots.join(" "));
-    }
-    crate::borrowck::event::set_app_scope(app_roots);
-    // `makepad check` and `makepad test`'s up-front check borrow-check crates outside the app
-    // scope (a package under libs/): they keep their user-written types
-    if check || harness || plain_test { crate::borrowck::event::set_check_scope(); }
-    jit::settle_rebuild::remember_boot(&pre);
-    prog.record_front = front_images.is_some();
-    prog.front_sink = front_images.as_ref().and_then(|images| images.sink());
-    if front_images.is_none() && (crate::preload::trace() || crate::memstat::enabled()) {
-        verbose!("relax front: 0 crates from crate images (0 files, no parse), {} crates parsed", pre.len());
-    }
-    let verify_collected = std::env::var("RELAX_COLLECTED_VERIFY").is_ok_and(|v| v == "1");
-    let mut verification_graph = None;
-    let mut collected_tcx = None;
-    let mut collected_definitions = None;
-    let restored = match &front_images {
-        _ if check && !check_restore => Err("a check of these crates parses them all".to_string()),
-        Some(images) => warm_front(images, sess, &pre, check_restore),
-        None => Err("this run keeps no front images".to_string()),
-    };
-    // why the front image did not restore (the cold start's line names it)
-    let front_why = restored.as_ref().err().cloned();
-    let restored = if verify_collected {
-        // (why there is none: the check that refused it, said on every run)
-        let why = match &restored {
-            Ok((p, _, _)) if p.crates.len() == pre.len() => None,
-            Ok((p, _, _)) => Some(format!("{} of its {} crates are current", p.crates.len(), pre.len())),
-            Err(why) => Some(why.clone()),
-        };
-        if let Some(why) = why {
-            eprintln!("relax collected: verification requires a current complete image (not restored: {why}); run once without RELAX_COLLECTED_VERIFY first");
-            return 1;
+        // ---- load + parse + collect items, crate by crate in dependency order
+        let t = Instant::now();
+        if crate::preload::trace() { eprintln!("boot-trace: load starts at t={:.1} ms", crate::clock::ms_since_start()); }
+        let load_profile = crate::load_profile::span(sess.runtime.profile, "load-parse", "main");
+        let mut prog = crate::program::Program::new(sess);
+        if sess.runtime.parse_verify { let _ = crate::preload::VERIFY.set(crate::front::verify_file); }
+        // every crate's cfg set and env!() environment, then all of them scanned and parsed ahead
+        // (preload.rs) while the loop below collects them in order
+        for (ci, c) in g.crates.iter().enumerate() {
+            crate::crates::set_crate_env(&c.name, g.env[ci].clone());
         }
-        verification_graph = restored.ok();
-        if let Some((saved, _, _)) = &verification_graph { prog.seed_collected_symbols(saved); }
-        None
-    } else { restored.ok() };
-    let restored_crates = restored.as_ref().map_or(0, |(p, _, _)| p.crates.len());
-    // std came from the collected image, so this load makes no std parses for the proc-macro
-    // world: it parses its own instead of waiting for them (share_std_begin at the graph's
-    // registration; load_std_crates_with ends the sharing only when it runs). An app-edit
-    // relaunch built the world for the suffix's derives and waited 10 s for every std file.
-    if restored_crates != 0 { crate::program::share_std_end(); }
-    let collected_restored = restored_crates == pre.len();
-    // a check whose image did not hold every crate a restore can keep while the checked ones
-    // load again records it again (not the crates after them: those load again every time)
-    if check_restore {
-        let keepable = front_images.as_ref().map_or(0, |images| images.reload_prefix(&pre));
-        CHECK_RECORDS_COLLECTED.store(restored_crates < keepable, Ordering::Relaxed);
-    }
-    // a load that parses crates expands their macros: the proc-macro world starts building on
-    // its own thread now. A warm restore of the whole program expands nothing: no world (the
-    // first live edit that expands builds it).
-    if !collected_restored {
-        if let Err(e) = crate::macro_reg::prewarm(sess) {
-            if crate::run_state::observed() { crate::run_state::diagnostic(None, crate::diag::from_legacy(&e, "macro")); }
-            eprintln!("relax: {e}");
-            return compile_failure(1, &[e]);
-        }
-    }
-    // the whole program came from the collected store: it holds this program already. So it does
-    // for a test whose subject loaded again for its lints (test_lints) while every crate before
-    // it restored, of the graph its image was recorded of (FrontImages::reload_current): what
-    // loaded again is what the image holds. The exit encoded and summed the image again (0.5 s of
-    // a 7.2 s warm scenario test of a large app) and rewrote it whole (1.3 GB) when the run's interner had grown.
-    let image_current = collected_restored || test_lints && restored_crates != 0
-        && front_images.as_ref().is_some_and(|images| images.reload_current() && restored_crates == images.reload_prefix(&pre));
-    COLLECTED_CURRENT.store(image_current, Ordering::Relaxed);
-    COLLECTED_RESTORED.store(collected_restored, Ordering::Relaxed);
-    let collected_suffix = restored.as_ref().filter(|_| !collected_restored)
-        .map(|(p, _, _)| (p.defs.len(), p.imports.len()));
-    let mut cold_front = crate::cache::ColdFront::default();
-    let mut crate_of = vec![u32::MAX; g.crates.len()];
-    let mut load_errors = 0;
-    let mut watch_load_errors = Vec::new();
-    let core;
-    if let Some((restored_prog, restored_tcx, definitions)) = restored {
-        if collected_restored { jit::settle_rebuild::remember_restored(&restored_prog, &restored_tcx); }
-        prog = restored_prog;
-        for &ci in &order { if pre_index[ci] < restored_crates { crate_of[ci] = pre_index[ci] as u32; } }
-        collected_tcx = Some(restored_tcx);
-        collected_definitions = definitions;
-    }
-    if collected_restored {
-        core = prog.prelude_crate.expect("collected graph prelude");
-    } else {
-        // (a reordered load's base graph: the restore's)
-        let recipe = crate::crate_image::GraphRecipe { base: prog.front_graph.as_ref().and_then(|r| r.base), ..crate::crate_image::GraphRecipe::new(&pre) };
-        let replay = (restored_crates != 0).then(|| pre.clone());
-        let mut remaining: Vec<_> = pre.into_iter().skip(restored_crates).collect();
-        for c in &mut remaining {
-            c.image_deps = c.image_deps.iter().filter_map(|d| d.checked_sub(restored_crates)).collect();
-        }
-        // A partial restore has already checked selection against the complete
-        // graph. Continue that plan and its contexts, not a new suffix closure.
-        let plan = prog.demand_plan.take();
-        prog.preload_images_bounded(remaining, front_images.as_ref().map(|x| x as &dyn crate::crate_image::CrateImages), crate::cache::ColdFront::enabled(options) && mem_budget_mode(), plan);
-        if let Some(replay) = replay {
-            prog.front_graph = Some(recipe);
-            // Replay uses the full graph, not the suffix's rebased image indices.
-            prog.load_recipe = replay;
-        }
-        let (loaded_core, std_deps) = if restored_crates == 0 {
-            match crate::load_std_crates_with(sess, &mut prog, |p, k| cold_front.loaded(p, k)) {
-                Ok(x) => x,
-                Err(e) => {
-                    if crate::run_state::observed() { crate::run_state::diagnostic(None, crate::diag::from_legacy(&e, "parse")); }
-                    // (Relax's own std: no save of the program's sources fixes it, so no hold)
-                    eprintln!("relax: std: {}", e); return 1;
-                }
-            }
-        } else {
-            (prog.prelude_crate.expect("collected graph prelude"),
-                (0..std_count).map(|k| (prog.crates[k].name, k as u32)).collect())
-        };
-        core = loaded_core;
-        crate::tui::LOAD_TOTAL.store(order.len() as u32, Ordering::Relaxed);
-        for (done, &ci) in order.iter().enumerate() {
-            crate::run_state::progress(None, crate::run_state::Phase::Parse, Some(done as u64), Some(order.len() as u64), &g.crates[ci].name);
-            crate::tui::LOAD_DONE.fetch_add(1, Ordering::Relaxed);
-            if pre_index[ci] < restored_crates { continue; }
+        prog.std_simd = crate::std_simd_wanted(g.crates.iter().map(|c| c.src_path.as_str()));
+        // the program's checks are its root crate's (its profile's, above): std is compiled for them
+        prog.std_overflow_checks = cfgs.get(subject_ci).is_some_and(|c| c.holds("overflow_checks"));
+        let mut pre = crate::std_pre_crates(sess, prog.std_simd, prog.std_overflow_checks);
+        let std_count = pre.len();
+        let std_names: Vec<_> = pre.iter().map(|c| (c.name.clone(), c.name.clone())).collect();
+        let mut pre_index = vec![usize::MAX; g.crates.len()];
+        for &ci in &order {
             let c = &g.crates[ci];
-            crate::tui::crate_begin(&c.name);
-            let mut deps = std_deps.clone();
-            for (d, n) in &c.deps {
-                if crate_of[*d] != u32::MAX {
-                    deps.push((prog.syms.intern(n), crate_of[*d]));
-                }
+            let deps: Vec<_> = c.deps.iter().filter_map(|(d, e)| g.crates.get(*d).map(|x| (e.clone(), x.name.clone()))).collect();
+            let mut image_dep_names = std_names.clone();
+            image_dep_names.extend(deps.iter().cloned());
+            let mut image_deps: Vec<_> = (0..std_count).collect();
+            image_deps.extend(c.deps.iter().map(|(d, _)| pre_index[*d]));
+            pre_index[ci] = pre.len();
+            pre.push(crate::preload::PreCrate { is_bin: c.bin, harness: c.harness, name: c.name.clone(), root: c.src_path.clone(), edition: c.edition, cfg: cfgs[ci].clone(), deps,  proc_macro: c.proc_macro, image_deps, image_dep_names });
+        }
+        let front_images = crate::cache::FrontImages::open(options);
+        // `makepad check` of an app (not a watch or warm session, a selftest or a workspace check):
+        // the crates it checks load again, every crate before them comes from the collected image
+        // as a run's does -- their resolution and expansion record what the check's lints read
+        // (import and macro uses). The others parse every crate.
+        let check_restore = check && !watch && !root_only && !selftest && !workspace_check;
+        // `makepad test`: the crate under test loads again too, for the same uses. In a graph of
+        // several test targets that is each of them, not only the graph's root: every process's
+        // subject is one of them, and the one image they share keeps them last. A target restored
+        // from the image has its imports resolved already, so the uses that resolution made (a fn's
+        // `use Matrix as M`, through the file's `use ..::Matrix`) were recorded nowhere, and its
+        // lint read those imports as unused
+        // A check over a warm verdict store keeps the unchanged checked crates too (the retry loop):
+        // it loads again only the ones an earlier pass kept without a verdict to reuse.
+        let mut conditional = false;
+        if check_restore || test_lints {
+            let mut roots: Vec<String> = vec![crate::vfs::normalize_path(&g.crates[subject_ci].src_path)];
+            // (a check of a package with several bins checks each of them: app_roots below)
+            roots.extend(g.bins.iter().map(|&ci| crate::vfs::normalize_path(&g.crates[ci].src_path)));
+            if check_restore {
+                roots.extend(resolved_app_roots.iter().cloned());
+                let own_dir = &g.pkg[g.root].0;
+                roots.extend((0..g.crates.len()).filter(|&c| g.pkg[c].0 == *own_dir).map(|c| crate::vfs::normalize_path(&g.crates[c].src_path)));
+                // These crates' lints need fresh import and macro uses too.
+                roots.extend(also_graph.iter().map(|&c| crate::vfs::normalize_path(&g.crates[c].src_path)));
             }
-            match prog.load_crate_deferred(&c.name, &c.src_path, c.edition, cfgs[ci].clone(), deps) {
-                Ok(kk) => {
-                    prog.crates[kk as usize].proc_macro = c.proc_macro;
-                    prog.crates[kk as usize].is_bin = c.bin;
-                    prog.crates[kk as usize].harness = c.harness;
-                    crate_of[ci] = kk;
-                    cold_front.loaded(&mut prog, kk);
-                    if crate::preload::trace() {
-                        // one line per crate loaded: what its files hold, and the process after it
-                        let (mut nf, mut src, mut ext, mut toks) = (0usize, 0usize, 0usize, 0usize);
-                        for (fi, f) in prog.files.iter().enumerate() {
-                            if prog.file_crate.get(fi).copied() == Some(kk) { nf += 1; src += f.src_len as usize; ext += f.src.len() - f.src_len as usize; toks += f.toks.len(); }
-                        }
-                        eprintln!("boot-trace-loaded: {} files={} src={}KB expansion={}KB toks={}k rss={}MB live={}MB t={:.0}ms", c.name, nf, src >> 10, ext >> 10, toks >> 10,
-                            crate::memstat::resident() >> 20, crate::memstat::live_total() >> 20, crate::clock::ms_since_start());
-                    }
-                    crate::boot_stats::FILES_PARSED.store(prog.files.len() as u32, Ordering::Relaxed);
-                    crate::boot_stats::LINES_PARSED.store(prog.lines_loaded as u64, Ordering::Relaxed);
-
+            let checked: Vec<(String, String)> = pre.iter().filter(|c| roots.contains(&crate::vfs::normalize_path(&c.root))).map(|c| (c.name.clone(), c.root.clone())).collect();
+            // (a warm session reuses no verdict: its checked crates always load again, for their uses)
+            if !streaming && check_restore && !session_load && pass < 2 && boundary.is_none() && crate::check::reuse_allowed(options)
+                && crate::cache::mode_from_env(options).is_some_and(|m| m != crate::cache::Mode::Verify) {
+                conditional = pass != 0 || {
+                    let set = crate::check_reuse::pre_set(&pre[pre_index[subject_ci]], pre.iter().filter(|c| roots.contains(&crate::vfs::normalize_path(&c.root))));
+                    crate::check_reuse::store_warm_for_env(&crate::dirs::relax_dir().join("cache"), set, crate::check_reuse::env_key(&prog))
+                };
+            }
+            if let Some(images) = front_images.as_ref() { images.reload_crates(if conditional { load_again.clone() } else { checked.clone() }); }
+        }
+        // the load order the stored image was recorded in, with the changed crates and their
+        // dependents last (FrontImages::load_order): the restore keeps every crate before them
+        let order = match front_images.as_ref().filter(|_| !check || check_restore).and_then(|images| {
+            if streaming { images.cold_reload_order(&pre, std_count) } else { images.load_order(&pre, std_count) }
+        }) {
+            Some(perm) => match crate::preload::reorder(&pre, &perm) {
+                Some(reordered) => {
+                    let order: Vec<usize> = perm[std_count..].iter().map(|&k| order[k - std_count]).collect();
+                    for (k, &ci) in order.iter().enumerate() { pre_index[ci] = std_count + k; }
+                    pre = reordered;
+                    order
                 }
-                Err(e) => {
-                    if crate::run_state::observed() { crate::run_state::diagnostic(None, crate::diag::from_legacy(&e, "parse")); }
-                    if watch {
-                        // A syntax error at startup must still leave an editable session. The
-                        // loader has already allocated this crate's root module. Give an
-                        // unparsed root an empty AST until its first valid editor version.
-                        let krate = prog.crates.len() as u32 - 1;
-                        crate_of[ci] = krate;
-                        let module = prog.crates[krate as usize].root_mod;
-                        if !prog.file_paths.iter().any(|p| crate::vfs::normalize_path(p) == crate::vfs::normalize_path(&c.src_path)) {
-                            if let Ok(pf) = crate::parser::parse_owned(sess, Vec::new(), c.edition) {
-                                if let Ok(file) = prog.add_generated_file(&c.src_path, pf, krate, module) {
-                                    prog.set_mod_file(module, file);
-                                    let d = prog.mods[module as usize].def;
-                                    prog.set_def_file(d, file);
+                None => order,
+            },
+            None => order,
+        };
+        // a one-shot check whose load's graph certificate is current, as a check of the same command
+        // line found it that printed only stored verdicts: what that check printed, with no load
+        // (check_reuse.rs Early). Otherwise the certificate is validated for the load here.
+        // (a pass that starts again found no current record at its first load)
+        let early = if !streaming && pass == 0 && check && crate::check::audit_dir().is_none() && !watch && session.is_none() && !selftest && boundary.is_none() && crate::check::reuse_allowed(options) {
+            front_images.as_ref().and_then(|images| crate::check_reuse::Early::open(&prog, images, &pre, crate::check_reuse::graph_key(&g), args))
+        } else { None };
+        if let Some(code) = early.as_ref().and_then(|e| e.replay()) {
+            phase("early check record", t);
+            // (a graph store the last check's load replaced: that check held it open to its end)
+            if front_recordable() && crate::cache::mode_from_env(options) == Some(crate::cache::Mode::On) {
+                crate::cache::retire_idle_graphs(&crate::dirs::relax_dir().join("cache"));
+            }
+            crate::relaxed::finish_check();
+            return code;
+        }
+        // a check that checks some crates (cold, after an edit) and stores the verdicts of all of them
+        // stores its output as the early record of the next check too, under the certificate of the
+        // graph its load writes (record_early): the next check of the same inputs needs no load
+        let record_next = check && !watch && session.is_none() && !selftest && boundary.is_none() && crate::check::reuse_allowed(options);
+        let mut early_next = (!streaming && record_next)
+            .then(|| (pre.clone(), crate::check_reuse::graph_key(&g)));
+        let tp = Instant::now();
+        let root_dir = crate::unitgraph::manifest_dir_of(&g.crates[g.root].src_path);
+        // the one app-crate rule (borrowck::event): check, serve and run share it
+        let mut app_roots = resolved_app_roots.clone();
+        // a check of a package with several bins checks each of them
+        app_roots.extend(g.bins.iter().map(|&b| crate::vfs::normalize_path(&g.crates[b].src_path)));
+        // a check of a package checks its lib too, wherever the package lives: the root of a package
+        // with bins is a bin, and a lib under libs/ is no app crate of its own
+        if check {
+            let own_dir = &g.pkg[g.root].0;
+            app_roots.extend((0..g.crates.len()).filter(|&c| g.pkg[c].0 == *own_dir).map(|c| crate::vfs::normalize_path(&g.crates[c].src_path)));
+        }
+        if crate::borrowck::lazy::gandalf_enabled(options) {
+            verbose!("relax: gandalf app scope ({} crates): {}", app_roots.len(), app_roots.join(" "));
+        }
+        crate::borrowck::event::set_app_scope(app_roots);
+        // `makepad check` and `makepad test`'s up-front check borrow-check crates outside the app
+        // scope (a package under libs/): they keep their user-written types
+        if check || harness || plain_test { crate::borrowck::event::set_check_scope(); }
+        if !streaming { jit::settle_rebuild::remember_boot(&pre); }
+        prog.record_front = front_images.is_some();
+        prog.front_sink = front_images.as_ref().and_then(|images| images.sink());
+        if front_images.is_none() && (crate::preload::trace() || crate::memstat::enabled()) {
+            verbose!("relax front: 0 crates from crate images (0 files, no parse), {} crates parsed", pre.len());
+        }
+        if crate::preload::trace() { eprintln!("boot-trace: front images open, restore starts at t={:.1} ms", crate::clock::ms_since_start()); }
+        let verify_collected = std::env::var("RELAX_COLLECTED_VERIFY").is_ok_and(|v| v == "1");
+        let mut verification_graph = None;
+        let mut collected_tcx = None;
+        let mut collected_definitions = None;
+        let restored = match &front_images {
+            _ if streaming => Err("cold build-script streaming".to_owned()),
+            _ if check && !check_restore => Err("a check of these crates parses them all".to_string()),
+            Some(images) => match warm_front(images, sess, &pre, check_restore) {
+                // nothing changed since the last load's graph, which the image was not recorded of
+                // (a check that restored a prefix writes its graph alone): the image's crates before
+                // the first one it holds in an older version, as a check that loads the checked
+                // crates again restores them. A run after such a check too: it loaded every crate
+                // again (a cold load of a large app) although only the edited ones had moved on.
+                Err(why) if !verify_collected && why.starts_with(crate::cache::GRAPH_MOVED_ON) => {
+                    images.restore_by_records();
+                    warm_front(images, sess, &pre, check_restore)
+                }
+                restored => restored,
+            },
+            None => Err("this run keeps no front images".to_string()),
+        };
+        // why the front image did not restore (the cold start's line names it)
+        let front_why = restored.as_ref().err().cloned();
+        let restored = if verify_collected {
+            // (why there is none: the check that refused it, said on every run)
+            let why = match &restored {
+                Ok((p, _, _)) if p.crates.len() == pre.len() => None,
+                Ok((p, _, _)) => Some(format!("{} of its {} crates are current", p.crates.len(), pre.len())),
+                Err(why) => Some(why.clone()),
+            };
+            if let Some(why) = why {
+                eprintln!("relax collected: verification requires a current complete image (not restored: {why}); run once without RELAX_COLLECTED_VERIFY first");
+                return 1;
+            }
+            verification_graph = restored.ok();
+            if let Some((saved, _, _)) = &verification_graph { prog.seed_collected_symbols(saved); }
+            None
+        } else { restored.ok() };
+        let restored_crates = restored.as_ref().map_or(0, |(p, _, _)| p.crates.len());
+        // std came from the collected image, so this load makes no std parses for the proc-macro
+        // world: it parses its own instead of waiting for them (share_std_begin at the graph's
+        // registration; load_std_crates_with ends the sharing only when it runs). An app-edit
+        // relaunch built the world for the suffix's derives and waited 10 s for every std file.
+        if restored_crates != 0 { crate::program::share_std_end(); }
+        let collected_restored = restored_crates == pre.len();
+        // A stale loader is found before a cold load's parse and link it could not use (the check
+        // began in resolve_package and takes tens of ms). A warm restore loads nothing more: its
+        // check runs beside the restore, and its verdicts are answered where the unit binds
+        // (`finish_sources` again, below: the same verdict).
+        if !collected_restored {
+            if let Err(crate::provided::SourceCheckError::Changed(change)) = crate::provided::finish_sources() {
+                return offer_boot_update(&package, change);
+            }
+        }
+        // a check records the collected image again when nothing restored from it, when its load
+        // order is a new one (FrontImages::load_order moved the changed crates last), or when the
+        // image holds an older version of a crate whose record is current (the restore stopped
+        // before the first crate that changed). Not for the crates that changed now: an edit of the
+        // same crate again restores the same prefix, and the image was written whole (seconds, a
+        // gigabyte) at every one.
+        if check_restore {
+            let records = front_images.as_ref().is_some_and(|images| restored_crates == 0 || images.last_load_reordered() || restored_crates < images.clean_prefix());
+            CHECK_RECORDS_COLLECTED.store(records, Ordering::Relaxed);
+        }
+        // a load that parses crates expands their macros: the proc-macro world starts building on
+        // its own thread now. A warm restore of the whole program expands nothing: no world (the
+        // first live edit that expands builds it).
+        if !streaming && !collected_restored {
+            if let Err(e) = crate::macro_reg::prewarm(sess) {
+                if crate::run_state::observed() { crate::run_state::diagnostic(None, crate::diag::from_legacy(&e, "macro")); }
+                eprintln!("relax: {e}");
+                return compile_failure(1, &[e]);
+            }
+        }
+        // the whole program came from the collected store: it holds this program already. So it does
+        // for a test whose subject loaded again for its lints (test_lints) while every crate before
+        // it restored, of the graph its image was recorded of (FrontImages::reload_current): what
+        // loaded again is what the image holds. The exit encoded and summed the image again (0.5 s of
+        // a 7.2 s warm scenario test of a large app) and rewrote it whole (1.3 GB) when the run's interner had grown.
+        let image_current = collected_restored || test_lints && restored_crates != 0
+            && front_images.as_ref().is_some_and(|images| images.reload_current() && restored_crates == images.reload_prefix(&pre));
+        COLLECTED_CURRENT.store(image_current, Ordering::Relaxed);
+        COLLECTED_RESTORED.store(collected_restored, Ordering::Relaxed);
+        if test_lints && crate::preload::trace() {
+            eprintln!("relax collected: test boot restored {restored_crates}/{} crates, current={image_current}", pre.len());
+        }
+        let collected_suffix = restored.as_ref().filter(|_| !collected_restored)
+            .map(|(p, _, _)| (p.defs.len(), p.imports.len()));
+        let mut cold_front = crate::cache::ColdFront::default();
+        let mut parsed_crates: Vec<u32> = Vec::new();
+        let mut crate_of = vec![u32::MAX; g.crates.len()];
+        let mut load_errors = 0;
+        let mut watch_load_errors = Vec::new();
+        let core;
+        if let Some((restored_prog, restored_tcx, definitions)) = restored {
+            if collected_restored { jit::settle_rebuild::remember_restored(&restored_prog, &restored_tcx); }
+            prog = restored_prog;
+            for &ci in &order { if pre_index[ci] < restored_crates { crate_of[ci] = pre_index[ci] as u32; } }
+            collected_tcx = Some(restored_tcx);
+            collected_definitions = definitions;
+        }
+        if collected_restored {
+            core = prog.prelude_crate.expect("collected graph prelude");
+        } else {
+            let images = front_images.as_ref().map(|x| x as &dyn crate::crate_image::CrateImages);
+            let bounded = crate::cache::ColdFront::enabled(options) && mem_budget_mode();
+            let mut final_pre = if let Some(stream) = &scripts {
+                let mut pending = vec![false; pre.len()];
+                for &ci in &order { pending[pre_index[ci]] = pending_script_crates[ci]; }
+                let pool = prog.preload_images_streaming(pre.clone(), pending, images, bounded);
+                let failed = std::sync::Arc::downgrade(&pool);
+                let macros = pool.clone();
+                let session = sess.clone();
+                let inputs: Vec<_> = g.crates.iter().enumerate().map(|(ci, c)| (pending_script_crates[ci] && pre_index[ci] != usize::MAX).then(||
+                    (c.name.clone(), c.features.clone(), g.cfgs[ci].clone(), g.env[ci].clone(), profile_checks[ci], pre_index[ci]))).collect();
+                stream.set_callbacks(std::sync::Arc::new(move |ci, delta| {
+                    let Some((name, features, base_cfg, base_env, checks, slot)) = &inputs[ci] else { return };
+                    let mut env = base_env.clone();
+                    env.extend_from_slice(&delta.env);
+                    crate::crates::set_crate_env(name, env);
+                    let mut cfg = base_cfg.clone();
+                    cfg.extend_from_slice(&delta.cfgs);
+                    pool.unlock_crate(*slot, build_crate_cfg(&session, features, &cfg, *checks));
+                }), Some(Box::new(move |r| macros.macro_closure_done(r))), std::sync::Arc::new(move |e| if let Some(pool) = failed.upgrade() { pool.fail_external(e); }));
+                Some(pre)
+            } else {
+                // (a reordered load's base graph: the restore's)
+                let recipe = crate::crate_image::GraphRecipe { base: prog.front_graph.as_ref().and_then(|r| r.base), ..crate::crate_image::GraphRecipe::new(&pre) };
+                let replay = (restored_crates != 0).then(|| pre.clone());
+                let mut remaining: Vec<_> = pre.into_iter().skip(restored_crates).collect();
+                for c in &mut remaining {
+                    c.image_deps = c.image_deps.iter().filter_map(|d| d.checked_sub(restored_crates)).collect();
+                }
+                // A partial restore has already checked selection against the complete
+                // graph. Continue that plan and its contexts, not a new suffix closure.
+                let plan = prog.demand_plan.take();
+                prog.preload_images_bounded(remaining, images, bounded, plan);
+                if let Some(replay) = replay {
+                    prog.front_graph = Some(recipe);
+                    // Replay uses the full graph, not the suffix's rebased image indices.
+                    prog.load_recipe = replay;
+                }
+                None
+            };
+            let script_failure = |e: String| {
+                if crate::run_state::observed() { crate::run_state::diagnostic(None, crate::diag::from_legacy(&e, "resolve")); }
+                eprintln!("relax: {e}");
+                report_failed(&e, 1);
+                compile_failure(1, &[e])
+            };
+            let (loaded_core, std_deps) = if restored_crates == 0 {
+                match crate::load_std_crates_with(sess, &mut prog, |p, k| cold_front.loaded(p, k)) {
+                    Ok(x) => x,
+                    Err(e) => {
+                        if let Some(error) = scripts.as_ref().and_then(unitgraph::ScriptStream::error) { return script_failure(error); }
+                        if crate::run_state::observed() { crate::run_state::diagnostic(None, crate::diag::from_legacy(&e, "parse")); }
+                        // (Relax's own std: no save of the program's sources fixes it, so no hold)
+                        eprintln!("relax: std: {}", e); return 1;
+                    }
+                }
+            } else {
+                (prog.prelude_crate.expect("collected graph prelude"),
+                    (0..std_count).map(|k| (prog.crates[k].name, k as u32)).collect())
+            };
+            if let Some(stream) = &scripts {
+                if let Err(e) = stream.wait_macro_closure() { return script_failure(e); }
+            }
+            core = loaded_core;
+            crate::tui::LOAD_TOTAL.store(order.len() as u32, Ordering::Relaxed);
+            for (done, &ci) in order.iter().enumerate() {
+                crate::run_state::progress(None, crate::run_state::Phase::Parse, Some(done as u64), Some(order.len() as u64), &g.crates[ci].name);
+                crate::tui::LOAD_DONE.fetch_add(1, Ordering::Relaxed);
+                if pre_index[ci] < restored_crates { continue; }
+                if let Some(stream) = scripts.as_ref().filter(|_| pending_script_crates[ci]) {
+                    if let Err(e) = stream.wait_crate(&mut g, ci) { return script_failure(e); }
+                    cfgs[ci] = build_crate_cfg(sess, &g.crates[ci].features, &g.cfgs[ci], profile_checks[ci]);
+                    let slot = pre_index[ci];
+                    let c = &mut final_pre.as_mut().unwrap()[slot];
+                    let old_key = c.key();
+                    c.cfg = cfgs[ci].clone();
+                    prog.update_preload_key(slot as u32, old_key, c.key());
+                }
+                let c = &g.crates[ci];
+                crate::tui::crate_begin(&c.name);
+                let mut deps = std_deps.clone();
+                for (d, n) in &c.deps {
+                    if crate_of[*d] != u32::MAX {
+                        deps.push((prog.syms.intern(n), crate_of[*d]));
+                    }
+                }
+                match prog.load_crate_deferred(&c.name, &c.src_path, c.edition, cfgs[ci].clone(), deps) {
+                    Ok(kk) => {
+                        // parsed now, not taken from a crate image whose record is current (before
+                        // ColdFront::finish marks the crates it queued a record for)
+                        if !prog.front_restored.get(kk as usize).copied().unwrap_or(false) || prog.front_ahead.get(kk as usize).is_some_and(|a| !a.is_empty()) {
+                            parsed_crates.push(kk);
+                        }
+                        prog.crates[kk as usize].proc_macro = c.proc_macro;
+                        prog.crates[kk as usize].is_bin = c.bin;
+                        prog.crates[kk as usize].harness = c.harness;
+                        crate_of[ci] = kk;
+                        cold_front.loaded(&mut prog, kk);
+                        if crate::preload::trace() {
+                            // one line per crate loaded: what its files hold, and the process after it
+                            let (mut nf, mut src, mut ext, mut toks) = (0usize, 0usize, 0usize, 0usize);
+                            for (fi, f) in prog.files.iter().enumerate() {
+                                if prog.file_crate.get(fi).copied() == Some(kk) { nf += 1; src += f.src_len as usize; ext += f.src.len() - f.src_len as usize; toks += f.toks.len(); }
+                            }
+                            eprintln!("boot-trace-loaded: {} files={} src={}KB expansion={}KB toks={}k rss={}MB live={}MB t={:.0}ms", c.name, nf, src >> 10, ext >> 10, toks >> 10,
+                                crate::memstat::resident() >> 20, crate::memstat::live_total() >> 20, crate::clock::ms_since_start());
+                        }
+                        crate::boot_stats::FILES_PARSED.store(prog.files.len() as u32, Ordering::Relaxed);
+                        crate::boot_stats::LINES_PARSED.store(prog.lines_loaded as u64, Ordering::Relaxed);
+
+                    }
+                    Err(e) => {
+                        if let Some(error) = scripts.as_ref().and_then(unitgraph::ScriptStream::error) { return script_failure(error); }
+                        if crate::run_state::observed() { crate::run_state::diagnostic(None, crate::diag::from_legacy(&e, "parse")); }
+                        if watch || session_load {
+                            // A syntax error at startup must still leave an editable session. The
+                            // loader has already allocated this crate's root module. Give an
+                            // unparsed root an empty AST until its first valid editor version.
+                            let krate = prog.crates.len() as u32 - 1;
+                            crate_of[ci] = krate;
+                            let module = prog.crates[krate as usize].root_mod;
+                            if !prog.file_paths.iter().any(|p| crate::vfs::normalize_path(p) == crate::vfs::normalize_path(&c.src_path)) {
+                                if let Ok(pf) = crate::parser::parse_owned(sess, Vec::new(), c.edition) {
+                                    if let Ok(file) = prog.add_generated_file(&c.src_path, pf, krate, module) {
+                                        prog.set_mod_file(module, file);
+                                        let d = prog.mods[module as usize].def;
+                                        prog.set_def_file(d, file);
+                                    }
                                 }
                             }
-                        }
-                        let d = crate::diag::from_legacy(&e, "parse");
-                        watch_load_errors.push(crate::diag::record(e.clone(), d));
-                    } else if crate::diag::enabled() { crate::diag::emit(&crate::diag::from_legacy(&e, "parse")); }
-                    eprintln!("relax: load error {}: {}", c.name, e);
-                    // (a held live test reports them; `--watch` recorded them above)
-                    if live_tests && !watch { watch_load_errors.push(format!("{}: {e}", c.name)); }
-                    load_errors += 1;
+                            let d = crate::diag::from_legacy(&e, "parse");
+                            watch_load_errors.push(crate::diag::record(e.clone(), d));
+                        } else if crate::diag::enabled() { crate::diag::emit(&crate::diag::from_legacy(&e, "parse")); }
+                        eprintln!("relax: load error {}: {}", c.name, e);
+                        // (a held live test reports them; `--watch` recorded them above)
+                        if live_tests && !watch { watch_load_errors.push(format!("{}: {e}", c.name)); }
+                        load_errors += 1;
+                    }
+                }
+            }
+            if let Some(stream) = scripts.take() {
+                if let Err(e) = stream.finish(&mut g) { return script_failure(e); }
+                crate::macro_reg::set_build_outputs(sess, &g.crates, &g.cfgs, &g.env, &host_checks);
+                if prog.std_overflow_checks != cfgs[subject_ci].holds("overflow_checks") {
+                    // A script explicitly configured the target's overflow checks.
+                    // Reload std with its final cfg before recording a graph.
+                    continue;
+                }
+                let pre = final_pre.take().unwrap();
+                jit::settle_rebuild::remember_boot(&pre);
+                if record_next { early_next = Some((pre.clone(), crate::check_reuse::graph_key(&g))); }
+                prog.finalize_streaming_recipe(pre);
+            }
+            if options.verbose {
+                if let Some(recipe) = &prog.front_graph {
+                    verbose!("relax front: recipe {:032x}, set {:032x}, build scripts {}", recipe.identity, recipe.set,
+                        if streaming { "streamed" } else { "synchronous" });
+                }
+            }
+            if load_errors == 0 { cold_front.finish(&mut prog); }
+            cold_front.report(&prog);
+            if load_errors == 0 {
+                // All preload workers have joined. Each crate now owns its lowering
+                // context exclusively; retain its source identities and validation ledger,
+                // not the compiler's already-consumed lowering intermediates.
+                // A context still shared (another owner kept a clone) keeps its state.
+                let _release = crate::load_profile::span(sess.runtime.profile, "front-context-release", "main");
+                for c in &mut prog.crates {
+                    if let Some(cx) = std::sync::Arc::get_mut(&mut c.context) { cx.finish_load(); }
                 }
             }
         }
-        if load_errors == 0 { cold_front.finish(&mut prog); }
-        cold_front.report(&prog);
-        if load_errors == 0 {
-            // All preload workers have joined. Each crate now owns its lowering
-            // context exclusively; retain its source identities and validation ledger,
-            // not the compiler's already-consumed lowering intermediates.
-            // A context still shared (another owner kept a clone) keeps its state.
-            let _release = crate::load_profile::span(sess.runtime.profile, "front-context-release", "main");
-            for c in &mut prog.crates {
-                if let Some(cx) = std::sync::Arc::get_mut(&mut c.context) { cx.finish_load(); }
+        let preload_ms = tp.elapsed().as_secs_f64() * 1e3;
+        prog.prelude_crate = Some(core);
+        let lines = prog.lines_loaded;
+        let again = crate::program::PARSE_AGAIN.load(std::sync::atomic::Ordering::Relaxed);
+        let again = if again > 0 { format!(", {} parsed again", again) } else { String::new() };
+        crate::tui::crate_end();
+        phase(&format!("load+parse ({} crates, {} files, {}k lines{})", g.crates.len(), prog.files.len(), lines / 1000, again), t);
+        drop(load_profile);
+        if sess.runtime.profile { crate::load_profile::flush(); }
+        if crate::preload::trace() {
+            let ext: usize = prog.files.iter().map(|f| f.src.len() - f.src_len as usize).sum();
+            let toks: usize = prog.files.iter().map(|f| f.toks.len()).sum();
+            eprintln!("boot-trace: expansion text {} KB, tokens {}k", ext >> 10, toks >> 10);
+        }
+        let tf = Instant::now();
+        crate::pmhost::flush_cache();
+        if crate::preload::trace() {
+            eprintln!("boot-trace: proc-macro world cache flush {:.1} ms; {}", tf.elapsed().as_secs_f64() * 1e3, crate::pmhost::cache_line());
+        }
+        // the program's files are loaded: the macro world goes (hot reload or a run-time module
+        // builds it again from its disk cache). A live test session whose own crates can reach a
+        // hosted macro keeps a world that exists: the reload of an edited file of theirs runs those
+        // macros again, and the first edit would build the world again (CPU several times a later
+        // edit's; relax issues 144 and 223). It reads the registered graph, the same however the load
+        // went: a load that restored those crates ran no hosted macro of theirs. No world: nothing to
+        // keep, and none is built for it. The session holds it from then on either way.
+        let keep_world = (live_tests || session_load) && crate_of[subject_ci] != u32::MAX && {
+            let own: Vec<&str> = crate::check::workspace_crates(&prog, crate_of[subject_ci]).into_iter().map(|k| prog.syms.str(prog.crates[k as usize].name)).collect();
+            crate::macro_reg::hosted_reachable(&own)
+        };
+        if keep_world && crate::preload::trace() && crate::pmhost::world_alive() {
+            eprintln!("boot-trace: macro world kept: the live session's own crates can reach hosted macros");
+        }
+        let pm0 = crate::memstat::live_of(crate::memstat::Tag::PmHost);
+        let freed = !keep_world && crate::pmhost::free_world();
+        crate::native_macros::report(sess.runtime.profile);
+        if crate::preload::trace() && crate::memstat::enabled() {
+            eprintln!("boot-trace: pmhost heap {} KB before the free, {} KB after", pm0 >> 10, crate::memstat::live_of(crate::memstat::Tag::PmHost) >> 10);
+        }
+        // (freed or not: the loader's worker threads have finished, and glibc keeps what they freed in
+        // their own arenas, where the compile threads cannot reuse it)
+        let _ = freed;
+        {
+            // its heap goes back to the system (freed chunks otherwise stay resident, scattered
+            // between the program's allocations: ~70 MB on counter), off the boot path
+            let trace = crate::preload::trace();
+            { let _k = crate::zone_alloc::kept();
+            let _ = crate::run_threads::spawn("run-trim", move || {
+                let (r0, t) = (if trace { crate::memstat::resident() } else { 0 }, Instant::now());
+                crate::memstat::trim();
+                if trace {
+                    eprintln!("boot-trace: macro world heap trimmed: rss {} -> {} MB in {:.1} ms", r0 >> 20, crate::memstat::resident() >> 20, t.elapsed().as_secs_f64() * 1e3);
+                }
+            });
             }
         }
-    }
-    let preload_ms = tp.elapsed().as_secs_f64() * 1e3;
-    prog.prelude_crate = Some(core);
-    let lines = prog.lines_loaded;
-    let again = crate::program::PARSE_AGAIN.load(std::sync::atomic::Ordering::Relaxed);
-    let again = if again > 0 { format!(", {} parsed again", again) } else { String::new() };
-    crate::tui::crate_end();
-    phase(&format!("load+parse ({} crates, {} files, {}k lines{})", g.crates.len(), prog.files.len(), lines / 1000, again), t);
-    drop(load_profile);
-    if sess.runtime.profile { crate::load_profile::flush(); }
-    if crate::preload::trace() {
-        let ext: usize = prog.files.iter().map(|f| f.src.len() - f.src_len as usize).sum();
-        let toks: usize = prog.files.iter().map(|f| f.toks.len()).sum();
-        eprintln!("boot-trace: expansion text {} KB, tokens {}k", ext >> 10, toks >> 10);
-    }
-    let tf = Instant::now();
-    crate::pmhost::flush_cache();
-    if crate::preload::trace() {
-        eprintln!("boot-trace: proc-macro world cache flush {:.1} ms; {}", tf.elapsed().as_secs_f64() * 1e3, crate::pmhost::cache_line());
-    }
-    // the program's files are loaded: the macro world goes (hot reload or a run-time module
-    // builds it again from its disk cache). A live test session whose own crates can reach a
-    // hosted macro keeps a world that exists: the reload of an edited file of theirs runs those
-    // macros again, and the first edit would build the world again (CPU several times a later
-    // edit's; relax issues 144 and 223). It reads the registered graph, the same however the load
-    // went: a load that restored those crates ran no hosted macro of theirs. No world: nothing to
-    // keep, and none is built for it. The session holds it from then on either way.
-    let keep_world = live_tests && crate_of[subject_ci] != u32::MAX && {
-        let own: Vec<&str> = crate::check::workspace_crates(&prog, crate_of[subject_ci]).into_iter().map(|k| prog.syms.str(prog.crates[k as usize].name)).collect();
-        crate::macro_reg::hosted_reachable(&own)
+        if crate::preload::trace() {
+            eprintln!("boot-trace: preload (scan) {:.1} ms; loader waited {:.1} ms for parses; parse cpu {:.1} ms; publish (under the pool lock) {:.1} ms", preload_ms, crate::preload::WAIT_NS.load(Ordering::Relaxed) as f64 / 1e6, crate::preload::PARSE_NS.load(Ordering::Relaxed) as f64 / 1e6, crate::preload::PUBLISH_NS.load(Ordering::Relaxed) as f64 / 1e6);
+            eprintln!("boot-trace: macro scopes {:.1} ms; relaxed settings {:.1} ms", crate::macros::SCOPE_NS.load(Ordering::Relaxed) as f64 / 1e6, crate::relaxed::FEATURES_NS.load(Ordering::Relaxed) as f64 / 1e6);
+            let ph: Vec<f64> = crate::preload::PHASE_NS.iter().map(|x| x.load(Ordering::Relaxed) as f64 / 1e6).collect();
+            eprintln!("boot-trace: parse cpu split: fn bodies {:.0} ms, derives {:.0} ms, macro_rules transcription {:.0} ms, format family {:.0} ms, other built-in / hosted fn-like macros {:.0} ms", ph[0], ph[1], ph[2], ph[3], ph[4]);
+            let hs = crate::macro_reg::stats();
+            if hs.calls + hs.failed > 0 {
+                eprintln!("boot-trace: proc-macro host: world {:.1} ms (built on its own thread), {} expansions {:.1} ms wall summed (JIT compile {} fns {:.1} ms CPU, encode {:.1} ms, decode {:.1} ms), {} failed", hs.world_ns as f64 / 1e6, hs.calls, hs.call_ns as f64 / 1e6, hs.compiled, hs.compile_ns as f64 / 1e6, hs.encode_ns as f64 / 1e6, hs.decode_ns as f64 / 1e6, hs.failed);
+                let ph: Vec<f64> = crate::pmhost::PH.iter().map(|x| x.load(Ordering::Relaxed) as f64 / 1e6).collect();
+                eprintln!("boot-trace: proc-macro host phases (summed): lookup {:.1} ms, call {:.1} ms, stats {:.1} ms", ph[0], ph[1], ph[2]);
+                let tl = crate::pmhost::timeline();
+                eprintln!("boot-trace: proc-macro host timeline: world build started t={:.0} ms, ready t={:.0} ms; first expansion asked t={:.0} ms; waits for the world {} ({:.0} ms summed); first call returned t={:.0} ms", tl[0], tl[1], tl[2], tl[4] as u64, tl[5], tl[3]);
+            }
+            let mut v = crate::preload::BY_NAME.lock().unwrap().clone();
+            v.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+            for e in v.iter().take(12) {
+                eprintln!("boot-trace:   {}! {} calls {:.1} ms", e.0, e.1, e.2 as f64 / 1e6);
+            }
+        }
+        if load_errors > 0 && !watch && !session_load {
+            report_derive_failures();
+            // the load errors end the run before `main` (a test program's before its tests): say so,
+            // or the exit reads as the program's own
+            let crates = if load_errors == 1 { "1 crate".to_string() } else { format!("{load_errors} crates") };
+            if harness || plain_test {
+                eprintln!("relax: {crates} did not load (the load errors above), so the tests do not run");
+                // its other targets (test_pkg.rs) would end the same way
+                return compile_failure(makepad_remote::hot::LOAD_ERROR_EXIT, &watch_load_errors);
+            }
+            eprintln!("relax: {crates} did not load (the load errors above), so the run stops before `main`; `--watch` runs it anyway");
+            return 1;
+        }
+        let root = crate_of[subject_ci];
+        if root == u32::MAX {
+            report_derive_failures();
+            eprintln!("relax: the package root did not load");
+            return compile_failure(1, &["the package root did not load".into()]);
+        }
+        // Collected-image loading can reorder crates; use the loader's final mapping.
+        let also: Vec<u32> = also_graph.iter().map(|&ci| crate_of[ci]).collect();
+
+        drop(mem_g);
+        let mem_g = crate::memstat::tag(crate::memstat::Tag::Resolve);
+        // ---- resolve
+        let t = Instant::now();
+        if let Some((first, imports)) = collected_suffix { prog.resolve_imports_added(imports, first); }
+        else if !collected_restored { prog.resolve_imports(); }
+        if runtime.lazy_verify {
+            if let Err(error) = prog.verify_lazy(crate::front::verify_file) {
+                report_derive_failures();
+                eprintln!("{error}");
+                return 1;
+            }
+        }
+        phase("resolve", t);
+        // C0 (relax-cache.md): crate fingerprints + codegen identity, computed and reported only
+        if std::env::var_os("RELAX_CACHE_FP").is_some() {
+            crate::stable::report_fingerprints(&prog, crate::codegen_id::id());
+            if std::env::var("RELAX_CACHE_FP").map_or(false, |v| v == "features") {
+                report_derive_failures();
+                return 0;
+            }
+        }
+        let max_err: usize = std::env::var("RELAX_ERRORS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
+        // A check reports validation errors of its crates' impl headers and field types, which
+        // declaration collection lowers: the crates are marked before it runs (a run marks its app's
+        // crates below).
+        let checked = if check && !boundary_options {
+            crate::check::checked_crates(&prog, root, watch || root_only, selftest || workspace_check, &also)
+        } else { Vec::new() };
+        // a one-shot check reuses the verdicts of the crates whose inputs did not change since a
+        // check that passed (check_reuse.rs); when none changed, that check's diagnostics are all
+        // this one prints
+        let reuse = if check && !watch && session.is_none() && !selftest && boundary.is_none() && crate::check::reuse_allowed(options) {
+            let t = Instant::now();
+            let reuse = crate::check_reuse::Reuse::open(&prog, root, &checked);
+            phase("check reuse open", t);
+            reuse
+        } else { None };
+        // A checked crate the load kept from the collected image whose verdict is not reused: its
+        // check's lints would read import and macro uses no load recorded. The check starts again,
+        // before it printed anything, and loads those crates again.
+        if check_restore {
+            let missed: Vec<u32> = checked.iter().copied().filter(|&k| (k as usize) < restored_crates && !reuse.as_ref().is_some_and(|r| r.is_hit(k))).collect();
+            if !missed.is_empty() {
+                let names: Vec<&str> = missed.iter().map(|&k| prog.syms.str(prog.crates[k as usize].name)).collect();
+                if pass >= 2 {
+                    report_derive_failures();
+                    eprintln!("relax check: internal: checked crates restored by a load that loads them all again: {}", names.join(" "));
+                    return 1;
+                }
+                if options.verbose || std::env::var_os("RELAX_CHECK_TIMES").is_some() {
+                    eprintln!("relax check: {} kept crates have no verdict to reuse ({}): the check starts again and loads them", missed.len(), names.join(" "));
+                }
+                load_again.extend(missed.iter().map(|&k| { let c = &prog.crates[k as usize]; (prog.syms.str(c.name).to_string(), c.root_path().to_string()) }));
+                pass += 1;
+                // This load is abandoned, and what it left in the process with it. Its queued crate
+                // records and graph are dropped unwritten: written, the next load would restore the
+                // crates this one parsed from them, with none of the uses and failures a parse
+                // records. The macro uses, derive failures and late inputs it noted are forgotten:
+                // the next load notes its own, and the check reports those once.
+                crate::cache::discard_deferred_front();
+                relax_front::macros::uses::clear();
+                crate::macro_reg::clear_all_derive_failures();
+                relax_session::sip::reset_late();
+                continue;
+            }
+        }
+        break (prog, core, order, crate_of, front_images, cold_front, early, early_next, restored_crates, collected_restored, collected_suffix, collected_tcx, collected_definitions,
+            verification_graph, front_why, watch_load_errors, root_dir, root, max_err, checked, reuse, parsed_crates, mem_g);
     };
-    if keep_world && crate::preload::trace() && crate::pmhost::world_alive() {
-        eprintln!("boot-trace: macro world kept: the live session's own crates can reach hosted macros");
-    }
-    let pm0 = crate::memstat::live_of(crate::memstat::Tag::PmHost);
-    let freed = !keep_world && crate::pmhost::free_world();
-    crate::native_macros::report(sess.runtime.profile);
-    if crate::preload::trace() && crate::memstat::enabled() {
-        eprintln!("boot-trace: pmhost heap {} KB before the free, {} KB after", pm0 >> 10, crate::memstat::live_of(crate::memstat::Tag::PmHost) >> 10);
-    }
-    // (freed or not: the loader's worker threads have finished, and glibc keeps what they freed in
-    // their own arenas, where the compile threads cannot reuse it)
-    let _ = freed;
-    {
-        // its heap goes back to the system (freed chunks otherwise stay resident, scattered
-        // between the program's allocations: ~70 MB on counter), off the boot path
-        let trace = crate::preload::trace();
-        { let _k = crate::zone_alloc::kept();
-        let _ = crate::run_threads::spawn("run-trim", move || {
-            let (r0, t) = (if trace { crate::memstat::resident() } else { 0 }, Instant::now());
-            crate::memstat::trim();
-            if trace {
-                eprintln!("boot-trace: macro world heap trimmed: rss {} -> {} MB in {:.1} ms", r0 >> 20, crate::memstat::resident() >> 20, t.elapsed().as_secs_f64() * 1e3);
-            }
-        });
-        }
-    }
-    if crate::preload::trace() {
-        eprintln!("boot-trace: preload (scan) {:.1} ms; loader waited {:.1} ms for parses; parse cpu {:.1} ms; publish (under the pool lock) {:.1} ms", preload_ms, crate::preload::WAIT_NS.load(Ordering::Relaxed) as f64 / 1e6, crate::preload::PARSE_NS.load(Ordering::Relaxed) as f64 / 1e6, crate::preload::PUBLISH_NS.load(Ordering::Relaxed) as f64 / 1e6);
-        eprintln!("boot-trace: macro scopes {:.1} ms; relaxed settings {:.1} ms", crate::macros::SCOPE_NS.load(Ordering::Relaxed) as f64 / 1e6, crate::relaxed::FEATURES_NS.load(Ordering::Relaxed) as f64 / 1e6);
-        let ph: Vec<f64> = crate::preload::PHASE_NS.iter().map(|x| x.load(Ordering::Relaxed) as f64 / 1e6).collect();
-        eprintln!("boot-trace: parse cpu split: fn bodies {:.0} ms, derives {:.0} ms, macro_rules transcription {:.0} ms, format family {:.0} ms, other built-in / hosted fn-like macros {:.0} ms", ph[0], ph[1], ph[2], ph[3], ph[4]);
-        let hs = crate::macro_reg::stats();
-        if hs.calls + hs.failed > 0 {
-            eprintln!("boot-trace: proc-macro host: world {:.1} ms (built on its own thread), {} expansions {:.1} ms wall summed (JIT compile {} fns {:.1} ms CPU, encode {:.1} ms, decode {:.1} ms), {} failed", hs.world_ns as f64 / 1e6, hs.calls, hs.call_ns as f64 / 1e6, hs.compiled, hs.compile_ns as f64 / 1e6, hs.encode_ns as f64 / 1e6, hs.decode_ns as f64 / 1e6, hs.failed);
-            let ph: Vec<f64> = crate::pmhost::PH.iter().map(|x| x.load(Ordering::Relaxed) as f64 / 1e6).collect();
-            eprintln!("boot-trace: proc-macro host phases (summed): lookup {:.1} ms, call {:.1} ms, stats {:.1} ms", ph[0], ph[1], ph[2]);
-            let tl = crate::pmhost::timeline();
-            eprintln!("boot-trace: proc-macro host timeline: world build started t={:.0} ms, ready t={:.0} ms; first expansion asked t={:.0} ms; waits for the world {} ({:.0} ms summed); first call returned t={:.0} ms", tl[0], tl[1], tl[2], tl[4] as u64, tl[5], tl[3]);
-        }
-        let mut v = crate::preload::BY_NAME.lock().unwrap().clone();
-        v.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-        for e in v.iter().take(12) {
-            eprintln!("boot-trace:   {}! {} calls {:.1} ms", e.0, e.1, e.2 as f64 / 1e6);
-        }
-    }
+    // what cargo gives the process of the target it runs (set at main): its package's variables,
+    // and a test's folder (cargo test runs one in its package's folder, cargo run where it was
+    // started); a virtual package (a git run) has no folder to go to, a shared workspace's goes to
+    // its checkout's. A build script's run has its
+    // environment from the run that started it (cargo's build-script variables of its package):
+    // its own graph's package is the script's.
+    // A run of a binary the run prepared (a test's CARGO_BIN_EXE) or of this program again: cargo
+    // execs that binary and gives it nothing, so its program has the environment it was started
+    // with (progenv program_start, relax issue 168), not the package's variables and `[env]`.
+    let program_env = if std::env::var_os("RELAX_SCRIPT_DEPTH").is_some() || crate::progenv::program_start().is_some() { Vec::new() } else { program_env(&g, subject_ci) };
     // a failed derive leaves its generated items out of the program (rustc would reject it):
-    // never silent; --check counts them as errors
-    let derive_failures = crate::macro_reg::derive_failures();
-    if !derive_failures.is_empty() {
-        if crate::run_state::observed() {
-            for m in &derive_failures { crate::run_state::diagnostic(None, crate::diag::from_legacy(m, "macro")); }
-        }
-        eprintln!("relax: derive failures: {} (their generated items are missing)", derive_failures.len());
-        for m in derive_failures.iter().take(std::env::var("RELAX_ERRORS").ok().and_then(|v| v.parse().ok()).unwrap_or(20)) {
-            eprintln!("  {}", m);
-        }
-    }
-    if load_errors > 0 && !watch {
-        // the load errors end the run before `main` (a test program's before its tests): say so,
-        // or the exit reads as the program's own
-        let crates = if load_errors == 1 { "1 crate".to_string() } else { format!("{load_errors} crates") };
-        if harness || plain_test {
-            eprintln!("relax: {crates} did not load (the load errors above), so the tests do not run");
-            // its other targets (test_pkg.rs) would end the same way
-            return compile_failure(makepad_remote::hot::LOAD_ERROR_EXIT, &watch_load_errors);
-        }
-        eprintln!("relax: {crates} did not load (the load errors above), so the run stops before `main`; `--watch` runs it anyway");
-        return 1;
-    }
+    // never silent; --check counts them as errors. Said once, of the load the check keeps.
+    let derive_failures = report_derive_failures();
     {
         // what the unit holds, by identity: a domain started later shares these crates (domain.rs)
         let idents = crate::domain::identities(&g, &cfgs, &order);
@@ -2163,35 +2614,6 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
             }
         }
     }
-    let root = crate_of[subject_ci];
-    if root == u32::MAX {
-        eprintln!("relax: the package root did not load");
-        return compile_failure(1, &["the package root did not load".into()]);
-    }
-    // Collected-image loading can reorder crates; use the loader's final mapping.
-    let also: Vec<u32> = also_graph.iter().map(|&ci| crate_of[ci]).collect();
-
-    drop(mem_g);
-    let mem_g = crate::memstat::tag(crate::memstat::Tag::Resolve);
-    // ---- resolve
-    let t = Instant::now();
-    if let Some((first, imports)) = collected_suffix { prog.resolve_imports_added(imports, first); }
-    else if !collected_restored { prog.resolve_imports(); }
-    if runtime.lazy_verify {
-        if let Err(error) = prog.verify_lazy(crate::front::verify_file) {
-            eprintln!("{error}");
-            return 1;
-        }
-    }
-    phase("resolve", t);
-    // C0 (relax-cache.md): crate fingerprints + codegen identity, computed and reported only
-    if std::env::var_os("RELAX_CACHE_FP").is_some() {
-        crate::stable::report_fingerprints(&prog, crate::codegen_id::id());
-        if std::env::var("RELAX_CACHE_FP").map_or(false, |v| v == "features") {
-            return 0;
-        }
-    }
-    let max_err: usize = std::env::var("RELAX_ERRORS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
     if !prog.errors.is_empty() {
         // Report this load's resolution diagnostics once, independently of stored check verdicts.
         for e in &prog.errors {
@@ -2215,12 +2637,6 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     for (k, _) in &boundary_provided { prog.crates[*k as usize].rustc_laid = true; }
     // ---- signatures, layouts, impl tables
     let t = Instant::now();
-    // A check reports validation errors of its crates' impl headers and field types, which
-    // declaration collection lowers: the crates are marked before it runs (a run marks its app's
-    // crates below).
-    let checked = if check && !boundary_options {
-        crate::check::checked_crates(&prog, root, watch || root_only || session.is_some(), selftest || workspace_check, &also)
-    } else { Vec::new() };
     // the load's resolution errors, but a check's crates' own: the check prints those with its
     // other errors, each once (as cargo check does)
     let shown = crate::check::other_resolve_errors(&prog, &checked);
@@ -2230,25 +2646,44 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
             eprintln!("  {}", e);
         }
     }
-    // a one-shot check reuses the verdicts of the crates whose inputs did not change since a
-    // check that passed (check_reuse.rs); when none changed, that check's diagnostics are all
-    // this one prints
-    let mut reuse = if check && !watch && session.is_none() && !selftest && boundary.is_none() && crate::check::reuse_allowed(options) {
-        crate::check_reuse::Reuse::open(&prog, root, &checked)
-    } else { None };
     if let Some(r) = &reuse {
         if std::env::var_os("RELAX_CHECK_TIMES").is_some() {
             eprintln!("relax check: verdict keys of {} crates in {:.1} ms ({} + {} files skipped): {} unchanged ({} against changed interfaces), run record {}", r.crates(), r.t_keys.as_secs_f64() * 1e3, r.skipped.0, r.skipped.1, r.hits(), r.restored(), r.full());
         }
-        // (a load that parsed or collected anything records it with the check: run it)
-        if r.full() && prog.front_restored.iter().all(|x| *x) && !CHECK_RECORDS_COLLECTED.load(Ordering::Relaxed) {
+        // Every verdict reused as it was stored: no interface a checked crate sees changed
+        // (`restored`), so no declaration the crates this load parsed hold can have a new
+        // signature error, and the load printed no error. The check ends here, before declaration
+        // collection, the unit and the collected image's snapshot: the load's crate records (the
+        // parsed crates' are queued, ColdFront: front_restored) and its graph are all it writes.
+        // A cold load must still seed the first collected image.
+        // Not after a derive failure (the check counts it as an error) or with files the load
+        // skipped (their errors are deferred to the check). Collection alone reports signature
+        // errors in body-local declarations, even in a front image saved by a failing check.
+        let must_seed_collected = restored_crates == 0 && CHECK_RECORDS_COLLECTED.load(Ordering::Relaxed);
+        let unverified: Vec<u32> = (restored_crates as u32..prog.crates.len() as u32)
+            .filter(|&k| !r.text_covered(k)
+                && (parsed_crates.contains(&k) || !collected_definitions.as_ref().is_some_and(|c| c.crate_clean(k as usize))))
+            .collect();
+        if r.full() && r.restored() == 0 && crate::check::audit_dir().is_none() && prog.errors.is_empty() && derive_failures.is_empty() && prog.skipped_files.is_empty()
+            && prog.front_restored.iter().all(|x| *x) && !must_seed_collected
+            && !body_local_declarations(&prog, collected_suffix.map_or(0, |(first, _)| first), &unverified) {
             let texts = r.reused_texts(&prog);
             let code = crate::check_reuse::print_reused_texts(&texts, r.crates());
             if let Some(e) = &early { e.record(r, &texts, options.verbose); }
             crate::relaxed::finish_check();
+            verbose!("relax check: every verdict reused after a load that kept {} of {} crates: no collection, no check", restored_crates, prog.crates.len());
             if front_recordable() {
-                let r = crate::cache::Cache::flush_front_graphs();
-                verbose!("relax check: front graph {:?}", r.err());
+                let written = crate::cache::Cache::flush_front_graphs();
+                verbose!("relax check: front graph {:?}", written.as_ref().err());
+                // the load parsed (no certificate was current at its start): the early record
+                // under the graph just written, as a check that checked stores it
+                if let (true, 0, None, Some((pre, graph))) = (written.is_ok(), code, &early, early_next.as_ref()) {
+                    record_early(&prog, r, pre, *graph, args);
+                }
+                // (the graph stores this load's graph replaced; a read-only cache keeps them)
+                if crate::cache::mode_from_env(options) == Some(crate::cache::Mode::On) {
+                    crate::cache::retire_idle_graphs(&crate::dirs::relax_dir().join("cache"));
+                }
             }
             return code;
         }
@@ -2468,6 +2903,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
             return 0;
         }
         if let Some(out) = session {
+            debug_assert!(u.cache.is_none(), "check sessions must not install JIT code cache");
             *out = Some(crate::serve::Session::new(u, root, pre));
             return 0;
         }
@@ -2497,9 +2933,17 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         // check_crate does. A cache opened without it keys std's verdicts under another
         // configuration than the one later checks open, which then check std again.
         crate::layout::set_root_crate(root);
+        let check_times = std::env::var_os("RELAX_CHECK_TIMES").is_some();
+        let t = Instant::now();
         let mut boot_cache = if selftest { None } else { check_boot_cache(&mut u, options, collected_definitions.as_ref()) };
+        if check_times { phase("boot cache snapshot", t); }
+        let t = Instant::now();
         let (code, check_foreign) = match reuse.as_mut() {
-            Some(r) => crate::check::check_crate_reusing(&mut u, root, &checked, pre, r),
+            Some(r) => {
+                let r = crate::check::check_crate_reusing(&mut u, root, &checked, pre, r);
+                if check_times { phase("check reuse", t); }
+                r
+            }
             None => crate::check::check_crate(&mut u, root, &checked, pre, selftest),
         };
         for (name, n) in check_foreign {
@@ -2508,46 +2952,49 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
                 None => foreign.push((name, n)),
             }
         }
-        // the app's checked bodies and the solver's cache go before std's check makes its own:
-        // nothing after the check reads them (a query would derive one again)
-        if !selftest {
-            // SAFETY: the check's threads are joined, and this thread holds the unit
-            if let Some((values, entries)) = unsafe { crate::jit::retire_type_side(&mut *u) } {
-                crate::memstat::trim();
-                verbose!("relax check: released {values} type-side query values and {entries} solver entries");
-            }
-        }
-        // A check type-checks Relax's std as its target reads it too. No run compiles all of it: a
-        // run compiles what it calls, and no JIT on this machine compiles another target's code
-        // (std's process_windows.rs on Linux), so a type error there waited for the first caller
-        // or the first run on that platform. Its bodies are checked as a run's app check checks
-        // the app's (a clean crate's verdict is stored, so an unchanged std costs nothing the
-        // next time); std is not linted.
         if !selftest {
             let t = Instant::now();
             let std_crates = crate::check::std_crates(&u.prog);
-            // std's clean verdicts are looked up and stored in the unit's cache, as a run's app
-            // check keeps its own (check.rs prepare_check). A check's unit has none: it is lent the
-            // cache this check writes its front images with (opened here when it records no
-            // collected image), whose verdicts are written right after (record_check_front may
-            // write nothing); else every check that repeats no passing one checks all of std again.
-            let lent = u.cache.is_none() && match boot_cache.take().map(Ok).or_else(|| crate::cache::mode_from_env(options).map(|m| crate::cache::Cache::open_collected(&*u, m, collected_definitions.as_ref()))) {
-                Some(Ok(c)) => { u.set_cache(c); true }
-                Some(Err(e)) => { verbose!("relax check: std's verdicts not looked up: {e}"); false }
-                None => false,
-            };
-            let errors = crate::check::run_check_crates(&mut *u, &std_crates, false);
-            if let Some(c) = if lent { u.cache.take() } else { None } {
-                let mut c = (*c).into_inner();
-                if let Err(e) = c.flush() { verbose!("relax check: std's verdicts not written: {e}"); }
-                boot_cache = Some(c);
+            let key = reuse.as_ref().and_then(|r| r.std_clean_key(&u.prog, root, &std_crates, collected_definitions.as_ref()));
+            let hit = reuse.as_mut().is_some_and(|r| r.std_clean_hit(key));
+            // Retire the app's queries before checking std, or measuring the retained heap at exit.
+            if !hit || crate::memstat::enabled() {
+                // SAFETY: the check's threads are joined, and this thread holds the unit.
+                if let Some((values, entries)) = unsafe { crate::jit::retire_type_side(&mut *u) } {
+                    crate::memstat::trim();
+                    verbose!("relax check: released {values} type-side query values and {entries} solver entries");
+                }
             }
-            for e in &errors {
-                if crate::diag::enabled() { crate::diag::emit(&crate::diag::from_legacy(e, "typeck")); } else { eprintln!("{e}"); }
+            if hit {
+                verbose!("relax check: std for the target: {} crates, 0 body owners checked, 0 errors (cached std check)", std_crates.len());
+            } else {
+                // std's clean verdicts are looked up and stored in the unit's cache, as a run's app
+                // check keeps its own (check.rs prepare_check). A check's unit has none: it is lent the
+                // cache this check writes its front images with (opened here when it records no
+                // collected image), whose verdicts are written right after (record_check_front may
+                // write nothing); else every check that repeats no passing one checks all of std again.
+                let lent = u.cache.is_none() && match boot_cache.take().map(Ok).or_else(|| crate::cache::mode_from_env(options).map(|m| crate::cache::Cache::open_collected(&*u, m, collected_definitions.as_ref()))) {
+                    Some(Ok(c)) => { u.set_cache(c); true }
+                    Some(Err(e)) => { verbose!("relax check: std's verdicts not looked up: {e}"); false }
+                    None => false,
+                };
+                let errors = crate::check::run_check_crates(&mut *u, &std_crates, false);
+                if let Some(c) = if lent { u.cache.take() } else { None } {
+                    let mut c = (*c).into_inner();
+                    if let Err(e) = c.flush() { verbose!("relax check: std's verdicts not written: {e}"); }
+                    boot_cache = Some(c);
+                }
+                for e in &errors {
+                    if crate::diag::enabled() { crate::diag::emit(&crate::diag::from_legacy(e, "typeck")); } else { eprintln!("{e}"); }
+                }
+                if !errors.is_empty() { foreign.push(("std".to_string(), errors.len())); }
+                if errors.is_empty() {
+                    if let (Some(r), Some(key)) = (reuse.as_mut(), key) { r.record_std_clean(key, &u.prog, &std_crates); }
+                }
+                verbose!("relax check: std for the target: {} crates, {} body owners checked, {} errors", std_crates.len(), crate::check::RUN_CHECK[1].load(Ordering::Relaxed), errors.len());
             }
-            if !errors.is_empty() { foreign.push(("std".to_string(), errors.len())); }
             phase("std check", t);
-            verbose!("relax check: std for the target: {} crates, {} body owners checked, {} errors", std_crates.len(), crate::check::RUN_CHECK[1].load(Ordering::Relaxed), errors.len());
+            if let Some(r) = &mut reuse { r.flush_after_std(options.verbose); }
         }
         for (name, n) in &foreign {
             eprintln!("error: could not compile `{name}` due to {n} previous error{}", if *n == 1 { "" } else { "s" });
@@ -2668,7 +3115,8 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
                 report_failed(&e, 1);
                 return compile_failure(1, &[e]);
             }
-            Ok(()) => {}
+            // (this loader is what the sources build: the boot's rebuild guard is spent)
+            Ok(()) => crate::reload::host::boot_sources_current(),
         }
         phase("provided sources", t);
     }
@@ -2677,7 +3125,34 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     // a return's or an unwinding panic's (the cache's quit write walked a unit an unwound boot
     // had freed: a fault at the run's end). A run's end frees it once no thread can reach it
     // (run_end::end, jit::end_unit); the process's exit leaves it.
-    let u: &'static mut Unit = Box::leak(Unit::new(prog, tcx, core));
+    // the cache opens and reads its startup manifest (Cache::open_from, load_manifest: both read
+    // the program and its types only) on a worker beside the unit's reservation and tables
+    // (Unit::alloc_tables, read-only on the program too); the provided crates are bound first,
+    // the program's one write before the unit takes it (Unit::prepare_provided)
+    let mem_open = crate::memstat::tag(crate::memstat::Tag::CacheLoad);
+    // Classify the disk cache before workers add newly compiled entries.
+    unsafe { std::env::set_var("RELAX_CACHE_STATE", "off") };
+    // a fully restored collected program keeps the boot file count it was recorded with
+    if !collected_restored { prog.boot_files = prog.files.len(); }
+    drop(mem_open);
+    let provided = Unit::prepare_provided(&mut prog, core);
+    let cache_mode = crate::cache::mode_from_env(options);
+    let (tables, opened) = std::thread::scope(|scope| {
+        let (prog, tcx, provided, collected) = (&prog, &tcx, &provided, collected_definitions.as_ref());
+        let open = cache_mode.map(|mode| scope.spawn(move || {
+            let _z = crate::zone_alloc::compiler_thread();
+            let _mem = crate::memstat::tag(crate::memstat::Tag::CacheLoad);
+            let from = crate::cache::OpenFrom::from_boot(prog, tcx, provided, collected);
+            let opened = crate::cache::Cache::open_from(&from, mode, crate::dirs::relax_dir(), collected).map(|mut c| {
+                c.load_manifest(root_crate);
+                c
+            });
+            (opened, from.global_allocator)
+        }));
+        let tables = Unit::alloc_tables(prog, core, provided);
+        (tables, open.map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))))
+    });
+    let u: &'static mut Unit = Box::leak(Unit::assemble(prog, tcx, core, provided, tables));
     // the program's unit names itself for the diagnostics that have no unit at hand (an
     // auxiliary unit -- the proc-macro world -- never takes it over)
     crate::syms::set_unit(&mut *u as *mut Unit);
@@ -2702,13 +3177,12 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     // a warm start: every crate's pack accepted, every front image restored, and the startup
     // slot manifest an earlier run recorded still names entries of this cache
     let mut warm_start = None;
-    unsafe { std::env::set_var("RELAX_CACHE_STATE", "off") };
-    // a fully restored collected program keeps the boot file count it was recorded with
-    if !collected_restored { u.prog.boot_files = u.prog.files.len(); }
-    if let Some(mode) = crate::cache::mode_from_env(options) {
-        match crate::cache::Cache::open_collected(&u, mode, collected_definitions.as_ref()) {
+    if let Some((opened, global_allocator)) = opened {
+        // (the open resolved the program's #[global_allocator]: the unit's need not scan for it)
+        u.seed_global_allocator(root_crate, global_allocator);
+        let mode = cache_mode.expect("an opened cache has a mode");
+        match opened {
             Ok(mut c) => {
-                c.load_manifest(root_crate);
                 let warm = c.startup_manifest_valid() && c.stats.packs_rejected == 0 && c.stats.packs as usize == u.prog.crates.len() && (!u.prog.record_front || u.prog.front_restored.iter().all(|r| *r));
                 relax_codegen::warm::classify(warm);
                 crate::run_state::emit(crate::run_state::Event::Warm { domain: None, warm });
@@ -2734,8 +3208,12 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
                 // (build scripts, the proc-macro host) do not make a first run warm
                 unsafe { std::env::set_var("RELAX_CACHE_STATE", if c.has_startup_manifest() { "warm" } else { "cold" }) };
                 crate::first_frame::classified(c.has_startup_manifest());
-                if !collected_restored && front_recordable() {
-                    c.preserve_collected_boot_types(&u.prog, &u.tcx);
+                if !COLLECTED_CURRENT.load(Ordering::Relaxed) && front_recordable() {
+                    if test_subjects.is_empty() {
+                        c.preserve_collected_boot_types(&u.prog, &u.tcx);
+                    } else {
+                        c.preserve_collected_boot(&u.prog, &u.tcx);
+                    }
                 }
                 u.set_cache(c);
             }
@@ -2946,11 +3424,12 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     }
     jit::enable_pipelining(options);
     jit::MAIN_TID.store(jit::current_thread_id(), Ordering::Relaxed);
-    // the startup manifest: the slots installed before the first present and in the first 5 s
-    // (the next run's workers link the later ones ahead)
-    jit::ORDER_UNTIL_NS.store(jit::wall_ns() + 5_000_000_000, Ordering::Relaxed);
+    jit::open_manifest_window();
     // the manifest's slots before the first present: installed now, from its prelinked image
     let t_pre = Instant::now();
+    // the main thread's owner waits are its program's (MAIN_ACC): the prelink and the seed walk
+    // below wait on the owner for the start, not for a request of the program
+    let acc_before: [u64; 12] = std::array::from_fn(|i| crate::owner::MAIN_ACC[i].load(Ordering::Relaxed));
     let prelink = unsafe { jit::prelink_startup_report(up) };
     if prelink.prelinked == 0 && warm_start.is_some() {
         if let Some(s) = prelink.stats.as_ref() {
@@ -2968,7 +3447,11 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
                 s.prelink_rekeyed, ms(s.prelink_check_ns), s.prelink_changed + s.prelink_failed + s.prelink_had_code, s.prelink_changed, s.prelink_failed, s.prelink_had_code);
         }
     }
-    unsafe { jit::spec_seed_manifest(up) };
+    if !test_startup { unsafe { jit::spec_seed_manifest(up) }; }
+    for (a, before) in crate::owner::MAIN_ACC.iter().zip(acc_before) {
+        let now = a.load(Ordering::Relaxed);
+        a.fetch_sub(now.saturating_sub(before).min(now), Ordering::Relaxed);
+    }
     if let Some((n, present, uncached)) = warm_start {
         verbose!("relax: warm start, startup manifest of {} slots ({} before the first present, {} without cached code)", n, present, uncached);
     }
@@ -2981,16 +3464,20 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     // a live session: hot reload of the program's own sources (reload.rs); none for store sources
     if crate::layout::LIVE_SESSION.load(Ordering::Relaxed) {
         // the app domain this boot starts takes the same inputs (handoff below)
-        domain_inputs = if HAL_RUN.load(Ordering::Acquire) { live_inputs.as_ref().map(crate::zone_alloc::kept_clone) } else { None };
-        crate::reload::start_watcher(up, live_inputs.unwrap_or_default());
+        let inputs = live_inputs.map(crate::reload::PendingInputs::finish);
+        domain_inputs = if HAL_RUN.load(Ordering::Acquire) { inputs.as_ref().map(crate::zone_alloc::kept_clone) } else { None };
+        crate::reload::start_watcher(up, inputs.unwrap_or_default());
     }
     if !HARNESS_RUN.load(Ordering::Acquire) && std::env::var_os("RELAX_SCRIPT_DEPTH").is_none() {
         jit::start_cpu_budget();
     }
     jit::start_completion(up);
-    // the dependencies' bodies no build asked for are type-checked after the first frame; in a test
-    // run, the registry crates its tests see, from its tests on (never in a test's child process)
-    if !((harness || plain_test) && (self_exec || check)) {
+    // a one-shot `makepad test` run (not a live session): its tests are checked as they run, and
+    // it ends in seconds -- no background check of its registry crates
+    // the dependencies' bodies no build asked for are type-checked after the first frame; in a
+    // live test session, the registry crates its tests see, from its tests on (never in a test's
+    // child process)
+    if !oneshot_test && !((harness || plain_test) && (self_exec || check)) {
         let mut registry = vec![None; u.prog.crates.len()];
         for (ci, c) in g.crates.iter().enumerate() {
             if c.registry && crate_of[ci] != u32::MAX {
@@ -3001,10 +3488,10 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         crate::typeck_bg::start(up, crate::typeck_bg::Scope { root, main: main_def, test_subjects, registry });
     }
     let platform = u.prog.crates.iter().any(|c| unitgraph::presents(&unitgraph::manifest_dir_of(c.root_path())));
-    jit::live_needs_present(!live_tests && platform);
+    jit::live_needs_present(!live_tests && !test_startup && platform);
     jit::live_tests_session(live_tests);
     // a test harness never presents, nor does a program without the platform: no startup to wait out
-    jit::startup_main(platform && !HARNESS_RUN.load(Ordering::Acquire));
+    if test_startup { jit::startup_test(); } else { jit::startup_main(platform && !HARNESS_RUN.load(Ordering::Acquire)); }
     if HAL_RUN.load(Ordering::Acquire) && platform && !HARNESS_RUN.load(Ordering::Acquire) && !live_tests {
         crate::first_frame::arm(&package);
     }
@@ -3228,7 +3715,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         unsafe { jit::set_runtime_unit(up) };
         // The app domain is this very graph, resolved, verified and built a moment ago in this
         // process: it takes it instead of resolving the package again (domain.rs start_prepared).
-        *HANDOFF.lock().unwrap() = Some(Resolved { units, g, order, cfgs, live_inputs: domain_inputs });
+        *HANDOFF.lock().unwrap() = Some(Resolved { units, g, order, cfgs, live_inputs: domain_inputs.map(crate::reload::PendingInputs::ready), scripts: None, pending_script_crates, profile_checks, host_checks, app_roots: resolved_app_roots });
         let spec = crate::domain::AppSpec { package, cargo_flags, units_json, argv: Some(prog_args), ..Default::default() };
         // the boot goes on in the app domain's load, which ends it (before it can, as it starts)
         boot_to_domain(true);
@@ -3668,6 +4155,7 @@ fn test_dep_crates(prog: &crate::program::Program, path_crates: &[u32], subjects
 
 /// `makepad run --harness` (`makepad test`): the program is a test harness.
 static HARNESS_RUN: AtomicBool = AtomicBool::new(false);
+pub(crate) static TEST_HARNESS_MODE: AtomicBool = AtomicBool::new(false);
 
 /// A package binary its integration test started (CARGO_BIN_EXE_<name>): the receipt of the native
 /// build the test's run made (unitgraph `Inherit::Binary`, relax issue 151).
@@ -4153,6 +4641,11 @@ static SETTLE_REQUESTED: AtomicBool = AtomicBool::new(false);
 static APP_CHECK_SETTLE_DUE: AtomicBool = AtomicBool::new(false);
 /// Monotonic counter incremented after each successful `try_settle` finishes its allocator trim.
 static SETTLE_COMPLETED: AtomicU64 = AtomicU64::new(0);
+/// Armed when `typeck_bg` finishes so `run-monitor` flushes queued verdicts promptly
+/// even if JIT compile counts have stopped changing.
+static TYPECK_BG_FLUSH_DUE: AtomicBool = AtomicBool::new(false);
+/// Queued background verdicts that make a mid-run write due while compiles go on (`verdicts_flush_due`).
+const VERDICT_FLUSH_BATCH: usize = 64;
 /// Tracked resident bytes, LRU epoch, and cached `RELAX_PREP_SHARED_MB` override for `jit::optimize`
 /// (`PREP_SHARED` & `COUNTED_COPIES`), kept here so `run::reset_statics` resets them cleanly.
 pub(crate) static PREP_SHARED_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -4280,6 +4773,28 @@ pub(crate) fn note_app_check_done() {
     }
 }
 
+/// Called by `typeck_bg` right before clearing `RUNNING`: arms prompt verdict persistence
+/// if any verdict keys are queued.
+pub(crate) fn arm_typeck_bg_flush() {
+    if crate::borrowck::lazy::pending_verdict_keys() > 0 {
+        TYPECK_BG_FLUSH_DUE.store(true, Ordering::Release);
+    }
+}
+
+/// Wakes `run-monitor` immediately after `typeck_bg::RUNNING` drops to false so both
+/// verdict flush and `settle_rebuild` run without waiting out `MONITOR_IDLE`.
+pub(crate) fn wake_monitor() {
+    monitor_wake();
+}
+
+/// Whether queued background verdicts (`borrowck::lazy::VERDICT_KEYS`) make a mid-run
+/// cache write due even when JIT compile counts have not changed: at once when the background
+/// check is done (`bg_done`), else at most every 5 s once compiles are quiet or a batch is queued.
+fn verdicts_flush_due(pending: usize, bg_done: bool, mid_still: bool, since_ms: u64) -> bool {
+    if pending == 0 { return false; }
+    bg_done || (since_ms >= 5_000 && (mid_still || pending >= VERDICT_FLUSH_BATCH))
+}
+
 /// The run monitor's thread, for `monitor_wake`.
 static MONITOR: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
 
@@ -4297,7 +4812,7 @@ const MONITOR_IDLE: std::time::Duration = std::time::Duration::from_secs(1);
 const MONITOR_QUIET: u32 = 50;
 
 /// What the monitor's duties follow: when none of it changes, there is nothing to do soon.
-fn monitor_activity() -> [u64; 8] {
+fn monitor_activity() -> [u64; 10] {
     [
         jit::COMPILED_FNS.load(Ordering::Relaxed) + jit::TIER1_INSTALLS.load(Ordering::Relaxed) + jit::ahead_o3_stats()[1],
         jit::reclaim_generation(),
@@ -4307,6 +4822,8 @@ fn monitor_activity() -> [u64; 8] {
         jit::QUIET_START_NS.load(Ordering::Relaxed),
         crate::cache::RECORDS.load(Ordering::Relaxed),
         crate::borrowck::lazy::checked(),
+        crate::borrowck::lazy::verdict_keys_gen(),
+        u64::from(crate::typeck_bg::running()),
     ]
 }
 
@@ -4375,15 +4892,41 @@ impl SettleWatch {
     }
 }
 
+// The checker reuses the query tables across bodies. Only retire them mid-check under pressure.
+fn defer_type_retire(checking: bool, memory: impl FnOnce() -> (u64, u64)) -> bool {
+    checking && {
+        let (rss, ram) = memory();
+        rss < ram * 3 / 4
+    }
+}
+
+/// `defer_type_retire` for this run: the background type check and the process's memory.
+fn settle_deferred() -> bool {
+    defer_type_retire(crate::typeck_bg::running(), || {
+        (crate::memstat::process_rss().0, crate::stack::physical_memory() as u64)
+    })
+}
+
+/// Takes a settle request (`flag`) only when a settle can retire the type side: while
+/// `deferred` (the background type check, settle_deferred) it stays pending, and the check's end
+/// wakes the monitor for it. Taken and handed back every tick, it bypassed the sweep's cadence
+/// and walked every slot at the monitor's 10 Hz for the whole check.
+fn take_settle_request(flag: &AtomicBool, deferred: impl FnOnce() -> bool) -> bool {
+    flag.load(Ordering::Acquire) && !deferred() && flag.swap(false, Ordering::AcqRel)
+}
+
+/// Whether the monitor's settle sweep runs this tick: at most every SETTLE_DROP_EVERY_NS while
+/// the reclaim generation moved (`current`: it did not), at once for a request.
+fn settle_sweep_due(now_ns: u64, last_drop_ns: u64, current: bool, requested: bool) -> bool {
+    !current && now_ns.saturating_sub(last_drop_ns) >= SETTLE_DROP_EVERY_NS || requested
+}
+
 /// A successful settle takes pending cache entries even below the normal spill threshold.
 /// Disk IO and allocator relief run off the monitor and never hold the unit/front locks.
 /// False: a checker held FRONT_RW (the type side was not retired; nothing is trimmed).
 fn try_settle(drops: &mut jit::SettleDrops, trim: bool) -> bool {
     let up = unsafe { RUN_UNIT };
     if up.is_null() { return false; }
-    // the deferred cache records first, in bounded publishes (the type side they are keyed from
-    // is retired below: what installs add meanwhile is flushed in the request)
-    jit::drain_records_bounded();
     // The type side is retired under a front write. In a big app the readers (type checks ahead,
     // Gandalf, the background type check, coherence) overlap without a gap, so a write that only
     // tried never won (a large app's cold start: 201 settles in 90 s, every retire refused and every one
@@ -4394,7 +4937,10 @@ fn try_settle(drops: &mut jit::SettleDrops, trim: bool) -> bool {
     // and starts over for a waiting writer, and the monitor asks this again next round (settles
     // every 330 ms under RELAX_SETTLE_STRESS had a 2.6 s capture start over 183 times, and the
     // run's collected image, so its settle rebuild, waited for the whole run).
-    if capture_running() { return false; }
+    if capture_running() || settle_deferred() { return false; }
+    // the deferred cache records first, in bounded publishes (the type side they are keyed from
+    // is retired below: what installs add meanwhile is flushed in the request)
+    jit::drain_records_bounded();
     let _waiting = crate::preempt::WriterWaiting::new();
     while jit::front_try_write().is_none() {
         if jit::QUIT_SEEN.load(Ordering::Relaxed) || crate::preempt::is_stopped() || capture_running() { return false; }
@@ -4410,7 +4956,9 @@ fn try_settle(drops: &mut jit::SettleDrops, trim: bool) -> bool {
         drops.typeck += completed.typeck;
         let drops = std::mem::take(drops);
         unsafe { (&mut *up).flush_cache_records() };
-        let retired = unsafe { jit::retire_type_side_unless(up, 50) };
+        // (with the memos outside the query tables: a session whose settle rebuild is refused
+        // after its first edit has nothing else that lets them go)
+        let retired = unsafe { jit::retire_type_side_and_memos_unless(up, 50) };
         let u = unsafe { &mut *up };
         let pending = u.cache.as_ref().map_or(0, |c| c.pending_bytes());
         let spill = u.cache.as_mut().and_then(|c| c.spill_take());
@@ -4501,6 +5049,8 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
         // preconditions fail (settle_rebuild::Round: how often)
         let (mut rebuild_over, mut rebuild_round, mut rebuild_done) = (!jit::settle_rebuild::enabled(), None, false);
         let (mut rebuild_next, mut rebuild, mut rebuild_said) = (Instant::now(), jit::settle_rebuild::Round::default(), String::new());
+        let mut boot_compiler_bytes = 0u64;
+        let mut warm_skip_at: Option<u64> = None;
         let mut present_bytes = Vec::new();
         let (mut quiet, mut seen, mut trimmed) = (0u32, 0u64, 0u64);
         // growth relief (below): the resident size after the last trim and when it ran
@@ -4522,7 +5072,7 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
         loop {
             // idle: one look a second (a settle request wakes it at once)
             let idle = still >= MONITOR_QUIET && present.is_none() && mem_snapshot.is_none() && settle_stress.is_none()
-                && !mid_busy.load(Ordering::Relaxed) && latest_present() != 0;
+                && !mid_busy.load(Ordering::Relaxed) && latest_present() != 0 && !TYPECK_BG_FLUSH_DUE.load(Ordering::Acquire);
             if idle { std::thread::park_timeout(MONITOR_IDLE) } else { std::thread::sleep(MONITOR_TICK) }
             if crate::run_threads::ending() { return; }
             // inspect's timeline names the monitor's work (its owner requests and its own time)
@@ -4531,15 +5081,23 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
             if now == activity { still = still.saturating_add(1) } else { (activity, still) = (now, 0) }
             crate::lifeline::beat();
             jit::poll_settled();
+            if present.is_some() && FIRST_PRESENT_WALL.load(Ordering::Acquire) != 0 {
+                // the loader reported the present itself (`report_present`): nothing to forward
+                present = None;
+                remove_present_report();
+            }
             if let Some(file) = present.as_mut() {
                 use std::io::{Read, Write};
                 let _ = file.read_to_end(&mut present_bytes);
-                if present_bytes.windows(8).any(|b| b == b"present\n") {
-                    FIRST_PRESENT_WALL.store(jit::wall_ns(), Ordering::Release);
+                // (under the report's lock: `report_present` and this forward never both write)
+                let mut report = REPORT_FILE.lock().unwrap();
+                if present_bytes.windows(8).any(|b| b == b"present\n")
+                    && FIRST_PRESENT_WALL.compare_exchange(0, jit::wall_ns(), Ordering::AcqRel, Ordering::Acquire).is_ok()
+                {
                     present = None;
                     remove_present_report();
                     // Forward the unchanged protocol line, off the rendering thread.
-                    if let Some(file) = REPORT_FILE.lock().unwrap().as_mut() {
+                    if let Some(file) = report.as_mut() {
                         let _ = file.write_all(b"present\n");
                     } else if let Some(path) = &present_forward {
                         if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(path) {
@@ -4547,6 +5105,9 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
                         }
                     }
                 }
+            }
+            if latest_present() != 0 && boot_compiler_bytes == 0 {
+                boot_compiler_bytes = crate::zone_alloc::compiler_stats().1 as u64;
             }
             if let Some(path) = &mem_snapshot {
                 if path.exists() {
@@ -4584,7 +5145,8 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
             // (a cold run compiles O2 code for long after it): users close apps quickly, and
             // a killed run that wrote nothing left every relaunch unrestored. At most once a
             // second; the collected program's encode makes a unit call only when free.
-            let record = left && jit::live_startup_done() && since >= 1_000;
+            // A one-shot suite writes its warm record at exit so capture does not compete with tests.
+            let record = left && jit::live_startup_done() && since >= 1_000 && !jit::test_harness_mode();
             let (wall, ui_waited) = (jit::wall_ns(), crate::postframe::ui_wait_ns());
             ui_marks.push_back((wall, ui_waited));
             while ui_marks.len() > 1 && ui_marks[1].0 + RECORD_UI_WINDOW_NS <= wall { ui_marks.pop_front(); }
@@ -4592,14 +5154,27 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
                 && crate::postframe::ui_idle_ns() != 0;
             // a trickle of first compiles counts as quiet (SettleWatch: a game keeps reaching code)
             let mid_still = mid_quiet >= 20 || settle_watch.slow(jit::demand_compiled());
-            let due = n != mid_flushed && ((mid_still && since >= 5_000) || since >= 10_000) || left && mid_still && since >= 5_000;
+            // verdicts the background type check queued: written at once when it is done (it arms
+            // TYPECK_BG_FLUSH_DUE), else with the next write or after 5 s (a killed run keeps them)
+            let pending_verdicts = crate::borrowck::lazy::pending_verdict_keys();
+            if pending_verdicts == 0 {
+                TYPECK_BG_FLUSH_DUE.store(false, Ordering::Release);
+            }
+            let bg_verdicts = TYPECK_BG_FLUSH_DUE.load(Ordering::Acquire) && pending_verdicts > 0;
+            let verdicts_periodic = verdicts_flush_due(pending_verdicts, false, mid_still, since);
+            let due = !jit::test_harness_mode() && (n != mid_flushed && ((mid_still && since >= 5_000) || since >= 10_000) || left && mid_still && since >= 5_000
+                || mid_still && since >= 2_000 && IMAGE_REFRESH_WANTED.load(Ordering::Relaxed) && !jit::queue_tier_busy()
+                || verdicts_periodic);
             // not while the UI thread is in a burst of lazy compiles after the present (one write
             // held the owner 620 ms in front of a tab's first visit): it goes in the next pause.
             // The warm record's pass does not wait for 2 s without a UI wait (jit::ui_burst), only
             // for the burst's end (ui_light): its owner requests stop at their checks for a
             // waiting request, and a frame now and then reaching a new fn held it for
             // seconds (a large app: 10 s after the present)
-            if start != 0 && (record || main_ms >= 3000 && due) && (if record { ui_light } else { !jit::ui_burst() }) && !mid_busy.swap(true, Ordering::SeqCst) {
+            if start != 0 && (record || bg_verdicts || main_ms >= 3000 && due) && (if record { ui_light } else { !jit::ui_burst() }) && !mid_busy.swap(true, Ordering::SeqCst) {
+                if bg_verdicts {
+                    TYPECK_BG_FLUSH_DUE.store(false, Ordering::Release);
+                }
                 mid_flushed = n;
                 mid_last = main_ms;
                 let busy = mid_busy.clone();
@@ -4643,8 +5218,11 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
                         rebuild_done = false;
                     }
                 }
-                let mut requested = SETTLE_REQUESTED.swap(false, Ordering::AcqRel);
-                if present != 0 && !jit::ui_burst() && APP_CHECK_SETTLE_DUE.swap(false, Ordering::AcqRel) {
+                // (sampled once a tick, only when a settle would run)
+                let deferred_now = std::cell::OnceCell::new();
+                let deferred = || *deferred_now.get_or_init(settle_deferred);
+                let mut requested = take_settle_request(&SETTLE_REQUESTED, deferred);
+                if present != 0 && !jit::ui_burst() && take_settle_request(&APP_CHECK_SETTLE_DUE, deferred) {
                     requested = true;
                 }
                 // Even if demand compiles trickle faster than SettleWatch's 10-per-5s threshold,
@@ -4654,7 +5232,7 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
                     let rss = crate::memstat::resident();
                     if rss > 0 && (last_settle_rss == 0 || rss < last_settle_rss) {
                         last_settle_rss = rss;
-                    } else if rss.saturating_sub(last_settle_rss) > jit::compile_settle_growth(crate::stack::physical_memory() as u64) {
+                    } else if rss.saturating_sub(last_settle_rss) > jit::compile_settle_growth(crate::stack::physical_memory() as u64) && !deferred() {
                         requested = true;
                     }
                 }
@@ -4673,8 +5251,9 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
                 // main-thread request between two of them. None once the run quits: the process
                 // gives its memory back as it ends, and the app's shutdown has the owner
                 let now_ns = jit::wall_ns();
+                // (a request kept from before the background type check waits for its end too)
                 let settled_d = if !jit::QUIT_SEEN.load(Ordering::Relaxed) && (latest_present() != 0 || reclaim_requested)
-                    && (reclaimed != Some(n) && now_ns.saturating_sub(last_drop_ns) >= SETTLE_DROP_EVERY_NS || reclaim_requested) {
+                    && settle_sweep_due(now_ns, last_drop_ns, reclaimed == Some(n), reclaim_requested && !deferred()) {
                     last_drop_ns = now_ns;
                     let _s = crate::inspect::timeline::span("run-monitor settle sweep");
                     let mut sweep = jit::SettleSweep::default();
@@ -4700,8 +5279,9 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
                         reclaim_requested = false;
                     }
                 }
-                let quiet = settle_watch.ready(jit::wall_ns(), present, compiled);
-                if quiet || requested {
+                // (a one-shot test run's quiet is no reason to settle: only requests, memory)
+                let quiet = settle_watch.ready(jit::wall_ns(), present, compiled) && !jit::test_harness_mode();
+                if (quiet || requested) && !deferred() {
                     let _s = crate::inspect::timeline::span("run-monitor settle");
                     if try_settle(&mut drops, runtime.mem_trim) {
                         settle_watch.settled = Some(compiled);
@@ -4749,12 +5329,14 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
             let settled = settle_watch.settled_now(jit::demand_compiled());
             if settled.is_some() && rebuild_round != Some(settle_present) {
                 rebuild_round = Some(settle_present);
+                warm_skip_at = None;
                 rebuild_done = false;
                 rebuild = jit::settle_rebuild::Round::default();
                 rebuild_next = Instant::now();
             }
             let rebuild_block: Option<&'static str> = if rebuild_over || rebuild_done || Instant::now() < rebuild_next { Some("") }
                 else if settled.is_none() { Some("not settled") }
+                else if COLLECTED_RESTORED.load(Ordering::Relaxed) && settle_stress.is_none() && warm_skip_at == settled { Some("") }
                 else if !jit::presented() && headless_too_young(jit::QUIET_START_NS.load(Ordering::Acquire), jit::wall_ns()) { Some("under 5 s since the quiet start of a program that never presents") }
                 else if !(COLLECTED_CURRENT.load(Ordering::Relaxed) || COLLECTED_RESTORED.load(Ordering::Relaxed)) { Some("the collected image is not current") }
                 else if COLLECTED_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).is_some() { Some("the collected image's tables are not adopted yet") }
@@ -4771,30 +5353,51 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
             if rebuild_block.is_none() {
                 let up = unsafe { RUN_UNIT };
                 if !up.is_null() {
-                    rebuild.tries += 1;
-                    let tries = rebuild.tries;
-                    let _s = crate::inspect::timeline::span("run-monitor settle rebuild");
-                    match jit::settle_rebuild::run(up, settle_stress.is_none() && tries <= jit::settle_rebuild::TAIL_WAIT) {
-                        jit::settle_rebuild::Outcome::Done => rebuild_done = true,
-                        jit::settle_rebuild::Outcome::Refused(why) => {
-                            crate::inspect::flightrec::event("settle.refused", &why, tries as u64, 0);
-                            verbose!("relax settle rebuild refused: {why}");
-                            rebuild_over = true;
-                        }
-                        retry => {
-                            let why = retry.why();
-                            match rebuild.wait(&retry) {
-                                Some(wait) => rebuild_next = Instant::now() + wait,
-                                None => {
-                                    rebuild_done = true;
-                                    settle_gave_up(tries, why);
-                                }
+                    let skip_warm = if COLLECTED_RESTORED.load(Ordering::Relaxed) && settle_stress.is_none() {
+                        let (worthy, added_crates, fresh_builds, live_bytes) = jit::settle_rebuild::warm_worthwhile_stats(up, boot_compiler_bytes);
+                        if !worthy {
+                            warm_skip_at = settled;
+                            if runtime.mem_trim {
+                                crate::memstat::trim();
+                                crate::pack::release_resident();
                             }
-                            if why != rebuild_said {
-                                // each new reason once: why a run's rebuild waits shows without --verbose
-                                crate::inspect::flightrec::event("settle.deferred", why, tries as u64, 0);
-                                verbose!("relax settle rebuild deferred (try {tries}): {why}");
-                                rebuild_said = why.to_string();
+                            verbose!("relax settle rebuild skipped (warm restore, small growth: builds={fresh_builds}, live={:.1}->{:.1} MB)",
+                                boot_compiler_bytes as f64 / 1048576.0, live_bytes as f64 / 1048576.0);
+                            true
+                        } else {
+                            verbose!("relax settle rebuild warm-worthy (added_crates={added_crates}, builds={fresh_builds}, live={:.1}->{:.1} MB)",
+                                boot_compiler_bytes as f64 / 1048576.0, live_bytes as f64 / 1048576.0);
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !skip_warm {
+                        rebuild.tries += 1;
+                        let tries = rebuild.tries;
+                        let _s = crate::inspect::timeline::span("run-monitor settle rebuild");
+                        match jit::settle_rebuild::run(up, settle_stress.is_none() && tries <= jit::settle_rebuild::TAIL_WAIT) {
+                            jit::settle_rebuild::Outcome::Done => rebuild_done = true,
+                            jit::settle_rebuild::Outcome::Refused(why) => {
+                                crate::inspect::flightrec::event("settle.refused", &why, tries as u64, 0);
+                                verbose!("relax settle rebuild refused: {why}");
+                                rebuild_over = true;
+                            }
+                            retry => {
+                                let why = retry.why();
+                                match rebuild.wait(&retry) {
+                                    Some(wait) => rebuild_next = Instant::now() + wait,
+                                    None => {
+                                        rebuild_done = true;
+                                        settle_gave_up(tries, why);
+                                    }
+                                }
+                                if why != rebuild_said {
+                                    // each new reason once: why a run's rebuild waits shows without --verbose
+                                    crate::inspect::flightrec::event("settle.deferred", why, tries as u64, 0);
+                                    verbose!("relax settle rebuild deferred (try {tries}): {why}");
+                                    rebuild_said = why.to_string();
+                                }
                             }
                         }
                     }
@@ -4845,7 +5448,11 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
                 }
                 burst_at = Instant::now();
             }
-            if runtime.mem_trim && grown_at.elapsed() >= std::time::Duration::from_millis(500) {
+            // (a warm start's boot growth waits for the first present: the trim takes the
+            // allocator's locks while the start's threads allocate; a cold start's compiles
+            // trim as they grow)
+            let trim_now = latest_present() != 0 || jit::COMPILED_FNS.load(Ordering::Relaxed) >= 512;
+            if runtime.mem_trim && trim_now && grown_at.elapsed() >= std::time::Duration::from_millis(500) {
                 static STEP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
                 let step = *STEP.get_or_init(|| std::env::var("RELAX_MEM_TRIM_GROWTH_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(256u64)) << 20;
                 let rss = crate::memstat::resident();
@@ -5036,6 +5643,10 @@ fn finish_run(why: &'static str, code: Option<i32>) {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         verbose!("relax quit: the quit write's last passes before the exit took {:.1} ms", start.elapsed().as_secs_f64() * 1e3);
+    }
+    if !QUIT_WRITE_RUNNING.load(Ordering::SeqCst) && !exit_caller_holds_owner() && IMAGE_REFRESH_WANTED.load(Ordering::Relaxed) {
+        QUIT_WRITE_FINISHING.store(true, Ordering::SeqCst);
+        mid_flush(true);
     }
     // the background borrow checks stop after the quit write: their stop ends every preemptible
     // step (preempt::stop_all), and from then on the cache makes no slot key -- a last pass that
@@ -5376,7 +5987,7 @@ fn quit_mark() {
     crate::inspect::events::quit_releases();
     if ONCE.swap(true, Ordering::SeqCst) || unsafe { RUN_UNIT }.is_null() { return; }
     if jit::started() {
-        jit::ORDER_UNTIL_NS.fetch_min(jit::wall_ns(), Ordering::Relaxed);
+        jit::close_manifest_window();
     }
     { let _k = crate::zone_alloc::kept();
     QUIT_WRITE_RUNNING.store(true, Ordering::SeqCst);
@@ -5883,14 +6494,14 @@ fn mid_flush(wait: bool) -> Option<(usize, usize)> {
         yield_section("manifest");
         // the startup manifest, once its window has closed (first present + 5 s after main):
         // what the exit recorded before, so a killed or force-quit app starts warm too. Later in
-        // the session its image is made again once a twentieth of its code was replaced (a cold
-        // run tiers up for minutes: cache image_refresh_due), and the quit write records the
-        // session's later installs as the manifest's tail (record_tail), linked ahead by the next
-        // launch, without making the image again
+        // the session tier activity coalesces image rebuilds. At quit, refresh the startup
+        // window while slot keys are available, then record later installs as its tail.
         let done = MID_MANIFEST_DONE.load(Ordering::Relaxed);
-        let quit = jit::QUIT_SEEN.load(Ordering::Relaxed);
+        let quit = jit::QUIT_SEEN.load(Ordering::Relaxed) || DONE.load(Ordering::Acquire);
+        let refresh = done && u.cache.as_ref().is_some_and(|c| {
+            if quit { c.image_needs_quit_refresh() } else { c.image_refresh_due() }
+        });
         let tail = quit && done && u.start_order.len() > MID_MANIFEST_LEN.load(Ordering::Relaxed);
-        let refresh = !quit && done && u.cache.as_ref().is_some_and(|c| c.image_refresh_due());
         if u.cache.is_some() && jit::manifest_window_closed() && (!done || tail || refresh) {
             MID_MANIFEST_DONE.store(true, Ordering::Relaxed);
             // the startup manifest: the install order as the first write past its window found it,
@@ -5901,11 +6512,12 @@ fn mid_flush(wait: bool) -> Option<(usize, usize)> {
             if MANIFEST_WINDOW_LEN.load(Ordering::Relaxed) == usize::MAX {
                 MANIFEST_WINDOW_LEN.store(u.start_order.len(), Ordering::Relaxed);
             }
-            let len = if tail { u.start_order.len() } else { MANIFEST_WINDOW_LEN.load(Ordering::Relaxed).min(u.start_order.len()) };
-            yield_section("manifest order");
-            let (order, present) = jit::manifest_order(&*u, u.start_order[..len].to_vec(), jit::ORDER_PRESENT_LEN.load(Ordering::Relaxed));
-            let mut cache = u.cache.take();
-            if let Some(c) = cache.as_mut() {
+            let session_len = u.start_order.len();
+            let window_len = MANIFEST_WINDOW_LEN.load(Ordering::Relaxed).min(session_len);
+            let mut write_order = |len, tail| {
+                yield_section("manifest order");
+                let (order, present) = jit::manifest_order(u, u.start_order[..len].to_vec(), jit::ORDER_PRESENT_LEN.load(Ordering::Relaxed));
+                let mut c = u.cache.take().unwrap();
                 // a waiting request (a frame's lazy compile, a live patch, a back end's Job) goes
                 // first: the manifest is made again by a later write
                 let stop = || { probe.tick("manifest"); quit_write_gives_way() || manifest_test_gives_way() };
@@ -5913,6 +6525,7 @@ fn mid_flush(wait: bool) -> Option<(usize, usize)> {
                 let t_made = Instant::now();
                 let made = if tail { c.record_tail(u, root, &order, &stop) } else { c.record_manifest(u, root, &order, present, &stop) };
                 verbose!("relax cache: {} of {} slots ({} after the recorded manifest's) {} in {:.1} ms", if tail { "manifest tail" } else { "startup manifest" }, order.len(), len.saturating_sub(MID_MANIFEST_LEN.load(Ordering::Relaxed)), if made { "recorded" } else { "yielded" }, t_made.elapsed().as_secs_f64() * 1e3);
+                u.cache = Some(c);
                 if made {
                     MID_MANIFEST_LEN.store(len, Ordering::Relaxed);
                 } else {
@@ -5920,12 +6533,16 @@ fn mid_flush(wait: bool) -> Option<(usize, usize)> {
                     mid_yielded();
                     verbose!("relax cache: startup manifest yielded to a waiting request; retried later");
                 }
-            }
-            u.cache = cache;
+                made
+            };
+            let manifest_ready = (done && !refresh) || write_order(window_len, false);
+            if manifest_ready && tail { write_order(session_len, true); }
         }
-        IMAGE_REFRESH_WANTED.store(!quit && u.cache.as_ref().is_some_and(|c| c.image_refresh_due()), Ordering::Relaxed);
+        IMAGE_REFRESH_WANTED.store(!quit && u.cache.as_ref().is_some_and(|c| c.image_needs_idle_refresh()), Ordering::Relaxed);
         parts[0] = held.elapsed().as_secs_f64() * 1e3;
         let Some(c) = u.cache.as_mut() else {
+            // (no cache: the queued verdicts go nowhere, and stay no write's reason)
+            let _ = crate::borrowck::lazy::take_verdict_keys();
             yield_section("");
             return None;
         };
@@ -6069,10 +6686,47 @@ fn summary_inner(why: &str) {
         }
         if why != "stats" { exit_mark("reports"); }
         // the disk cache: this run's new entries become a pack (on the owner thread: no compiles)
+        let mut clean_warm = false;
+        let mut verdicts = Vec::new();
         if why != "stats" {
             let u = unsafe { &mut *up };
             jit::record_queued_at_exit(u);
             u.flush_cache_records();
+            verdicts = crate::borrowck::lazy::take_verdict_keys();
+            // A one-shot test run that linked everything from the cache and added nothing has
+            // nothing to write: no entry recorded or missed, no verdict, the collected program
+            // restored current, no front plan pending, and a start order the loaded manifest
+            // already covers (its slots past the prelinked image are at most 2% of it, so
+            // record_manifest's `new * 50 <= len` keeps the manifest). The 50k-slot manifest
+            // walk and the flush are skipped; the next run that changes anything writes as ever.
+            let prelinked = jit::prelinked_order_len();
+            let extra = u.start_order.len().saturating_sub(prelinked);
+            clean_warm = HARNESS_RUN.load(Ordering::Acquire)
+                && !crate::harness::live::enabled()
+                && !crate::run_end::restarting()
+                && !crate::memstat::enabled()
+                && COLLECTED_CURRENT.load(Ordering::Relaxed)
+                && !crate::cache::front_plans_pending()
+                && verdicts.is_empty()
+                && u.cache.as_ref().is_some_and(|c| {
+                    c.mode != crate::cache::Mode::Verify
+                        && c.stats.recorded == 0
+                        && c.stats.misses == 0
+                        && c.stats.packs_rejected == 0
+                        && c.stats.prelink_rekeyed == 0
+                        && c.stats.prelink_changed == 0
+                        && !c.has_pending_consts()
+                        && c.startup_manifest_valid()
+                        && c.has_startup_image()
+                        && !c.image_needs_refresh()
+                        && extra * 50 <= u.start_order.len()
+                });
+            if clean_warm {
+                exit_mark("clean-warm-skip");
+            }
+        }
+        if why != "stats" && !clean_warm {
+            let u = unsafe { &mut *up };
             let order = std::mem::take(&mut u.start_order);
             let (order, present) = jit::manifest_order(&*u, order, jit::ORDER_PRESENT_LEN.load(Ordering::Relaxed));
             let mut cache = u.cache.take();
@@ -6083,7 +6737,7 @@ fn summary_inner(why: &str) {
             exit_mark("manifest");
             if let Some(c) = u.cache.as_mut() {
                 // borrowck lane: clean verdicts found in the background are remembered
-                for (k, v) in crate::borrowck::lazy::take_verdict_keys() {
+                for (k, v) in std::mem::take(&mut verdicts) {
                     c.record_borrowck(k, v);
                 }
                 c.flush_seen_bodies();
@@ -6437,7 +7091,7 @@ fn summary_inner(why: &str) {
                     FnKey::Inst(d, args) => ("inst", u.prog.syms.str(u.prog.crates[u.prog.def(*d).krate as usize].name).to_string(), !args.is_empty()),
                     FnKey::Closure(..) => ("closure", "-".to_string(), false),
                     FnKey::Shim(_) => ("shim", "-".to_string(), true),
-                    FnKey::Glue(g, _) => (if *g == jit::GLUE_DROP { "drop" } else { "glue" }, "-".to_string(), true),
+                    FnKey::Glue(g, _) => (if jit::is_drop_glue(*g) { "drop" } else { "glue" }, "-".to_string(), true),
                     FnKey::Sandbox(_) => ("sandbox", "-".to_string(), false),
                     FnKey::Plain(_) => ("plain", "-".to_string(), false),
                     FnKey::Ctfe(_) => ("ctfe", "-".to_string(), false),
@@ -6446,7 +7100,7 @@ fn summary_inner(why: &str) {
                 let (origin, tr, selfty) = report_origin(u, &f.key);
                 // def path of a non-generic fn instance (jit::slot_key has every slot's full key)
                 let hint = match &f.key {
-                    FnKey::Inst(d, args) if args.is_empty() => crate::program::hint_path(&u.prog.defs, &u.prog.syms, &u.prog.files, *d),
+                    FnKey::Inst(d, args) if args.is_empty() => crate::program::hint_path(&u.prog, *d),
                     _ => "-".to_string(),
                 };
                 out.push_str(&format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", kind, krate, generic as u8, f.compiled as u8, (f.rir.is_some() || f.build_ns > 0) as u8, f.history().inlined_into.len(), f.build_ns, f.cg_ns, src as i64, f.name, f.spec_state, if f.spec_depth == u8::MAX { -1 } else { f.spec_depth as i32 }, origin, tr, selfty, hint, if f.compiled { f.code_len } else { 0 }, !f.history().retired.is_empty() as u8, frames.get(idx).map_or(0, |x| x.0), frames.get(idx).map_or(0, |x| x.1), fslots.get(idx).map_or(0, |x| x.0), fslots.get(idx).map_or(0, |x| x.1)));
@@ -6570,6 +7224,199 @@ pub fn workspace_dir() -> String {
 }
 
 #[cfg(test)]
+mod build_script_streaming_tests {
+    use super::*;
+    use std::{fs, path::{Path, PathBuf}, process::Command, sync::Arc};
+
+    // The test executable also serves as the fixture's build-script executable.
+    // Compile the very same body that the resolver reads from each package.
+    macro_rules! script {
+        ($($body:tt)*) => {
+            const SOURCE: &str = stringify!(fn main() { $($body)* });
+            fn run_fixture_script() { $($body)* }
+        }
+    }
+    script! {
+        if std::fs::read_to_string("input").unwrap() == "fail" {
+            eprintln!("requested fixture script failure");
+            std::process::exit(1);
+        }
+        let name = std::env::var("CARGO_PKG_NAME").unwrap();
+        let value = if name == "metadata_dep" {
+            println!("cargo::metadata=VALUE=from_links");
+            "from_links".to_string()
+        } else {
+            std::env::var("DEP_STREAM_VALUE").expect("predecessor metadata")
+        };
+        println!("cargo:rerun-if-changed=input");
+        println!("cargo:rustc-cfg=configured");
+        println!("cargo:rustc-env=SCRIPT_VALUE={value}");
+        println!("cargo:rustc-link-lib=static={name}");
+        println!("cargo:rustc-link-lib={name}");
+        println!("cargo:rustc-link-search=native=lib/{name}");
+        let file = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("generated.rs");
+        if !file.exists() { std::fs::write(file, "pub const GENERATED: u32 = 42;").unwrap(); }
+    }
+
+    #[test]
+    fn fixture_script_process() {
+        if std::env::var_os("STREAM_FIXTURE_CHILD").is_some() { run_fixture_script(); }
+    }
+
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("relax-stream-{}-{}", std::process::id(), crate::clock::wall_ns()));
+            for (name, extra) in [("metadata_dep", "links = \"stream\""), ("app_pkg", "")] {
+                let pkg = dir.join(name);
+                fs::create_dir_all(&pkg).unwrap();
+                let dep = if name == "app_pkg" { "[dependencies]\nmetadata_dep = { path = \"../metadata_dep\" }\n[workspace]" } else { "" };
+                fs::write(pkg.join("Cargo.toml"), format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{extra}\n[package.metadata.relax]\nbuild-script = \"keep\"\n[lib]\npath = \"lib.rs\"\n{dep}\n")).unwrap();
+                fs::write(pkg.join("build.rs"), SOURCE).unwrap();
+                fs::write(pkg.join("input"), "first").unwrap();
+                fs::write(pkg.join("lib.rs"), "#[cfg(configured)] include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));\npub const VALUE: u32 = GENERATED;\npub const META: &str = env!(\"SCRIPT_VALUE\");\n").unwrap();
+            }
+            // libtest has its own argument parser. This launcher selects the
+            // compiled build.rs body and preserves cargo's cwd and environment.
+            let name = "run::build_script_streaming_tests::fixture_script_process";
+            let script = if cfg!(windows) {
+                format!("@set STREAM_FIXTURE_CHILD=1\r\n@\"%STREAM_FIXTURE_EXE%\" --exact {name} --nocapture --format=terse\r\n")
+            } else {
+                format!("#!/bin/sh\nexport STREAM_FIXTURE_CHILD=1\nexec \"$STREAM_FIXTURE_EXE\" --exact {name} --nocapture --format=terse\n")
+            };
+            let this = Self(dir);
+            fs::write(this.loader(), script).unwrap();
+            #[cfg(unix)] {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(this.loader(), fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            this
+        }
+
+        fn loader(&self) -> PathBuf { self.0.join(if cfg!(windows) { "script.cmd" } else { "script" }) }
+        fn cache(&self) -> PathBuf { self.0.join("run") }
+        fn app(&self) -> PathBuf { self.0.join("app_pkg") }
+
+        fn check(&self, expected: i32) -> String {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", "run::build_script_streaming_tests::warm_script_rerun_preserves_collected_restore_and_early_replay", "--nocapture", "--format=terse"])
+                .env("STREAM_FIXTURE_EXE", std::env::current_exe().unwrap()).env("STREAM_FIXTURE_LOADER", self.loader())
+                .env("STREAM_FIXTURE_CHECK", self.app()).env("RELAX_CACHE_DIR", self.cache())
+                .env("RELAX_STREAM_BUILD_SCRIPTS", "1").env("RELAX_BOOT_TRACE", "1").env("RELAX_CHECK_TIMES", "1")
+                .env_remove("RELAX_WORKSPACE").env_remove("RELAX_CACHE").env_remove("RELAX_LINT_FLAGS");
+            if expected != 0 { cmd.env("RELAX_CHECK_EAGER", "0"); }
+            let out = crate::test_child::output(&mut cmd);
+            let log = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && log.contains(&format!("app child exit {expected}")), "{log}");
+            log.into_owned()
+        }
+    }
+
+    #[test]
+    fn build_script_streaming_matches_sync_env_and_cfgs() {
+        isolated_test!(build_script_streaming_matches_sync_env_and_cfgs);
+        let fixture = Fixture::new();
+        let session = Arc::new(crate::Session::default());
+        let target = fixture.cache();
+        std::env::set_var("STREAM_FIXTURE_EXE", std::env::current_exe().unwrap());
+        std::env::set_var("RELAX_CACHE_DIR", &target);
+        std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
+        if !cfg!(relax) { unitgraph::set_self_exe(fixture.loader()); }
+        let resolve = |stream: bool| {
+            std::env::set_var("RELAX_STREAM_BUILD_SCRIPTS", if stream { "1" } else { "0" });
+            resolve_package(&session, fixture.app().to_str().unwrap(), "app_pkg", &[], "", target.to_str().unwrap(),
+                &crate::std_dir(), ResolveFor::Boot { session: false, subject: None }, true)
+                .unwrap_or_else(|e| match e { ResolveError::Failed(e) => panic!("{e}"), _ => panic!("fixture sources changed") })
+        };
+        let mut streamed = resolve(true);
+        let stream = streamed.scripts.take().expect("two cold scripts stream");
+        let (ready, received) = std::sync::mpsc::channel();
+        stream.set_callbacks(Arc::new(move |ci, delta| { ready.send((ci, delta.env.clone())).unwrap(); }), None, Arc::new(|_| {}));
+        stream.wait_macro_closure().unwrap();
+        for &ci in &streamed.order {
+            stream.wait_crate(&mut streamed.g, ci).unwrap();
+            stream.wait_crate(&mut streamed.g, ci).unwrap();
+            assert!(streamed.g.env[ci].iter().any(|(k, v)| k == "SCRIPT_VALUE" && v == "from_links"));
+            let (_, out) = streamed.g.env[ci].iter().find(|(k, _)| k == "OUT_DIR").unwrap();
+            assert!(Path::new(out).join("generated.rs").is_file());
+            streamed.cfgs[ci] = build_crate_cfg(&session, &streamed.g.crates[ci].features, &streamed.g.cfgs[ci], streamed.profile_checks[ci]);
+        }
+        stream.finish(&mut streamed.g).unwrap();
+        let mut seen: Vec<_> = received.into_iter().map(|(ci, env)| { assert!(env.iter().any(|(k, _)| k == "OUT_DIR")); ci }).collect();
+        seen.sort_unstable();
+        assert_eq!(seen, (0..streamed.g.crates.len()).collect::<Vec<_>>(), "one ready notification per slot");
+        assert!(resolve(true).scripts.is_none(), "a cold graph with every script cached stays synchronous");
+        fs::remove_dir_all(target.join("build")).unwrap();
+        let sync = resolve(false);
+        assert!(sync.scripts.is_none());
+        let graph = |r: &Resolved| {
+            let mut indices = vec![0; r.g.crates.len()];
+            let mut pre = Vec::new();
+            for &ci in &r.order {
+                let c = &r.g.crates[ci];
+                let deps: Vec<_> = c.deps.iter().map(|(d, name)| (name.clone(), r.g.crates[*d].name.clone())).collect();
+                indices[ci] = pre.len();
+                pre.push(crate::preload::PreCrate { name: c.name.clone(), root: c.src_path.clone(), edition: c.edition,
+                    is_bin: c.bin, harness: c.harness, cfg: r.cfgs[ci].clone(), proc_macro: c.proc_macro, image_dep_names: deps.clone(),
+                    deps, image_deps: c.deps.iter().map(|(d, _)| indices[*d]).collect() });
+            }
+            let recipe = crate::crate_image::GraphRecipe::new(&pre);
+            (recipe.identity, recipe.set, crate::check_reuse::graph_key(&r.g))
+        };
+        assert_eq!(streamed.g.cfgs, sync.g.cfgs);
+        assert_eq!(streamed.g.env, sync.g.env);
+        assert_eq!(streamed.g.link_libs, sync.g.link_libs);
+        assert_eq!(streamed.g.link_search, sync.g.link_search);
+        assert_eq!(graph(&streamed), graph(&sync));
+    }
+
+    #[test]
+    fn build_script_streaming_error_does_not_hang_preload() {
+        let fixture = Fixture::new();
+        fs::write(fixture.app().join("input"), "fail").unwrap();
+        let log = fixture.check(1);
+        assert!(log.contains("2 pending") && log.contains("requested fixture script failure"), "{log}");
+    }
+
+    #[test]
+    fn warm_script_rerun_preserves_collected_restore_and_early_replay() {
+        if let Some(app) = std::env::var_os("STREAM_FIXTURE_CHECK") {
+            std::env::set_current_dir(app).unwrap();
+            std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
+            if !cfg!(relax) { unitgraph::set_self_exe(std::env::var_os("STREAM_FIXTURE_LOADER").unwrap().into()); }
+            let session = Arc::new(crate::Session::default());
+            let code = cmd_run(&session, &["--verbose".into(), "--check".into(), "app_pkg".into()]);
+            eprintln!("app child exit {code}");
+            return;
+        }
+        let fixture = Fixture::new();
+        // A changed OUT_DIR is a genuine late-input miss for a crate which
+        // reads it. Only the unchanged dependency includes generated source.
+        fs::write(fixture.app().join("lib.rs"), "pub const VALUE: u32 = metadata_dep::VALUE;\npub const META: &str = env!(\"SCRIPT_VALUE\");\n").unwrap();
+        fixture.check(0);
+        fs::write(fixture.app().join("input"), "changed").unwrap();
+        // Cargo's new input selects a different OUT_DIR: a new graph key, but
+        // the cfg recipe still restores the prefix from the previous check.
+        let restored = fixture.check(0);
+        assert!(restored.lines().any(|l| l.starts_with("relax collected: restored ") && l.contains(" crates,")), "{restored}");
+        // Force a real rerun at that same OUT_DIR. Every graph input is now
+        // identical, including the generated file's stamp, so early replay wins.
+        for entry in fs::read_dir(fixture.cache().join("build")).unwrap().flatten() {
+            if entry.file_name().to_string_lossy().starts_with("app_pkg-") {
+                let marker = entry.path().join("relax-rerun");
+                if marker.is_file() { fs::remove_file(marker).unwrap(); }
+            }
+        }
+        let replay = fixture.check(0);
+        assert!(replay.lines().any(|l| l.starts_with("relax check: early record (") && l.ends_with(": current")), "{replay}");
+    }
+}
+
+#[cfg(test)]
 mod check_eager_tests {
     #[test]
     fn one_shot_check_and_run_load_eagerly_while_watch_and_lazy_opt_ins_plan() {
@@ -6584,8 +7431,93 @@ mod check_eager_tests {
 }
 
 #[cfg(test)]
+mod report_present_tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// The loader's own first-present report (`relax_report_present`): the platform's two lines in
+    /// one write, once per run, and nothing without a launcher's report file or after the monitor
+    /// forwarded the platform's own report.
+    #[test]
+    fn report_present_writes_pid_and_present_once() {
+        let write = super::write_present::<Vec<u8>>;
+        let mark = AtomicU64::new(0);
+        assert!(!write(None, &mark, 7, 42), "no report file: the platform reports as it always did");
+        assert_eq!(mark.load(Ordering::Acquire), 0, "and the run is not marked reported");
+        let mut report = Vec::new();
+        assert!(write(Some(&mut report), &mark, 7, 42), "the first present is reported");
+        assert_eq!(report, b"pid\t42\t0\npresent\n", "the platform's bytes: the pid line, then present");
+        assert_eq!(mark.load(Ordering::Acquire), 7, "marked at the present: the monitor's watch ends");
+        assert!(!write(Some(&mut report), &mark, 9, 42), "a second call reports nothing");
+        assert_eq!(report.iter().filter(|b| **b == b'\n').count(), 2, "exactly one present line");
+        assert_eq!(mark.load(Ordering::Acquire), 7);
+        let (forwarded, mut late) = (AtomicU64::new(5), Vec::new());
+        assert!(!write(Some(&mut late), &forwarded, 9, 42) && late.is_empty(), "the monitor forwarded it already: nothing is added");
+    }
+}
+
+#[cfg(test)]
+mod verdict_flush_tests {
+    use super::verdicts_flush_due as due;
+
+    /// Queued background verdicts make a mid-run write due at once when the background check is
+    /// done, after 5 s with quiet compiles or a batch queued, never with none queued.
+    #[test]
+    fn verdicts_flush_due_fires_immediately_on_bg_done_and_periodically_on_batch() {
+        assert!(!due(0, true, true, 10_000), "nothing queued (a warm run): no write");
+        assert!(due(1, true, false, 0), "the background check is done: written at once");
+        assert!(due(64, false, false, 5_000), "a batch queued while compiles go on");
+        assert!(!due(63, false, false, 5_000), "below a batch while compiles go on: with the next write");
+        assert!(due(1, false, true, 5_000), "compiles quiet: any queued verdict");
+        assert!(!due(100, false, true, 4_999), "at most every 5 s");
+    }
+}
+
+#[cfg(test)]
 mod settle_tests {
     use super::SettleWatch;
+
+    #[test]
+    fn try_settle_defers_type_side_retire_while_typeck_bg_runs_under_ram_cap() {
+        use super::defer_type_retire;
+        assert!(defer_type_retire(true, || (749, 1000)), "keep the active checker's queries");
+        assert!(!defer_type_retire(true, || (750, 1000)), "retire at the RAM threshold");
+        assert!(!defer_type_retire(true, || (751, 1000)), "retire under memory pressure");
+        assert!(!defer_type_retire(false, || panic!("idle checker should not sample RSS")));
+    }
+
+    /// While the background type check defers the retire, a settle request stays pending and the
+    /// sweep keeps its 2 s cadence: taken and handed back every tick, the request swept every
+    /// slot at the monitor's 10 Hz for the whole check.
+    #[test]
+    fn deferred_settle_request_keeps_the_sweep_cadence_without_a_10hz_spin() {
+        use super::{take_settle_request, settle_sweep_due, MONITOR_TICK, SETTLE_DROP_EVERY_NS};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let flag = AtomicBool::new(true);
+        let tick = MONITOR_TICK.as_nanos() as u64;
+        let (mut last_drop, mut sweeps, mut reclaim_requested) = (0u64, 0u32, false);
+        // 4 s of ticks while deferred: the generation keeps moving (installs), nothing settles
+        for t in 1..=4_000_000_000 / tick {
+            let now = t * tick;
+            let deferred = || true;
+            let requested = take_settle_request(&flag, deferred);
+            assert!(!requested, "a deferred request was taken at tick {t}");
+            reclaim_requested |= requested;
+            if settle_sweep_due(now, last_drop, false, reclaim_requested && !deferred()) {
+                last_drop = now;
+                sweeps += 1;
+            }
+        }
+        assert_eq!(sweeps as u64, 4_000_000_000 / SETTLE_DROP_EVERY_NS, "the sweep keeps its cadence while deferred");
+        assert!(flag.load(Ordering::Acquire), "the request stays pending for the check's end");
+        // the check ends: the request is taken once and sweeps at once
+        assert!(take_settle_request(&flag, || false), "the pending request is taken");
+        assert!(!flag.load(Ordering::Acquire) && !take_settle_request(&flag, || false), "taken once");
+        assert!(settle_sweep_due(last_drop + tick, last_drop, true, true), "a request sweeps at once");
+        // no request, the generation current: no sweep however long it waits
+        assert!(!settle_sweep_due(u64::MAX, 0, true, false));
+        // an idle request flag never samples memory
+        assert!(!take_settle_request(&AtomicBool::new(false), || panic!("sampled with no request")));
+    }
 
     #[test]
     fn settle_waits_for_present_and_quiet_then_rearms_after_a_burst() {
@@ -6664,10 +7596,12 @@ pub(crate) unsafe fn reset_statics() {
     reset(&CRATE_DIRS, relax_session::sync::Mutex::new(Vec::new()));
     reset(&EXPORTS, relax_session::sync::Mutex::new(Vec::new()));
     reset(&HAL_RUN, AtomicBool::new(false));
+    reset(&TEST_HARNESS_MODE, AtomicBool::new(false));
     reset(&APP_DOMAIN, std::sync::atomic::AtomicU32::new(0));
     reset(&SLOT_OWNERS, relax_session::sync::Mutex::new(Vec::new()));
     reset(&SETTLE_REQUESTED, AtomicBool::new(false));
     reset(&APP_CHECK_SETTLE_DUE, AtomicBool::new(false));
+    reset(&TYPECK_BG_FLUSH_DUE, AtomicBool::new(false));
     reset(&SETTLE_COMPLETED, AtomicU64::new(0));
     reset(&PREP_SHARED_BYTES, AtomicU64::new(0));
     reset(&PREP_SHARED_EPOCH, AtomicU64::new(0));

@@ -53,6 +53,7 @@ pub const CODES: &[(&str, &str)] = &[
     ("RT0012", "unsupported expression"),
     ("RT0013", "value is not callable"),
     ("RU0001", "check setup or execution failure"),
+    ("RW0001", "lint warning"),
 ];
 
 pub fn quote(s: &str) -> String {
@@ -96,7 +97,7 @@ impl Diagnostic {
                 _ if phase == "typeck" && message.starts_with("array repeat count") => "RT0011",
                 _ if phase == "typeck" && message.starts_with("unsupported expression") => "RT0012",
                 _ if phase == "typeck" && message.contains("not callable") => "RT0013",
-                _ => match phase { "parse" => "RP0001", "resolve" => "RR0002", "macro" => "RM0003", "borrowck" => "RB0001", "lower" => "RL0001", "codegen" => "RC0001", "link" => "RK0001", "run" => "RU0001", _ => "RT0001" },
+                _ => match phase { "parse" => "RP0001", "resolve" => "RR0002", "macro" => "RM0003", "borrowck" => "RB0001", "lower" => "RL0001", "codegen" => "RC0001", "link" => "RK0001", "run" => "RU0001", "lint" => "RW0001", _ => "RT0001" },
             }.to_string()
         };
         let mut notes = Vec::new();
@@ -130,7 +131,12 @@ impl Diagnostic {
 // select only errors retained after retries/root filtering; speculative errors are not emitted.
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static RECORDS: Mutex<Option<std::collections::HashMap<String, Diagnostic>>> = Mutex::new(None);
-pub fn enable() { EMITTED.store(0, Ordering::Relaxed); ENABLED.store(true, Ordering::Relaxed); *RECORDS.lock().unwrap() = Some(Default::default()); }
+pub fn enable() {
+    EMITTED.store(0, Ordering::Relaxed);
+    EMITTED_WARNINGS.store(0, Ordering::Relaxed);
+    ENABLED.store(true, Ordering::Relaxed);
+    *RECORDS.lock().unwrap() = Some(Default::default());
+}
 pub fn enabled() -> bool { ENABLED.load(Ordering::Relaxed) }
 pub fn record(human: String, d: Diagnostic) -> String {
     if enabled() { RECORDS.lock().unwrap().get_or_insert_with(Default::default).insert(human.clone(), d); }
@@ -151,6 +157,12 @@ pub fn from_legacy(text: &str, phase: &'static str) -> Diagnostic {
         return Diagnostic::new(phase, &text[..i], line, 0, rest.trim_start());
     }
     Diagnostic::new(phase, "", 0, 0, text)
+}
+
+pub fn warning_from_legacy(text: &str) -> Diagnostic {
+    let mut d = from_legacy(text, "lint");
+    d.severity = Severity::Warning;
+    d
 }
 
 /// Levenshtein distance, bounded to two edits, with deterministic lexical tie breaking.
@@ -194,11 +206,17 @@ mod tests {
 }
 
 static EMITTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static EMITTED_WARNINGS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub fn emit(d: &Diagnostic) {
-    if d.severity == Severity::Error { EMITTED.fetch_add(1, Ordering::Relaxed); }
+    match d.severity {
+        Severity::Error => { EMITTED.fetch_add(1, Ordering::Relaxed); }
+        Severity::Warning => { EMITTED_WARNINGS.fetch_add(1, Ordering::Relaxed); }
+        Severity::Note => {}
+    }
     println!("{}", d.to_json());
 }
 pub fn emitted_errors() -> usize { EMITTED.load(Ordering::Relaxed) }
+pub fn emitted_warnings() -> usize { EMITTED_WARNINGS.load(Ordering::Relaxed) }
 
 /// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
 pub(crate) unsafe fn reset_statics() {
@@ -206,4 +224,5 @@ pub(crate) unsafe fn reset_statics() {
     reset(&ENABLED, AtomicBool::new(false));
     reset(&RECORDS, Mutex::new(None));
     reset(&EMITTED, std::sync::atomic::AtomicUsize::new(0));
+    reset(&EMITTED_WARNINGS, std::sync::atomic::AtomicUsize::new(0));
 }

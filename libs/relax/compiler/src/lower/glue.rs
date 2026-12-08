@@ -68,9 +68,9 @@ pub(super) fn location_addr(u: &Unit, path: &str, line: u32, col: u32) -> u64 {
 pub fn takes_caller_loc(u: &Unit, id: u32) -> bool {
     let ahead = crate::jit::lower_ahead_fn_key(id);
     match ahead.as_ref().unwrap_or_else(|| &u.fns[id as usize].key) {
-        FnKey::Inst(d, _) => u.tcx.fn_sig(&u.prog, *d).map_or(false, |s| s.track_caller),
+        FnKey::Inst(d, _) => u.tcx.fn_sig(&u.prog, *d).map_or(false, |s| s.track_caller()),
         FnKey::Shim(ShimInstance { kind: ShimKind::ClosureOnce { track_caller, .. }, .. }) => *track_caller,
-        FnKey::Shim(ShimInstance { kind: ShimKind::VTable(d), .. }) => u.tcx.fn_sig(&u.prog, *d).is_some_and(|s| s.track_caller),
+        FnKey::Shim(ShimInstance { kind: ShimKind::VTable(d), .. }) => u.tcx.fn_sig(&u.prog, *d).is_some_and(|s| s.track_caller()),
         _ => false,
     }
 }
@@ -84,7 +84,7 @@ pub fn takes_caller_loc(u: &Unit, id: u32) -> bool {
 /// on its way through the op's frames (relax_api::CallerPanic) returns 2: it goes on.
 pub fn bridge_func(u: &Unit, d: DefId, name: String, shim: relax_backend::rir::Sym, last_panic: relax_backend::rir::Sym) -> Option<Func> {
     let s = u.tcx.fn_sig(&u.prog, d).cloned()?;
-    let ps: Vec<TyId> = s.params.iter().map(|p| u.tcx.normalize_erasing_late_bound_regions(&u.prog, crate::tcx::TypingEnv::fully_monomorphized(&u.prog), *p)).collect();
+    let ps: Vec<TyId> = s.params(&u.tcx.tys).iter().map(|p| u.tcx.normalize_erasing_late_bound_regions(&u.prog, crate::tcx::TypingEnv::fully_monomorphized(&u.prog), *p)).collect();
     let ret = u.tcx.normalize_erasing_late_bound_regions(&u.prog, crate::tcx::TypingEnv::fully_monomorphized(&u.prog), s.ret);
     Some(bridge_func_sig(u, u.prog.def(d).krate, &ps, ret, name, shim, last_panic))
 }
@@ -231,6 +231,10 @@ pub fn forward_func(u: &Unit, ps: &[TyId], ret: TyId, name: String, callee: u32)
 }
 
 pub fn glue_func(u: &mut Unit, kind: u32, t: TyId) -> Func {
+    // (before the constructors: a plan's kind has bit 31 set, above every GLUE_CTOR + variant)
+    if crate::jit::is_drop_plan_glue(kind) {
+        return super::drop_plan::plan_func(u, kind);
+    }
     if kind >= crate::jit::GLUE_CTOR {
         return ctor_fn(u, kind - crate::jit::GLUE_CTOR, t);
     }
@@ -395,6 +399,10 @@ pub fn variant_key(u: &Unit, l: &Layout, adt: &crate::tcx::AdtT, vi: u32) -> Opt
 /// variant tests compare with `variant_key`); on: the discriminant, which differs from it once
 /// a live edit inserted a variant (AdtT::tag_pin).
 pub fn emit_decode_tag(u: &Unit, f: &mut Func, b: u32, pos: u64, raw: Vec<VReg>, l: &Layout, adt: &crate::tcx::AdtT, remap: bool) -> Option<Vec<VReg>> {
+    emit_decode_tag_regs(u, f, b, pos, SmallVRegs::from_vec(raw), l, adt, remap).map(SmallVRegs::into_vec)
+}
+
+pub(super) fn emit_decode_tag_regs(u: &Unit, f: &mut Func, b: u32, pos: u64, raw: SmallVRegs, l: &Layout, adt: &crate::tcx::AdtT, remap: bool) -> Option<SmallVRegs> {
     use crate::layout::TagEnc;
     if l.uninhabited { return None; }
     Some(match l.enc {
@@ -405,11 +413,11 @@ pub fn emit_decode_tag(u: &Unit, f: &mut Func, b: u32, pos: u64, raw: Vec<VReg>,
                 Some((_, Mem::Int(bytes, signed))) if bytes < 8 && raw.len() == 1 => {
                     let d = f.vreg(Cls::I);
                     push_at(f, b, pos, Inst::Conv(Conv::IntToInt(IntTy { bits: bytes * 8, signed }), d, raw[0]));
-                    vec![d]
+                    SmallVRegs::single(d)
                 }
                 _ => raw,
             };
-            if !remap || adt.tag_pin.is_none() {
+            if !remap || adt.tag_pin().is_none() {
                 return Some(tag);
             }
             // a live edit kept the running values' tags (M10): each tag is mapped to its variant's
@@ -445,7 +453,7 @@ pub fn emit_decode_tag(u: &Unit, f: &mut Func, b: u32, pos: u64, raw: Vec<VReg>,
                 push_at(f, b, pos, Inst::Sel(nd, c, k, d));
                 d = nd;
             }
-            vec![d]
+            SmallVRegs::single(d)
         }
         TagEnc::Single(v) => {
             let d = f.vreg(Cls::I);
@@ -454,8 +462,8 @@ pub fn emit_decode_tag(u: &Unit, f: &mut Func, b: u32, pos: u64, raw: Vec<VReg>,
             if u.tcx.tys.int_info(discr.ty).0 == 16 {
                 let hi = f.vreg(Cls::I);
                 push_at(f, b, pos, Inst::Iconst(hi, (discr.val >> 64) as i64));
-                vec![d, hi]
-            } else { vec![d] }
+                SmallVRegs::pair(d, hi)
+            } else { SmallVRegs::single(d) }
         }
         TagEnc::Niche { untagged, lo, hi, start } => {
             let bytes = match l.tag {
@@ -487,13 +495,13 @@ pub fn emit_decode_tag(u: &Unit, f: &mut Func, b: u32, pos: u64, raw: Vec<VReg>,
                 if by_index {
                     let d = f.vreg(Cls::I);
                     push_at(f, b, pos, Inst::Sel(d, inr, vidx, ud));
-                    return Some(vec![d]);
+                    return Some(SmallVRegs::single(d));
                 }
                 let k2 = f.vreg(Cls::I);
                 push_at(f, b, pos, Inst::Iconst(k2, variant_disc(u, adt, lo)?));
                 let d = f.vreg(Cls::I);
                 push_at(f, b, pos, Inst::Sel(d, inr, k2, ud));
-                return Some(vec![d]);
+                return Some(SmallVRegs::single(d));
             }
             let ks = f.vreg(Cls::I);
             push_at(f, b, pos, Inst::Iconst(ks, start as u64 as i64));
@@ -540,7 +548,7 @@ pub fn emit_decode_tag(u: &Unit, f: &mut Func, b: u32, pos: u64, raw: Vec<VReg>,
             if by_index {
                 let d = f.vreg(Cls::I);
                 push_at(f, b, pos, Inst::Sel(d, inr, vidx, ud));
-                return Some(vec![d]);
+                return Some(SmallVRegs::single(d));
             }
             // general discriminants: the niche variant's, else the untagged one's
             let mut d = ud;
@@ -558,15 +566,19 @@ pub fn emit_decode_tag(u: &Unit, f: &mut Func, b: u32, pos: u64, raw: Vec<VReg>,
                 push_at(f, b, pos, Inst::Sel(nd, c2, k, d));
                 d = nd;
             }
-            vec![d]
+            SmallVRegs::single(d)
         }
     })
 }
 
 /// The discriminant of the enum at `p + off` (layout `l`); `remap`: emit_decode_tag.
 pub fn emit_load_disc(u: &Unit, f: &mut Func, b: u32, pos: u64, p: VReg, off: i32, l: &Layout, adt: &crate::tcx::AdtT, remap: bool) -> Option<Vec<VReg>> {
+    emit_load_disc_regs(u, f, b, pos, p, off, l, adt, remap).map(SmallVRegs::into_vec)
+}
+
+pub(super) fn emit_load_disc_regs(u: &Unit, f: &mut Func, b: u32, pos: u64, p: VReg, off: i32, l: &Layout, adt: &crate::tcx::AdtT, remap: bool) -> Option<SmallVRegs> {
     if l.uninhabited { return None; }
-    let mut raw = Vec::new();
+    let mut raw = SmallVRegs::default();
     if let Some((toff, tmem)) = l.tag {
         let r = f.vreg(Cls::I);
         if matches!(tmem, Mem::Int(16, _)) {
@@ -579,7 +591,7 @@ pub fn emit_load_disc(u: &Unit, f: &mut Func, b: u32, pos: u64, p: VReg, off: i3
             raw.push(r);
         }
     }
-    emit_decode_tag(u, f, b, pos, raw, l, adt, remap)
+    emit_decode_tag_regs(u, f, b, pos, raw, l, adt, remap)
 }
 
 /// The tag store that marks the enum at `p + off` as variant `vi` (none for the untagged
@@ -640,9 +652,9 @@ pub fn decode_tag_const(u: &Unit, raw: i128, l: &Layout, adt: &crate::tcx::AdtT)
     use crate::layout::TagEnc;
     if l.uninhabited { return None; }
     Some(match l.enc {
-        TagEnc::Direct if adt.tag_pin.is_some() => {
+        TagEnc::Direct if adt.tag_pin().is_some() => {
             // the tags a live edit kept: the variant whose tag it is
-            let pin = adt.tag_pin.as_ref()?;
+            let pin = adt.tag_pin()?;
             let bytes = match l.tag {
                 Some((_, Mem::Int(n, _))) => n as u32,
                 _ => 8,
@@ -714,7 +726,7 @@ pub(super) fn glue_drop_enum(u: &mut Unit, f: &mut Func, cur: &mut u32, p: VReg,
     if l.tag.is_none() && !matches!(l.enc, crate::layout::TagEnc::Single(_)) {
         return;
     }
-    let Some(tag) = emit_load_disc(u, f, *cur, 0, p, 0, &l, &adt, false) else { return; };
+    let Some(tag) = emit_load_disc_regs(u, f, *cur, 0, p, 0, &l, &adt, false) else { return; };
     let join = f.block();
     for (vi, v) in adt.variants.iter().enumerate() {
         let fields: Vec<_> = (0..v.fields.len()).filter_map(|fi| {
@@ -762,7 +774,7 @@ pub(super) fn drop_glue_body(u: &mut Unit, f: &mut Func, cur: &mut u32, p: VReg,
             if let (Some(dtor), Some(td)) = (u.tcx.adt_destructor(d), u.tcx.lang_items.get(LangItem::Drop)) {
                 // Selection supplies the impl's substitutions; identity comes from adt_destructor.
                 {
-                    let trait_ref = relax_types::next_solver::TraitRef { def_id: td, args: vec![relax_types::consts::GenericArg::Type(t)] };
+                    let trait_ref = relax_types::next_solver::TraitRef::new(&u.tcx.tys, td, &[relax_types::consts::GenericArg::Type(t)]);
                     let selected = u.tcx.codegen_select_candidate(&u.prog, crate::tcx::TypingEnv::fully_monomorphized(&u.prog), trait_ref.clone()).unwrap_or_else(|error| panic!("established destructor dispatch failed for {trait_ref:?}: {error:?}"));
                     let relax_types::next_solver::select::ImplSource::UserDefined { args, .. } = selected else { panic!("destructor without impl") };
                     let mut iargs = Vec::new();
@@ -993,7 +1005,7 @@ pub fn shim_func(u: &Unit, shim: &ShimInstance, id: u32) -> Result<Func, String>
     let signature = u.tcx.fn_item_sig(&u.prog, def).ok_or_else(|| "shim has no signature".to_string())?;
     let norm = |t| u.tcx.normalize_erasing_late_bound_regions(&u.prog, crate::tcx::TypingEnv::fully_monomorphized(&u.prog), u.tcx.tys.subst_erasing_regions(t, &shim.args));
     let mut ps = Vec::new();
-    for &p in &signature.params { ps.push(norm(p)); }
+    for &p in signature.params(&u.tcx.tys) { ps.push(norm(p)); }
     let ret = norm(signature.ret);
     if matches!(shim.kind, ShimKind::VTable(_)) { ps[0] = u.tcx.tys.intern(TyKind::Ptr(true, ps[0])); }
     let body = Body::empty(def, shim.args.clone(), u.prog.def(def).file, ret);
@@ -1012,7 +1024,7 @@ pub fn shim_func(u: &Unit, shim: &ShimInstance, id: u32) -> Result<Func, String>
         vals.push((if by_ptr { Val::M(regs[0], 0) } else { Val::L(regs) }, p));
     }
     if matches!(shim.kind, ShimKind::ClosureOnce { track_caller: true, .. })
-        || matches!(shim.kind, ShimKind::VTable(_)) && signature.track_caller {
+        || matches!(shim.kind, ShimKind::VTable(_)) && signature.track_caller() {
         let p = l.f.vreg(Cls::I); l.f.params.push(p); l.caller_loc = Some(p);
     }
     let result = match shim.kind {
@@ -1062,7 +1074,7 @@ pub fn shim_func(u: &Unit, shim: &ShimInstance, id: u32) -> Result<Func, String>
             let tuple_address = l.place_addr(&match vals[1].0.clone() { Val::L(r) => Place::Regs(r), Val::M(a, o) => Place::Mem(a, o) }, tuple);
             let TyKind::Tuple(inputs) = l.kind(tuple) else { panic!("ClosureOnce shim tuple argument") };
             let mut call_args = Vec::new();
-            call_args.push((Val::L(vec![address]), u.tcx.tys.usize_));
+            call_args.push((Val::L(SmallVRegs::single(address)), u.tcx.tys.usize_));
             for i in 0..u.tcx.tys.list(inputs).len() {
                 let (place, ty) = l.project(&Place::Mem(tuple_address, 0), tuple, 0, i as u32);
                 call_args.push((l.read_place(&place, ty), ty));

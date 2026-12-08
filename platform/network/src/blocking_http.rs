@@ -149,6 +149,9 @@ pub struct Request {
     #[cfg(not(target_arch = "wasm32"))]
     url: String,
     headers: Vec<(String, String)>,
+    /// A caller's `User-Agent`, set only through [`Request::user_agent`].
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    user_agent: Option<String>,
     body: Vec<u8>,
     limits: Limits,
     cancel: CancelToken,
@@ -221,6 +224,7 @@ impl Request {
             #[cfg(not(target_arch = "wasm32"))]
             url,
             headers: Vec::new(),
+            user_agent: None,
             body: Vec::new(),
             limits: Limits::default(),
             cancel: CancelToken::new(),
@@ -237,6 +241,17 @@ impl Request {
             return Err(Error::InvalidHeader);
         }
         self.headers.push((name.to_string(), value.to_string()));
+        Ok(self)
+    }
+
+    /// Override the default `User-Agent` header with a validated ASCII value.
+    /// `Request::header("User-Agent", ...)` remains `Err(Error::ReservedHeader)`.
+    pub fn user_agent(mut self, value: &str) -> Result<Request, Error> {
+        if value.is_empty() || !value.is_ascii() {
+            return Err(Error::InvalidHeader);
+        }
+        validate_header_pair("User-Agent", value)?;
+        self.user_agent = Some(value.to_string());
         Ok(self)
     }
 
@@ -655,7 +670,7 @@ fn parse_status_line(line: &str) -> Result<u16, Error> {
 #[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 enum Transport {
     Plain(TcpStream),
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
     Tls(LinuxTls),
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     Tls(apple_tls::AppleTls),
@@ -667,7 +682,7 @@ impl Read for Transport {
         match self {
             Transport::Plain(s) => s.read(buf),
             #[cfg(any(
-                target_os = "linux",
+                all(target_os = "linux", not(makepad_os)),
                 target_os = "macos",
                 target_os = "ios",
                 target_os = "tvos"
@@ -683,7 +698,7 @@ impl Write for Transport {
         match self {
             Transport::Plain(s) => s.write(buf),
             #[cfg(any(
-                target_os = "linux",
+                all(target_os = "linux", not(makepad_os)),
                 target_os = "macos",
                 target_os = "ios",
                 target_os = "tvos"
@@ -695,7 +710,7 @@ impl Write for Transport {
         match self {
             Transport::Plain(s) => s.flush(),
             #[cfg(any(
-                target_os = "linux",
+                all(target_os = "linux", not(makepad_os)),
                 target_os = "macos",
                 target_os = "ios",
                 target_os = "tvos"
@@ -710,7 +725,7 @@ impl Transport {
     fn activity(&self) -> u64 {
         match self {
             Transport::Plain(_) => 0,
-            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "tvos"))]
+            #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "macos", target_os = "ios", target_os = "tvos"))]
             Transport::Tls(s) => s.activity(),
         }
     }
@@ -719,7 +734,7 @@ impl Transport {
         match self {
             Transport::Plain(s) => s.set_read_timeout(timeout),
             #[cfg(any(
-                target_os = "linux",
+                all(target_os = "linux", not(makepad_os)),
                 target_os = "macos",
                 target_os = "ios",
                 target_os = "tvos"
@@ -731,7 +746,7 @@ impl Transport {
         match self {
             Transport::Plain(s) => s.set_write_timeout(timeout),
             #[cfg(any(
-                target_os = "linux",
+                all(target_os = "linux", not(makepad_os)),
                 target_os = "macos",
                 target_os = "ios",
                 target_os = "tvos"
@@ -752,7 +767,7 @@ fn socket_fetch(req: &Request, url: &ParsedUrl, writer: &mut dyn Write) -> Resul
 #[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 fn connect(url: &ParsedUrl, cancel: &CancelToken, deadline: Instant) -> Result<Transport, Error> {
     if url.https {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(makepad_os)))]
         {
             return linux_tls_connect(url, cancel, deadline);
         }
@@ -761,7 +776,7 @@ fn connect(url: &ParsedUrl, cancel: &CancelToken, deadline: Instant) -> Result<T
             return apple_tls_connect(url, cancel, deadline);
         }
         #[cfg(not(any(
-            target_os = "linux",
+            all(target_os = "linux", not(makepad_os)),
             target_os = "macos",
             target_os = "ios",
             target_os = "tvos"
@@ -775,7 +790,7 @@ fn connect(url: &ParsedUrl, cancel: &CancelToken, deadline: Instant) -> Result<T
     }
 }
 
-#[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+#[cfg(all(target_os = "linux", not(makepad_os), not(target_arch = "wasm32")))]
 fn linux_tls_connect(
     url: &ParsedUrl,
     cancel: &CancelToken,
@@ -942,7 +957,7 @@ fn tcp_connect_plain(
     }
 }
 
-#[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+#[cfg(all(target_os = "linux", not(makepad_os), not(target_arch = "wasm32")))]
 mod linux_tls {
     use super::{check_watch, remaining, Error, IO_SLICE};
     use std::ffi::{c_char, c_int, c_long, c_ulong, c_void, CString};
@@ -974,8 +989,8 @@ mod linux_tls {
         _private: [u8; 0],
     }
 
-    #[link(name = "ssl")]
-    #[link(name = "crypto")]
+    #[cfg_attr(not(feature = "makepados"), link(name = "ssl"))]
+    #[cfg_attr(not(feature = "makepados"), link(name = "crypto"))]
     unsafe extern "C" {
         fn TLS_client_method() -> *const SSL_METHOD;
         fn SSL_CTX_new(method: *const SSL_METHOD) -> *mut SSL_CTX;
@@ -1214,7 +1229,7 @@ mod linux_tls {
     }
 }
 
-#[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+#[cfg(all(target_os = "linux", not(makepad_os), not(target_arch = "wasm32")))]
 use linux_tls::LinuxTls;
 
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
@@ -1518,7 +1533,7 @@ fn write_request(
     head.push_str(" HTTP/1.1\r\nHost: ");
     head.push_str(&host_header(url));
     head.push_str("\r\nUser-Agent: ");
-    head.push_str(USER_AGENT);
+    head.push_str(req.user_agent.as_deref().unwrap_or(USER_AGENT));
     head.push_str("\r\nAccept-Encoding: identity\r\nConnection: close\r\n");
     if !header_names_contain(&req.headers, "accept") {
         head.push_str("Accept: */*\r\n");
@@ -2212,7 +2227,7 @@ fn winhttp_fetch(req: &Request, url: &ParsedUrl, writer: &mut dyn std::io::Write
     if !url.https && !is_literal_loopback_host(&url.host) {
         return Err(Error::CleartextForbidden);
     }
-    let user_agent = wide_null(USER_AGENT);
+    let user_agent = wide_null(req.user_agent.as_deref().unwrap_or(USER_AGENT));
     let session = unsafe {
         WinHttpOpen(
             user_agent.as_ptr(),
@@ -2629,5 +2644,59 @@ mod apple_read_tests {
         assert_eq!(n, 7);
         let eof = map_apple_read(errSSLClosedGraceful, 0).expect("eof");
         assert_eq!(eof, 0);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod user_agent_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    /// Serve one request on loopback and hand back its `User-Agent` value.
+    fn served_user_agent(req: impl FnOnce(String) -> Request) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/ua", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap() == 1 {
+                head.push(byte[0]);
+            }
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            let head = String::from_utf8(head).unwrap();
+            let values: Vec<&str> = head
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .filter(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+                .map(|(_, value)| value.trim())
+                .collect();
+            assert_eq!(values.len(), 1, "exactly one User-Agent header: {head}");
+            values[0].to_string()
+        });
+        let response = request_no_redirect(req(url)).expect("loopback response");
+        assert_eq!(response.status, 200);
+        server.join().unwrap()
+    }
+
+    #[test]
+    fn user_agent_override_and_validation() {
+        let sent = served_user_agent(|url| Request::get(url).user_agent("MakepadMail/0.1").unwrap());
+        assert_eq!(sent, "MakepadMail/0.1", "the override reaches the wire");
+        let sent = served_user_agent(Request::get);
+        assert_eq!(sent, USER_AGENT, "no override keeps the default");
+        for bad in ["bad\r\nheader", "", "tab\tinside", "caf\u{e9}"] {
+            assert_eq!(
+                Request::get("http://127.0.0.1/").user_agent(bad).err(),
+                Some(Error::InvalidHeader),
+                "{bad:?} is refused"
+            );
+        }
+        assert_eq!(
+            Request::get("http://127.0.0.1/").header("User-Agent", "x").err(),
+            Some(Error::ReservedHeader),
+            "the generic header path stays closed"
+        );
     }
 }

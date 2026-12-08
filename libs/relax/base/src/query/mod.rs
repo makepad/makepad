@@ -21,7 +21,7 @@ pub use once::init_once;
 pub use dep_graph::{context_ptr, swap_context};
 
 use crate::fxhash::HashMap;
-use dep_graph::{DepGraph, TaskDeps, TaskGuard, TaskReads};
+use dep_graph::{AnonIndex, DepGraph, TaskDeps, TaskGuard, TaskReads};
 use job::{ActiveJob, QueryJob, QueryLatch, WaitGuard};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -70,6 +70,7 @@ pub struct QueryEngine {
     state: Mutex<State>,
     task_reads: Mutex<Vec<TaskReads>>,
     empty_anon: std::sync::OnceLock<DepNodeIndex>,
+    anon_index: std::sync::OnceLock<AnonIndex>,
 }
 
 thread_local! {
@@ -90,7 +91,14 @@ impl Default for QueryEngine {
 
 impl QueryEngine {
     pub fn new() -> Self {
-        Self { id: next_id(), revision: 1, state: Mutex::new(State::default()), task_reads: Mutex::new(Vec::new()), empty_anon: Default::default() }
+        Self {
+            id: next_id(),
+            revision: 1,
+            state: Mutex::new(State::default()),
+            task_reads: Mutex::new(Vec::new()),
+            empty_anon: Default::default(),
+            anon_index: Default::default(),
+        }
     }
 
     /// Exact backing capacities for the graph's compact stores. Called by the
@@ -99,6 +107,10 @@ impl QueryEngine {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut lines = state.graph.mem_lines();
         lines.push((format!("query jobs ({} active)", state.jobs.len()), dep_graph::map_bytes(&state.jobs)));
+        // A cold anon insertion takes its shard lock before it takes state.
+        drop(state);
+        let (nodes, bytes) = self.anon_index.get().map_or((0, 0), AnonIndex::mem_stats);
+        lines.push((format!("query graph anon ({nodes})"), bytes as u64));
         for (name, bytes) in &mut lines { name.push_str(&format!("; bytes={bytes}")); }
         lines
     }
@@ -145,6 +157,9 @@ impl QueryEngine {
             return Ok(());
         }
         self.revision = self.revision.checked_add(1).expect("query revision limit");
+        if let Some(anon) = self.anon_index.get_mut() {
+            anon.clear_for_new_revision();
+        }
         state.graph.set_fingerprint(index, self.revision, fingerprint);
         state.graph.compact();
         Ok(())
@@ -206,18 +221,18 @@ impl QueryEngine {
         let result = op();
         let mut index = None;
         task.with_reads(&mut |reads| {
-            // rustc_middle dep_graph/graph.rs: zero/single-read tasks reuse a node.
-            // intern_anon already gives the empty set revision-independent identity.
-            let intern = || {
-                crate::solver_work::count(crate::solver_work::ANON_LOCKS);
-                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let index = state.graph.intern_anon(self.revision, reads);
-                index
-            };
             index = Some(match reads {
                 [only] => DepNodeIndex(*only),
-                [] => *self.empty_anon.get_or_init(intern),
-                _ => intern(),
+                [] => *self.empty_anon.get_or_init(|| {
+                    crate::solver_work::count(crate::solver_work::ANON_LOCKS);
+                    let (key, _) = dep_graph::anon_fingerprint(0, &[]);
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.graph.push_anon(0, key, &[])
+                }),
+                _ => self.anon_index.get_or_init(AnonIndex::new).intern(self.revision, reads, |key| {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.graph.push_anon(self.revision, key, reads)
+                }),
             });
         });
         drop(task);

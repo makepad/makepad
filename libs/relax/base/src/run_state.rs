@@ -54,6 +54,30 @@ pub enum Mode {
     Update,
 }
 
+/// Where the loader's own update is, as the update view and the boot field say it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HostUpdatePhase {
+    #[default]
+    Offered,
+    Building,
+    Restarting,
+    Failed,
+    CannotBuild,
+}
+
+/// The loader's own update: its phase and what cargo said last of its build.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostUpdate {
+    pub phase: HostUpdatePhase,
+    pub done: u32,
+    pub total: u32,
+    pub building: String,
+    pub waiting: String,
+    pub elapsed_secs: u64,
+    /// Actionable guidance when `CannotBuild`, or short summary on `Failed`.
+    pub detail: String,
+}
+
 /// Target-neutral snapshot consumed by native run presenters.
 #[derive(Clone, Debug, Default)]
 pub struct State {
@@ -77,6 +101,8 @@ pub struct State {
     pub domain: String,
     pub can_retry: bool,
     pub can_restart: bool,
+    /// The loader's own update, while one is offered or on its way.
+    pub host_update: Option<HostUpdate>,
 }
 
 #[derive(Clone, Debug)]
@@ -99,6 +125,13 @@ pub enum Event {
     /// The loader's own library changed: compilation waits for an explicitly accepted update.
     UpdateReady {
         domain: Option<u32>,
+        message: String,
+    },
+    /// Host loader build phase or Cargo progress changed; observers refresh from `reload::host`.
+    HostUpdate,
+    /// Cold boot detected a stale loader and automatically started rebuilding it
+    /// while keeping the boot Ignition Field active (no click required).
+    BootUpdating {
         message: String,
     },
     /// The final outcome of a live edit. Only a completely applied patch clears

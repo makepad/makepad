@@ -78,7 +78,7 @@ fn check_crate(prog: &Program, tcx: &Tcx, k: u32, errors: &mut Vec<String>) {
         // (the program's macro table holds the crate's `macro_rules!`, expanded ones included)
         for defs in prog.macros.defs.values() {
             for d in defs.iter().filter(|d| d.exported && d.builtin == 0 && !d.def_file.is_empty()) {
-                let Some(file) = prog.file_paths.iter().position(|p| *p == d.def_file) else { continue };
+                let Some(file) = prog.current_file_by_path(&d.def_file, Some(k)) else { continue };
                 if prog.file_crate.get(file).copied() != Some(k) || d.def_pos >= prog.files[file].src_len { continue; }
                 errors.push(prog.record_error(file as u32, d.def_pos, "resolve", "cannot export macro_rules! macros from a `proc-macro` crate type currently".to_string()));
             }
@@ -92,7 +92,7 @@ fn check_crate(prog: &Program, tcx: &Tcx, k: u32, errors: &mut Vec<String>) {
     for i in 0..prog.defs.len() {
         let did = DefId(i as u32);
         let def = prog.def(did);
-        if def.krate != k || prog.item_defs.get(&(def.file, def.item.0)) != Some(&did) { continue; }
+        if def.krate != k || !prog.is_live_def(did) || prog.item_defs.get(&(def.file, def.item.0)) != Some(&did) { continue; }
         if matches!(def.kind, DefKind::AssocFn | DefKind::AssocConst | DefKind::AssocTy | DefKind::Variant) { continue; }
         let f = &prog.files[def.file as usize];
         if def.file != root_file && f.src_len == 0 { continue; }
@@ -182,15 +182,15 @@ fn token_stream_ty(prog: &Program, tcx: &Tcx) -> Option<crate::types::TyId> {
 fn signature_ok(prog: &Program, tcx: &Tcx, d: DefId, ts: crate::types::TyId, kind: Kind) -> bool {
     use crate::next_solver::fulfill::ObligationCtxt;
     let Some(sig) = tcx.fn_sig(prog, d) else { return true };
-    if sig.params.iter().chain(std::iter::once(&sig.ret)).any(|&t| tcx.tys.has_error(t)) { return true; }
+    if sig.params(&tcx.tys).iter().chain(std::iter::once(&sig.ret)).any(|&t| tcx.tys.has_error(t)) { return true; }
     let header = &sig.header;
     let inputs = if kind == Kind::Attr { 2 } else { 1 };
-    if header.safety != Safety::Safe || header.abi != Abi::Rust || header.c_variadic || sig.params.len() != inputs { return false; }
+    if header.safety != Safety::Safe || header.abi != Abi::Rust || header.c_variadic || sig.params(&tcx.tys).len() != inputs { return false; }
     let infcx = crate::infer::InferCtxt::for_item(tcx, prog, crate::tcx::TypingMode::non_body_analysis(), d);
     let env = tcx.intern_param_env(crate::next_solver::ParamEnv { clauses: Vec::new().into() });
     let fresh = infcx.fresh_args_for_item(prog, d);
     let mut ocx = ObligationCtxt::new(&infcx, prog);
-    for &t in sig.params.iter().chain(std::iter::once(&sig.ret)) {
+    for &t in sig.params(&tcx.tys).iter().chain(std::iter::once(&sig.ret)) {
         let t = crate::next_solver::dyn_compatibility::liberate_late_bound_regions(tcx, d, t);
         let t = tcx.instantiate_ty(prog, d, &fresh, t);
         let Ok(t) = ocx.deeply_normalize_ty(&env, t) else { return true };

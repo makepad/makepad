@@ -11,6 +11,8 @@ use std::cell::RefCell;
 use crate::mir::visit::Visitor;
 
 struct BodyElaborator<'a> {
+    /// The body's projections (the move paths' places live there).
+    projs: &'a ProjTable,
     data: &'a MoveData,
     inits: &'a BitSet,
     uninits: &'a BitSet,
@@ -35,7 +37,7 @@ impl DropElaborator for BodyElaborator<'_> {
         match mode { DropFlagMode::Shallow => clear(path), DropFlagMode::Deep => on_all_children_bits(self.data, path, &mut clear) }
     }
     fn subpath(&self, path: usize, projection: &PlaceElem) -> Option<usize> {
-        move_path_children_matching(self.data, path, &mut |elem| match (elem, projection) {
+        move_path_children_matching(self.projs, self.data, path, &mut |elem| match (elem, projection) {
             (PlaceElem::Field(a, _), PlaceElem::Field(b, _)) => a == b,
             (PlaceElem::Downcast(_, a), PlaceElem::Downcast(_, b)) => a == b,
             (PlaceElem::Deref, PlaceElem::Deref) => true,
@@ -109,11 +111,11 @@ pub fn elaborate_drops(body: &mut Body, provider: &dyn DropProvider) -> Result<(
         let term = block.terminator.as_ref().unwrap();
         let TerminatorKind::Drop { place, .. } = &term.kind else { continue; };
         ic.seek_before_primary_effect(term_loc(body, bb)); uc.seek_before_primary_effect(term_loc(body, bb));
-        match data.rev_lookup.find(place) {
+        match data.rev_lookup.find(&body.projs, place) {
             LookupResult::Exact(path) => on_all_children_bits(&data, path, &mut |p| {
                 if ic.get().contains(p) && uc.get().contains(p) && flags[p].is_none() { flags[p] = Some(patch.temp(bool_ty, term.source_info)); }
             }),
-            LookupResult::Parent(Some(parent)) if !matches!(body.local_decls[place.local.0 as usize].local_info, LocalInfo::DerefTemp) => {
+            LookupResult::Parent(Some(parent)) if !body.local_decls.is_deref_temp(place.local) => {
                 if uc.get().contains(parent) { return Err(DropError::InvalidMir("drop of uninitialized untracked place")); }
             }
             _ => (),
@@ -127,13 +129,13 @@ pub fn elaborate_drops(body: &mut Body, provider: &dyn DropProvider) -> Result<(
         if !inits.is_reachable(bb) || !provider.needs_drop(ty)? {
             patch.terminator(bb, TerminatorKind::Goto { target: *target }); continue;
         }
-        match data.rev_lookup.find(place) {
+        match data.rev_lookup.find(&body.projs, place) {
             LookupResult::Exact(path) => {
                 ic.seek_before_primary_effect(term_loc(body, bb)); uc.seek_before_primary_effect(term_loc(body, bb));
                 let unwind = if block.is_cleanup { Unwind::InCleanup } else { Unwind::To(patch.exit(*unwind, term.source_info)) };
-                let policy = BodyElaborator { data: &data, inits: ic.get(), uninits: uc.get(), flags: &flags, bool_ty };
+                let policy = BodyElaborator { projs: &body.projs, data: &data, inits: ic.get(), uninits: uc.get(), flags: &flags, bool_ty };
                 let mut cx = DropCtxt { body, provider, elaborator: &policy, patch: &mut patch };
-                cx.elaborate(&DropSite { place: place.clone(), path, succ: *target, unwind, source: term.source_info }, bb)?;
+                cx.elaborate(&DropSite { place: *place, path, succ: *target, unwind, source: term.source_info }, bb)?;
             }
             LookupResult::Parent(Some(_)) => {
                 if !replace || block.is_cleanup { return Err(DropError::InvalidMir("untracked drop must be a replacement")); }
@@ -152,7 +154,7 @@ pub fn elaborate_drops(body: &mut Body, provider: &dyn DropProvider) -> Result<(
     // These identity blocks can be queued after analysis in the same patch.
     let mut preds = Predecessors(vec![0; body.basic_blocks.len()]);
     for (i, block) in body.basic_blocks.iter().enumerate() {
-        preds.visit_terminator(block.terminator.as_ref().unwrap(), term_loc(body, BasicBlock(i as u32)));
+        preds.visit_terminator(&body.projs, block.terminator.as_ref().unwrap(), term_loc(body, BasicBlock(i as u32)));
     }
     for (i, block) in body.basic_blocks.iter().enumerate() {
         let term = block.terminator.as_ref().unwrap();
@@ -166,7 +168,7 @@ pub fn elaborate_drops(body: &mut Body, provider: &dyn DropProvider) -> Result<(
                 patch.terminator(BasicBlock(i as u32), kind);
             }
             let loc = Location { block: target, statement_index: 0 };
-            on_lookup_result_bits(&data, data.rev_lookup.find(destination), &mut |p| set_flag(&mut patch, &flags, bool_ty, loc, p, DropFlagState::Present));
+            on_lookup_result_bits(&data, data.rev_lookup.find(&body.projs, destination), &mut |p| set_flag(&mut patch, &flags, bool_ty, loc, p, DropFlagState::Present));
         }
     }
     drop_flag_effects_for_function_entry(body, &data, &mut |p, state| set_flag(&mut patch, &flags, bool_ty, entry, p, state));
@@ -180,7 +182,7 @@ pub fn elaborate_drops(body: &mut Body, provider: &dyn DropProvider) -> Result<(
         if let TerminatorKind::Call { destination, target: Some(_), unwind, .. } = &block.terminator.as_ref().unwrap().kind {
             if !matches!(unwind, UnwindAction::Cleanup(_)) {
                 let loc = term_loc(body, bb);
-                on_lookup_result_bits(&data, data.rev_lookup.find(destination), &mut |p| set_flag(&mut patch, &flags, bool_ty, loc, p, DropFlagState::Present));
+                on_lookup_result_bits(&data, data.rev_lookup.find(&body.projs, destination), &mut |p| set_flag(&mut patch, &flags, bool_ty, loc, p, DropFlagState::Present));
             }
         }
     }

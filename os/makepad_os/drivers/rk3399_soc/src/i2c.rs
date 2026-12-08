@@ -1,0 +1,491 @@
+//! Rockchip RK3x I2C master (polled), and the DHO900's power chips on it: the RK808 PMIC and
+//! the SYR827/SYR828 CPU-cluster buck regulators.
+//!
+//! A transfer runs in phases the controller reports in `IPD`: START, then up to 32 bytes
+//! moved per `MTXCNT`/`MRXCNT` write (MBTF/MBRF), then STOP. A NAK sets NAKRCV.
+
+use crate::mmio::{poll_until, MmioSpace};
+use crate::{SocError, SocResult};
+
+pub const I2C0_BASE: u64 = 0xFF3C_0000;
+pub const I2C2_BASE: u64 = 0xFF12_0000;
+
+pub const CON: u64 = 0x00;
+pub const CLKDIV: u64 = 0x04;
+pub const MRXADDR: u64 = 0x08;
+pub const MRXRADDR: u64 = 0x0C;
+pub const MTXCNT: u64 = 0x10;
+pub const MRXCNT: u64 = 0x14;
+pub const IEN: u64 = 0x18;
+pub const IPD: u64 = 0x1C;
+pub const FCNT: u64 = 0x20;
+pub const TXDATA0: u64 = 0x100;
+pub const RXDATA0: u64 = 0x200;
+
+pub const CON_EN: u32 = 1 << 0;
+pub const CON_MOD_TX: u32 = 0 << 1;
+/// Transmit the address (and register) in `MRXADDR`/`MRXRADDR`, then receive.
+pub const CON_MOD_TRX: u32 = 1 << 1;
+pub const CON_MOD_RX: u32 = 2 << 1;
+pub const CON_START: u32 = 1 << 3;
+pub const CON_STOP: u32 = 1 << 4;
+/// NAK the last received byte (the end of a read).
+pub const CON_LASTACK: u32 = 1 << 5;
+/// Stop the transfer when a NAK is received.
+pub const CON_ACTACK: u32 = 1 << 6;
+
+pub const IPD_MBTF: u32 = 1 << 2;
+pub const IPD_MBRF: u32 = 1 << 3;
+pub const IPD_START: u32 = 1 << 4;
+pub const IPD_STOP: u32 = 1 << 5;
+pub const IPD_NAKRCV: u32 = 1 << 6;
+pub const IPD_ALL: u32 = 0x7F;
+/// Address-valid bit of `MRXADDR` / `MRXRADDR` (low byte only).
+pub const ADDR_VALID_LOW: u32 = 1 << 24;
+
+/// Bytes the data registers hold per phase.
+pub const FIFO_BYTES: usize = 32;
+const TIMEOUT_US: u64 = 20_000;
+
+/// Register-level access to I2C targets, so chip helpers work over any bus (and a mock).
+pub trait I2cBus {
+    /// Writes `data` to register `reg` of 7-bit target `addr`.
+    fn write_reg(&mut self, addr: u8, reg: u8, data: &[u8]) -> SocResult<()>;
+    /// Reads `buf.len()` bytes from register `reg` on.
+    fn read_reg(&mut self, addr: u8, reg: u8, buf: &mut [u8]) -> SocResult<()>;
+
+    fn read_u8(&mut self, addr: u8, reg: u8) -> SocResult<u8> {
+        let mut b = [0u8];
+        self.read_reg(addr, reg, &mut b)?;
+        Ok(b[0])
+    }
+    fn write_u8(&mut self, addr: u8, reg: u8, v: u8) -> SocResult<()> {
+        self.write_reg(addr, reg, &[v])
+    }
+    fn update_u8(&mut self, addr: u8, reg: u8, mask: u8, v: u8) -> SocResult<()> {
+        let old = self.read_u8(addr, reg)?;
+        self.write_u8(addr, reg, (old & !mask) | (v & mask))
+    }
+}
+
+/// `(divl, divh)` for `CLKDIV`: SCL low lasts `8 * (divl + 1)` input clocks and high
+/// `8 * (divh + 1)`, so the rate is `clk / (8 * (divl + divh + 2))`, rounded down to at most
+/// `scl_hz`. Low takes the extra count (the I2C spec wants a longer low phase).
+pub fn clk_divisors(clk_hz: u64, scl_hz: u64) -> SocResult<(u16, u16)> {
+    if scl_hz == 0 || clk_hz < 16 * scl_hz {
+        return Err(SocError::InvalidArg);
+    }
+    let n = clk_hz.div_ceil(8 * scl_hz); // divl + divh + 2
+    let sum = n - 2;
+    let divh = sum / 2;
+    let divl = sum - divh;
+    if divl > 0xFFFF {
+        return Err(SocError::InvalidArg);
+    }
+    Ok((divl as u16, divh as u16))
+}
+
+pub fn scl_rate(clk_hz: u64, divl: u16, divh: u16) -> u64 {
+    clk_hz / (8 * (u64::from(divl) + u64::from(divh) + 2))
+}
+
+pub struct I2c<M: MmioSpace> {
+    mmio: M,
+    base: u64,
+}
+
+impl<M: MmioSpace> I2c<M> {
+    pub fn new(mmio: M, base: u64) -> Self {
+        Self { mmio, base }
+    }
+
+    fn r(&self, off: u64) -> u32 {
+        self.mmio.read32(self.base + off)
+    }
+    fn w(&self, off: u64, v: u32) {
+        self.mmio.write32(self.base + off, v)
+    }
+
+    /// Programs the bus rate from the controller's input clock; returns the SCL rate reached.
+    pub fn init(&mut self, clk_hz: u64, scl_hz: u64) -> SocResult<u64> {
+        let (divl, divh) = clk_divisors(clk_hz, scl_hz)?;
+        self.w(CON, 0);
+        self.w(IEN, 0);
+        self.w(IPD, IPD_ALL);
+        self.w(CLKDIV, (u32::from(divh) << 16) | u32::from(divl));
+        Ok(scl_rate(clk_hz, divl, divh))
+    }
+
+    fn wait(&self, bits: u32) -> SocResult<u32> {
+        let mut seen = 0;
+        poll_until(&self.mmio, TIMEOUT_US, || {
+            seen = self.r(IPD);
+            seen & (bits | IPD_NAKRCV) != 0
+        })?;
+        self.w(IPD, seen & (bits | IPD_NAKRCV));
+        if seen & IPD_NAKRCV != 0 {
+            return Err(SocError::Nak);
+        }
+        Ok(seen)
+    }
+
+    fn start(&self, mode: u32) -> SocResult<()> {
+        self.w(IPD, IPD_ALL);
+        self.w(CON, CON_EN | mode | CON_START | CON_ACTACK);
+        self.wait(IPD_START).map(|_| ())
+    }
+
+    fn stop(&self) {
+        self.w(CON, CON_EN | CON_STOP);
+        let ok = self.wait(IPD_STOP).is_ok();
+        self.w(CON, 0);
+        if !ok {
+            // Nothing more to do: the next start resets the state machine.
+            self.w(IPD, IPD_ALL);
+        }
+    }
+
+    fn load_tx(&self, bytes: &[u8]) {
+        for (i, chunk) in bytes.chunks(4).enumerate() {
+            let mut word = [0u8; 4];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.w(TXDATA0 + i as u64 * 4, u32::from_le_bytes(word));
+        }
+        self.w(MTXCNT, bytes.len() as u32);
+    }
+
+    fn transmit(&self, addr: u8, reg: u8, data: &[u8]) -> SocResult<()> {
+        self.start(CON_MOD_TX)?;
+        // The first phase carries the address byte and the register.
+        let mut first = [0u8; FIFO_BYTES];
+        first[0] = addr << 1;
+        first[1] = reg;
+        let n = data.len().min(FIFO_BYTES - 2);
+        first[2..2 + n].copy_from_slice(&data[..n]);
+        self.w(CON, CON_EN | CON_MOD_TX | CON_ACTACK);
+        self.load_tx(&first[..2 + n]);
+        self.wait(IPD_MBTF)?;
+        for chunk in data[n..].chunks(FIFO_BYTES) {
+            self.load_tx(chunk);
+            self.wait(IPD_MBTF)?;
+        }
+        Ok(())
+    }
+
+    fn receive(&self, addr: u8, reg: u8, buf: &mut [u8]) -> SocResult<()> {
+        self.w(MRXADDR, ((u32::from(addr) << 1) | 1) | ADDR_VALID_LOW);
+        self.w(MRXRADDR, u32::from(reg) | ADDR_VALID_LOW);
+        self.start(CON_MOD_TRX)?;
+        let total = buf.len();
+        let mut done = 0;
+        for chunk in buf.chunks_mut(FIFO_BYTES) {
+            let mode = if done == 0 { CON_MOD_TRX } else { CON_MOD_RX };
+            let last = if done + chunk.len() == total { CON_LASTACK } else { 0 };
+            self.w(CON, CON_EN | mode | last | CON_ACTACK);
+            self.w(MRXCNT, chunk.len() as u32);
+            self.wait(IPD_MBRF)?;
+            for (i, b) in chunk.iter_mut().enumerate() {
+                *b = (self.r(RXDATA0 + (i / 4) as u64 * 4) >> ((i % 4) * 8)) as u8;
+            }
+            done += chunk.len();
+        }
+        Ok(())
+    }
+}
+
+impl<M: MmioSpace> I2cBus for I2c<M> {
+    fn write_reg(&mut self, addr: u8, reg: u8, data: &[u8]) -> SocResult<()> {
+        if addr > 0x7F {
+            return Err(SocError::InvalidArg);
+        }
+        let r = self.transmit(addr, reg, data);
+        self.stop();
+        r
+    }
+
+    fn read_reg(&mut self, addr: u8, reg: u8, buf: &mut [u8]) -> SocResult<()> {
+        if addr > 0x7F || buf.is_empty() {
+            return Err(SocError::InvalidArg);
+        }
+        let r = self.receive(addr, reg, buf);
+        self.stop();
+        r
+    }
+}
+
+/// Rockchip RK808 PMIC at 0x1B on I2C0.
+pub mod rk808 {
+    use super::I2cBus;
+    use crate::{SocError, SocResult};
+
+    pub const ADDR: u8 = 0x1B;
+    pub const DCDC_EN_REG: u8 = 0x23;
+    pub const LDO_EN_REG: u8 = 0x24;
+    pub const BUCK1_ON_VSEL: u8 = 0x2F;
+    pub const BUCK2_ON_VSEL: u8 = 0x33;
+    pub const LDO1_ON_VSEL: u8 = 0x3B;
+    pub const DEVCTRL_REG: u8 = 0x4B;
+    /// BUCK1/BUCK2: 712.5 mV + 12.5 mV per step, 6 bits (up to 1.5 V).
+    pub const BUCK_MIN_UV: u32 = 712_500;
+    pub const BUCK_STEP_UV: u32 = 12_500;
+    pub const BUCK_SEL_MAX: u8 = 63;
+
+    pub fn buck_enabled(bus: &mut impl I2cBus, buck: u8) -> SocResult<bool> {
+        if !(1..=4).contains(&buck) {
+            return Err(SocError::InvalidArg);
+        }
+        Ok(bus.read_u8(ADDR, DCDC_EN_REG)? & (1 << (buck - 1)) != 0)
+    }
+
+    pub fn ldo_enabled(bus: &mut impl I2cBus, ldo: u8) -> SocResult<bool> {
+        if !(1..=8).contains(&ldo) {
+            return Err(SocError::InvalidArg);
+        }
+        Ok(bus.read_u8(ADDR, LDO_EN_REG)? & (1 << (ldo - 1)) != 0)
+    }
+
+    fn buck_reg(buck: u8) -> SocResult<u8> {
+        match buck {
+            1 => Ok(BUCK1_ON_VSEL),
+            2 => Ok(BUCK2_ON_VSEL),
+            _ => Err(SocError::InvalidArg),
+        }
+    }
+
+    pub fn buck_voltage_uv(bus: &mut impl I2cBus, buck: u8) -> SocResult<u32> {
+        let sel = bus.read_u8(ADDR, buck_reg(buck)?)? & 0x3F;
+        Ok(BUCK_MIN_UV + u32::from(sel) * BUCK_STEP_UV)
+    }
+
+    /// Sets BUCK1 or BUCK2 to the lowest step at or above `uv`, within `[min_uv, max_uv]` (the
+    /// rail's safe window, which the caller knows from the board).
+    pub fn set_buck_voltage_uv(bus: &mut impl I2cBus, buck: u8, uv: u32, min_uv: u32, max_uv: u32) -> SocResult<u32> {
+        if uv < min_uv || uv > max_uv || uv < BUCK_MIN_UV {
+            return Err(SocError::InvalidArg);
+        }
+        let sel = (uv - BUCK_MIN_UV).div_ceil(BUCK_STEP_UV);
+        let got = BUCK_MIN_UV + sel * BUCK_STEP_UV;
+        if sel > u32::from(BUCK_SEL_MAX) || got > max_uv {
+            return Err(SocError::InvalidArg);
+        }
+        bus.update_u8(ADDR, buck_reg(buck)?, 0x3F, sel as u8)?;
+        Ok(got)
+    }
+}
+
+/// Silergy SYR827 (0x40, A72 cluster) and SYR828 (0x41, GPU) buck regulators.
+pub mod syr82x {
+    use super::I2cBus;
+    use crate::{SocError, SocResult};
+
+    pub const ADDR_SYR827: u8 = 0x40;
+    pub const ADDR_SYR828: u8 = 0x41;
+    pub const VSEL0: u8 = 0x00;
+    pub const VSEL1: u8 = 0x01;
+    pub const CONTROL: u8 = 0x02;
+    pub const ID1: u8 = 0x03;
+    pub const ID2: u8 = 0x04;
+    pub const MONITOR: u8 = 0x05;
+    pub const VSEL_BUCK_EN: u8 = 1 << 7;
+    pub const VSEL_NSEL_MASK: u8 = 0x3F;
+    pub const MIN_UV: u32 = 712_500;
+    pub const STEP_UV: u32 = 12_500;
+
+    /// `(ID1, ID2)`: vendor/die and revision.
+    pub fn id(bus: &mut impl I2cBus, addr: u8) -> SocResult<(u8, u8)> {
+        Ok((bus.read_u8(addr, ID1)?, bus.read_u8(addr, ID2)?))
+    }
+
+    /// The output voltage `vsel` (VSEL0 or VSEL1) selects, and whether the buck is on.
+    pub fn voltage_uv(bus: &mut impl I2cBus, addr: u8, vsel: u8) -> SocResult<(u32, bool)> {
+        if vsel > VSEL1 {
+            return Err(SocError::InvalidArg);
+        }
+        let v = bus.read_u8(addr, vsel)?;
+        Ok((MIN_UV + u32::from(v & VSEL_NSEL_MASK) * STEP_UV, v & VSEL_BUCK_EN != 0))
+    }
+
+    /// Sets the voltage of `vsel` to the lowest step at or above `uv`, within the caller's safe
+    /// window, keeping the enable bit as it was.
+    pub fn set_voltage_uv(bus: &mut impl I2cBus, addr: u8, vsel: u8, uv: u32, min_uv: u32, max_uv: u32) -> SocResult<u32> {
+        if vsel > VSEL1 || uv < min_uv || uv > max_uv || uv < MIN_UV {
+            return Err(SocError::InvalidArg);
+        }
+        let sel = (uv - MIN_UV).div_ceil(STEP_UV);
+        let got = MIN_UV + sel * STEP_UV;
+        if sel > u32::from(VSEL_NSEL_MASK) || got > max_uv {
+            return Err(SocError::InvalidArg);
+        }
+        bus.update_u8(addr, vsel, VSEL_NSEL_MASK, sel as u8)?;
+        Ok(got)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mmio::{MockDevice, MockMmio, MockRegs};
+    use std::collections::BTreeMap;
+    use std::vec::Vec;
+
+    /// An I2C bus with register-file targets, behind an RK3x controller at `I2C0_BASE`.
+    #[derive(Default)]
+    struct Bus {
+        targets: BTreeMap<u8, [u8; 256]>,
+        /// Register pointer of the target being written, after the TX address phase.
+        tx: Option<(u8, u8)>,
+        rx_ptr: Option<(u8, u8)>,
+        stops: u32,
+    }
+
+    impl MockDevice for Bus {
+        fn write(&mut self, regs: &mut MockRegs, addr: u64, v: u32) -> bool {
+            let ipd = I2C0_BASE + IPD;
+            match addr - I2C0_BASE {
+                IPD => {
+                    regs.set(ipd, regs.get(ipd) & !v);
+                    return true;
+                }
+                CON => {
+                    if v & CON_START != 0 {
+                        regs.set(ipd, regs.get(ipd) | IPD_START);
+                        self.tx = None;
+                        self.rx_ptr = None;
+                    }
+                    if v & CON_STOP != 0 {
+                        regs.set(ipd, regs.get(ipd) | IPD_STOP);
+                        self.stops += 1;
+                    }
+                }
+                MTXCNT => {
+                    let n = v as usize;
+                    let bytes: Vec<u8> = (0..n).map(|i| (regs.get(I2C0_BASE + TXDATA0 + (i / 4) as u64 * 4) >> ((i % 4) * 8)) as u8).collect();
+                    let mut it = bytes.into_iter();
+                    if self.tx.is_none() {
+                        let target = it.next().unwrap() >> 1;
+                        if !self.targets.contains_key(&target) {
+                            regs.set(ipd, regs.get(ipd) | IPD_NAKRCV);
+                            return false;
+                        }
+                        let reg = it.next().unwrap();
+                        self.tx = Some((target, reg));
+                    }
+                    let (target, mut reg) = self.tx.unwrap();
+                    for b in it {
+                        self.targets.get_mut(&target).unwrap()[reg as usize] = b;
+                        reg = reg.wrapping_add(1);
+                    }
+                    self.tx = Some((target, reg));
+                    regs.set(ipd, regs.get(ipd) | IPD_MBTF);
+                }
+                MRXCNT => {
+                    let (target, mut reg) = match self.rx_ptr {
+                        Some(p) => p,
+                        None => ((regs.get(I2C0_BASE + MRXADDR) >> 1) as u8 & 0x7F, regs.get(I2C0_BASE + MRXRADDR) as u8),
+                    };
+                    let Some(file) = self.targets.get(&target) else {
+                        regs.set(ipd, regs.get(ipd) | IPD_NAKRCV);
+                        return false;
+                    };
+                    let mut words = [0u32; 8];
+                    for i in 0..v as usize {
+                        words[i / 4] |= u32::from(file[reg as usize]) << ((i % 4) * 8);
+                        reg = reg.wrapping_add(1);
+                    }
+                    for (i, w) in words.iter().enumerate() {
+                        regs.set(I2C0_BASE + RXDATA0 + i as u64 * 4, *w);
+                    }
+                    self.rx_ptr = Some((target, reg));
+                    regs.set(ipd, regs.get(ipd) | IPD_MBRF);
+                }
+                _ => {}
+            }
+            false
+        }
+    }
+
+    fn bus_with(targets: &[u8]) -> MockMmio<Bus> {
+        let mut bus = Bus::default();
+        for &t in targets {
+            let mut file = [0u8; 256];
+            for (i, b) in file.iter_mut().enumerate() {
+                *b = i as u8 ^ 0x5A;
+            }
+            bus.targets.insert(t, file);
+        }
+        MockMmio::with_device(bus)
+    }
+
+    #[test]
+    fn i2c_divisors_writes_reads_chunks_and_nak() {
+        let (l, h) = clk_divisors(200_000_000, 400_000).unwrap();
+        assert!(scl_rate(200_000_000, l, h) <= 400_000, "never faster than asked");
+        assert_eq!(l + h + 2, 63, "200 MHz / (8 * 63) = 396.8 kHz");
+        assert!(l >= h, "low phase is the longer");
+        let (l, h) = clk_divisors(200_000_000, 100_000).unwrap();
+        assert_eq!(scl_rate(200_000_000, l, h), 100_000);
+        assert!(clk_divisors(1_000_000, 400_000).is_err(), "input clock too slow");
+
+        let m = bus_with(&[rk808::ADDR, 0x40]);
+        let mut i2c = I2c::new(&m, I2C0_BASE);
+        assert_eq!(i2c.init(200_000_000, 400_000), Ok(396_825));
+        assert_eq!(m.get(I2C0_BASE + CLKDIV), (30 << 16) | 31, "CLKDIV = divh:divl");
+
+        i2c.write_reg(0x40, 0x10, &[1, 2, 3]).unwrap();
+        assert_eq!(&m.dev.borrow().targets[&0x40][0x10..0x13], &[1, 2, 3], "short write");
+        assert_eq!(m.get(I2C0_BASE + CON), 0, "controller off after STOP");
+        let long: Vec<u8> = (0..70).collect();
+        i2c.write_reg(0x40, 0x80, &long).unwrap();
+        assert_eq!(&m.dev.borrow().targets[&0x40][0x80..0x80 + 70], &long[..], "write over three phases");
+        assert_eq!(m.writes_to(I2C0_BASE + MTXCNT), [5, 32, 32, 8], "30 data bytes ride with address + register, then 32, then 8");
+
+        let mut buf = [0u8; 3];
+        i2c.read_reg(0x40, 0x10, &mut buf).unwrap();
+        assert_eq!(buf, [1, 2, 3], "read back");
+        let mut big = [0u8; 70];
+        i2c.read_reg(0x40, 0x80, &mut big).unwrap();
+        assert_eq!(&big[..], &long[..], "read over three phases");
+        assert_eq!(m.get(I2C0_BASE + MRXADDR), ((0x40 << 1) | 1) | ADDR_VALID_LOW, "read address");
+        let cons = m.writes_to(I2C0_BASE + CON);
+        assert!(cons.contains(&(CON_EN | CON_MOD_RX | CON_LASTACK | CON_ACTACK)), "the last phase NAKs its last byte");
+
+        let stops_before = m.dev.borrow().stops;
+        assert_eq!(i2c.write_reg(0x22, 0, &[1]), Err(SocError::Nak), "absent target NAKs");
+        assert_eq!(i2c.read_reg(0x22, 0, &mut buf), Err(SocError::Nak));
+        assert_eq!(m.dev.borrow().stops, stops_before + 2, "a NAK still ends with STOP");
+        assert_eq!(i2c.read_reg(0x80, 0, &mut buf), Err(SocError::InvalidArg), "8-bit address refused");
+    }
+
+    #[test]
+    fn rk808_and_syr82x_helpers() {
+        let m = bus_with(&[rk808::ADDR, syr82x::ADDR_SYR827]);
+        let mut i2c = I2c::new(&m, I2C0_BASE);
+        i2c.init(200_000_000, 400_000).unwrap();
+        {
+            let mut dev = m.dev.borrow_mut();
+            let pmic = dev.targets.get_mut(&rk808::ADDR).unwrap();
+            pmic[rk808::DCDC_EN_REG as usize] = 0b1011;
+            pmic[rk808::LDO_EN_REG as usize] = 0b1000_0001;
+            pmic[rk808::BUCK1_ON_VSEL as usize] = 0xC0 | 23; // 1.0 V, upper bits kept
+            let syr = dev.targets.get_mut(&syr82x::ADDR_SYR827).unwrap();
+            syr[syr82x::VSEL0 as usize] = 0x80 | 31;
+            syr[syr82x::ID1 as usize] = 0x88;
+            syr[syr82x::ID2 as usize] = 0x09;
+        }
+        assert_eq!(rk808::buck_enabled(&mut i2c, 1), Ok(true));
+        assert_eq!(rk808::buck_enabled(&mut i2c, 3), Ok(false));
+        assert_eq!(rk808::ldo_enabled(&mut i2c, 8), Ok(true));
+        assert_eq!(rk808::buck_voltage_uv(&mut i2c, 1), Ok(1_000_000));
+        assert_eq!(rk808::set_buck_voltage_uv(&mut i2c, 1, 1_100_000, 800_000, 1_350_000), Ok(1_100_000));
+        assert_eq!(m.dev.borrow().targets[&rk808::ADDR][rk808::BUCK1_ON_VSEL as usize], 0xC0 | 31, "sel 31, upper bits kept");
+        assert_eq!(rk808::set_buck_voltage_uv(&mut i2c, 1, 1_101_000, 800_000, 1_350_000), Ok(1_112_500), "rounded up a step");
+        assert_eq!(rk808::set_buck_voltage_uv(&mut i2c, 1, 1_400_000, 800_000, 1_350_000), Err(SocError::InvalidArg), "outside the safe window");
+        assert_eq!(rk808::set_buck_voltage_uv(&mut i2c, 3, 1_000_000, 800_000, 1_350_000), Err(SocError::InvalidArg), "BUCK3 is fixed");
+
+        assert_eq!(syr82x::id(&mut i2c, syr82x::ADDR_SYR827), Ok((0x88, 0x09)));
+        assert_eq!(syr82x::voltage_uv(&mut i2c, syr82x::ADDR_SYR827, syr82x::VSEL0), Ok((1_100_000, true)));
+        assert_eq!(syr82x::set_voltage_uv(&mut i2c, syr82x::ADDR_SYR827, syr82x::VSEL0, 900_000, 800_000, 1_250_000), Ok(900_000));
+        assert_eq!(m.dev.borrow().targets[&syr82x::ADDR_SYR827][0], 0x80 | 15, "enable kept, sel 15");
+        assert_eq!(syr82x::voltage_uv(&mut i2c, syr82x::ADDR_SYR828, syr82x::VSEL0), Err(SocError::Nak), "the SYR828 is absent on this mock");
+    }
+}

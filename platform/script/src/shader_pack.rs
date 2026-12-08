@@ -139,6 +139,13 @@ pub enum PackPodKind {
     Struct { align_of: u32, size_of: u32, fields: Vec<(u64, u32)> },
     FixedArray { align_of: u32, size_of: u32, len: u32, ty: u32 },
     VariableArray { align_of: u32, ty: u32 },
+    BF16,
+    I8,
+    U8,
+    I16,
+    U16,
+    I64,
+    U64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -242,6 +249,13 @@ impl<'a> KeyWalk<'a> {
             crate::pod::ScriptPodTyTag::Bool => self.h.u8(7),
             crate::pod::ScriptPodTyTag::AtomicU32 => self.h.u8(8),
             crate::pod::ScriptPodTyTag::AtomicI32 => self.h.u8(9),
+            crate::pod::ScriptPodTyTag::BF16 => self.h.u8(17),
+            crate::pod::ScriptPodTyTag::I8 => self.h.u8(18),
+            crate::pod::ScriptPodTyTag::U8 => self.h.u8(19),
+            crate::pod::ScriptPodTyTag::I16 => self.h.u8(20),
+            crate::pod::ScriptPodTyTag::U16 => self.h.u8(21),
+            crate::pod::ScriptPodTyTag::I64 => self.h.u8(22),
+            crate::pod::ScriptPodTyTag::U64 => self.h.u8(23),
             crate::pod::ScriptPodTyTag::Vec => {
                 let v = ty.as_vec().unwrap();
                 self.h.u8(10);
@@ -452,6 +466,43 @@ impl<'a> KeyWalk<'a> {
                     inlined.push(value.unwrap_or(ScriptValue::NIL));
                 }
                 ScriptTokenTag::End | ScriptTokenTag::StreamEnd | ScriptTokenTag::StringUnfinished => h.u8(18),
+                // Each width hashes apart: `0xffu8`, `0xffu32`, `0xffu64` and `0xff` key different shaders.
+                ScriptTokenTag::U8 => {
+                    h.u8(19);
+                    h.u64(tok.token().as_u8().unwrap() as u64);
+                }
+                ScriptTokenTag::I8 => {
+                    h.u8(20);
+                    h.u64(tok.token().as_i8().unwrap() as u64);
+                }
+                ScriptTokenTag::U16 => {
+                    h.u8(21);
+                    h.u64(tok.token().as_u16().unwrap() as u64);
+                }
+                ScriptTokenTag::I16 => {
+                    h.u8(22);
+                    h.u64(tok.token().as_i16().unwrap() as u64);
+                }
+                ScriptTokenTag::U64 => {
+                    h.u8(23);
+                    h.u64(tok.token().as_u64().unwrap());
+                }
+                ScriptTokenTag::I64 => {
+                    h.u8(24);
+                    h.u64(tok.token().as_i64().unwrap() as u64);
+                }
+                ScriptTokenTag::AbstractU64 => {
+                    h.u8(25);
+                    h.u64(tok.token().as_abstract_u64().unwrap());
+                }
+                ScriptTokenTag::NegMinInt => {
+                    h.u8(26);
+                    h.u64(tok.token().as_neg_min_int().unwrap() as u64);
+                }
+                ScriptTokenTag::InvalidNumber => {
+                    h.u8(27);
+                    h.u64(tok.token().as_invalid_number().unwrap() as u64);
+                }
             }
             // Names (and `a.b` pairs) to resolve once the text is hashed.
             match tok.token().kind() {
@@ -674,6 +725,13 @@ fn pod_to_pack(data: &ScriptPodTypeData, out: &mut Vec<PackPodType>) -> Option<u
         crate::pod::ScriptPodTyTag::Bool => PackPodKind::Bool,
         crate::pod::ScriptPodTyTag::AtomicU32 => PackPodKind::AtomicU32,
         crate::pod::ScriptPodTyTag::AtomicI32 => PackPodKind::AtomicI32,
+        crate::pod::ScriptPodTyTag::BF16 => PackPodKind::BF16,
+        crate::pod::ScriptPodTyTag::I8 => PackPodKind::I8,
+        crate::pod::ScriptPodTyTag::U8 => PackPodKind::U8,
+        crate::pod::ScriptPodTyTag::I16 => PackPodKind::I16,
+        crate::pod::ScriptPodTyTag::U16 => PackPodKind::U16,
+        crate::pod::ScriptPodTyTag::I64 => PackPodKind::I64,
+        crate::pod::ScriptPodTyTag::U64 => PackPodKind::U64,
         crate::pod::ScriptPodTyTag::Vec => PackPodKind::Vec(ty.as_vec().unwrap()),
         crate::pod::ScriptPodTyTag::Mat => PackPodKind::Mat(ty.as_mat().unwrap()),
         crate::pod::ScriptPodTyTag::Packed => PackPodKind::Packed(ty.packed().unwrap()),
@@ -721,6 +779,13 @@ fn pod_from_pack(types: &[PackPodType], index: u32) -> ScriptPodTy {
         PackPodKind::Bool => ScriptPodTy::scalar(ScriptPodScalar::Bool),
         PackPodKind::AtomicU32 => ScriptPodTy::scalar(ScriptPodScalar::AtomicU32),
         PackPodKind::AtomicI32 => ScriptPodTy::scalar(ScriptPodScalar::AtomicI32),
+        PackPodKind::BF16 => ScriptPodTy::scalar(ScriptPodScalar::BF16),
+        PackPodKind::I8 => ScriptPodTy::scalar(ScriptPodScalar::I8),
+        PackPodKind::U8 => ScriptPodTy::scalar(ScriptPodScalar::U8),
+        PackPodKind::I16 => ScriptPodTy::scalar(ScriptPodScalar::I16),
+        PackPodKind::U16 => ScriptPodTy::scalar(ScriptPodScalar::U16),
+        PackPodKind::I64 => ScriptPodTy::scalar(ScriptPodScalar::I64),
+        PackPodKind::U64 => ScriptPodTy::scalar(ScriptPodScalar::U64),
         PackPodKind::Vec(v) => ScriptPodTy::vector(*v),
         PackPodKind::Mat(m) => ScriptPodTy::matrix(*m),
         PackPodKind::Packed(p) => ScriptPodTy::packed_type(*p),
@@ -1035,6 +1100,13 @@ impl PackWriter {
                 PackPodKind::Bool => self.u8(5),
                 PackPodKind::AtomicU32 => self.u8(6),
                 PackPodKind::AtomicI32 => self.u8(7),
+                PackPodKind::BF16 => self.u8(14),
+                PackPodKind::I8 => self.u8(15),
+                PackPodKind::U8 => self.u8(16),
+                PackPodKind::I16 => self.u8(17),
+                PackPodKind::U16 => self.u8(18),
+                PackPodKind::I64 => self.u8(19),
+                PackPodKind::U64 => self.u8(20),
                 PackPodKind::Vec(v) => {
                     self.u8(8);
                     self.u8(code_of(&VECS, v));
@@ -1293,6 +1365,13 @@ impl<'a> PackReader<'a> {
                 5 => PackPodKind::Bool,
                 6 => PackPodKind::AtomicU32,
                 7 => PackPodKind::AtomicI32,
+                14 => PackPodKind::BF16,
+                15 => PackPodKind::I8,
+                16 => PackPodKind::U8,
+                17 => PackPodKind::I16,
+                18 => PackPodKind::U16,
+                19 => PackPodKind::I64,
+                20 => PackPodKind::U64,
                 8 => PackPodKind::Vec(self.code(&VECS)?),
                 9 => PackPodKind::Mat(self.code(&MATS)?),
                 10 => PackPodKind::Packed(self.code(&PACKEDS)?),

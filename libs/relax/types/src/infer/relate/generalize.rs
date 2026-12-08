@@ -142,14 +142,14 @@ impl<'tcx> TypeRelation<'tcx> for Generalizer<'_, 'tcx> {
             }
             ConstKind::Placeholder(p) if !self.for_universe.can_name(p.universe) => return Err(TypeError::Mismatch),
             ConstKind::Alias(rigid, mut alias) => {
-                let escaping = alias_has_escaping_bound_vars(tys, &alias.args);
+                let escaping = alias_has_escaping_bound_vars(tys, tys.list(alias.args));
                 if rigid == IsRigid::No && !escaping && !self.in_alias { return Ok(infcx.next_const_var_in_universe(self.for_universe)); }
                 let nested = self.in_alias;
                 if rigid == IsRigid::No { self.in_alias = true; }
-                let args = relate_args(self, &alias.args, &alias.args);
+                let args = relate_args(self, tys.list(alias.args), tys.list(alias.args));
                 self.in_alias = nested;
                 alias.args = match args {
-                    Ok(args) => args.into(),
+                    Ok(args) => tys.mk_list(&args),
                     Err(_) if rigid == IsRigid::No && !nested => return Ok(infcx.next_const_var_in_universe(self.for_universe)),
                     Err(e) => return Err(e),
                 };
@@ -176,7 +176,7 @@ pub(super) fn alias_has_escaping_bound_vars(tys: &crate::types::Types, args: &[G
             GenericArg::Lifetime(region) => { if matches!(tys.region_kind(*region), RegionKind::ReBound(..)) { return true; } }
             GenericArg::Const(ct) => match tys.const_kind(*ct) {
                 ConstKind::Bound(..) => return true,
-                ConstKind::Alias(_, alias) => { if alias_has_escaping_bound_vars(tys, &alias.args) { return true; } }
+                ConstKind::Alias(_, alias) => { if alias_has_escaping_bound_vars(tys, tys.list(alias.args)) { return true; } }
                 ConstKind::Value(value) => { if tys.has_vars_bound_at_or_above(value.ty, 0) { return true; } }
                 _ => {},
             },

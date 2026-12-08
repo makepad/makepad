@@ -88,11 +88,12 @@ pub(super) fn compute_query_response_instantiation_values_in_universe(infcx: &In
     while infcx.universe().0 < previous.0 + response.max_universe.0 { infcx.create_next_universe(); }
     assert_eq!(original.len(), response.value.var_values.len());
     let tys = &infcx.tcx.tys;
-    let mut guessed = vec![None; response.var_kinds.len()];
+    let kinds = tys.list(response.var_kinds);
+    let mut guessed = vec![None; kinds.len()];
     for (&orig, &value) in original.iter().zip(&response.value.var_values) {
         let index = match value {
             GenericArg::Type(ty) => match tys.kind(ty) {
-                TyKind::Bound(0, b) if !matches!(response.var_kinds[b.var.0 as usize], CanonicalVarKind::Ty { .. }) => Some(b.var),
+                TyKind::Bound(0, b) if !matches!(kinds[b.var.0 as usize].unpack(), CanonicalVarKind::Ty { .. }) => Some(b.var),
                 _ => None,
             },
             GenericArg::Lifetime(region) => match tys.region_kind(region) { RegionKind::ReBound(0, b) => Some(b), _ => None },
@@ -100,8 +101,9 @@ pub(super) fn compute_query_response_instantiation_values_in_universe(infcx: &In
         };
         if let Some(index) = index { guessed[index.0 as usize] = Some(orig); }
     }
-    let mut values = Vec::with_capacity(response.var_kinds.len());
-    for (index, &kind) in response.var_kinds.iter().enumerate() {
+    let mut values = Vec::with_capacity(kinds.len());
+    for (index, kind) in kinds.iter().enumerate() {
+        let kind = kind.unpack();
         let universe = UniverseIndex(previous.0 + kind.universe().0);
         let placeholder_index = match kind {
             CanonicalVarKind::PlaceholderTy(p) => Some(p.bound),

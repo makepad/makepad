@@ -130,6 +130,7 @@ fn lock() -> std::sync::MutexGuard<'static, Option<State>> {
 }
 
 /// A backend reports its device once.
+#[cfg_attr(makepad_os, allow(dead_code))]
 pub(crate) fn set_device(info: DeviceInfo) {
     *DEVICE.lock().unwrap_or_else(|e| e.into_inner()) = Some(info);
 }
@@ -254,6 +255,7 @@ pub(crate) fn submit_begin(sid: u32) -> Option<FrameKey> {
 }
 
 /// The frame a session's current submit builds.
+#[cfg_attr(makepad_os, allow(dead_code))]
 pub(crate) fn current(sid: u32) -> Option<FrameKey> {
     if !recording() {
         return None;
@@ -412,6 +414,7 @@ impl Build<'_> {
 }
 
 /// Adds to the frame `key` (still being built).
+#[cfg_attr(makepad_os, allow(dead_code))]
 pub(crate) fn with_frame<R>(key: FrameKey, f: impl FnOnce(&mut Build) -> R) -> Option<R> {
     let mut g = lock();
     let st = g.as_mut().filter(|s| s.epoch == key.epoch)?;
@@ -420,6 +423,7 @@ pub(crate) fn with_frame<R>(key: FrameKey, f: impl FnOnce(&mut Build) -> R) -> O
 }
 
 /// An encoder of frame `key` finished on the GPU (any thread).
+#[cfg_attr(makepad_os, allow(dead_code))]
 pub(crate) fn gpu_pass(key: FrameKey, pass: u16, g: PassGpu) {
     let mut lk = lock();
     let Some(st) = lk.as_mut().filter(|s| s.epoch == key.epoch) else { return };
@@ -442,7 +446,7 @@ pub(crate) fn gpu_pass(key: FrameKey, pass: u16, g: PassGpu) {
 }
 
 /// An encoder of frame `key` that will not answer (its command buffer failed; Vulkan, D3D11).
-#[cfg(any(windows, target_os = "linux", target_os = "android"))]
+#[cfg(any(windows, all(target_os = "linux", not(makepad_os)), target_os = "android"))]
 pub(crate) fn gpu_none(key: FrameKey) {
     let mut lk = lock();
     let Some(st) = lk.as_mut().filter(|s| s.epoch == key.epoch) else { return };
@@ -452,7 +456,7 @@ pub(crate) fn gpu_none(key: FrameKey) {
 }
 
 /// Frame `key` reached the display at `ns` (any thread; it may have joined the ring already).
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", all(target_os = "linux", not(makepad_os)), target_os = "android"))]
 pub(crate) fn shown(key: FrameKey, ns: u64) {
     if ns == 0 {
         return;
@@ -480,6 +484,7 @@ static SHOWN_IDS: Mutex<VecDeque<(u64, u64)>> = Mutex::new(VecDeque::new());
 
 /// A pipeline as the GPU profiler names it: its debug name, else its source location and Cx
 /// shader index (`file.rs:line#index`), else the index.
+#[cfg_attr(makepad_os, allow(dead_code))]
 pub(crate) fn shader_name(s: &Session, desc: &PipelineDesc) -> String {
     if let Some(n) = s.string(desc.name).filter(|n| !n.is_empty()) {
         return n.to_string();
@@ -500,7 +505,7 @@ pub(crate) fn shader_name(s: &Session, desc: &PipelineDesc) -> String {
 
 /// The draws that start a run of draws of one pipeline, when frame `key` is a split frame and
 /// the pass has more than one run (a pass of one run is timed whole); empty otherwise.
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", all(target_os = "linux", not(makepad_os)), target_os = "android"))]
 pub(crate) fn split_runs<T>(key: Option<FrameKey>, pick: bool, draws: &[T], pipeline: impl Fn(&T) -> Id) -> Vec<usize> {
     if !key.is_some_and(|k| k.split) || pick {
         return Vec::new();
@@ -615,6 +620,7 @@ pub struct ShaderFacts {
 /// and its draws join the frame; `timed`: its GPU result follows through [`gpu_pass`]. `shader`
 /// describes a pipeline the recording has not named yet. The pass's index in the frame.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(makepad_os, allow(dead_code))]
 pub(crate) fn record_pass(key: FrameKey, s: &Session, sid: u32, name: StrId, pick: bool, w: u32, h: u32, attach: &str, bytes: u64, draws: &[DrawRecord], timed: bool, shader: impl Fn(Id) -> Option<ShaderFacts>) -> Option<u16> {
     let mut name = s.string(name).filter(|n| !n.is_empty()).unwrap_or("main").to_string();
     if pick {
@@ -825,7 +831,7 @@ pub(crate) fn subscribe(sid: Option<u32>, backfill: bool) -> std::sync::mpsc::Re
 /// message is a run of `.mkgp` chunks.
 #[cfg(not(target_arch = "wasm32"))]
 #[relax_api::relax_api(loader = "the loader serves the `gpuprof` stream in its host: JIT code has no use for it")]
-pub fn stream_service() -> makepad_remote::endpoint::Factory {
+pub fn stream_service() -> makepad_remote_core::endpoint::Factory {
     std::sync::Arc::new(|_conn, open| {
         let args = Args::parse(&open.args.split_whitespace().map(String::from).collect::<Vec<_>>());
         let sid = args.get("sid").and_then(|v| v.parse().ok());
@@ -865,7 +871,7 @@ impl Default for StartOptions {
 }
 
 /// What the current recording ablates: a shader name, or `owner:<a>+<b>` (see [`ablates`]).
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", all(target_os = "linux", not(makepad_os)), target_os = "android"))]
 pub(crate) fn ablate_target() -> Option<String> {
     lock().as_ref().and_then(|s| s.ablate.clone())
 }
@@ -873,7 +879,7 @@ pub(crate) fn ablate_target() -> Option<String> {
 /// Whether an ablation frame leaves out a draw of pipeline `desc` noted for `owner`. The target
 /// is a shader name (as `gpu prof top by=shader` prints it), or `owner:<a>+<b>...`: every draw
 /// whose owner (`gpu prof top by=owner`) contains each `+`-separated part.
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", all(target_os = "linux", not(makepad_os)), target_os = "android"))]
 pub(crate) fn ablates(s: &Session, desc: &PipelineDesc, owner: StrId, target: &str) -> bool {
     match target.strip_prefix("owner:") {
         Some(parts) => s.string(owner).is_some_and(|o| !o.is_empty() && parts.split('+').all(|p| o.contains(p))),
@@ -1012,7 +1018,7 @@ pub fn start_from_env() {
 
 pub use makepad_gpu_trace::query::COMMANDS;
 
-fn answer(req: &makepad_remote::Req) -> Result<Answer, String> {
+fn answer(req: &makepad_remote_core::Req) -> Result<Answer, String> {
     let sub = req.pos.get(1).map(String::as_str).unwrap_or("");
     let num = |k: &str, d: u64| req.get(k).and_then(|v| v.parse().ok()).unwrap_or(d);
     let sid: Option<u32> = req.get("sid").and_then(|v| v.parse().ok());
@@ -1110,12 +1116,12 @@ fn answer(req: &makepad_remote::Req) -> Result<Answer, String> {
 }
 
 /// Answers `gpu prof ...`; false when the request is not one.
-pub(crate) fn dispatch(req: &makepad_remote::Req, out: &mut makepad_remote::Out) -> bool {
+pub(crate) fn dispatch(req: &makepad_remote_core::Req, out: &mut makepad_remote_core::Out) -> bool {
     if req.cmd != "gpu" || req.pos.first().map(String::as_str) != Some("prof") {
         return false;
     }
     let words = format!("gpu prof {}", req.pos.get(1).map(String::as_str).unwrap_or(""));
-    if let Some(params) = makepad_remote::params::inspect(&words) {
+    if let Some(params) = makepad_remote_core::params::inspect(&words) {
         if let Err(e) = req.validate_params(params) { out.err(&e); return true; }
     }
     match answer(req) {

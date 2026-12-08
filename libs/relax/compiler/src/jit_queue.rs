@@ -13,8 +13,8 @@ use crate::fxhash::HashMap;
 pub(super) type TierEntry = (u32, u8, u64, u64);
 /// `Base`: a baseline slot's O2 build (it ran baseline code, or the startup sampled it); `TwinBase`:
 /// the base of a twin, asked for by the twin's install or its callers' relowering (nothing calls
-/// the base until its build links: `budget::WORK_BEHIND`).
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// the base until its build links).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum O2Kind { Normal, Base, TwinBase, Borrow, Verified }
 
 pub(super) enum Job {
@@ -61,6 +61,22 @@ struct Entry { serial: u64, job: Job, at: u64, since: u64, urgent: bool, class: 
 const RETIER_QUIET_NS: u64 = 300_000_000;
 /// ... and at the latest this long after the first: asks that keep coming never starve it.
 const RETIER_MAX_NS: u64 = 1_200_000_000;
+/// After the first present, outside a UI JIT episode (the startup's burst of hot callees is over),
+/// a retier waits this long after the last ask ...
+const RETIER_QUIET_POST_NS: u64 = 50_000_000;
+/// ... and this long after the first at the latest.
+const RETIER_MAX_POST_NS: u64 = 300_000_000;
+/// A retier's (quiet, max) holds: the post-burst ones once the first present came and no UI JIT
+/// episode runs.
+fn retier_holds_with(first_present: bool, ui_episode: bool) -> (u64, u64) {
+    if first_present && !ui_episode { (RETIER_QUIET_POST_NS, RETIER_MAX_POST_NS) } else { (RETIER_QUIET_NS, RETIER_MAX_NS) }
+}
+fn retier_holds() -> (u64, u64) {
+    retier_holds_with(super::FIRST_PRESENT.load(Ordering::Acquire), crate::postframe::ui_in_episode())
+}
+/// One heat doubling in the queue's keys (`epoch_key`): what a callee-first O3 entry ranks up
+/// (CALLEE_LEAF).
+const LEAF_KEY: i64 = 1024;
 /// A slot's queued entries (their serials): one almost always, held without an allocation.
 #[derive(Default)]
 struct Serials { first: Option<u64>, more: Vec<u64> }
@@ -223,7 +239,7 @@ impl Queue {
                     return None;
                 }
             }
-            if waits { hold = at.saturating_add(RETIER_QUIET_NS); }
+            if waits { hold = at.saturating_add(retier_holds().0); }
         }
         let promoted = wanted.is_some();
         let class = if job.tier() == 0 { budget::BACKGROUND } else { job_class(&job, &now) };
@@ -240,6 +256,7 @@ impl Queue {
         let class = self.class_of(&entry);
         if entry.job.tier() == 0 && !entry.promoted { self.ahead_len += 1; }
         COUNTS[entry.job.tier()].fetch_add(1, Ordering::Relaxed);
+        if o2_non_verified(&entry.job) { O2_NON_VERIFIED.fetch_add(1, Ordering::SeqCst); }
         if matches!(entry.job, Job::Reach(..)) { REACH_QUEUED.fetch_add(1, Ordering::SeqCst); }
         self.entries.push(entry);
         let policy = self.policy();
@@ -254,7 +271,8 @@ impl Queue {
         let Some(i) = serials.iter().map(|s| self.indices[&s]).find(|&i| matches!(&self.entries[i].job, Job::O3(t) if t.1 == super::Q_RETIER)) else { return false };
         let e = &mut self.entries[i];
         if e.hold != 0 {
-            e.hold = if waits { e.at.saturating_add(RETIER_MAX_NS).min(now.saturating_add(RETIER_QUIET_NS)) } else { 0 };
+            let (quiet, max) = retier_holds();
+            e.hold = if waits { e.at.saturating_add(max).min(now.saturating_add(quiet)) } else { 0 };
             if e.hold == 0 {
                 let serial = e.serial;
                 self.held.retain(|&s| s != serial);
@@ -496,6 +514,7 @@ impl Queue {
     fn remove(&mut self, i: usize) -> Entry {
         let mut e = self.entries.swap_remove(i);
         COUNTS[e.job.tier()].fetch_sub(1, Ordering::Relaxed);
+        if o2_non_verified(&e.job) { O2_NON_VERIFIED.fetch_sub(1, Ordering::SeqCst); }
         if matches!(e.job, Job::Reach(..)) { REACH_QUEUED.fetch_sub(1, Ordering::SeqCst); }
         if e.hold != 0 { self.held.retain(|&s| s != e.serial); }
         self.plan[e.job.tier()][e.class as usize].remove(&order(e.key, e.serial));
@@ -542,9 +561,22 @@ fn background_drains(tier: usize, breadth: usize, background: usize, background_
 fn eligible(class: u8, burst: bool, noninteractive: usize) -> bool {
     !(burst && class != budget::INTERACTIVE && noninteractive != 0)
 }
+/// Background O2 builds can drain on idle performance cores once competing work is quiet.
+/// The CPU budget limits tier-up work to `fast_room()` and adjusts placement at checkpoints.
+fn o2_idle_pcore(policy: &Policy) -> bool {
+    past_startup()
+        && !policy.o3_pending
+        && !policy.demand
+        && !super::rt_live()
+        && !crate::postframe::ui_in_episode()
+        && !crate::check::check_early()
+        && !crate::check::check_waited()
+}
+
 /// What a job's build is to the program while it runs (`budget::set_thread_work`, which places it
 /// on the cores: on Apple silicon a tier-up takes a performance core the person's work leaves,
 /// work behind runs on the efficiency cores while the person's work runs).
+/// When the queue can drain O2 on idle performance cores, every O2 kind takes Tier-up. Otherwise:
 /// - Tier-up: the program runs slower code until it lands. An O3 build queued by its calls, its
 ///   loops or its counted window, an O2 build of a slot with heat, a reach build (code the program
 ///   reached runs baseline or not at all).
@@ -553,11 +585,12 @@ fn eligible(class: u8, burst: bool, noninteractive: usize) -> bool {
 ///   base. (The callees an O3 install builds ahead of it: `prebuild_callees`, inside the O3 job.)
 /// - Plain: nobody's measured demand. Speculation, look-ahead, checks, a marked slot's build
 ///   (`#[relax(O3)]`), a baseline O2 build of a slot without heat, the housekeeping tick.
-fn work_kind(job: &Job, now: &HeatNow) -> u8 {
+fn work_kind_for(job: &Job, now: &HeatNow, o2_pcore: bool) -> u8 {
     match job {
         Job::O3(e) if e.1 == super::Q_RETIER => budget::WORK_BEHIND,
         Job::O3(e) if e.1 == super::Q_MARKED => budget::WORK_PLAIN,
         Job::O3(_) => budget::WORK_TIER_UP,
+        Job::O2(..) if o2_pcore => budget::WORK_TIER_UP,
         Job::O2(_, _, O2Kind::Verified | O2Kind::Borrow | O2Kind::TwinBase) => budget::WORK_BEHIND,
         Job::O2(u, id, O2Kind::Normal | O2Kind::Base) if now.heat(*u, *id).0 > 0 => budget::WORK_TIER_UP,
         Job::Reach(..) => budget::WORK_TIER_UP,
@@ -622,7 +655,12 @@ fn key(e: &Entry, now: &HeatNow) -> i64 {
         Job::Ahead(_, AheadWork::Body(..)) => BODY_FIRST + 2 * age_key(e.at),
         _ => 0,
     };
-    epoch_key(heat, ui, e.at, insts) + if e.urgent { 64 * 1024 } else { 0 } + ahead
+    // callee-first: an O3 entry whose slot waits on no callee's O3 build ranks a heat doubling up
+    let leaf = match &e.job {
+        Job::O3(t) if now.leaf(t.0) => LEAF_KEY,
+        _ => 0,
+    };
+    epoch_key(heat, ui, e.at, insts) + if e.urgent { 64 * 1024 } else { 0 } + ahead + leaf
 }
 const LOOK_BEHIND: i64 = 1 << 40;
 const BODY_FIRST: i64 = 1 << 40;
@@ -636,6 +674,18 @@ static QUEUE: OnceLock<relax_session::sync::Mutex<Queue>> = OnceLock::new();
 const TIERS: usize = 6;
 static COUNTS: [AtomicUsize; TIERS] = [const { AtomicUsize::new(0) }; TIERS];
 static RUNNING: [AtomicUsize; TIERS] = [const { AtomicUsize::new(0) }; TIERS];
+/// O2 jobs other than verified O1 rebuilds (`O2Kind::Verified`), queued or running: what the
+/// settle waits for (o2.rs settle_tier_tick). A verified rebuild's background trickle never
+/// holds the settle back. A picked job is counted running before it leaves the queue's count,
+/// so a reader never sees a picked job in neither.
+static O2_NON_VERIFIED: AtomicUsize = AtomicUsize::new(0);
+fn o2_non_verified(job: &Job) -> bool {
+    matches!(job, Job::O2(_, _, k) if *k != O2Kind::Verified)
+}
+/// O2 builds other than verified O1 rebuilds queued or running (`O2_NON_VERIFIED`).
+pub(super) fn o2_non_verified_pending() -> usize {
+    O2_NON_VERIFIED.load(Ordering::SeqCst)
+}
 const TIER_NAMES: [&str; TIERS] = ["ahead", "O2", "O3", "spec", "tick", "check"];
 /// What the jobs of each tier took so far, the CPU of the threads running them (makepad inspect `jit spent`).
 static JOB_CPU: [AtomicU64; TIERS] = [const { AtomicU64::new(0) }; TIERS];
@@ -684,7 +734,8 @@ pub(super) fn job_counted() {
     let _ = JOB_COUNTED.try_with(|c| c.set(true));
 }
 /// A worker's park state, on its own cache line (each worker writes its flag at every job).
-#[repr(align(64))]
+#[cfg_attr(target_arch = "aarch64", repr(align(128)))]
+#[cfg_attr(not(target_arch = "aarch64"), repr(align(64)))]
 #[derive(Default)]
 struct Sleeper {
     thread: OnceLock<budget::Wake>, waiting: AtomicBool, kind: std::sync::atomic::AtomicU8,
@@ -1371,6 +1422,9 @@ fn worker_loop(index: usize) {
                 // (never this worker's own kind: one of those would find what it found)
                 let other = if head.is_none() && takes != Takes::ALL { q.runnable().filter(|&k| k != kind) } else { None };
                 let picked = head.map(|i| {
+                    // (counted running before it leaves the queue's count: O2_NON_VERIFIED)
+                    let non_verified = o2_non_verified(&q.entries[i].job);
+                    if non_verified { O2_NON_VERIFIED.fetch_add(1, Ordering::SeqCst); }
                     // one entry per pick: the next free worker takes the next one (a batch held
                     // the frontier the main thread reached next behind the rest of its batch)
                     let e = q.remove(i);
@@ -1381,12 +1435,13 @@ fn worker_loop(index: usize) {
                     let go_idle = drains.go_idle(kind, e.job.tier());
                     if go_idle { IDLE_WORKERS.fetch_add(1, Ordering::Relaxed); }
                     q.running.push(Running { serial: e.serial, promoted: e.promoted, slot: e.slot, tier: e.job.tier(), base_class: job_class(&e.job, &now), class: job.control() });
+                    let o2_pcore = matches!(e.job, Job::O2(..)) && o2_idle_pcore(&q.policy());
+                    let work = work_kind_for(&e.job, &now, o2_pcore);
                     // another parked worker only for work this one leaves runnable: a wake per job
                     // that finds the rest blocked (the startup's ahead width) costs the owner its
                     // queue lock and the cores their caches
                     let more = q.runnable();
-                    let work = work_kind(&e.job, &now);
-                    (e, job, more, go_idle, work)
+                    (e, job, more, go_idle, work, non_verified)
                 });
                 // the hold ledger: a tier-up that starts ends the open interval; a worker that parks
                 // finds why the best queued one does not start (other work started leaves it open)
@@ -1410,7 +1465,7 @@ fn worker_loop(index: usize) {
                 }), other))
             };
             match next {
-                Ok((entry, job, more, go_idle, work)) => {
+                Ok((entry, job, more, go_idle, work, non_verified)) => {
                     worker.jobs[entry.class as usize].fetch_add(1, Ordering::Relaxed);
                     worker.waiting.store(false, Ordering::SeqCst);
                     crate::lifeline::beat();
@@ -1435,6 +1490,7 @@ fn worker_loop(index: usize) {
                     budget::set_thread_work(budget::WORK_PLAIN);
                     let counted = JOB_COUNTED.try_with(|c| c.replace(false)).unwrap_or(false);
                     note_job(tier, slot, cpu_ns().saturating_sub(cpu), counted);
+                    if non_verified { O2_NON_VERIFIED.fetch_sub(1, Ordering::SeqCst); }
                     drop(active);
                     if let Err(payload) = result {
                         let (message, bail) = panic_payload(&*payload);
@@ -1514,6 +1570,23 @@ pub(super) fn tier_position(id: u32) -> Option<(TierEntry, usize, usize)> {
         _ => None,
     })
 }
+/// Slot `id` of unit `unit` has an O3 job queued that will be taken soon: queued from its counted
+/// window (Q_PROFILED), or less than `max_wait_ns` ago (a starved one past it gets its O2 build
+/// meanwhile: o2_offer_hottest). Its O2 build would be dropped or replaced (o2_superseded). No
+/// lock taken when no O3 job is queued; the inbox is not drained.
+pub(super) fn has_fresh_o3(unit: usize, id: u32, max_wait_ns: u64) -> bool {
+    if FORKED.load(Ordering::Relaxed) || COUNTS[2].load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    let now = wall_ns();
+    let q = lock();
+    let Some(serials) = q.by_slot.get(&(unit, id)) else { return false };
+    let fresh = serials.iter().any(|s| match q.entries[q.indices[&s]].job {
+        Job::O3(t) => t.1 == super::Q_PROFILED || now.saturating_sub(t.2) < max_wait_ns,
+        _ => false,
+    });
+    fresh
+}
 /// The slots with an O3 job in the queue: one walk of it, where `tier_position` walks all of it per slot.
 pub(super) fn tier_queued() -> std::collections::HashSet<u32> {
     let _kept = crate::zone_alloc::kept();
@@ -1556,6 +1629,51 @@ pub(super) fn view(n: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn o2_work_kind_uses_tier_up_only_when_idle_pcore_allowed() {
+        let cold = HeatNow { hu: None, wall: 0, tier: 0 };
+        for (kind, busy_work) in [
+            (O2Kind::Verified, budget::WORK_BEHIND),
+            (O2Kind::Borrow, budget::WORK_BEHIND),
+            (O2Kind::TwinBase, budget::WORK_BEHIND),
+            (O2Kind::Normal, budget::WORK_PLAIN),
+            (O2Kind::Base, budget::WORK_PLAIN),
+        ] {
+            let job = Job::O2(0, 0, kind);
+            assert_eq!(work_kind_for(&job, &cold, true), budget::WORK_TIER_UP, "idle {kind:?}");
+            assert_eq!(work_kind_for(&job, &cold, false), busy_work, "busy {kind:?}");
+        }
+    }
+
+    #[test]
+    fn o2_idle_pcore_false_when_o3_or_demand_or_startup_active() {
+        isolated_test!(o2_idle_pcore_false_when_o3_or_demand_or_startup_active);
+        let quiet = Policy { o3_pending: false, demand: false, ..Queue::new().policy() };
+        assert!(!o2_idle_pcore(&quiet), "startup reserves the performance cores");
+        FIRST_PRESENT.store(true, Ordering::Release);
+        assert!(o2_idle_pcore(&quiet), "quiet after the first present");
+        assert!(!o2_idle_pcore(&Policy { o3_pending: true, ..quiet }), "O3 has work");
+        assert!(!o2_idle_pcore(&Policy { demand: true, ..quiet }), "foreground compile demand");
+
+        RT_LIVE.store(true, Ordering::Relaxed);
+        assert!(!o2_idle_pcore(&quiet), "a realtime thread is live");
+        RT_LIVE.store(false, Ordering::Relaxed);
+
+        let front = Arc::new(FrontShared::new(&Arc::new(crate::Session::default())));
+        crate::check::with_early_batch_for_test(front, |_, wait| {
+            assert!(!o2_idle_pcore(&quiet), "the early UI check is active");
+            HEADLESS.store(true, Ordering::Release);
+            assert!(o2_idle_pcore(&quiet), "a headless check can run in the background");
+            wait();
+            assert!(!o2_idle_pcore(&quiet), "a thread waits for the check");
+            HEADLESS.store(false, Ordering::Release);
+        });
+
+        crate::postframe::ui_wait_begin();
+        assert!(!o2_idle_pcore(&quiet), "the UI is in a JIT episode");
+        crate::postframe::ui_wait_end();
+    }
 
     #[test]
     fn a_granted_run_caps_its_awake_jobs_and_finishes_past_its_width() {
@@ -1767,21 +1885,26 @@ mod tests {
         isolated_test!(retier_asks_coalesce_into_one_build);
         let ask = |q: &mut Queue, id: u32, at: u64| { q.push(Job::O3((id, super::super::Q_RETIER, at, 0)), at); };
         let mut q = Queue::new();
+        // (the holds of now: before the first present, or after it outside a UI episode)
+        let (quiet, max) = retier_holds();
+        assert_eq!(retier_holds_with(false, false), (RETIER_QUIET_NS, RETIER_MAX_NS), "before the first present the startup's holds");
+        assert_eq!(retier_holds_with(true, true), (RETIER_QUIET_NS, RETIER_MAX_NS), "in a UI JIT episode too");
+        assert_eq!(retier_holds_with(true, false), (RETIER_QUIET_POST_NS, RETIER_MAX_POST_NS), "after it, outside an episode, the short ones");
         let start = wall_ns() + 3_600_000_000_000;
         ask(&mut q, 5, start);
         assert_eq!(q.entry_blocked(&q.entries[0]), Some("retier coalescing"), "a rebuild waits for the asks that follow");
-        assert_eq!(q.entries[0].hold, start + RETIER_QUIET_NS);
+        assert_eq!(q.entries[0].hold, start + quiet);
         ask(&mut q, 5, start + 100_000_000);
         ask(&mut q, 5, start + 250_000_000);
         assert_eq!(q.entries.len(), 1, "later asks join the queued one");
-        assert_eq!(q.entries[0].hold, start + 250_000_000 + RETIER_QUIET_NS, "and move its start past the last of them");
+        assert_eq!(q.entries[0].hold, start + 250_000_000 + quiet, "and move its start past the last of them");
         for k in 3..12u64 {
             ask(&mut q, 5, start + k * 100_000_000);
         }
-        assert_eq!((q.entries.len(), q.entries[0].hold), (1, start + RETIER_MAX_NS), "asks that keep coming do not starve it");
+        assert_eq!((q.entries.len(), q.entries[0].hold), (1, start + max), "asks that keep coming do not starve it");
         ask(&mut q, 6, start);
         assert_eq!(q.entries.len(), 2, "another slot's rebuild is its own");
-        assert_eq!(q.waiting_holds(start), (2, Some(RETIER_QUIET_NS)), "the timer wakes for the first due");
+        assert_eq!(q.waiting_holds(start), (2, Some(quiet)), "the timer wakes for the first due");
         assert!(q.merge_retier((0, 5), false, start), "a rebuild for correctness joins it");
         let i = q.entries.iter().position(|e| e.slot.map(|s| s.1) == Some(5)).unwrap();
         assert_eq!((q.entries[i].hold, q.entry_blocked(&q.entries[i])), (0, None), "and starts it at once");
@@ -2021,6 +2144,7 @@ pub(crate) unsafe fn reset_statics() {
     reset(&COUNTS, [const { AtomicUsize::new(0) }; TIERS]);
     reset(&REACH_QUEUED, AtomicUsize::new(0));
     reset(&RUNNING, [const { AtomicUsize::new(0) }; TIERS]);
+    reset(&O2_NON_VERIFIED, AtomicUsize::new(0));
     reset(&JOB_CPU, [const { AtomicU64::new(0) }; TIERS]);
     reset(&JOB_RUNS, [const { AtomicU64::new(0) }; TIERS]);
     reset(&COUNTED_CPU, [const { AtomicU64::new(0) }; 2]);

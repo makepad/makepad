@@ -12,7 +12,7 @@ impl<'a> Lcx<'a> {
                 // an unsigned scalar leaf the niche limits to start..=end (char, bool, enum
                 // tags): value ranges decide its niche tests (Func::ranged)
                 let rg = l.niche.filter(|n| n.bytes < 8 && n.start <= n.end && (n.start > 0 || n.end < (1u128 << (8 * n.bytes)) - 1));
-                let mut v = Vec::with_capacity(leaves.len());
+                let mut v = SmallVRegs::default();
                 for lf in leaves {
                     let d = self.f.vreg(lf.cls);
                     self.emit(Inst::Load(lf.mem, d, base, off + lf.off as i32));
@@ -36,8 +36,23 @@ impl<'a> Lcx<'a> {
         }
     }
 
+    fn last_def_in_block(&self, r: VReg) -> Option<&Inst> {
+        self.f.blocks[self.cur as usize].insts.iter().rev().find(|inst| {
+            let mut defines = false;
+            inst.for_defs(|d| defines |= d == r);
+            defines
+        })
+    }
+
+    pub(super) fn const_fill_byte(&self, r: VReg) -> Option<u8> {
+        match *self.last_def_in_block(r)? {
+            Inst::Iconst(_, k) => Some(k as u8),
+            _ => None,
+        }
+    }
+
     /// The byte every byte of a repeated element `v` (one scalar leaf of kind `m`, no padding)
-    /// holds, as a vreg for memset: the value itself for a byte-sized element, else a constant
+    /// holds: the value itself for a byte-sized element, else a constant
     /// whose bytes are all equal (rustc codegen_rvalue Repeat: `const_to_opt_u128` bytes all the
     /// first, or an i8 immediate). None: store per element.
     pub(super) fn repeat_fill_byte(&mut self, v: &Val, m: Mem) -> Option<VReg> {
@@ -52,17 +67,11 @@ impl<'a> Lcx<'a> {
             Mem::F32 => 4,
             Mem::F64 => 8,
         };
-        // the constant defining r in the current block (lowering just emitted it)
-        let b = &self.f.blocks[self.cur as usize];
-        let bits = b.insts.iter().rev().find_map(|i| match *i {
-            Inst::Iconst(d, k) if d == r => Some(Some(k as u64)),
-            Inst::Fconst(d, k, _) if d == r => Some(Some(k)),
-            _ => {
-                let mut def = false;
-                relax_backend::regalloc::for_defs(i, |d| def |= d == r);
-                def.then_some(None)
-            }
-        })??;
+        let bits = match *self.last_def_in_block(r)? {
+            Inst::Iconst(_, k) => k as u64,
+            Inst::Fconst(_, k, _) => k,
+            _ => return None,
+        };
         let bytes = bits.to_le_bytes();
         let first = bytes[0];
         if bytes[1..n].iter().any(|&x| x != first) {
@@ -100,12 +109,12 @@ impl<'a> Lcx<'a> {
     /// Value as register leaves (loads from memory when needed). A value of the wrong shape
     /// (only after an error, or a lowering bug) is padded so lowering never indexes past it;
     /// a shape bug without an earlier error is reported as one.
-    pub(super) fn to_leaves(&mut self, v: Val, t: TyId) -> Vec<VReg> {
+    pub(super) fn to_leaves(&mut self, v: Val, t: TyId) -> SmallVRegs {
         let mut r = match v {
             Val::L(r) => r,
             Val::M(b, o) => match self.load_val(b, o, t) {
                 Val::L(r) => r,
-                Val::M(..) => Vec::new(),
+                Val::M(..) => SmallVRegs::default(),
             },
         };
         let l = self.layout(t);
@@ -132,7 +141,7 @@ impl<'a> Lcx<'a> {
     pub(super) fn read_place(&mut self, p: &Place, t: TyId) -> Val {
         match p {
             Place::Regs(r) => {
-                let mut v = Vec::new();
+                let mut v = SmallVRegs::default();
                 for x in r {
                     let c = self.f.vregs[x.0 as usize];
                     let d = self.f.vreg(c);
@@ -180,20 +189,20 @@ impl<'a> Lcx<'a> {
         let scalar = value.valtree.try_to_leaf().expect("scalar const argument");
         let bits = scalar.to_bits(scalar.size());
         let val = if self.is_wide(value.ty) {
-            Val::L(vec![self.iconst(bits as u64 as i64), self.iconst((bits >> 64) as u64 as i64)])
+            Val::L(SmallVRegs::pair(self.iconst(bits as u64 as i64), self.iconst((bits >> 64) as u64 as i64)))
         } else {
-            Val::L(vec![self.iconst(extend_const(bits as i64, self.int_ty(value.ty)))])
+            Val::L(SmallVRegs::single(self.iconst(extend_const(bits as i64, self.int_ty(value.ty)))))
         };
         Some((val, value.ty))
     }
 
-    pub(super) fn ref_to_place(&mut self, p: &Place, t: TyId) -> Vec<VReg> {
+    pub(super) fn ref_to_place(&mut self, p: &Place, t: TyId) -> SmallVRegs {
         if self.unsized_ty(t) {
             if let Place::Regs(r) = p {
                 return r.clone();
             }
         }
-        vec![self.place_addr(p, t)]
+        SmallVRegs::single(self.place_addr(p, t))
     }
 
     /// Address of a place (spilling register places to a fresh slot).
@@ -318,7 +327,7 @@ impl<'a> Lcx<'a> {
             _ => {
                 let ts = crate::typeck::ty_to_string(false, &self.u.prog, &self.u.tcx, t);
                 self.err(self.pos, format!("internal: field {} of non-aggregate `{}` -- Relax bug, report it", fi, ts));
-                return (Place::Regs(Vec::new()), self.u.tcx.tys.error);
+                return (Place::Regs(SmallVRegs::default()), self.u.tcx.tys.error);
             }
         };
         // a place of a dynamically sized struct is its fat pointer: fields are at data + offset,
@@ -377,8 +386,8 @@ impl<'a> Lcx<'a> {
                     self.addr_add(r[0], off as i32)
                 };
                 if self.unsized_ty(fty) {
-                    let mut v = vec![a];
-                    v.extend_from_slice(&r[1..]);
+                    let mut v = SmallVRegs::single(a);
+                    v.extend(r[1..].iter().copied());
                     return (Place::Regs(v), fty);
                 }
                 return (Place::Mem(a, 0), fty);
@@ -396,7 +405,7 @@ impl<'a> Lcx<'a> {
                 let fl = self.layout(fty);
                 let n = fl.leaves.as_ref().map_or(0, |x| x.len());
                 let end = (start + n).min(r.len());
-                (Place::Regs(r[start.min(end)..end].to_vec()), fty)
+                (Place::Regs(r[start.min(end)..end].iter().copied().collect()), fty)
             }
         }
     }
@@ -406,22 +415,22 @@ impl<'a> Lcx<'a> {
     pub(super) fn alloc_local(&mut self, li: u32) -> LocalSt {
         let t = self.monomorphize(self.b.locals[li as usize].ty);
         let l = self.layout(t);
-        let st = match (&l.leaves, self.addr_taken[li as usize]) {
+        let st = match (&l.leaves, self.scratch.addr_taken[li as usize]) {
             (Some(leaves), false) => LocalSt::Regs(self.fresh_leaves(leaves)),
             _ => {
                 let a = self.new_slot_for(t);
-                if let Some(d) = self.decl_depth[li as usize] {
+                if let Some(d) = self.scratch.decl_depth[li as usize] {
                     self.storage_lives_to(a, d, None);
                 }
                 LocalSt::Slot(a)
             }
         };
-        self.locals[li as usize] = Some(st.clone());
+        self.scratch.locals[li as usize] = Some(st.clone());
         st
     }
 
     pub(super) fn local_place(&mut self, li: u32) -> Place {
-        let st = match &self.locals[li as usize] {
+        let st = match &self.scratch.locals[li as usize] {
             Some(s) => s.clone(),
             None => self.alloc_local(li),
         };
@@ -437,7 +446,7 @@ impl<'a> Lcx<'a> {
         let b = self.b;
         for (k, m) in &b.methods {
             if m.autoref != 0 {
-                match &ast.expr(ExprId(*k)).kind {
+                match &ast.expr(ExprId(*k)).kind() {
                     ExprKind::MethodCall(recv, _) => self.mark_root(*recv),
                     ExprKind::Mac(row) => {
                         let mac = ast.row(*row);
@@ -455,7 +464,7 @@ impl<'a> Lcx<'a> {
         let mut blocks: std::collections::HashSet<u32> = b.body.into_iter().map(|bl| bl.0).collect();
         for i in 0..b.expr_ty.len() {
             let e = b.expr_at(i);
-            let kind = &ast.expr(e).kind;
+            let kind = &ast.expr(e).kind();
             match kind {
                 ExprKind::AddrOf(_, _, x) => self.mark_root(*x),
                 // `a op= b` through an op-assign trait takes `&mut a`
@@ -532,7 +541,7 @@ impl<'a> Lcx<'a> {
             let caps = self.storage_for_closure(*ce).roots.clone();
             for (i, li) in caps.iter().enumerate() {
                 if !self.capture_by_value(*ce, i, *li) {
-                    self.addr_taken[*li as usize] = true;
+                    self.scratch.addr_taken[*li as usize] = true;
                 }
             }
         }
@@ -540,10 +549,10 @@ impl<'a> Lcx<'a> {
 
     pub(super) fn mark_root(&mut self, e: ExprId) {
         let ast = self.ast();
-        match &ast.expr(e).kind {
+        match &ast.expr(e).kind() {
             ExprKind::Path(_) => {
                 if let Some(Res::Local(li)) = self.b.res.get(&e.0) {
-                    self.addr_taken[*li as usize] = true;
+                    self.scratch.addr_taken[*li as usize] = true;
                 }
             }
             ExprKind::Field(x, _) | ExprKind::TupleField(x, _) | ExprKind::Paren(x) => self.mark_root(*x),
@@ -564,7 +573,7 @@ impl<'a> Lcx<'a> {
             return;
         }
         let slot_of = slot_addrs(&self.f);
-        for (li, st) in self.locals.iter().enumerate() {
+        for (li, st) in self.scratch.locals.iter().enumerate() {
             let Some(st) = st else { continue };
             let n = self.u.prog.syms.str(self.b.locals[li].name);
             if n.is_empty() || n.starts_with("__") {
@@ -573,7 +582,7 @@ impl<'a> Lcx<'a> {
             let loc = match st {
                 // (a value of no bytes has nothing to show)
                 LocalSt::Regs(r) if r.is_empty() => continue,
-                LocalSt::Regs(r) => DbgLoc::Regs(r.clone()),
+                LocalSt::Regs(r) => DbgLoc::Regs(r.to_vec()),
                 LocalSt::Slot(a) => match slot_of.get(&a.0) {
                     Some(&(s, o)) => DbgLoc::Slot(s, o),
                     None => DbgLoc::Mem(*a, 0),
@@ -588,11 +597,11 @@ impl<'a> Lcx<'a> {
     /// saved has the same types, not just the same places and sizes: a future of another
     /// coroutine (an async fn a live edit replaced) or a closure of another version has the
     /// size of the old one and other code.
-    pub(super) fn coro_local_tys(&self, c: &Coro) -> (std::collections::HashMap<u32, Vec<TyId>>, std::collections::HashMap<u32, TyId>) {
+    pub(super) fn coro_local_tys(&self, c: &Coro) -> (HashMap<u32, Vec<TyId>>, HashMap<u32, TyId>) {
         let slot_of = slot_addrs(&self.f);
-        let mut slots: std::collections::HashMap<u32, Vec<TyId>> = std::collections::HashMap::new();
-        let mut regs: std::collections::HashMap<u32, TyId> = std::collections::HashMap::new();
-        for (li, st) in self.locals.iter().enumerate() {
+        let mut slots: HashMap<u32, Vec<TyId>> = HashMap::default();
+        let mut regs: HashMap<u32, TyId> = HashMap::default();
+        for (li, st) in self.scratch.locals.iter().enumerate() {
             let Some(st) = st else { continue };
             let t = self.u.tcx.tys.erase_regions(self.monomorphize(self.b.locals[li].ty));
             match st {
@@ -702,7 +711,7 @@ impl<'a> Lcx<'a> {
         let mut mutbl = false;
         if self.want_mut {
             if let Some(td) = self.u.tcx.lang_items.get(LangItem::DerefMut) {
-                if self.u.tcx.type_implements_trait(&self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), TraitRef { def_id: td, args: vec![GenericArg::Type(pt)] }).must_apply_modulo_regions() {
+                if self.u.tcx.type_implements_trait(&self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), TraitRef::new(&self.u.tcx.tys, td, &[GenericArg::Type(pt)])).must_apply_modulo_regions() {
                     for &it in &self.u.prog.traits[self.u.prog.def(td).sub as usize] {
                         if self.u.prog.name(it) == "deref_mut" {
                             def = it;
@@ -745,7 +754,7 @@ impl<'a> Lcx<'a> {
         let mut mutbl = false;
         if self.want_mut {
             if let Some(td) = self.u.tcx.lang_items.get(LangItem::IndexMut) {
-                if self.u.tcx.type_implements_trait(&self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), TraitRef { def_id: td, args: self.u.tcx.complete_args(&self.u.prog, td, &args, relax_types::types::RegionArgsId::EMPTY) }).must_apply_modulo_regions() {
+                if self.u.tcx.type_implements_trait(&self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), TraitRef::new(&self.u.tcx.tys, td, &self.u.tcx.complete_args(&self.u.prog, td, &args, relax_types::types::RegionArgsId::EMPTY))).must_apply_modulo_regions() {
                     for &it in &self.u.prog.traits[self.u.prog.def(td).sub as usize] {
                         if self.u.prog.name(it) == "index_mut" {
                             def = it;
@@ -777,7 +786,7 @@ impl<'a> Lcx<'a> {
                 let addr = self.place_addr(&pl, pt);
                 let n = n.try_to_target_usize(&self.u.tcx.tys).expect("normalized array length");
                 let l = self.iconst(n as i64);
-                (Val::L(vec![addr, l]), self.u.tcx.tys.intern(TyKind::Ref(mutbl, args[0], crate::types::RegionId::ERASED)))
+                (Val::L(SmallVRegs::pair(addr, l)), self.u.tcx.tys.intern(TyKind::Ref(mutbl, args[0], crate::types::RegionId::ERASED)))
             }
             // rustc_codegen_ssa/src/mir/rvalue.rs: a reference to an unsized
             // place carries the place's metadata as well as its data address.
@@ -811,7 +820,7 @@ impl<'a> Lcx<'a> {
         let ast = self.ast();
         let ex = ast.expr(e);
         let t = self.body_ty(e);
-        match &ex.kind {
+        match &ex.kind() {
             ExprKind::Paren(x) => self.lower_place_scoped(*x, static_temps),
             ExprKind::Path(_) => match self.b.res.get(&e.0).copied() {
                 Some(Res::Local(li)) => {
@@ -871,7 +880,7 @@ impl<'a> Lcx<'a> {
             ExprKind::Field(x, _) | ExprKind::TupleField(x, _) => {
                 let (derefs, fi) = match self.b.field_idx.get(&e.0) {
                     Some(&(d, f)) => (d as usize, f),
-                    None => return (Place::Regs(Vec::new()), t),
+                    None => return (Place::Regs(SmallVRegs::default()), t),
                 };
                 // A shared projection of a constant or of a promotable temporary borrows the
                 // promoted static, just like CONST[i] below: a stack copy leaves `&CONST.field`
@@ -930,12 +939,12 @@ impl<'a> Lcx<'a> {
                     let args = self.mono_list(args);
                     // the call's location is the brackets (rustc, issue 114388: `x\n[0]` is at
                     // `[0]`): the `[` between the base and the index operand
-                    let (alo, ilo) = (self.ast().expr(*a).hi, self.ast().expr(*i).lo);
+                    let (alo, ilo) = (self.ast().expr_hi(*a), self.ast().expr(*i).lo);
                     let src = &self.u.prog.files[self.b.file as usize].src;
                     if let Some(k) = (alo..ilo).find(|&k| src.get(k as usize) == Some(&b'[')) {
                         self.pos = k;
                     }
-                    return self.overloaded_index(m, args, pl, pt, *i, t, (ex.lo, ex.hi));
+                    return self.overloaded_index(m, args, pl, pt, *i, t, (ex.lo, ast.expr_hi(e)));
                 }
                 let it = self.body_ty(*i);
                 let iv = self.lower_expr(*i);
@@ -951,16 +960,16 @@ impl<'a> Lcx<'a> {
                         Place::Regs(r) if r.len() == 2 => (el, r[0], r[1]),
                         _ => {
                             self.err(ex.lo, "slice place without length".to_string());
-                            return (Place::Regs(Vec::new()), t);
+                            return (Place::Regs(SmallVRegs::default()), t);
                         }
                     },
                     _ => {
                         self.err(ex.lo, "cannot index".to_string());
-                        return (Place::Regs(Vec::new()), t);
+                        return (Place::Regs(SmallVRegs::default()), t);
                     }
                 };
                 self.bounds_check(iv[0], len);
-                self.disjoint_index(ex.lo, ex.hi, iv[0]);
+                self.disjoint_index(ex.lo, ast.expr_hi(e), iv[0]);
                 let el = self.layout(elem);
                 let stride = crate::layout::round_up(el.size, el.align);
                 let s = self.iconst(stride as i64);
@@ -993,7 +1002,7 @@ impl<'a> Lcx<'a> {
         if let Some(&d) = self.extend_ops.get(&e.0) {
             // The extending let may be outside this block or branch. Untaken
             // branches must not drop a temporary that was never initialized.
-            let flag = if d + 1 < self.scope_temps.len() {
+            let flag = if d + 1 < self.scope_marks.len() {
                 let flag = self.f.vreg(Cls::I);
                 self.entry_inits.push(Inst::Iconst(flag, 0));
                 self.emit(Inst::Iconst(flag, 1));
@@ -1124,9 +1133,9 @@ impl<'a> Lcx<'a> {
         if via_std {
             if let Some((m, args)) = self.b.std_index.get(&e.0).cloned() {
                 let args = self.mono_list(args);
-                let (lo, hi) = (self.ast().expr(e).lo, self.ast().expr(e).hi);
+                let (lo, hi) = self.ast().expr_span(e);
                 // the call's location is the brackets, as an overloaded index's
-                let (alo, ilo) = (self.ast().expr(a).hi, self.ast().expr(i).lo);
+                let (alo, ilo) = (self.ast().expr_hi(a), self.ast().expr(i).lo);
                 let src = &self.u.prog.files[self.b.file as usize].src;
                 if let Some(k) = (alo..ilo).find(|&k| src.get(k as usize) == Some(&b'[')) {
                     self.pos = k;
@@ -1188,11 +1197,10 @@ impl<'a> Lcx<'a> {
         let bad = self.f.block();
         self.term(Term::Branch(c, ok, bad));
         self.switch(bad);
-        let site = self.u.site_sym(self.b.file, self.pos, "slice index out of range");
-        let s = self.sym_val(site);
-        let rt = self.u.rs.panic_bounds;
-        self.emit(Inst::Call(Callee::Host(rt), vec![hi, len, s], Vec::new()));
-        self.term(Term::Unreachable);
+        let fail = self.u.core_path(&["slice", "index", "slice_index_fail"]).expect("core slice range panic helper");
+        let id = self.u.fn_id(FnKey::Inst(fail, Vec::new()));
+        let args = [lo, hi, len].map(|r| (Val::L(SmallVRegs::single(r)), self.u.tcx.tys.usize_));
+        self.emit_call(Callee::Fn(id), Vec::from(args), self.u.tcx.tys.never);
         self.switch(ok);
         let es = self.iconst(elem_size as i64);
         let off = self.f.vreg(Cls::I);
@@ -1202,6 +1210,6 @@ impl<'a> Lcx<'a> {
         let n = self.f.vreg(Cls::I);
         self.emit(Inst::IBin(IOp::Sub, U64, n, hi, lo));
         let _ = t;
-        Val::L(vec![p, n])
+        Val::L(SmallVRegs::pair(p, n))
     }
 }

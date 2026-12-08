@@ -2,7 +2,7 @@
 //! rustc_mir_transform/src/promote_consts.rs `Promoter` and `promote_candidates` (1.97.1).
 use super::{Candidate, TempState};
 use crate::fxhash::HashMap;
-use crate::mir::visit::{MutVisitor, PlaceContext};
+use crate::mir::visit::{MutVisitor, NonMutatingUseContext, PlaceContext};
 use crate::mir::*;
 use crate::tcx::Tcx;
 use crate::types::{RegionId, TyId, TyKind};
@@ -47,7 +47,7 @@ impl Promoter<'_> {
     }
 
     fn is_temp_kind(&self, local: Local) -> bool {
-        self.source.local_decls[local.0 as usize].kind == LocalKind::Temp
+        self.source.local_decls.kind(local) == LocalKind::Temp
     }
 
     fn unit_ty(&self) -> TyId {
@@ -71,10 +71,9 @@ impl Promoter<'_> {
         }
 
         let num_stmts = self.source.basic_blocks[loc.block.0 as usize].statements.len();
-        let ty = self.source.local_decls[temp.0 as usize].ty;
-        let decl_span = self.source.local_decls[temp.0 as usize].source_info.span;
-        self.promoted.local_decls.push(local_decl(ty, decl_span, LocalKind::Temp));
-        let new_temp = Local(self.promoted.local_decls.len() as u32 - 1);
+        let ty = self.source.local_decls.ty(temp);
+        let decl_span = self.source.local_decls.source_info(temp).span;
+        let new_temp = self.promoted.local_decls.push(local_decl(ty, decl_span, LocalKind::Temp));
 
         // First, take the Rvalue or Call out of the source MIR, or duplicate it, depending on
         // keep_original.
@@ -97,7 +96,7 @@ impl Promoter<'_> {
                 )
             };
 
-            self.visit_rvalue(&mut rvalue, loc);
+            self.visit_rvalue(&mut ProjTable::new(), &mut rvalue, loc);
             self.assign(new_temp, rvalue, source_info.span);
         } else {
             let terminator = if self.keep_original {
@@ -113,9 +112,9 @@ impl Promoter<'_> {
 
             match terminator.kind {
                 TerminatorKind::Call { mut func, mut args, call_source, fn_span, arg_spans, .. } => {
-                    self.visit_operand(&mut func, loc);
+                    self.visit_operand(&mut ProjTable::new(), &mut func, loc);
                     for arg in &mut args {
-                        self.visit_operand(arg, loc);
+                        self.visit_operand(&mut ProjTable::new(), arg, loc);
                     }
 
                     let last = self.promoted.basic_blocks.len() - 1;
@@ -150,34 +149,32 @@ impl Promoter<'_> {
             let loc = candidate.location;
             let blocks = &mut self.source.basic_blocks;
             let local_decls = &mut self.source.local_decls;
+            let projs = &mut self.source.projs;
             let statement = &mut blocks[loc.block.0 as usize].statements[loc.statement_index];
             let statement_source_info = statement.source_info;
             let StatementKind::Assign(_, Rvalue::Ref(region, borrow_kind, place)) = &mut statement.kind else { unreachable!("candidate is not a borrow") };
 
             // Use the underlying local for this (necessarily interior) borrow.
             debug_assert!(*region == Region::ERASED);
-            let ty = local_decls[place.local.0 as usize].ty;
+            let ty = local_decls.ty(place.local);
             let span = statement_source_info.span;
 
             let mutable = matches!(borrow_kind, BorrowKind::Mut { .. });
             let ref_ty = tcx.tys.intern(TyKind::Ref(mutable, ty, RegionId::ERASED));
 
-            let mut projection = vec![PlaceElem::Deref];
-            projection.extend(std::mem::take(&mut place.projection));
-            place.projection = projection;
+            place.proj = projs.prepend(PlaceElem::Deref, place.proj);
 
             // Create a temp to hold the promoted reference. This is because `*r` requires `r` to be a
             // local, otherwise we would use the `promoted` directly.
             let mut promoted_ref = local_decl(ref_ty, span, LocalKind::Temp);
             promoted_ref.source_info = statement_source_info;
-            local_decls.push(promoted_ref);
-            let promoted_ref = Local(local_decls.len() as u32 - 1);
+            let promoted_ref = local_decls.push(promoted_ref);
             self.temps.push(TempState::Unpromotable);
             debug_assert_eq!(self.temps.len(), local_decls.len());
 
             // The promoted body returns the reference; the constant naming it has the same type.
             self.promoted.span = span;
-            self.promoted.local_decls[0] = local_decl(ref_ty, span, LocalKind::Return);
+            self.promoted.local_decls.replace(Local(0), local_decl(ref_ty, span, LocalKind::Return));
             let promoted_operand = ConstOperand {
                 span,
                 user_ty: None,
@@ -197,7 +194,7 @@ impl Promoter<'_> {
         let mut rvalue = rvalue;
         let start = self.new_block();
         assert_eq!(start, BasicBlock(0));
-        self.visit_rvalue(&mut rvalue, Location { block: BasicBlock(0), statement_index: usize::MAX });
+        self.visit_rvalue(&mut ProjTable::new(), &mut rvalue, Location { block: BasicBlock(0), statement_index: usize::MAX });
 
         let span = self.promoted.span;
         self.assign(Local(0), rvalue, span);
@@ -206,8 +203,28 @@ impl Promoter<'_> {
     }
 }
 
-/// Replaces all temporaries with their promoted counterparts.
+/// Replaces all temporaries with their promoted counterparts. The rvalues and operands it visits
+/// move from the source body into the promoted one, so every place is re-interned from the
+/// source's projection table into the promoted's in `visit_place`; the table the walk passes
+/// along is unused (callers pass an empty scratch table).
 impl MutVisitor for Promoter<'_> {
+    fn visit_place(&mut self, _projs: &mut ProjTable, place: &mut Place, context: PlaceContext, at: Location) {
+        if place.proj.is_empty() {
+            self.visit_local(&mut place.local, context, at);
+            return;
+        }
+        let mut elems = self.source.projs.elems(place.proj).to_vec();
+        self.visit_local(&mut place.local, context, at);
+        // super_place: an Index names a local, visited as a copy when the place is used.
+        let index_context = if context.is_use() { PlaceContext::NonMutatingUse(NonMutatingUseContext::Copy) } else { context };
+        for elem in &mut elems {
+            if let PlaceElem::Index(local) = elem {
+                self.visit_local(local, index_context, at);
+            }
+        }
+        place.proj = self.promoted.projs.intern_slice(&elems);
+    }
+
     fn visit_local(&mut self, local: &mut Local, _: PlaceContext, _: Location) {
         if self.is_temp_kind(*local) {
             *local = self.promote_temp(*local);
@@ -246,7 +263,7 @@ pub(super) fn promote_candidates(tcx: &Tcx, body: &mut Body, mut temps: Vec<Temp
     for candidate in candidates.into_iter().rev() {
         let Location { block, statement_index } = candidate.location;
         if let StatementKind::Assign(place, _) = &body.basic_blocks[block.0 as usize].statements[statement_index].kind {
-            if place.projection.is_empty() && temps[place.local.0 as usize] == TempState::PromotedOut {
+            if place.proj.is_empty() && temps[place.local.0 as usize] == TempState::PromotedOut {
                 // Already promoted.
                 continue;
             }
@@ -254,7 +271,8 @@ pub(super) fn promote_candidates(tcx: &Tcx, body: &mut Body, mut temps: Vec<Temp
 
         // Declare return place local so that the body is well formed.
         let never = tcx.tys.intern(TyKind::Never);
-        let initial_locals = vec![local_decl(never, body.span, LocalKind::Return)];
+        let mut initial_locals = LocalDecls::new();
+        initial_locals.push(local_decl(never, body.span, LocalKind::Return));
 
         let scope_index = body.basic_blocks[block.0 as usize].statements[statement_index].source_info.scope;
         let mut scope = body.source_scopes[scope_index.0 as usize].clone();
@@ -277,6 +295,7 @@ pub(super) fn promote_candidates(tcx: &Tcx, body: &mut Body, mut temps: Vec<Temp
             spread_arg: None,
             promoted: Vec::new(),
             coroutine: None,
+            projs: ProjTable::new(),
         };
 
         let promoter = Promoter { promoted, tcx, source: body, temps: &mut temps, extra_statements: &mut extra_statements, keep_original: false, allocs: HashMap::default() };
@@ -296,7 +315,7 @@ pub(super) fn promote_candidates(tcx: &Tcx, body: &mut Body, mut temps: Vec<Temp
     for block in &mut body.basic_blocks {
         block.statements.retain(|statement| match &statement.kind {
             StatementKind::Assign(place, _) => {
-                if place.projection.is_empty() {
+                if place.proj.is_empty() {
                     !promoted(place.local)
                 } else {
                     true
@@ -307,7 +326,7 @@ pub(super) fn promote_candidates(tcx: &Tcx, body: &mut Body, mut temps: Vec<Temp
         });
         let terminator = block.terminator.as_mut().expect("unfinished block");
         if let TerminatorKind::Drop { place, target, .. } = &terminator.kind {
-            if place.projection.is_empty() && promoted(place.local) {
+            if place.proj.is_empty() && promoted(place.local) {
                 terminator.kind = TerminatorKind::Goto { target: *target };
             }
         }

@@ -1612,7 +1612,7 @@ fn module_inline(u: &Unit, funcs: &mut BTreeMap<u32, Func>, kept: &std::collecti
         crate::jit::FnKey::Inst(d, _) => crate::jit::inline_never(&u.prog, *d),
         _ => false,
     }).collect();
-    let lim = relax_codegen::opt::InlineLimits { budget: usize::MAX / 4, leaf_insts: 0, leaf_blocks: 0, hint_insts: 0, chain_insts: 0, always_insts: 4000, free_any: false, ordered: false, hot_insts: 0, growth_limit: None, cold_tiny: false, lto: false };
+    let lim = relax_codegen::opt::InlineLimits { budget: usize::MAX / 4, leaf_insts: 0, leaf_blocks: 0, hint_insts: 0, chain_insts: 0, always_insts: 4000, free_any: false, ordered: false, hot_insts: 0, growth_limit: None, cold_tiny: false, lto: false, xcrate: relax_codegen::opt::XCratePolicy::disabled() };
     let (mut sites, mut bodies) = (0usize, 0usize);
     for id in order {
         let Some(mut f) = funcs.remove(&id) else { continue };

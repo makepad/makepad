@@ -6,6 +6,7 @@ use crate::{
     draw_vars::DRAW_CALL_TEXTURE_SLOTS,
     makepad_math::*,
     makepad_wasm_bridge::*,
+    os::cx_shared::{sampled_picture, PassPaintOutcome},
     os::web::from_wasm::*,
     os::web::{to_wasm::ToWasmInstanceUploadFailed, CxOs, SlabBacking},
     draw_list::{draw_scissor, CxDrawItems, ItemRegion},
@@ -116,6 +117,9 @@ impl Cx {
             pass.repaint_requested = false;
             pass.repaint_next = false;
             pass.time_owed = false;
+            pass.incomplete = false;
+            pass.left_out = false;
+            pass.kept_recording = false;
         }
 
         // Draw-list and pass cleanup above can release their final Texture Rc.
@@ -200,6 +204,11 @@ impl Cx {
         }
         for slot in &mut self.passes.0.pool {
             let pass = &mut slot.item;
+            pass.incomplete = false;
+            pass.left_out = false;
+            pass.painted_frame = 0;
+            pass.painted_serial = 0;
+            pass.whole_paints = [(0, 0); 4];
             if pass.main_draw_list_id.is_some() {
                 pass.paint_dirty = true;
             }
@@ -216,14 +225,14 @@ impl Cx {
         self.textures.1.retired.clear();
     }
 
-    pub fn render_view(
+    fn render_view(
         &mut self,
         draw_pass_id: DrawPassId,
         draw_list_id: DrawListId,
         pass_uniforms: WUniformRange,
         zbias: &mut f32,
         zbias_step: f32,
-    ) {
+    ) -> PassPaintOutcome {
         if !self.draw_lists.1.allocations.has_device_limit() {
             // WebGL deliberately exposes no VRAM query. Use the browser's
             // conservative process allowance and identify this fallback.
@@ -244,15 +253,17 @@ impl Cx {
         // The default canvas framebuffer has a depth buffer of its own.
         let reset = self.depth_reset_for_pass(draw_pass_id, canvas, canvas || pass.depth_texture.is_some());
         self.webgl_compile_draw_list_shaders(draw_list_id, reset);
+        let mut outcome = PassPaintOutcome::default();
         self.render_view_clipped(draw_pass_id, draw_list_id, pass_uniforms, zbias, zbias_step,
-            (rect.pos.x as f32, rect.pos.y as f32, dpi as f32), [w as f32, h as f32], None, reset);
+            (rect.pos.x as f32, rect.pos.y as f32, dpi as f32), [w as f32, h as f32], None, reset, &mut outcome);
+        outcome
     }
 
     #[allow(clippy::too_many_arguments)]
     fn render_view_clipped(
         &mut self, draw_pass_id: DrawPassId, draw_list_id: DrawListId, pass_uniforms: WUniformRange,
         zbias: &mut f32, zbias_step: f32, pass_px: (f32, f32, f32), viewport: [f32; 2],
-        inherited: Option<[f32; 4]>, reset: Option<DrawListId>,
+        inherited: Option<[f32; 4]>, reset: Option<DrawListId>, outcome: &mut PassPaintOutcome,
     ) {
         let scissor = self.draw_lists[draw_list_id].list_scissor(inherited, pass_px, viewport);
         let mut draw_list_uniforms: Option<WUniformRange> = None;
@@ -300,10 +311,10 @@ impl Cx {
                 // list reported. See `CxDrawList::zbias_hold`.
                 if let Some(steps) = self.draw_lists[sub_list_id].zbias_hold {
                     let mut held = *child_zbias;
-                    self.render_view_clipped(draw_pass_id, sub_list_id, pass_uniforms, &mut held, 0.0, pass_px, viewport, scissor, reset);
+                    self.render_view_clipped(draw_pass_id, sub_list_id, pass_uniforms, &mut held, 0.0, pass_px, viewport, scissor, reset, outcome);
                     *child_zbias += steps as f32 * zbias_step;
                 } else {
-                    self.render_view_clipped(draw_pass_id, sub_list_id, pass_uniforms, child_zbias, zbias_step, pass_px, viewport, scissor, reset);
+                    self.render_view_clipped(draw_pass_id, sub_list_id, pass_uniforms, child_zbias, zbias_step, pass_px, viewport, scissor, reset, outcome);
                 }
             } else {
                 // the reader serial of this pass: it submits after its walk
@@ -330,7 +341,11 @@ impl Cx {
                 };
                 let sh = &self.draw_shaders[shader_index];
                 if sh.pipeline_id.is_none() {
-                    // shader didnt compile somehow
+                    if self.draw_shaders.compile_set.contains(&shader_index) {
+                        self.passes[draw_pass_id].paint_dirty = true;
+                        self.passes[draw_pass_id].repaint_next = true;
+                        outcome.left_out();
+                    }
                     continue;
                 }
                 let slots = sh.mapping.instances.total_slots;
@@ -388,7 +403,12 @@ impl Cx {
                 let draw_call = draw_item.kind.draw_call_mut().unwrap();
                 draw_call.resolve_zbias(*zbias, sploded, uniforms_gen);
                 *zbias += zbias_step;
-                let Some(held) = held else { continue };
+                let Some(held) = held else {
+                    if draw_item.instances.as_ref().is_some_and(|rows| rows.refused()) {
+                        outcome.left_out();
+                    }
+                    continue;
+                };
 
                 // update/alloc textures?
                 for i in 0..sh.mapping.textures.len() {
@@ -397,15 +417,17 @@ impl Cx {
                     } else {
                         continue;
                     };
-                    if crate::os::cx_shared::samples_incomplete_target(
+                    let picture = sampled_picture(
                         &self.passes,
                         &self.textures,
                         texture_id,
                         draw_pass_id,
                         self.repaint_id,
-                    ) {
+                    );
+                    if picture.to_paint {
                         self.passes[draw_pass_id].paint_dirty = true;
                     }
+                    outcome.sampled(picture, self.textures[texture_id].alloc.is_some());
 
                     Self::webgl_upload_vec_texture(&mut self.textures, &mut self.os, texture_id);
                 }
@@ -634,6 +656,8 @@ impl Cx {
                         .load(std::sync::atomic::Ordering::Acquire)
                         + 1
                 } else {
+                    // The browser may skip this draw while its program links.
+                    outcome.left_out();
                     0
                 };
                 if let Some((block, _)) = draw_item.shared.as_ref() {
@@ -659,7 +683,7 @@ impl Cx {
         }
         if self.draw_lists[draw_list_id].hard_clip.is_some() {
             if let Some(reset) = reset {
-                self.render_view_clipped(draw_pass_id, reset, pass_uniforms, &mut 0.0, 0.0, pass_px, viewport, scissor, None);
+                self.render_view_clipped(draw_pass_id, reset, pass_uniforms, &mut 0.0, 0.0, pass_px, viewport, scissor, None, outcome);
             }
         }
         // a list that recorded fewer items lets go of the discarded tail's rows
@@ -825,14 +849,10 @@ impl Cx {
         self.staged_textures = ids;
     }
 
-    pub fn setup_render_pass(&mut self, draw_pass_id: DrawPassId, to_texture: bool) -> Vec2d {
+    pub fn setup_render_pass(&mut self, draw_pass_id: DrawPassId, to_texture: bool) -> Option<Vec2d> {
         self.passes[draw_pass_id].paint_dirty = false;
-        // the bake transaction's paint receipt
-        self.passes[draw_pass_id].painted_serial = self.repaint_id;
-        // its targets hold this repaint's picture for the passes after it
-        self.passes[draw_pass_id].painted_repaint = self.repaint_id;
-        let dpi_factor = self.passes[draw_pass_id].dpi_factor.unwrap();
-        let pass_rect = self.get_pass_rect(draw_pass_id, dpi_factor).unwrap();
+        let dpi_factor = self.passes[draw_pass_id].dpi_factor?;
+        let pass_rect = self.get_pass_rect(draw_pass_id, dpi_factor)?;
         let dpi_uniforms_gen = self.next_uniform_gen();
         let changed_uniforms_gen = self.next_uniform_gen();
         let ortho_uniforms_gen = self.next_uniform_gen();
@@ -857,7 +877,7 @@ impl Cx {
                 if to_texture { changed_uniforms_gen } else { ortho_uniforms_gen },
             );
         }
-        pass_rect.size
+        Some(pass_rect.size)
     }
 
     pub fn draw_pass_to_canvas(&mut self, draw_pass_id: DrawPassId) {
@@ -867,11 +887,15 @@ impl Cx {
         // pass left dirty here was re-tried — and re-reported — every frame.
         let Some(draw_list_id) = self.passes[draw_pass_id].main_draw_list_id else {
             self.passes[draw_pass_id].paint_dirty = false;
+            self.passes[draw_pass_id].incomplete = false;
+            self.passes[draw_pass_id].left_out = false;
             crate::error!("Draw pass has no draw list!");
             return;
         };
         if self.draw_lists.is_id_freed(draw_list_id) {
             self.passes[draw_pass_id].paint_dirty = false;
+            self.passes[draw_pass_id].incomplete = false;
+            self.passes[draw_pass_id].left_out = false;
             return;
         }
 
@@ -889,12 +913,11 @@ impl Cx {
             DrawPassClearDepth::ClearWith(depth) => depth,
         };
 
+        let Some(_) = self.setup_render_pass(draw_pass_id, false) else { return };
         self.os.from_wasm(FromWasmBeginRenderCanvas {
             clear_color: clear_color.into(),
             clear_depth,
         });
-
-        self.setup_render_pass(draw_pass_id, false);
 
         self.os.from_wasm(FromWasmSetDefaultDepthAndBlendMode {});
 
@@ -904,8 +927,9 @@ impl Cx {
         let pass_uniforms = self.os.uniforms
             .put_f32s(self.passes[draw_pass_id].pass_uniforms.as_slice())
             .into();
-        self.render_view(draw_pass_id, draw_list_id, pass_uniforms, &mut zbias, zbias_step);
+        let outcome = self.render_view(draw_pass_id, draw_list_id, pass_uniforms, &mut zbias, zbias_step);
         let serial = self.textures.1.serials.submit();
+        self.finish_pass_paint(draw_pass_id, outcome, serial);
         self.readback_pass_submitted(draw_pass_id, serial);
     }
 
@@ -915,30 +939,33 @@ impl Cx {
         // `draw_pass_to_canvas`.
         let Some(draw_list_id) = self.passes[draw_pass_id].main_draw_list_id else {
             self.passes[draw_pass_id].paint_dirty = false;
+            self.passes[draw_pass_id].incomplete = false;
+            self.passes[draw_pass_id].left_out = false;
             crate::error!("Draw pass has no draw list!");
             return;
         };
         if self.draw_lists.is_id_freed(draw_list_id) {
             self.passes[draw_pass_id].paint_dirty = false;
+            self.passes[draw_pass_id].incomplete = false;
+            self.passes[draw_pass_id].left_out = false;
             return;
         }
 
-        let pass_size = self.setup_render_pass(draw_pass_id, true);
+        let Some(pass_size) = self.setup_render_pass(draw_pass_id, true) else { return };
+        if pass_size.x < 0.5 || pass_size.y < 0.5 {
+            return;
+        }
         let dpi_factor = self.passes[draw_pass_id].dpi_factor.unwrap();
-        /*
-        self.platform.from_wasm(FromWasmBeginRenderTargets {
-            draw_pass_id,
-            width: (pass_size.x * dpi_factor) as usize,
-            height: (pass_size.y * dpi_factor) as usize
-        });*/
+        let (width, height) = Self::pass_pixel_size(pass_size, dpi_factor);
+        if width == 0 || height == 0 {
+            return;
+        }
 
         let mut color_targets: Vec<WColorTarget> = Vec::new();
         let mut depth_target = WDepthTarget::default();
 
         for color_texture in self.passes[draw_pass_id].color_textures.iter() {
-            let size = pass_size * dpi_factor;
-            self.textures[color_texture.texture.texture_id()]
-                .alloc_render(size.x as usize, size.y as usize);
+            self.textures[color_texture.texture.texture_id()].alloc_render(width, height);
             // Attachment format for the JS side: R32F float targets need a
             // different texImage2D (and EXT_color_buffer_float).
             let format = match &self.textures[color_texture.texture.texture_id()].format {
@@ -971,8 +998,7 @@ impl Cx {
 
         // attach/clear depth buffers, if any
         if let Some(depth_texture) = &self.passes[draw_pass_id].depth_texture {
-            let size = pass_size * dpi_factor;
-            self.textures[depth_texture.texture_id()].alloc_depth(size.x as usize, size.y as usize);
+            self.textures[depth_texture.texture_id()].alloc_depth(width, height);
             match self.passes[draw_pass_id].clear_depth {
                 DrawPassClearDepth::InitWith(clear_depth) => {
                     depth_target = WDepthTarget {
@@ -995,8 +1021,8 @@ impl Cx {
 
         self.os.from_wasm(FromWasmBeginRenderTexture {
             pass_id: draw_pass_id.0,
-            width: (pass_size.x * dpi_factor) as usize,
-            height: (pass_size.y * dpi_factor) as usize,
+            width,
+            height,
             color_targets,
             depth_target,
         });
@@ -1009,8 +1035,9 @@ impl Cx {
         let pass_uniforms = self.os.uniforms
             .put_f32s(self.passes[draw_pass_id].pass_uniforms.as_slice())
             .into();
-        self.render_view(draw_pass_id, draw_list_id, pass_uniforms, &mut zbias, zbias_step);
+        let outcome = self.render_view(draw_pass_id, draw_list_id, pass_uniforms, &mut zbias, zbias_step);
         let serial = self.textures.1.serials.submit();
+        self.finish_pass_paint(draw_pass_id, outcome, serial);
         self.readback_pass_submitted(draw_pass_id, serial);
         if !self.textures.1.readbacks.slots.is_empty() {
             self.web_capture_texture_readbacks(Some(draw_pass_id));

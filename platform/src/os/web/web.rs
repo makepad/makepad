@@ -10,7 +10,8 @@ use {
             MouseMoveEvent, MouseUpEvent, NetworkResponse, ScrollEvent, TextClipboardEvent,
             TimerEvent, ToWasmMsgEvent, TouchUpdateEvent,
             VideoDecodingErrorEvent, VideoPlaybackCompletedEvent, VideoPlaybackPreparedEvent,
-            VideoPlaybackResourcesReleasedEvent, VideoSource, VideoTextureUpdatedEvent, WindowGeom,
+            VideoPlaybackResourcesReleasedEvent, VideoSource, VideoTextureUpdatedEvent, WebHostBytesEvent,
+            WindowGeom,
         },
         file_dialogs::{
             assemble_virtual_files, FileDialog, FileDialogAction, VirtualFileData,
@@ -142,6 +143,42 @@ impl Cx {
         )
     }
 
+    /// Sends `bytes` on `channel` to the page that hosts this web app (its `hostBridge`);
+    /// the page answers with `Event::WebHostBytes`.
+    pub fn send_web_host_bytes(&mut self, channel: u32, bytes: Vec<u8>) {
+        self.platform_ops.push_back(CxOsOp::SendWebHostBytes { channel, bytes });
+    }
+
+    /// Uploads the picture the hosting page holds for `slot` (a decoded `VideoFrame` or
+    /// `ImageBitmap` it gave the WebGL host, announced to the app on its host bridge) into
+    /// `texture`: RGBA, the picture's own size, no copy through the wasm memory. The page gets
+    /// its acknowledgement for the picture either way. With no picture held, nothing happens.
+    pub fn bind_external_video_frame(&mut self, slot: u32, texture: &crate::texture::Texture) {
+        self.platform_ops.push_back(CxOsOp::BindExternalVideoFrame { slot, texture_id: texture.texture_id() });
+    }
+
+    /// Lets go of the picture the hosting page holds for `slot` without showing it (its
+    /// stream ended, or its view closed); the page gets its acknowledgement.
+    pub fn release_external_video_slot(&mut self, slot: u32) {
+        self.platform_ops.push_back(CxOsOp::ReleaseExternalVideoSlot { slot });
+    }
+
+    /// The MIME type an in-memory video's container announces in its first bytes, or ""
+    /// (the browser sniffs it then).
+    fn web_sniff_media_mime(bytes: &[u8]) -> &'static str {
+        match bytes {
+            [_, _, _, _, b'f', b't', b'y', b'p', b'q', b't', ..] => "video/quicktime",
+            [_, _, _, _, b'f', b't', b'y', b'p', b'M', b'4', b'A', ..] => "audio/mp4",
+            [_, _, _, _, b'f', b't', b'y', b'p', ..] => "video/mp4",
+            [0x1a, 0x45, 0xdf, 0xa3, ..] => "video/webm",
+            [b'O', b'g', b'g', b'S', ..] => "audio/ogg",
+            [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'A', b'V', b'E', ..] => "audio/wav",
+            [b'I', b'D', b'3', ..] => "audio/mpeg",
+            [0xff, b, ..] if b & 0xe0 == 0xe0 => "audio/mpeg",
+            _ => "",
+        }
+    }
+
     fn web_file_dialog_accept(dialog: &FileDialog) -> String {
         let mut accept = Vec::<String>::new();
         for filter in &dialog.filters {
@@ -254,6 +291,16 @@ impl Cx {
         true
     }
 
+    fn set_web_a11y_enabled(&mut self, enabled: bool) {
+        self.a11y_native_consumers = if enabled { makepad_a11y::consumer::OS } else { 0 };
+        self.a11y.set_consumers(self.a11y_native_consumers | self.a11y_host_consumers);
+        if enabled {
+            // The DOM mirror starts empty even when Studio already has a tree.
+            self.a11y.request_full();
+            self.redraw_all();
+        }
+    }
+
     // incoming to_wasm. There is absolutely no other entrypoint
     // to general rust codeflow than this function. Only the allocators and init
     pub fn process_to_wasm(&mut self, msg_ptr: u32) -> u32 {
@@ -273,11 +320,8 @@ impl Cx {
             match block_id {
                 live_id!(ToWasmInit) => {
                     let tw = ToWasmInit::read_to_wasm(&mut to_wasm);
-                    self.a11y.set_consumers(if tw.a11y_enabled {
-                        makepad_a11y::consumer::OS
-                    } else {
-                        0
-                    });
+                    self.a11y.set_text_geometry_enabled(false);
+                    self.set_web_a11y_enabled(tw.a11y_enabled);
                     #[cfg(target_feature = "atomics")]
                     crate::web_alloc::prefill_main_thread_cache();
                     self.cpu_cores = (tw.cpu_cores as usize).max(1);
@@ -306,6 +350,7 @@ impl Cx {
                         tw.gpu_info.vendor,
                         tw.gpu_info.renderer,
                     );
+                    let use_renderstack_keyboard = tw.browser_info.use_renderstack_keyboard;
                     let mut browser_info = tw.browser_info;
                     browser_info.search = super::web_embed::page_query(browser_info.search);
                     self.os_type = browser_info.into();
@@ -321,20 +366,17 @@ impl Cx {
                     self.os.window_geom = new_geom;
                     //self.default_inner_window_size = self.os.window_geom.inner_size;
 
-                    self.set_physical_keyboard_state(true);
+                    // A touch browser starts without a hardware keyboard: its first real key
+                    // says so (ToWasmPhysicalKeyboard). A desktop browser has one.
+                    self.keyboard.use_renderstack_keyboard = use_renderstack_keyboard;
+                    self.set_physical_keyboard_state(!use_renderstack_keyboard);
                     self.call_event_handler(&Event::Startup);
                     self.redraw_all();
                 }
 
                 live_id!(ToWasmA11yState) => {
                     let tw = ToWasmA11yState::read_to_wasm(&mut to_wasm);
-                    if self.a11y.set_consumers(if tw.enabled {
-                        makepad_a11y::consumer::OS
-                    } else {
-                        0
-                    }) {
-                        self.redraw_all();
-                    }
+                    self.set_web_a11y_enabled(tw.enabled);
                 }
                 live_id!(ToWasmA11yAction) => {
                     let tw = ToWasmA11yAction::read_to_wasm(&mut to_wasm);
@@ -449,6 +491,11 @@ impl Cx {
                     self.call_event_handler(&Event::KeyUp(tw.key.into()));
                 }
 
+                live_id!(ToWasmPhysicalKeyboard) => {
+                    let tw = ToWasmPhysicalKeyboard::read_to_wasm(&mut to_wasm);
+                    self.update_physical_keyboard_state(tw.connected);
+                }
+
                 live_id!(ToWasmTextInput) => {
                     let tw = ToWasmTextInput::read_to_wasm(&mut to_wasm);
                     self.call_event_handler(&Event::TextInput(tw.into()));
@@ -463,6 +510,18 @@ impl Cx {
                 live_id!(ToWasmTextCopy) => {
                     let e = TextClipboardEvent::default();
                     self.call_event_handler(&Event::TextCopy(e.clone()));
+                    if let Some(write) = e.written() {
+                        self.os.from_wasm(FromWasmTextCopyResponse {
+                            response: write.text,
+                            html: write.html.unwrap_or_default(),
+                            markdown: write.markdown.unwrap_or_default(),
+                        });
+                    }
+                }
+
+                live_id!(ToWasmTextCut) => {
+                    let e = TextClipboardEvent::default();
+                    self.call_event_handler(&Event::TextCut(e.clone()));
                     if let Some(write) = e.written() {
                         self.os.from_wasm(FromWasmTextCopyResponse {
                             response: write.text,
@@ -555,6 +614,9 @@ impl Cx {
                         self.os.completion_pending=0;
                         if tw.success {self.textures.1.serials.complete(serial);}
                         self.call_event_handler(&Event::Signal);
+                        if tw.success {
+                            self.poll_texture_lifetimes();
+                        }
                     }
                 }
                 live_id!(ToWasmRenderTextureCapture) => {
@@ -678,11 +740,17 @@ impl Cx {
                         self.os.webgl_shaders_pending.saturating_sub(tw.count);
                     self.os.webgl_shaders_waiting =
                         self.os.webgl_shaders_waiting.saturating_sub(tw.waited);
+                    if tw.count > 0 {
+                        self.repaint_incomplete_passes();
+                    }
                 }
 
                 live_id!(ToWasmWebGLShadersLinked) => {
                     let tw = ToWasmWebGLShadersLinked::read_to_wasm(&mut to_wasm);
                     self.os.webgl_shaders_waiting += tw.count;
+                    if tw.count > 0 {
+                        self.repaint_incomplete_passes();
+                    }
                 }
 
                 live_id!(ToWasmPaintDirty) => {
@@ -997,6 +1065,21 @@ impl Cx {
                     ));
                 }
 
+                live_id!(ToWasmHostBytes) => {
+                    let tw = ToWasmHostBytes::read_to_wasm(&mut to_wasm);
+                    self.call_event_handler(&Event::WebHostBytes(WebHostBytesEvent {
+                        channel: tw.channel,
+                        bytes: tw.bytes.into_vec_u8(),
+                    }));
+                }
+                live_id!(ToWasmPeerResourceMode) => {
+                    let tw = ToWasmPeerResourceMode::read_to_wasm(&mut to_wasm);
+                    self.os.offline_resources_only = tw.offline_only;
+                }
+                live_id!(ToWasmProvideDependency) => {
+                    let tw = ToWasmProvideDependency::read_to_wasm(&mut to_wasm);
+                    self.provide_peer_dependency(&tw.path, std::rc::Rc::new(tw.bytes.into_vec_u8()));
+                }
                 live_id!(ToWasmAudioDeviceList) => {
                     let tw = ToWasmAudioDeviceList::read_to_wasm(&mut to_wasm);
                     self.os.web_audio().lock().unwrap_or_else(|e| e.into_inner()).to_wasm_audio_device_list(tw);
@@ -1087,6 +1170,11 @@ impl Cx {
         self.run_live_edit_if_needed("web");
 
         self.handle_platform_ops();
+        let takes_text = self.keyboard.key_focus_takes_text();
+        if takes_text != self.os.last_key_focus_takes_text {
+            self.os.last_key_focus_takes_text = takes_text;
+            self.os.from_wasm(FromWasmKeyFocusTakesText { takes_text });
+        }
         self.handle_media_signals();
         // Non-animation events can also drop the last owning handles. This is
         // a cheap empty-queue check and bounded when work is pending.
@@ -1467,6 +1555,18 @@ impl Cx {
                         self.call_event_handler(&Event::Storage(vec![response]));
                     }
                 }
+                CxOsOp::SendWebHostBytes { channel, bytes } => {
+                    self.os.from_wasm(FromWasmHostBytes {
+                        channel,
+                        bytes: WasmDataU8::from_vec_u8(bytes),
+                    });
+                }
+                CxOsOp::BindExternalVideoFrame { slot, texture_id } => {
+                    self.os.from_wasm(FromWasmBindExternalVideoFrame { slot, texture_id: texture_id.0 });
+                }
+                CxOsOp::ReleaseExternalVideoSlot { slot } => {
+                    self.os.from_wasm(FromWasmReleaseExternalVideoSlot { slot });
+                }
                 CxOsOp::OpenPermissionSettings(_) => {}
                 CxOsOp::CheckPermission {
                     permission,
@@ -1547,12 +1647,17 @@ impl Cx {
                             should_loop,
                         });
                     }
-                    VideoSource::InMemory(_) => {
-                        let error = "VideoSource::InMemory is not supported on web".to_string();
-                        crate::error!("{}", error);
-                        self.call_event_handler(&Event::VideoDecodingError(
-                            VideoDecodingErrorEvent { video_id, error },
-                        ));
+                    VideoSource::InMemory(bytes) => {
+                        let bytes = std::rc::Rc::try_unwrap(bytes).unwrap_or_else(|bytes| (*bytes).clone());
+                        self.os.from_wasm(FromWasmPrepareVideoBytes {
+                            video_id_lo: video_id.lo(),
+                            video_id_hi: video_id.hi(),
+                            texture_id: texture_id.0 as u32,
+                            mime: Self::web_sniff_media_mime(&bytes).to_string(),
+                            bytes: WasmDataU8::from_vec_u8(bytes),
+                            autoplay,
+                            should_loop,
+                        });
                     }
                     VideoSource::Filesystem(_) => {
                         let error = "VideoSource::Filesystem is not supported on web".to_string();
@@ -1700,6 +1805,9 @@ impl CxOsApi for Cx {
         self.os.append_to_wasm_js(&[
             ToWasmInit::to_js_code(),
             ToWasmA11yState::to_js_code(),
+            ToWasmHostBytes::to_js_code(),
+            ToWasmProvideDependency::to_js_code(),
+            ToWasmPeerResourceMode::to_js_code(),
             ToWasmA11yAction::to_js_code(),
             ToWasmResizeWindow::to_js_code(),
             ToWasmAnimationFrame::to_js_code(),
@@ -1711,7 +1819,9 @@ impl CxOsApi for Cx {
             ToWasmKeyDown::to_js_code(),
             ToWasmKeyUp::to_js_code(),
             ToWasmTextInput::to_js_code(),
+            ToWasmPhysicalKeyboard::to_js_code(),
             ToWasmTextCopy::to_js_code(),
+            ToWasmTextCut::to_js_code(),
             ToWasmPasteFlavours::to_js_code(),
             ToWasmStorageResult::to_js_code(),
             ToWasmModuleLinked::to_js_code(),
@@ -1760,6 +1870,9 @@ impl CxOsApi for Cx {
         self.os.append_from_wasm_js(&[
             FromWasmStartTimer::to_js_code(),
             FromWasmA11yUpdate::to_js_code(),
+            FromWasmHostBytes::to_js_code(),
+            FromWasmBindExternalVideoFrame::to_js_code(),
+            FromWasmReleaseExternalVideoSlot::to_js_code(),
             FromWasmA11yActionDone::to_js_code(),
             FromWasmStopTimer::to_js_code(),
             FromWasmFullScreen::to_js_code(),
@@ -1783,6 +1896,7 @@ impl CxOsApi for Cx {
             FromWasmStorageEstimate::to_js_code(),
             FromWasmShowTextIME::to_js_code(),
             FromWasmHideTextIME::to_js_code(),
+            FromWasmKeyFocusTakesText::to_js_code(),
             FromWasmSetVirtualFileLimits::to_js_code(),
             FromWasmSelectFileDialog::to_js_code(),
             FromWasmHTTPRequest::to_js_code(),
@@ -1828,6 +1942,7 @@ impl CxOsApi for Cx {
             FromWasmTestClock::to_js_code(),
             FromWasmQueryMidiPorts::to_js_code(),
             FromWasmPrepareVideoPlayback::to_js_code(),
+            FromWasmPrepareVideoBytes::to_js_code(),
             FromWasmBeginVideoPlayback::to_js_code(),
             FromWasmPauseVideoPlayback::to_js_code(),
             FromWasmResumeVideoPlayback::to_js_code(),
@@ -1913,6 +2028,8 @@ struct WebTextureReadback {
 }
 
 pub struct CxOs {
+    /// Last key focus text-input capability sent to the browser.
+    pub(crate) last_key_focus_takes_text: bool,
     pub(crate) window_geom: WindowGeom,
     pub(crate) native_window_geom: WindowGeom,
     pub(crate) start_time: f64,
@@ -1958,6 +2075,9 @@ pub struct CxOs {
     pub(crate) second_window_reported: bool,
     /// The animation frames `time_fps` frames land on.
     pub(crate) animation_frame_ticks: TickClock,
+    /// A peer sandbox (`ToWasmPeerResourceMode`): a resource the page did not
+    /// provide fails at once instead of being fetched.
+    pub(crate) offline_resources_only: bool,
 }
 
 /// The page's buffer behind one store slab: which backing it is, and the budget charge it holds.
@@ -1970,6 +2090,7 @@ pub(crate) struct SlabBacking {
 impl Default for CxOs {
     fn default() -> Self {
         Self {
+            last_key_focus_takes_text: false,
             window_geom: WindowGeom::default(),
             native_window_geom: WindowGeom::default(),
             start_time: 0.0,
@@ -2001,6 +2122,7 @@ impl Default for CxOs {
             readback_registered_until: 0,
             second_window_reported: false,
             animation_frame_ticks: TickClock::default(),
+            offline_resources_only: false,
         }
     }
 }

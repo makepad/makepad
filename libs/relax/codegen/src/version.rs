@@ -12,6 +12,7 @@
 //! The original loop is the fallback: a check the clone drops is one the guard proved, and when
 //! the guard does not hold, the original runs every check at the iteration it always did, with the
 //! same panic message and payload. Nothing is speculated about panics.
+use relax_base::fxhash::HashMap as FxHashMap;
 use relax_backend::regalloc::{for_defs, for_uses, reachable, term_uses};
 use relax_backend::rir::*;
 
@@ -126,7 +127,7 @@ pub fn version_loop(f: &mut Func, l: &Loop, guard: Vec<Inst>, g: VReg, facts: &[
         }
     }
     let _ = ndef;
-    let mut rename: std::collections::HashMap<u32, VReg> = std::collections::HashMap::new();
+    let mut rename: FxHashMap<u32, VReg> = FxHashMap::default();
     for v in 0..nv {
         if !defined_inside[v] || used_outside[v] || f.params.contains(&VReg(v as u32)) {
             continue;
@@ -605,7 +606,7 @@ pub fn prev_iv_copies(options: &relax_session::Options, f: &mut Func) -> bool {
 
 /// The offset from r's header value R that each vreg holds after instruction k of `insts`
 /// (`sym` updated in place): copies and constant adds of known offsets; anything else unknown.
-fn sym_step(i: &Inst, sym: &mut std::collections::HashMap<u32, i64>) {
+fn sym_step(i: &Inst, sym: &mut FxHashMap<u32, i64>) {
     let v = match *i {
         Inst::Mov(_, y) => sym.get(&y.0).copied(),
         Inst::IBinI(IOp::Add, it, _, y, c) if it.bits == 64 => sym.get(&y.0).map(|o| o.wrapping_add(c)),
@@ -721,7 +722,7 @@ fn prev_iv_find(f: &Func) -> Option<(VReg, VReg, Vec<(u32, usize, i64)>)> {
                     continue;
                 }
                 // the values in b as offsets from r's value at b's start
-                let mut sym: std::collections::HashMap<u32, i64> = std::collections::HashMap::new();
+                let mut sym: FxHashMap<u32, i64> = FxHashMap::default();
                 sym.insert(r.0, 0);
                 let mut r_ok = true;
                 for (k, i) in insts.iter().enumerate() {
@@ -742,7 +743,7 @@ fn prev_iv_find(f: &Func) -> Option<(VReg, VReg, Vec<(u32, usize, i64)>)> {
                     }
                     let delta = sym[&gv].wrapping_sub(s_end);
                     // second walk: g starts at r + delta; its offset at every read in b
-                    let mut sym2: std::collections::HashMap<u32, i64> = std::collections::HashMap::new();
+                    let mut sym2: FxHashMap<u32, i64> = FxHashMap::default();
                     sym2.insert(r.0, 0);
                     sym2.insert(gv, delta);
                     let mut sites: Vec<(u32, usize, i64)> = Vec::new();

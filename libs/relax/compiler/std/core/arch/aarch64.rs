@@ -14,82 +14,91 @@
 #![allow(non_camel_case_types)]
 use crate::intrinsics_vx as vx;
 
-#[derive(Copy, Clone)]
-#[repr(C, align(8))]
-pub struct int8x8_t(pub [i8; 8]);
+// A vector is its lanes, lane zero first; it prints them as a tuple, as stdarch's Debug impls
+// (`uint8x16_t(3, 3, ..)`).
+macro_rules! neon_vec_types {
+    ($align:literal: $($name:ident $e:ident $l:literal);* $(;)?) => {$(
+        #[derive(Copy, Clone)]
+        #[repr(C, align($align))]
+        pub struct $name(pub [$e; $l]);
 
-#[derive(Copy, Clone)]
-#[repr(C, align(16))]
-pub struct int16x8_t(pub [i16; 8]);
+        impl crate::fmt::Debug for $name {
+            fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+                let mut d = f.debug_tuple(stringify!($name));
+                for x in self.0.iter() {
+                    d.field(x);
+                }
+                d.finish()
+            }
+        }
+    )*};
+}
 
-#[derive(Copy, Clone)]
-#[repr(C, align(16))]
-pub struct int32x4_t(pub [i32; 4]);
+// The vld2..4 / vst2..4 / vtbl table tuples: two, three or four vectors of one type.
+macro_rules! neon_tuple2_types {
+    ($($name:ident $v:ident);* $(;)?) => {$(
+        #[derive(Copy, Clone, Debug)]
+        #[repr(C)]
+        pub struct $name(pub $v, pub $v);
+    )*};
+}
 
-#[derive(Copy, Clone)]
-#[repr(C, align(16))]
-pub struct int64x2_t(pub [i64; 2]);
+macro_rules! neon_tuple3_types {
+    ($($name:ident $v:ident);* $(;)?) => {$(
+        #[derive(Copy, Clone, Debug)]
+        #[repr(C)]
+        pub struct $name(pub $v, pub $v, pub $v);
+    )*};
+}
 
-#[derive(Copy, Clone)]
-#[repr(C, align(16))]
-pub struct uint16x8_t(pub [u16; 8]);
+macro_rules! neon_tuple4_types {
+    ($($name:ident $v:ident);* $(;)?) => {$(
+        #[derive(Copy, Clone, Debug)]
+        #[repr(C)]
+        pub struct $name(pub $v, pub $v, pub $v, pub $v);
+    )*};
+}
 
-#[derive(Copy, Clone)]
-#[repr(C, align(8))]
-pub struct uint16x4_t(pub [u16; 4]);
-
-#[derive(Copy, Clone)]
-#[repr(C, align(8))]
-pub struct uint32x2_t(pub [u32; 2]);
-
-#[derive(Copy, Clone)]
-#[repr(C, align(16))]
-pub struct uint32x4_t(pub [u32; 4]);
-
-#[derive(Copy, Clone)]
-#[repr(C, align(8))]
-pub struct uint64x1_t(pub [u64; 1]);
-
-#[derive(Copy, Clone)]
-#[repr(C, align(8))]
-pub struct uint8x8_t(pub [u8; 8]);
-
-#[derive(Copy, Clone)]
-#[repr(C, align(16))]
-pub struct uint8x16_t(pub [u8; 16]);
-
-#[derive(Copy, Clone)]
-#[repr(C, align(8))]
-pub struct int16x4_t(pub [i16; 4]);
-
-#[derive(Copy, Clone)]
-#[repr(C, align(8))]
-pub struct int32x2_t(pub [i32; 2]);
-
-#[derive(Copy, Clone)]
-#[repr(C, align(16))]
-pub struct uint64x2_t(pub [u64; 2]);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct int16x8x2_t(pub int16x8_t, pub int16x8_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct int32x4x2_t(pub int32x4_t, pub int32x4_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct uint8x16x3_t(pub uint8x16_t, pub uint8x16_t, pub uint8x16_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct uint8x16x4_t(
-    pub uint8x16_t,
-    pub uint8x16_t,
-    pub uint8x16_t,
-    pub uint8x16_t,
-);
+neon_vec_types! { 8:
+    int8x8_t i8 8; uint16x4_t u16 4; uint32x2_t u32 2; uint64x1_t u64 1; uint8x8_t u8 8;
+    int16x4_t i16 4; int32x2_t i32 2; float32x2_t f32 2; float64x1_t f64 1; int64x1_t i64 1;
+    poly16x4_t u16 4; poly64x1_t u64 1; poly8x8_t u8 8;
+}
+neon_vec_types! { 16:
+    int16x8_t i16 8; int32x4_t i32 4; int64x2_t i64 2; uint16x8_t u16 8; uint32x4_t u32 4;
+    uint8x16_t u8 16; uint64x2_t u64 2; float32x4_t f32 4; float64x2_t f64 2; int8x16_t i8 16;
+    poly16x8_t u16 8; poly64x2_t u64 2; poly8x16_t u8 16;
+}
+neon_tuple2_types! {
+    int16x8x2_t int16x8_t; int32x4x2_t int32x4_t; float32x2x2_t float32x2_t;
+    float32x4x2_t float32x4_t; float64x1x2_t float64x1_t; float64x2x2_t float64x2_t;
+    int16x4x2_t int16x4_t; int32x2x2_t int32x2_t; int64x1x2_t int64x1_t; int64x2x2_t int64x2_t;
+    int8x16x2_t int8x16_t; int8x8x2_t int8x8_t; poly16x4x2_t poly16x4_t; poly16x8x2_t poly16x8_t;
+    poly64x1x2_t poly64x1_t; poly64x2x2_t poly64x2_t; poly8x16x2_t poly8x16_t;
+    poly8x8x2_t poly8x8_t; uint16x4x2_t uint16x4_t; uint16x8x2_t uint16x8_t;
+    uint32x2x2_t uint32x2_t; uint32x4x2_t uint32x4_t; uint64x1x2_t uint64x1_t;
+    uint64x2x2_t uint64x2_t; uint8x16x2_t uint8x16_t; uint8x8x2_t uint8x8_t;
+}
+neon_tuple3_types! {
+    uint8x16x3_t uint8x16_t; float32x2x3_t float32x2_t; float32x4x3_t float32x4_t;
+    float64x1x3_t float64x1_t; float64x2x3_t float64x2_t; int16x4x3_t int16x4_t;
+    int16x8x3_t int16x8_t; int32x2x3_t int32x2_t; int32x4x3_t int32x4_t; int64x1x3_t int64x1_t;
+    int64x2x3_t int64x2_t; int8x16x3_t int8x16_t; int8x8x3_t int8x8_t; poly16x4x3_t poly16x4_t;
+    poly16x8x3_t poly16x8_t; poly64x1x3_t poly64x1_t; poly64x2x3_t poly64x2_t;
+    poly8x16x3_t poly8x16_t; poly8x8x3_t poly8x8_t; uint16x4x3_t uint16x4_t;
+    uint16x8x3_t uint16x8_t; uint32x2x3_t uint32x2_t; uint32x4x3_t uint32x4_t;
+    uint64x1x3_t uint64x1_t; uint64x2x3_t uint64x2_t; uint8x8x3_t uint8x8_t;
+}
+neon_tuple4_types! {
+    uint8x16x4_t uint8x16_t; float32x2x4_t float32x2_t; float32x4x4_t float32x4_t;
+    float64x1x4_t float64x1_t; float64x2x4_t float64x2_t; int16x4x4_t int16x4_t;
+    int16x8x4_t int16x8_t; int32x2x4_t int32x2_t; int32x4x4_t int32x4_t; int64x1x4_t int64x1_t;
+    int64x2x4_t int64x2_t; int8x16x4_t int8x16_t; int8x8x4_t int8x8_t; poly16x4x4_t poly16x4_t;
+    poly16x8x4_t poly16x8_t; poly64x1x4_t poly64x1_t; poly64x2x4_t poly64x2_t;
+    poly8x16x4_t poly8x16_t; poly8x8x4_t poly8x8_t; uint16x4x4_t uint16x4_t;
+    uint16x8x4_t uint16x8_t; uint32x2x4_t uint32x2_t; uint32x4x4_t uint32x4_t;
+    uint64x1x4_t uint64x1_t; uint64x2x4_t uint64x2_t; uint8x8x4_t uint8x8_t;
+}
 
 /// This thread's FPCR (`mrs x, fpcr`): rounding mode, flush-to-zero (FZ, bit 24), default NaN
 /// (DN, bit 25). A Relax builtin (no inline assembly under Relax): code shared with rustc reads
@@ -105,41 +114,9 @@ pub unsafe fn set_fpcr(x: u64) {
 
 #[inline]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "crc"))]
-pub fn __crc32b(crc: u32, data: u8) -> u32 {
-    unsafe {
-        crc32::<1>(crc, data as u64)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "crc"))]
 pub fn __crc32d(crc: u32, data: u64) -> u32 {
     unsafe {
         crc32::<8>(crc, data)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "crc"))]
-pub fn __crc32cb(crc: u32, data: u8) -> u32 {
-    unsafe {
-        crc32c::<1>(crc, data as u64)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "crc"))]
-pub fn __crc32ch(crc: u32, data: u16) -> u32 {
-    unsafe {
-        crc32c::<2>(crc, data as u64)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "crc"))]
-pub fn __crc32cw(crc: u32, data: u32) -> u32 {
-    unsafe {
-        crc32c::<4>(crc, data as u64)
     }
 }
 
@@ -189,30 +166,6 @@ unsafe fn crc32<const BYTES: u32>(crc: u32, data: u64) -> u32 {
             i += 1;
         }
         r
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vaddq_s16(a: int16x8_t, b: int16x8_t) -> int16x8_t {
-    unsafe {
-        vx::vx_binary(a, b, 0, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vaddq_s32(a: int32x4_t, b: int32x4_t) -> int32x4_t {
-    unsafe {
-        vx::vx_binary(a, b, 0, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vaddq_u32(a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
-    unsafe {
-        vx::vx_binary(a, b, 0, 32)
     }
 }
 
@@ -339,51 +292,6 @@ pub fn vcreate_s16(a: u64) -> int16x4_t {
 }
 
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vdup_n_u8(value: u8) -> uint8x8_t {
-    uint8x8_t([value; 8])
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vdupq_n_s16(value: i16) -> int16x8_t {
-    unsafe {
-        vx::vx_splat(value as u64, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vdupq_n_s32(value: i32) -> int32x4_t {
-    unsafe {
-        vx::vx_splat(value as u64, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vdupq_n_u16(value: u16) -> uint16x8_t {
-    unsafe {
-        vx::vx_splat(value as u64, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vdupq_n_u32(value: u32) -> uint32x4_t {
-    unsafe {
-        vx::vx_splat(value as u64, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vdupq_n_u8(value: u8) -> uint8x16_t {
-    unsafe {
-        vx::vx_splat(value as u64, 8)
-    }
-}
-
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vget_high_u16(a: uint16x8_t) -> uint16x4_t {
     let mut r = [0; 4];
     let mut i = 0;
@@ -500,12 +408,6 @@ pub unsafe fn vld1_u8(ptr: *const u8) -> uint8x8_t {
     uint8x8_t(r)
 }
 
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub unsafe fn vld1q_s16(a: *const i16) -> int16x8_t {
-    vx::vx_load(a as *const u8)
-}
-
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub unsafe fn vld1q_s16_x2(a: *const i16) -> int16x8x2_t {
     int16x8x2_t(
@@ -522,32 +424,6 @@ pub unsafe fn vld1q_s32_x2(a: *const i32) -> int32x4x2_t {
     )
 }
 
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub unsafe fn vld1q_u16(a: *const u16) -> uint16x8_t {
-    vx::vx_load(a as *const u8)
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub unsafe fn vld1q_u32(a: *const u32) -> uint32x4_t {
-    vx::vx_load(a as *const u8)
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub unsafe fn vld1q_u8(a: *const u8) -> uint8x16_t {
-    vx::vx_load(a as *const u8)
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vmaxq_s16(a: int16x8_t, b: int16x8_t) -> int16x8_t {
-    unsafe {
-        vx::vx_binary(a, b, 14, 16)
-    }
-}
-
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vmaxvq_u32(a: uint32x4_t) -> u32 {
     let mut r = 0u32;
@@ -557,14 +433,6 @@ pub fn vmaxvq_u32(a: uint32x4_t) -> u32 {
         i += 1;
     }
     r
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vminq_s16(a: int16x8_t, b: int16x8_t) -> int16x8_t {
-    unsafe {
-        vx::vx_binary(a, b, 12, 16)
-    }
 }
 
 #[rustc_legacy_const_generics(3)]
@@ -654,22 +522,6 @@ pub fn vmlal_u32(a: uint64x2_t, b: uint32x2_t, c: uint32x2_t) -> uint64x2_t {
     uint64x2_t(r)
 }
 
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vmulq_s16(a: int16x8_t, b: int16x8_t) -> int16x8_t {
-    unsafe {
-        vx::vx_binary(a, b, 26, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vmulq_s32(a: int32x4_t, b: int32x4_t) -> int32x4_t {
-    unsafe {
-        vx::vx_binary(a, b, 26, 32)
-    }
-}
-
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vorr_u8(a: uint8x8_t, b: uint8x8_t) -> uint8x8_t {
     let mut r = [0; 8];
@@ -679,14 +531,6 @@ pub fn vorr_u8(a: uint8x8_t, b: uint8x8_t) -> uint8x8_t {
         i += 1;
     }
     uint8x8_t(r)
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vorrq_s32(a: int32x4_t, b: int32x4_t) -> int32x4_t {
-    unsafe {
-        vx::vx_binary(a, b, 7, 32)
-    }
 }
 
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
@@ -725,22 +569,6 @@ pub fn vpaddlq_u8(a: uint8x16_t) -> uint16x8_t {
         i += 1;
     }
     uint16x8_t(r)
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vqmovn_s32(a: int32x4_t) -> int16x4_t {
-    unsafe {
-        vx::vx_narrow(a, 21)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vqmovn_u16(a: uint16x8_t) -> uint8x8_t {
-    unsafe {
-        vx::vx_narrow(a, 30)
-    }
 }
 
 #[rustc_legacy_const_generics(1)]
@@ -835,33 +663,6 @@ pub fn vsha1su1q_u32(tw0_3: uint32x4_t, w12_15: uint32x4_t) -> uint32x4_t {
     }
 }
 
-#[rustc_legacy_const_generics(1)]
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vshlq_n_u32<const N: i32>(a: uint32x4_t) -> uint32x4_t {
-    unsafe {
-        vx::vx_unary(a, 1, 32, N)
-    }
-}
-
-#[rustc_legacy_const_generics(1)]
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vshrq_n_s16<const N: i32>(a: int16x8_t) -> int16x8_t {
-    unsafe {
-        vx::vx_unary(a, 3, 16, N)
-    }
-}
-
-#[rustc_legacy_const_generics(1)]
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vshrq_n_s32<const N: i32>(a: int32x4_t) -> int32x4_t {
-    unsafe {
-        vx::vx_unary(a, 3, 32, N)
-    }
-}
-
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub unsafe fn vst1_u8(ptr: *mut u8, a: uint8x8_t) {
     let mut i = 0;
@@ -871,22 +672,10 @@ pub unsafe fn vst1_u8(ptr: *mut u8, a: uint8x8_t) {
     }
 }
 
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub unsafe fn vst1q_s16(a: *mut i16, b: int16x8_t) {
-    vx::vx_store(a as *mut u8, b)
-}
-
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub unsafe fn vst1q_s16_x2(a: *mut i16, b: int16x8x2_t) {
     vst1q_s16(a, b.0);
     vst1q_s16(a.add(8), b.1);
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub unsafe fn vst1q_u32(a: *mut u32, b: uint32x4_t) {
-    vx::vx_store(a as *mut u8, b)
 }
 
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
@@ -912,54 +701,12 @@ pub unsafe fn vst4q_u8(a: *mut u8, b: uint8x16x4_t) {
     }
 }
 
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vsubq_s16(a: int16x8_t, b: int16x8_t) -> int16x8_t {
-    unsafe {
-        vx::vx_binary(a, b, 1, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vsubq_s32(a: int32x4_t, b: int32x4_t) -> int32x4_t {
-    unsafe {
-        vx::vx_binary(a, b, 1, 32)
-    }
-}
-
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vtrn1q_s64(a: int64x2_t, b: int64x2_t) -> int64x2_t {
-    int64x2_t([a.0[0], b.0[0]])
-}
-
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vtrn2q_s64(a: int64x2_t, b: int64x2_t) -> int64x2_t {
-    int64x2_t([a.0[1], b.0[1]])
-}
-
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vtrnq_s32(a: int32x4_t, b: int32x4_t) -> int32x4x2_t {
     int32x4x2_t(
         int32x4_t([a.0[0], b.0[0], a.0[2], b.0[2]]),
         int32x4_t([a.0[1], b.0[1], a.0[3], b.0[3]]),
     )
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vzip1q_s16(a: int16x8_t, b: int16x8_t) -> int16x8_t {
-    unsafe {
-        vx::vx_binary(a, b, 17, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vzip2q_s16(a: int16x8_t, b: int16x8_t) -> int16x8_t {
-    unsafe {
-        vx::vx_binary(a, b, 18, 16)
-    }
 }
 
 // ---- SHA-256 (FEAT_SHA256), as the Arm ARM pseudocode defines SHA256H / SHA256H2 / SHA256SU0 /
@@ -1154,425 +901,6 @@ pub fn vaesimcq_u8(data: uint8x16_t) -> uint8x16_t {
     uint8x16_t(super::x86_64::aes_mix_columns(data.0, true))
 }
 
-#[derive(Copy, Clone)]
-#[repr(C, align(8))]
-pub struct float32x2_t(pub [f32; 2]);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct float32x2x2_t(pub float32x2_t, pub float32x2_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct float32x2x3_t(pub float32x2_t, pub float32x2_t, pub float32x2_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct float32x2x4_t(
-    pub float32x2_t,
-    pub float32x2_t,
-    pub float32x2_t,
-    pub float32x2_t,
-);
-
-#[derive(Copy, Clone)]
-#[repr(C, align(16))]
-pub struct float32x4_t(pub [f32; 4]);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct float32x4x2_t(pub float32x4_t, pub float32x4_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct float32x4x3_t(pub float32x4_t, pub float32x4_t, pub float32x4_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct float32x4x4_t(
-    pub float32x4_t,
-    pub float32x4_t,
-    pub float32x4_t,
-    pub float32x4_t,
-);
-
-#[derive(Copy, Clone)]
-#[repr(C, align(8))]
-pub struct float64x1_t(pub [f64; 1]);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct float64x1x2_t(pub float64x1_t, pub float64x1_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct float64x1x3_t(pub float64x1_t, pub float64x1_t, pub float64x1_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct float64x1x4_t(
-    pub float64x1_t,
-    pub float64x1_t,
-    pub float64x1_t,
-    pub float64x1_t,
-);
-
-#[derive(Copy, Clone)]
-#[repr(C, align(16))]
-pub struct float64x2_t(pub [f64; 2]);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct float64x2x2_t(pub float64x2_t, pub float64x2_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct float64x2x3_t(pub float64x2_t, pub float64x2_t, pub float64x2_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct float64x2x4_t(
-    pub float64x2_t,
-    pub float64x2_t,
-    pub float64x2_t,
-    pub float64x2_t,
-);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct int16x4x2_t(pub int16x4_t, pub int16x4_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct int16x4x3_t(pub int16x4_t, pub int16x4_t, pub int16x4_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct int16x4x4_t(pub int16x4_t, pub int16x4_t, pub int16x4_t, pub int16x4_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct int16x8x3_t(pub int16x8_t, pub int16x8_t, pub int16x8_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct int16x8x4_t(pub int16x8_t, pub int16x8_t, pub int16x8_t, pub int16x8_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct int32x2x2_t(pub int32x2_t, pub int32x2_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct int32x2x3_t(pub int32x2_t, pub int32x2_t, pub int32x2_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct int32x2x4_t(pub int32x2_t, pub int32x2_t, pub int32x2_t, pub int32x2_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct int32x4x3_t(pub int32x4_t, pub int32x4_t, pub int32x4_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct int32x4x4_t(pub int32x4_t, pub int32x4_t, pub int32x4_t, pub int32x4_t);
-
-#[derive(Copy, Clone)]
-#[repr(C, align(8))]
-pub struct int64x1_t(pub [i64; 1]);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct int64x1x2_t(pub int64x1_t, pub int64x1_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct int64x1x3_t(pub int64x1_t, pub int64x1_t, pub int64x1_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct int64x1x4_t(pub int64x1_t, pub int64x1_t, pub int64x1_t, pub int64x1_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct int64x2x2_t(pub int64x2_t, pub int64x2_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct int64x2x3_t(pub int64x2_t, pub int64x2_t, pub int64x2_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct int64x2x4_t(pub int64x2_t, pub int64x2_t, pub int64x2_t, pub int64x2_t);
-
-#[derive(Copy, Clone)]
-#[repr(C, align(16))]
-pub struct int8x16_t(pub [i8; 16]);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct int8x16x2_t(pub int8x16_t, pub int8x16_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct int8x16x3_t(pub int8x16_t, pub int8x16_t, pub int8x16_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct int8x16x4_t(pub int8x16_t, pub int8x16_t, pub int8x16_t, pub int8x16_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct int8x8x2_t(pub int8x8_t, pub int8x8_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct int8x8x3_t(pub int8x8_t, pub int8x8_t, pub int8x8_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct int8x8x4_t(pub int8x8_t, pub int8x8_t, pub int8x8_t, pub int8x8_t);
-
-#[derive(Copy, Clone)]
-#[repr(C, align(8))]
-pub struct poly16x4_t(pub [u16; 4]);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct poly16x4x2_t(pub poly16x4_t, pub poly16x4_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct poly16x4x3_t(pub poly16x4_t, pub poly16x4_t, pub poly16x4_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct poly16x4x4_t(
-    pub poly16x4_t,
-    pub poly16x4_t,
-    pub poly16x4_t,
-    pub poly16x4_t,
-);
-
-#[derive(Copy, Clone)]
-#[repr(C, align(16))]
-pub struct poly16x8_t(pub [u16; 8]);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct poly16x8x2_t(pub poly16x8_t, pub poly16x8_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct poly16x8x3_t(pub poly16x8_t, pub poly16x8_t, pub poly16x8_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct poly16x8x4_t(
-    pub poly16x8_t,
-    pub poly16x8_t,
-    pub poly16x8_t,
-    pub poly16x8_t,
-);
-
-#[derive(Copy, Clone)]
-#[repr(C, align(8))]
-pub struct poly64x1_t(pub [u64; 1]);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct poly64x1x2_t(pub poly64x1_t, pub poly64x1_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct poly64x1x3_t(pub poly64x1_t, pub poly64x1_t, pub poly64x1_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct poly64x1x4_t(
-    pub poly64x1_t,
-    pub poly64x1_t,
-    pub poly64x1_t,
-    pub poly64x1_t,
-);
-
-#[derive(Copy, Clone)]
-#[repr(C, align(16))]
-pub struct poly64x2_t(pub [u64; 2]);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct poly64x2x2_t(pub poly64x2_t, pub poly64x2_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct poly64x2x3_t(pub poly64x2_t, pub poly64x2_t, pub poly64x2_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct poly64x2x4_t(
-    pub poly64x2_t,
-    pub poly64x2_t,
-    pub poly64x2_t,
-    pub poly64x2_t,
-);
-
-#[derive(Copy, Clone)]
-#[repr(C, align(16))]
-pub struct poly8x16_t(pub [u8; 16]);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct poly8x16x2_t(pub poly8x16_t, pub poly8x16_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct poly8x16x3_t(pub poly8x16_t, pub poly8x16_t, pub poly8x16_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct poly8x16x4_t(
-    pub poly8x16_t,
-    pub poly8x16_t,
-    pub poly8x16_t,
-    pub poly8x16_t,
-);
-
-#[derive(Copy, Clone)]
-#[repr(C, align(8))]
-pub struct poly8x8_t(pub [u8; 8]);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct poly8x8x2_t(pub poly8x8_t, pub poly8x8_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct poly8x8x3_t(pub poly8x8_t, pub poly8x8_t, pub poly8x8_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct poly8x8x4_t(pub poly8x8_t, pub poly8x8_t, pub poly8x8_t, pub poly8x8_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct uint16x4x2_t(pub uint16x4_t, pub uint16x4_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct uint16x4x3_t(pub uint16x4_t, pub uint16x4_t, pub uint16x4_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct uint16x4x4_t(
-    pub uint16x4_t,
-    pub uint16x4_t,
-    pub uint16x4_t,
-    pub uint16x4_t,
-);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct uint16x8x2_t(pub uint16x8_t, pub uint16x8_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct uint16x8x3_t(pub uint16x8_t, pub uint16x8_t, pub uint16x8_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct uint16x8x4_t(
-    pub uint16x8_t,
-    pub uint16x8_t,
-    pub uint16x8_t,
-    pub uint16x8_t,
-);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct uint32x2x2_t(pub uint32x2_t, pub uint32x2_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct uint32x2x3_t(pub uint32x2_t, pub uint32x2_t, pub uint32x2_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct uint32x2x4_t(
-    pub uint32x2_t,
-    pub uint32x2_t,
-    pub uint32x2_t,
-    pub uint32x2_t,
-);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct uint32x4x2_t(pub uint32x4_t, pub uint32x4_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct uint32x4x3_t(pub uint32x4_t, pub uint32x4_t, pub uint32x4_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct uint32x4x4_t(
-    pub uint32x4_t,
-    pub uint32x4_t,
-    pub uint32x4_t,
-    pub uint32x4_t,
-);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct uint64x1x2_t(pub uint64x1_t, pub uint64x1_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct uint64x1x3_t(pub uint64x1_t, pub uint64x1_t, pub uint64x1_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct uint64x1x4_t(
-    pub uint64x1_t,
-    pub uint64x1_t,
-    pub uint64x1_t,
-    pub uint64x1_t,
-);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct uint64x2x2_t(pub uint64x2_t, pub uint64x2_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct uint64x2x3_t(pub uint64x2_t, pub uint64x2_t, pub uint64x2_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct uint64x2x4_t(
-    pub uint64x2_t,
-    pub uint64x2_t,
-    pub uint64x2_t,
-    pub uint64x2_t,
-);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct uint8x16x2_t(pub uint8x16_t, pub uint8x16_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct uint8x8x2_t(pub uint8x8_t, pub uint8x8_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct uint8x8x3_t(pub uint8x8_t, pub uint8x8_t, pub uint8x8_t);
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-pub struct uint8x8x4_t(pub uint8x8_t, pub uint8x8_t, pub uint8x8_t, pub uint8x8_t);
-
 // Arm selects signaling NaNs before quiet NaNs, in operand order.
 fn neon_snan_f32(a: f32) -> bool {
     a.is_nan() && a.to_bits() & 0x0040_0000 == 0
@@ -1765,46 +1093,6 @@ pub fn vabsq_f64(a: float64x2_t) -> float64x2_t {
     float64x2_t(r)
 }
 
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vabsq_s16(a: int16x8_t) -> int16x8_t {
-    unsafe {
-        vx::vx_unary(a, 0, 16, 0)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vabsq_s32(a: int32x4_t) -> int32x4_t {
-    unsafe {
-        vx::vx_unary(a, 0, 32, 0)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vabsq_s64(a: int64x2_t) -> int64x2_t {
-    unsafe {
-        vx::vx_unary(a, 0, 64, 0)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vabsq_s8(a: int8x16_t) -> int8x16_t {
-    unsafe {
-        vx::vx_unary(a, 0, 8, 0)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vaddq_f32(a: float32x4_t, b: float32x4_t) -> float32x4_t {
-    unsafe {
-        vx::vx_binary(a, b, 60, 32)
-    }
-}
-
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vaddq_f64(a: float64x2_t, b: float64x2_t) -> float64x2_t {
     let mut r = [0.0; 2];
@@ -1814,46 +1102,6 @@ pub fn vaddq_f64(a: float64x2_t, b: float64x2_t) -> float64x2_t {
         i += 1;
     }
     float64x2_t(r)
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vaddq_s64(a: int64x2_t, b: int64x2_t) -> int64x2_t {
-    unsafe {
-        vx::vx_binary(a, b, 0, 64)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vaddq_s8(a: int8x16_t, b: int8x16_t) -> int8x16_t {
-    unsafe {
-        vx::vx_binary(a, b, 0, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vaddq_u16(a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
-    unsafe {
-        vx::vx_binary(a, b, 0, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vaddq_u64(a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
-    unsafe {
-        vx::vx_binary(a, b, 0, 64)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vaddq_u8(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
-    unsafe {
-        vx::vx_binary(a, b, 0, 8)
-    }
 }
 
 // Widening add across the vector (stdarch vaddlv_u8 / vaddlvq_u8). The sum of the lanes is at
@@ -1919,166 +1167,6 @@ pub fn vaddvq_u16(a: uint16x8_t) -> u16 {
     r
 }
 
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vandq_s16(a: int16x8_t, b: int16x8_t) -> int16x8_t {
-    unsafe {
-        vx::vx_binary(a, b, 6, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vandq_s32(a: int32x4_t, b: int32x4_t) -> int32x4_t {
-    unsafe {
-        vx::vx_binary(a, b, 6, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vandq_s64(a: int64x2_t, b: int64x2_t) -> int64x2_t {
-    unsafe {
-        vx::vx_binary(a, b, 6, 64)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vandq_s8(a: int8x16_t, b: int8x16_t) -> int8x16_t {
-    unsafe {
-        vx::vx_binary(a, b, 6, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vandq_u16(a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
-    unsafe {
-        vx::vx_binary(a, b, 6, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vandq_u32(a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
-    unsafe {
-        vx::vx_binary(a, b, 6, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vandq_u64(a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
-    unsafe {
-        vx::vx_binary(a, b, 6, 64)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vandq_u8(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
-    unsafe {
-        vx::vx_binary(a, b, 6, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vbicq_u32(a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
-    unsafe {
-        vx::vx_binary(a, b, 9, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vbslq_f32(a: uint32x4_t, b: float32x4_t, c: float32x4_t) -> float32x4_t {
-    unsafe {
-        vx::vx_ternary(crate::ptr::read_unaligned(&a as *const uint32x4_t as *const float32x4_t), b, c, 10)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vbslq_f64(a: uint64x2_t, b: float64x2_t, c: float64x2_t) -> float64x2_t {
-    unsafe {
-        vx::vx_ternary(crate::ptr::read_unaligned(&a as *const uint64x2_t as *const float64x2_t), b, c, 10)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vbslq_s16(a: uint16x8_t, b: int16x8_t, c: int16x8_t) -> int16x8_t {
-    unsafe {
-        vx::vx_ternary(crate::ptr::read_unaligned(&a as *const uint16x8_t as *const int16x8_t), b, c, 10)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vbslq_s32(a: uint32x4_t, b: int32x4_t, c: int32x4_t) -> int32x4_t {
-    unsafe {
-        vx::vx_ternary(crate::ptr::read_unaligned(&a as *const uint32x4_t as *const int32x4_t), b, c, 10)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vbslq_s64(a: uint64x2_t, b: int64x2_t, c: int64x2_t) -> int64x2_t {
-    unsafe {
-        vx::vx_ternary(crate::ptr::read_unaligned(&a as *const uint64x2_t as *const int64x2_t), b, c, 10)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vbslq_s8(a: uint8x16_t, b: int8x16_t, c: int8x16_t) -> int8x16_t {
-    unsafe {
-        vx::vx_ternary(crate::ptr::read_unaligned(&a as *const uint8x16_t as *const int8x16_t), b, c, 10)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vbslq_u16(a: uint16x8_t, b: uint16x8_t, c: uint16x8_t) -> uint16x8_t {
-    unsafe {
-        vx::vx_ternary(a, b, c, 10)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vbslq_u32(a: uint32x4_t, b: uint32x4_t, c: uint32x4_t) -> uint32x4_t {
-    unsafe {
-        vx::vx_ternary(a, b, c, 10)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vbslq_u64(a: uint64x2_t, b: uint64x2_t, c: uint64x2_t) -> uint64x2_t {
-    unsafe {
-        vx::vx_ternary(a, b, c, 10)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vbslq_u8(a: uint8x16_t, b: uint8x16_t, c: uint8x16_t) -> uint8x16_t {
-    unsafe {
-        vx::vx_ternary(a, b, c, 10)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vceqq_f32(a: float32x4_t, b: float32x4_t) -> uint32x4_t {
-    unsafe {
-        vx::vx_binary(a, b, 46, 32)
-    }
-}
-
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vceqq_f64(a: float64x2_t, b: float64x2_t) -> uint64x2_t {
     let mut r = [0; 2];
@@ -2088,70 +1176,6 @@ pub fn vceqq_f64(a: float64x2_t, b: float64x2_t) -> uint64x2_t {
         i += 1;
     }
     uint64x2_t(r)
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vceqq_s16(a: int16x8_t, b: int16x8_t) -> uint16x8_t {
-    unsafe {
-        vx::vx_binary(a, b, 10, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vceqq_s32(a: int32x4_t, b: int32x4_t) -> uint32x4_t {
-    unsafe {
-        vx::vx_binary(a, b, 10, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vceqq_s64(a: int64x2_t, b: int64x2_t) -> uint64x2_t {
-    unsafe {
-        vx::vx_binary(a, b, 10, 64)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vceqq_s8(a: int8x16_t, b: int8x16_t) -> uint8x16_t {
-    unsafe {
-        vx::vx_binary(a, b, 10, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vceqq_u16(a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
-    unsafe {
-        vx::vx_binary(a, b, 10, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vceqq_u32(a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
-    unsafe {
-        vx::vx_binary(a, b, 10, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vceqq_u64(a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
-    unsafe {
-        vx::vx_binary(a, b, 10, 64)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vceqq_u8(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
-    unsafe {
-        vx::vx_binary(a, b, 10, 8)
-    }
 }
 
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
@@ -2176,14 +1200,6 @@ pub fn vcgeq_f64(a: float64x2_t, b: float64x2_t) -> uint64x2_t {
     uint64x2_t(r)
 }
 
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vcgtq_f32(a: float32x4_t, b: float32x4_t) -> uint32x4_t {
-    unsafe {
-        vx::vx_binary(a, b, 50, 32)
-    }
-}
-
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vcgtq_f64(a: float64x2_t, b: float64x2_t) -> uint64x2_t {
     let mut r = [0; 2];
@@ -2193,54 +1209,6 @@ pub fn vcgtq_f64(a: float64x2_t, b: float64x2_t) -> uint64x2_t {
         i += 1;
     }
     uint64x2_t(r)
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vcgtq_s16(a: int16x8_t, b: int16x8_t) -> uint16x8_t {
-    unsafe {
-        vx::vx_binary(a, b, 11, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vcgtq_s32(a: int32x4_t, b: int32x4_t) -> uint32x4_t {
-    unsafe {
-        vx::vx_binary(a, b, 11, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vcgtq_s64(a: int64x2_t, b: int64x2_t) -> uint64x2_t {
-    unsafe {
-        vx::vx_binary(a, b, 11, 64)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vcgtq_s8(a: int8x16_t, b: int8x16_t) -> uint8x16_t {
-    unsafe {
-        vx::vx_binary(a, b, 11, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vcgtq_u32(a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
-    unsafe {
-        vx::vx_binary(a, b, 29, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vcgtq_u64(a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
-    unsafe {
-        vx::vx_binary(a, b, 29, 64)
-    }
 }
 
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
@@ -2265,14 +1233,6 @@ pub fn vcleq_f64(a: float64x2_t, b: float64x2_t) -> uint64x2_t {
     uint64x2_t(r)
 }
 
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vcltq_f32(a: float32x4_t, b: float32x4_t) -> uint32x4_t {
-    unsafe {
-        vx::vx_binary(a, b, 48, 32)
-    }
-}
-
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vcltq_f64(a: float64x2_t, b: float64x2_t) -> uint64x2_t {
     let mut r = [0; 2];
@@ -2282,38 +1242,6 @@ pub fn vcltq_f64(a: float64x2_t, b: float64x2_t) -> uint64x2_t {
         i += 1;
     }
     uint64x2_t(r)
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vcltq_s16(a: int16x8_t, b: int16x8_t) -> uint16x8_t {
-    unsafe {
-        vx::vx_binary(b, a, 11, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vcltq_s32(a: int32x4_t, b: int32x4_t) -> uint32x4_t {
-    unsafe {
-        vx::vx_binary(b, a, 11, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vcltq_s64(a: int64x2_t, b: int64x2_t) -> uint64x2_t {
-    unsafe {
-        vx::vx_binary(b, a, 11, 64)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vcltq_s8(a: int8x16_t, b: int8x16_t) -> uint8x16_t {
-    unsafe {
-        vx::vx_binary(b, a, 11, 8)
-    }
 }
 
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
@@ -2427,14 +1355,6 @@ pub fn vcvtq_u32_f32(a: float32x4_t) -> uint32x4_t {
     uint32x4_t(r)
 }
 
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vdivq_f32(a: float32x4_t, b: float32x4_t) -> float32x4_t {
-    unsafe {
-        vx::vx_binary(a, b, 63, 32)
-    }
-}
-
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vdivq_f64(a: float64x2_t, b: float64x2_t) -> float64x2_t {
     let mut r = [0.0; 2];
@@ -2468,98 +1388,10 @@ pub fn vdupq_n_f64(value: f64) -> float64x2_t {
     }
 }
 
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vdupq_n_s64(value: i64) -> int64x2_t {
-    unsafe {
-        vx::vx_splat(value as u64, 64)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vdupq_n_s8(value: i8) -> int8x16_t {
-    unsafe {
-        vx::vx_splat(value as u64, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vdupq_n_u64(value: u64) -> uint64x2_t {
-    unsafe {
-        vx::vx_splat(value as u64, 64)
-    }
-}
-
 #[rustc_legacy_const_generics(1)]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vdups_laneq_f32<const N: i32>(a: float32x4_t) -> f32 {
     a.0[N as usize]
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn veorq_s16(a: int16x8_t, b: int16x8_t) -> int16x8_t {
-    unsafe {
-        vx::vx_binary(a, b, 8, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn veorq_s32(a: int32x4_t, b: int32x4_t) -> int32x4_t {
-    unsafe {
-        vx::vx_binary(a, b, 8, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn veorq_s64(a: int64x2_t, b: int64x2_t) -> int64x2_t {
-    unsafe {
-        vx::vx_binary(a, b, 8, 64)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn veorq_s8(a: int8x16_t, b: int8x16_t) -> int8x16_t {
-    unsafe {
-        vx::vx_binary(a, b, 8, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn veorq_u16(a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
-    unsafe {
-        vx::vx_binary(a, b, 8, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn veorq_u32(a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
-    unsafe {
-        vx::vx_binary(a, b, 8, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn veorq_u64(a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
-    unsafe {
-        vx::vx_binary(a, b, 8, 64)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn veorq_u8(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
-    unsafe {
-        vx::vx_binary(a, b, 8, 8)
-    }
 }
 
 // a + b * c (the indexed forms below multiply b by a lane of c).
@@ -2766,18 +1598,6 @@ pub unsafe fn vld1q_lane_f64<const LANE: i32>(ptr: *const f64, src: float64x2_t)
     r
 }
 
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub unsafe fn vld1q_s32(a: *const i32) -> int32x4_t {
-    vx::vx_load(a as *const u8)
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub unsafe fn vld1q_s8(a: *const i8) -> int8x16_t {
-    vx::vx_load(a as *const u8)
-}
-
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vmaxnmq_f32(a: float32x4_t, b: float32x4_t) -> float32x4_t {
     let mut r = [0.0; 4];
@@ -2811,21 +1631,6 @@ pub fn vmaxnmvq_f32(a: float32x4_t) -> f32 {
 }
 
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vmaxnmv_f32(a: float32x2_t) -> f32 {
-    neon_minmax_f32(a.0[0], a.0[1], true, true)
-}
-
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vmaxnmvq_f64(a: float64x2_t) -> f64 {
-    neon_minmax_f64(a.0[0], a.0[1], true, true)
-}
-
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vmaxv_f32(a: float32x2_t) -> f32 {
-    neon_minmax_f32(a.0[0], a.0[1], true, false)
-}
-
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vmaxvq_f32(a: float32x4_t) -> f32 {
     neon_minmax_f32(
         neon_minmax_f32(a.0[0], a.0[1], true, false),
@@ -2833,11 +1638,6 @@ pub fn vmaxvq_f32(a: float32x4_t) -> f32 {
         true,
         false,
     )
-}
-
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vmaxvq_f64(a: float64x2_t) -> f64 {
-    neon_minmax_f64(a.0[0], a.0[1], true, false)
 }
 
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
@@ -2856,38 +1656,6 @@ pub fn vmaxq_f64(a: float64x2_t, b: float64x2_t) -> float64x2_t {
         i += 1;
     }
     float64x2_t(r)
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vmaxq_s8(a: int8x16_t, b: int8x16_t) -> int8x16_t {
-    unsafe {
-        vx::vx_binary(a, b, 14, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vmaxq_u16(a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
-    unsafe {
-        vx::vx_binary(a, b, 15, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vmaxq_u32(a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
-    unsafe {
-        vx::vx_binary(a, b, 15, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vmaxq_u8(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
-    unsafe {
-        vx::vx_binary(a, b, 15, 8)
-    }
 }
 
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
@@ -2978,21 +1746,6 @@ pub fn vminnmvq_f32(a: float32x4_t) -> f32 {
 }
 
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vminnmv_f32(a: float32x2_t) -> f32 {
-    neon_minmax_f32(a.0[0], a.0[1], false, true)
-}
-
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vminnmvq_f64(a: float64x2_t) -> f64 {
-    neon_minmax_f64(a.0[0], a.0[1], false, true)
-}
-
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vminv_f32(a: float32x2_t) -> f32 {
-    neon_minmax_f32(a.0[0], a.0[1], false, false)
-}
-
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vminvq_f32(a: float32x4_t) -> f32 {
     neon_minmax_f32(
         neon_minmax_f32(a.0[0], a.0[1], false, false),
@@ -3000,11 +1753,6 @@ pub fn vminvq_f32(a: float32x4_t) -> f32 {
         false,
         false,
     )
-}
-
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vminvq_f64(a: float64x2_t) -> f64 {
-    neon_minmax_f64(a.0[0], a.0[1], false, false)
 }
 
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
@@ -3023,46 +1771,6 @@ pub fn vminq_f64(a: float64x2_t, b: float64x2_t) -> float64x2_t {
         i += 1;
     }
     float64x2_t(r)
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vminq_s32(a: int32x4_t, b: int32x4_t) -> int32x4_t {
-    unsafe {
-        vx::vx_binary(a, b, 12, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vminq_s8(a: int8x16_t, b: int8x16_t) -> int8x16_t {
-    unsafe {
-        vx::vx_binary(a, b, 12, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vminq_u16(a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
-    unsafe {
-        vx::vx_binary(a, b, 13, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vminq_u32(a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
-    unsafe {
-        vx::vx_binary(a, b, 13, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vminq_u8(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
-    unsafe {
-        vx::vx_binary(a, b, 13, 8)
-    }
 }
 
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
@@ -3191,36 +1899,6 @@ pub fn vmovl_s8(a: int8x8_t) -> int16x8_t {
 }
 
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vmovq_n_f32(value: f32) -> float32x4_t {
-    float32x4_t([value; 4])
-}
-
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vmovq_n_f64(value: f64) -> float64x2_t {
-    float64x2_t([value; 2])
-}
-
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vmovq_n_s16(value: i16) -> int16x8_t {
-    int16x8_t([value; 8])
-}
-
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vmovq_n_s32(value: i32) -> int32x4_t {
-    int32x4_t([value; 4])
-}
-
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vmovq_n_s64(value: i64) -> int64x2_t {
-    int64x2_t([value; 2])
-}
-
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vmovq_n_u32(value: u32) -> uint32x4_t {
-    uint32x4_t([value; 4])
-}
-
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vmull_high_s16(a: int16x8_t, b: int16x8_t) -> int32x4_t {
     let mut r = [0; 4];
     let mut i = 0;
@@ -3275,14 +1953,6 @@ pub fn vmull_u32(a: uint32x2_t, b: uint32x2_t) -> uint64x2_t {
     uint64x2_t(r)
 }
 
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vmulq_f32(a: float32x4_t, b: float32x4_t) -> float32x4_t {
-    unsafe {
-        vx::vx_binary(a, b, 62, 32)
-    }
-}
-
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vmulq_f64(a: float64x2_t, b: float64x2_t) -> float64x2_t {
     let mut r = [0.0; 2];
@@ -3328,22 +1998,6 @@ pub fn vmulq_n_f64(a: float64x2_t, b: f64) -> float64x2_t {
     float64x2_t(r)
 }
 
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vmulq_u16(a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
-    unsafe {
-        vx::vx_binary(a, b, 26, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vmulq_u32(a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
-    unsafe {
-        vx::vx_binary(a, b, 26, 32)
-    }
-}
-
 #[rustc_legacy_const_generics(2)]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vmuls_laneq_f32<const LANE: i32>(a: f32, b: float32x4_t) -> f32 {
@@ -3361,14 +2015,6 @@ pub fn vmvnq_u32(a: uint32x4_t) -> uint32x4_t {
     uint32x4_t(r)
 }
 
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vnegq_f32(a: float32x4_t) -> float32x4_t {
-    unsafe {
-        vx::vx_unary(a, 10, 32, 0)
-    }
-}
-
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vnegq_s32(a: int32x4_t) -> int32x4_t {
     let mut r = [0; 4];
@@ -3378,62 +2024,6 @@ pub fn vnegq_s32(a: int32x4_t) -> int32x4_t {
         i += 1;
     }
     int32x4_t(r)
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vorrq_s16(a: int16x8_t, b: int16x8_t) -> int16x8_t {
-    unsafe {
-        vx::vx_binary(a, b, 7, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vorrq_s64(a: int64x2_t, b: int64x2_t) -> int64x2_t {
-    unsafe {
-        vx::vx_binary(a, b, 7, 64)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vorrq_s8(a: int8x16_t, b: int8x16_t) -> int8x16_t {
-    unsafe {
-        vx::vx_binary(a, b, 7, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vorrq_u16(a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
-    unsafe {
-        vx::vx_binary(a, b, 7, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vorrq_u32(a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
-    unsafe {
-        vx::vx_binary(a, b, 7, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vorrq_u64(a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
-    unsafe {
-        vx::vx_binary(a, b, 7, 64)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vorrq_u8(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
-    unsafe {
-        vx::vx_binary(a, b, 7, 8)
-    }
 }
 
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
@@ -3505,54 +2095,6 @@ pub fn vpmaxq_u8(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
         i += 1;
     }
     uint8x16_t(r)
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vqaddq_s16(a: int16x8_t, b: int16x8_t) -> int16x8_t {
-    unsafe {
-        vx::vx_binary(a, b, 2, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vqaddq_s8(a: int8x16_t, b: int8x16_t) -> int8x16_t {
-    unsafe {
-        vx::vx_binary(a, b, 2, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vqaddq_u16(a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
-    unsafe {
-        vx::vx_binary(a, b, 3, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vqaddq_u8(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
-    unsafe {
-        vx::vx_binary(a, b, 3, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vqmovn_s16(a: int16x8_t) -> int8x8_t {
-    unsafe {
-        vx::vx_narrow(a, 20)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vqmovun_s16(a: int16x8_t) -> uint8x8_t {
-    unsafe {
-        vx::vx_narrow(a, 19)
-    }
 }
 
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
@@ -3663,46 +2205,6 @@ fn neon_qrdmlah_s32(a: i32, b: i32, c: i32, subtract: bool) -> i32 {
     let product = b as i128 * c as i128 * 2;
     let sum = ((a as i128) << 32) + if subtract { -product } else { product } + (1 << 31);
     (sum >> 32).max(i32::MIN as i128).min(i32::MAX as i128) as i32
-}
-
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vtrn1q_f64(a: float64x2_t, b: float64x2_t) -> float64x2_t {
-    float64x2_t([a.0[0], b.0[0]])
-}
-
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vtrn2q_f64(a: float64x2_t, b: float64x2_t) -> float64x2_t {
-    float64x2_t([a.0[1], b.0[1]])
-}
-
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vtrn1q_u64(a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
-    uint64x2_t([a.0[0], b.0[0]])
-}
-
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vtrn2q_u64(a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
-    uint64x2_t([a.0[1], b.0[1]])
-}
-
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vuzp1q_s64(a: int64x2_t, b: int64x2_t) -> int64x2_t {
-    int64x2_t([a.0[0], b.0[0]])
-}
-
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vuzp2q_s64(a: int64x2_t, b: int64x2_t) -> int64x2_t {
-    int64x2_t([a.0[1], b.0[1]])
-}
-
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vuzp1q_u64(a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
-    uint64x2_t([a.0[0], b.0[0]])
-}
-
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vuzp2q_u64(a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
-    uint64x2_t([a.0[1], b.0[1]])
 }
 
 /// TRN1: the even lanes of a and b, interleaved.
@@ -4307,38 +2809,6 @@ pub fn vrndxq_f64(a: float64x2_t) -> float64x2_t {
 
 #[inline]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vqsubq_s16(a: int16x8_t, b: int16x8_t) -> int16x8_t {
-    unsafe {
-        vx::vx_binary(a, b, 4, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vqsubq_s8(a: int8x16_t, b: int8x16_t) -> int8x16_t {
-    unsafe {
-        vx::vx_binary(a, b, 4, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vqsubq_u16(a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
-    unsafe {
-        vx::vx_binary(a, b, 5, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vqsubq_u8(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
-    unsafe {
-        vx::vx_binary(a, b, 5, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vqtbl1q_s8(a: int8x16_t, b: uint8x16_t) -> int8x16_t {
     unsafe {
         vx::vx_table(a, b)
@@ -4660,15 +3130,6 @@ pub fn vsetq_lane_u64<const LANE: i32>(a: u64, b: uint64x2_t) -> uint64x2_t {
     r
 }
 
-#[rustc_legacy_const_generics(1)]
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vshlq_n_s32<const N: i32>(a: int32x4_t) -> int32x4_t {
-    unsafe {
-        vx::vx_unary(a, 1, 32, N)
-    }
-}
-
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vshlq_s16(a: int16x8_t, b: int16x8_t) -> int16x8_t {
     let mut r = [0; 8];
@@ -4869,15 +3330,6 @@ pub fn vshrn_n_u64<const N: i32>(a: uint64x2_t) -> uint32x2_t {
     uint32x2_t(r)
 }
 
-#[rustc_legacy_const_generics(1)]
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vshrq_n_u32<const N: i32>(a: uint32x4_t) -> uint32x4_t {
-    unsafe {
-        vx::vx_unary(a, 2, 32, N)
-    }
-}
-
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vsqrtq_f32(a: float32x4_t) -> float32x4_t {
     unsafe {
@@ -4920,18 +3372,6 @@ pub unsafe fn vst1q_lane_f64<const LANE: i32>(a: *mut f64, b: float64x2_t) {
     crate::ptr::write_unaligned(a, b.0[LANE as usize]);
 }
 
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub unsafe fn vst1q_s32(a: *mut i32, b: int32x4_t) {
-    vx::vx_store(a as *mut u8, b)
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub unsafe fn vst1q_u8(a: *mut u8, b: uint8x16_t) {
-    vx::vx_store(a as *mut u8, b)
-}
-
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub unsafe fn vst3q_f32(a: *mut f32, b: float32x4x3_t) {
     let mut i = 0;
@@ -4940,14 +3380,6 @@ pub unsafe fn vst3q_f32(a: *mut f32, b: float32x4x3_t) {
         crate::ptr::write_unaligned(a.add(i * 3 + 1), b.1 .0[i]);
         crate::ptr::write_unaligned(a.add(i * 3 + 2), b.2 .0[i]);
         i += 1;
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vsubq_f32(a: float32x4_t, b: float32x4_t) -> float32x4_t {
-    unsafe {
-        vx::vx_binary(a, b, 61, 32)
     }
 }
 
@@ -4960,54 +3392,6 @@ pub fn vsubq_f64(a: float64x2_t, b: float64x2_t) -> float64x2_t {
         i += 1;
     }
     float64x2_t(r)
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vsubq_s64(a: int64x2_t, b: int64x2_t) -> int64x2_t {
-    unsafe {
-        vx::vx_binary(a, b, 1, 64)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vsubq_s8(a: int8x16_t, b: int8x16_t) -> int8x16_t {
-    unsafe {
-        vx::vx_binary(a, b, 1, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vsubq_u16(a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
-    unsafe {
-        vx::vx_binary(a, b, 1, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vsubq_u32(a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
-    unsafe {
-        vx::vx_binary(a, b, 1, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vsubq_u64(a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
-    unsafe {
-        vx::vx_binary(a, b, 1, 64)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vsubq_u8(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
-    unsafe {
-        vx::vx_binary(a, b, 1, 8)
-    }
 }
 
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
@@ -5085,11 +3469,6 @@ pub fn vuzp1q_f32(a: float32x4_t, b: float32x4_t) -> float32x4_t {
         i += 1;
     }
     float32x4_t(r)
-}
-
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vuzp1q_f64(a: float64x2_t, b: float64x2_t) -> float64x2_t {
-    float64x2_t([a.0[0], b.0[0]])
 }
 
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
@@ -5195,11 +3574,6 @@ pub fn vuzp2q_f32(a: float32x4_t, b: float32x4_t) -> float32x4_t {
         i += 1;
     }
     float32x4_t(r)
-}
-
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vuzp2q_f64(a: float64x2_t, b: float64x2_t) -> float64x2_t {
-    float64x2_t([a.0[1], b.0[1]])
 }
 
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
@@ -5339,34 +3713,10 @@ pub fn vzip1q_f32(a: float32x4_t, b: float32x4_t) -> float32x4_t {
     }
 }
 
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vzip1q_f64(a: float64x2_t, b: float64x2_t) -> float64x2_t {
-    unsafe {
-        vx::vx_binary(a, b, 17, 64)
-    }
-}
-
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vzip2q_f32(a: float32x4_t, b: float32x4_t) -> float32x4_t {
     unsafe {
         vx::vx_binary(a, b, 18, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vzip2q_f64(a: float64x2_t, b: float64x2_t) -> float64x2_t {
-    unsafe {
-        vx::vx_binary(a, b, 18, 64)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vzip2q_u64(a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
-    unsafe {
-        vx::vx_binary(a, b, 18, 64)
     }
 }
 
@@ -5401,22 +3751,6 @@ pub fn vzip_u8(a: uint8x8_t, b: uint8x8_t) -> uint8x8x2_t {
         },
     )
 }
-
-// a vector prints its lanes as a tuple, as stdarch's Debug impls (`uint8x16_t(3, 3, ..)`)
-macro_rules! simd_debug {
-    ($($t:ident)*) => {$(
-        impl crate::fmt::Debug for $t {
-            fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
-                let mut d = f.debug_tuple(stringify!($t));
-                for x in self.0.iter() {
-                    d.field(x);
-                }
-                d.finish()
-            }
-        }
-    )*};
-}
-simd_debug!(int8x8_t int16x8_t int32x4_t int64x2_t uint16x8_t uint16x4_t uint32x2_t uint32x4_t uint64x1_t uint8x8_t uint8x16_t int16x4_t int32x2_t uint64x2_t float32x2_t float32x4_t float64x1_t float64x2_t int64x1_t int8x16_t poly16x4_t poly16x8_t poly64x1_t poly64x2_t poly8x16_t poly8x8_t);
 
 // ---------------------------------------------------------------- widening moves and integer compares (unsigned vmovl, full vcge/vcle/vcgt/vclt families)
 
@@ -5700,22 +4034,6 @@ pub fn vcgeq_s64(a: int64x2_t, b: int64x2_t) -> uint64x2_t {
     uint64x2_t(r)
 }
 
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vcgtq_u8(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
-    unsafe {
-        vx::vx_binary(a, b, 29, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vcgtq_u16(a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
-    unsafe {
-        vx::vx_binary(a, b, 29, 16)
-    }
-}
-
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vcleq_u8(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
     let mut r = [0; 16];
@@ -5804,239 +4122,6 @@ pub fn vcleq_s64(a: int64x2_t, b: int64x2_t) -> uint64x2_t {
     uint64x2_t(r)
 }
 
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vcltq_u8(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
-    unsafe {
-        vx::vx_binary(b, a, 29, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vcltq_u16(a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
-    unsafe {
-        vx::vx_binary(b, a, 29, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vcltq_u32(a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
-    unsafe {
-        vx::vx_binary(b, a, 29, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vcltq_u64(a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
-    unsafe {
-        vx::vx_binary(b, a, 29, 64)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vrhaddq_u8(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
-    unsafe {
-        vx::vx_binary(a, b, 16, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vrhaddq_u16(a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
-    unsafe {
-        vx::vx_binary(a, b, 16, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vbicq_s8(a: int8x16_t, b: int8x16_t) -> int8x16_t {
-    unsafe {
-        vx::vx_binary(a, b, 9, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vzip1q_s8(a: int8x16_t, b: int8x16_t) -> int8x16_t {
-    unsafe {
-        vx::vx_binary(a, b, 17, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vzip2q_s8(a: int8x16_t, b: int8x16_t) -> int8x16_t {
-    unsafe {
-        vx::vx_binary(a, b, 18, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-#[rustc_legacy_const_generics(1)]
-pub fn vshlq_n_s8<const N: i32>(a: int8x16_t) -> int8x16_t {
-    unsafe {
-        vx::vx_unary(a, 1, 8, N)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-#[rustc_legacy_const_generics(1)]
-pub fn vshrq_n_s8<const N: i32>(a: int8x16_t) -> int8x16_t {
-    unsafe {
-        vx::vx_unary(a, 3, 8, N)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub unsafe fn vst1q_s8(a: *mut i8, b: int8x16_t) {
-    vx::vx_store(a as *mut u8, b)
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vbicq_s16(a: int16x8_t, b: int16x8_t) -> int16x8_t {
-    unsafe {
-        vx::vx_binary(a, b, 9, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-#[rustc_legacy_const_generics(1)]
-pub fn vshlq_n_s16<const N: i32>(a: int16x8_t) -> int16x8_t {
-    unsafe {
-        vx::vx_unary(a, 1, 16, N)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vbicq_s32(a: int32x4_t, b: int32x4_t) -> int32x4_t {
-    unsafe {
-        vx::vx_binary(a, b, 9, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vzip1q_s32(a: int32x4_t, b: int32x4_t) -> int32x4_t {
-    unsafe {
-        vx::vx_binary(a, b, 17, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vzip2q_s32(a: int32x4_t, b: int32x4_t) -> int32x4_t {
-    unsafe {
-        vx::vx_binary(a, b, 18, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vbicq_s64(a: int64x2_t, b: int64x2_t) -> int64x2_t {
-    unsafe {
-        vx::vx_binary(a, b, 9, 64)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vzip1q_s64(a: int64x2_t, b: int64x2_t) -> int64x2_t {
-    unsafe {
-        vx::vx_binary(a, b, 17, 64)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vzip2q_s64(a: int64x2_t, b: int64x2_t) -> int64x2_t {
-    unsafe {
-        vx::vx_binary(a, b, 18, 64)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-#[rustc_legacy_const_generics(1)]
-pub fn vshlq_n_s64<const N: i32>(a: int64x2_t) -> int64x2_t {
-    unsafe {
-        vx::vx_unary(a, 1, 64, N)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-#[rustc_legacy_const_generics(1)]
-pub fn vshrq_n_s64<const N: i32>(a: int64x2_t) -> int64x2_t {
-    unsafe {
-        vx::vx_unary(a, 3, 64, N)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub unsafe fn vld1q_s64(a: *const i64) -> int64x2_t {
-    vx::vx_load(a as *const u8)
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub unsafe fn vst1q_s64(a: *mut i64, b: int64x2_t) {
-    vx::vx_store(a as *mut u8, b)
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vbicq_u8(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
-    unsafe {
-        vx::vx_binary(a, b, 9, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vzip1q_u8(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
-    unsafe {
-        vx::vx_binary(a, b, 17, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vzip2q_u8(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
-    unsafe {
-        vx::vx_binary(a, b, 18, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-#[rustc_legacy_const_generics(1)]
-pub fn vshlq_n_u8<const N: i32>(a: uint8x16_t) -> uint8x16_t {
-    unsafe {
-        vx::vx_unary(a, 1, 8, N)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-#[rustc_legacy_const_generics(1)]
-pub fn vshrq_n_u8<const N: i32>(a: uint8x16_t) -> uint8x16_t {
-    unsafe {
-        vx::vx_unary(a, 2, 8, N)
-    }
-}
-
 /// vsri: shift right and insert. Each lane of `b` shifted right by N (1..=8) replaces all but the
 /// top N bits of `a`'s lane; N = 8 keeps `a` whole.
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
@@ -6051,124 +4136,6 @@ pub fn vsriq_n_u8<const N: i32>(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
         i += 1;
     }
     uint8x16_t(r)
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vbicq_u16(a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
-    unsafe {
-        vx::vx_binary(a, b, 9, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vzip1q_u16(a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
-    unsafe {
-        vx::vx_binary(a, b, 17, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vzip2q_u16(a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
-    unsafe {
-        vx::vx_binary(a, b, 18, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-#[rustc_legacy_const_generics(1)]
-pub fn vshlq_n_u16<const N: i32>(a: uint16x8_t) -> uint16x8_t {
-    unsafe {
-        vx::vx_unary(a, 1, 16, N)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-#[rustc_legacy_const_generics(1)]
-pub fn vshrq_n_u16<const N: i32>(a: uint16x8_t) -> uint16x8_t {
-    unsafe {
-        vx::vx_unary(a, 2, 16, N)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub unsafe fn vst1q_u16(a: *mut u16, b: uint16x8_t) {
-    vx::vx_store(a as *mut u8, b)
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vzip1q_u32(a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
-    unsafe {
-        vx::vx_binary(a, b, 17, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vzip2q_u32(a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
-    unsafe {
-        vx::vx_binary(a, b, 18, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vbicq_u64(a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
-    unsafe {
-        vx::vx_binary(a, b, 9, 64)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vzip1q_u64(a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
-    unsafe {
-        vx::vx_binary(a, b, 17, 64)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-#[rustc_legacy_const_generics(1)]
-pub fn vshlq_n_u64<const N: i32>(a: uint64x2_t) -> uint64x2_t {
-    unsafe {
-        vx::vx_unary(a, 1, 64, N)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-#[rustc_legacy_const_generics(1)]
-pub fn vshrq_n_u64<const N: i32>(a: uint64x2_t) -> uint64x2_t {
-    unsafe {
-        vx::vx_unary(a, 2, 64, N)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub unsafe fn vld1q_u64(a: *const u64) -> uint64x2_t {
-    vx::vx_load(a as *const u8)
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub unsafe fn vst1q_u64(a: *mut u64, b: uint64x2_t) {
-    vx::vx_store(a as *mut u8, b)
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vmaxq_s32(a: int32x4_t, b: int32x4_t) -> int32x4_t {
-    unsafe {
-        vx::vx_binary(a, b, 14, 32)
-    }
 }
 
 // ---- Intrinsic families ----------------------------------------------------------------------
@@ -6279,6 +4246,7 @@ macro_rules! neon_ext {
     )*};
 }
 
+/// vld1 / vst1 and their _x2.._x4 forms: one or several consecutive whole vectors.
 macro_rules! neon_ld1 {
     ($feat:literal: $($name:ident $e:ident $v:ident);* $(;)?) => {$(
         #[inline]
@@ -6333,27 +4301,6 @@ macro_rules! neon_st1_lane {
     )*};
 }
 
-/// vld1_x2..x4 / vst1_x2..x4: consecutive whole vectors.
-macro_rules! neon_ld1_x {
-    ($feat:literal: $($name:ident $e:ident $t:ident);* $(;)?) => {$(
-        #[inline]
-        #[cfg_attr(target_arch = "aarch64", target_feature(enable = $feat))]
-        pub unsafe fn $name(ptr: *const $e) -> $t {
-            crate::ptr::read_unaligned(ptr as *const $t)
-        }
-    )*};
-}
-
-macro_rules! neon_st1_x {
-    ($feat:literal: $($name:ident $e:ident $t:ident);* $(;)?) => {$(
-        #[inline]
-        #[cfg_attr(target_arch = "aarch64", target_feature(enable = $feat))]
-        pub unsafe fn $name(ptr: *mut $e, a: $t) {
-            crate::ptr::write_unaligned(ptr as *mut $t, a)
-        }
-    )*};
-}
-
 macro_rules! neon_ld_n {
     ($feat:literal: $($name:ident $e:ident $t:ident $l:literal $n:literal);* $(;)?) => {$(
         #[inline]
@@ -6381,18 +4328,6 @@ macro_rules! neon_dup_n {
         pub fn $name(value: $e) -> $v {
             unsafe {
                 simd::simd_splat::<$v, $e>(value)
-            }
-        }
-    )*};
-}
-
-macro_rules! neon_create {
-    ($feat:literal: $($name:ident $v:ident);* $(;)?) => {$(
-        #[inline]
-        #[cfg_attr(target_arch = "aarch64", target_feature(enable = $feat))]
-        pub fn $name(a: u64) -> $v {
-            unsafe {
-                crate::mem::transmute::<u64, $v>(a)
             }
         }
     )*};
@@ -6506,14 +4441,14 @@ macro_rules! neon_not {
     )*};
 }
 
-/// Wrapping negation: the most negative lane stays as it is.
-macro_rules! neon_neg {
-    ($feat:literal: $($name:ident $v:ident);* $(;)?) => {$(
+/// One lane-wise `simd` operation (integer vneg wraps: the most negative lane stays as it is).
+macro_rules! neon_unary {
+    ($feat:literal, $op:ident: $($name:ident $v:ident);* $(;)?) => {$(
         #[inline]
         #[cfg_attr(target_arch = "aarch64", target_feature(enable = $feat))]
         pub fn $name(a: $v) -> $v {
             unsafe {
-                simd::simd_neg(a)
+                simd::$op(a)
             }
         }
     )*};
@@ -6527,18 +4462,6 @@ macro_rules! neon_abs {
         pub fn $name(a: $v) -> $v {
             unsafe {
                 simd::simd_select(simd::simd_lt::<$v, $m>(a, crate::mem::zeroed()), simd::simd_neg(a), a)
-            }
-        }
-    )*};
-}
-
-macro_rules! neon_fabs {
-    ($feat:literal: $($name:ident $v:ident);* $(;)?) => {$(
-        #[inline]
-        #[cfg_attr(target_arch = "aarch64", target_feature(enable = $feat))]
-        pub fn $name(a: $v) -> $v {
-            unsafe {
-                simd::simd_fabs(a)
             }
         }
     )*};
@@ -6738,23 +4661,176 @@ macro_rules! neon_test_bits {
     )*};
 }
 
+/// Two-operand vector-bridge operations: `vx_binary` operation number and lane width.
+macro_rules! neon_vx_binary {
+    ($feat:literal: $($name:ident $v:ident $r:ident $op:literal $bits:literal);* $(;)?) => {$(
+        #[inline]
+        #[cfg_attr(target_arch = "aarch64", target_feature(enable = $feat))]
+        pub fn $name(a: $v, b: $v) -> $r {
+            unsafe {
+                vx::vx_binary(a, b, $op, $bits)
+            }
+        }
+    )*};
+}
+
+/// As `neon_vx_binary`, with the operands swapped (vclt is vcgt reversed).
+macro_rules! neon_vx_binary_rev {
+    ($feat:literal: $($name:ident $v:ident $r:ident $op:literal $bits:literal);* $(;)?) => {$(
+        #[inline]
+        #[cfg_attr(target_arch = "aarch64", target_feature(enable = $feat))]
+        pub fn $name(a: $v, b: $v) -> $r {
+            unsafe {
+                vx::vx_binary(b, a, $op, $bits)
+            }
+        }
+    )*};
+}
+
+/// Immediate shifts through the vector bridge.
+macro_rules! neon_vx_shift_n {
+    ($feat:literal: $($name:ident $v:ident $op:literal $bits:literal);* $(;)?) => {$(
+        #[inline]
+        #[cfg_attr(target_arch = "aarch64", target_feature(enable = $feat))]
+        #[rustc_legacy_const_generics(1)]
+        pub fn $name<const N: i32>(a: $v) -> $v {
+            unsafe {
+                vx::vx_unary(a, $op, $bits, N)
+            }
+        }
+    )*};
+}
+
+/// One-operand vector-bridge operations.
+macro_rules! neon_vx_unary {
+    ($feat:literal: $($name:ident $v:ident $op:literal $bits:literal);* $(;)?) => {$(
+        #[inline]
+        #[cfg_attr(target_arch = "aarch64", target_feature(enable = $feat))]
+        pub fn $name(a: $v) -> $v {
+            unsafe {
+                vx::vx_unary(a, $op, $bits, 0)
+            }
+        }
+    )*};
+}
+
+/// Saturating narrows through the vector bridge.
+macro_rules! neon_vx_narrow {
+    ($feat:literal: $($name:ident $v:ident $n:ident $op:literal);* $(;)?) => {$(
+        #[inline]
+        #[cfg_attr(target_arch = "aarch64", target_feature(enable = $feat))]
+        pub fn $name(a: $v) -> $n {
+            unsafe {
+                vx::vx_narrow(a, $op)
+            }
+        }
+    )*};
+}
+
+/// Three-operand vector-bridge operations.
+macro_rules! neon_vx_ternary {
+    ($feat:literal: $($name:ident $v:ident $op:literal);* $(;)?) => {$(
+        #[inline]
+        #[cfg_attr(target_arch = "aarch64", target_feature(enable = $feat))]
+        pub fn $name(a: $v, b: $v, c: $v) -> $v {
+            unsafe {
+                vx::vx_ternary(a, b, c, $op)
+            }
+        }
+    )*};
+}
+
+/// vbsl with a mask of another lane type: the mask is read as the value type.
+macro_rules! neon_vx_bsl {
+    ($feat:literal: $($name:ident $m:ident $v:ident);* $(;)?) => {$(
+        #[inline]
+        #[cfg_attr(target_arch = "aarch64", target_feature(enable = $feat))]
+        pub fn $name(a: $m, b: $v, c: $v) -> $v {
+            unsafe {
+                vx::vx_ternary(crate::ptr::read_unaligned(&a as *const $m as *const $v), b, c, 10)
+            }
+        }
+    )*};
+}
+
+/// Integer splats through the vector bridge.
+macro_rules! neon_vx_splat {
+    ($feat:literal: $($name:ident $e:ident $v:ident $bits:literal);* $(;)?) => {$(
+        #[inline]
+        #[cfg_attr(target_arch = "aarch64", target_feature(enable = $feat))]
+        pub fn $name(value: $e) -> $v {
+            unsafe {
+                vx::vx_splat(value as u64, $bits)
+            }
+        }
+    )*};
+}
+
+/// Whole 128-bit loads and stores through the vector bridge.
+macro_rules! neon_vx_load {
+    ($feat:literal: $($name:ident $e:ident $v:ident);* $(;)?) => {$(
+        #[inline]
+        #[cfg_attr(target_arch = "aarch64", target_feature(enable = $feat))]
+        pub unsafe fn $name(a: *const $e) -> $v {
+            vx::vx_load(a as *const u8)
+        }
+    )*};
+}
+
+macro_rules! neon_vx_store {
+    ($feat:literal: $($name:ident $e:ident $v:ident);* $(;)?) => {$(
+        #[inline]
+        #[cfg_attr(target_arch = "aarch64", target_feature(enable = $feat))]
+        pub unsafe fn $name(a: *mut $e, b: $v) {
+            vx::vx_store(a as *mut u8, b)
+        }
+    )*};
+}
+
+/// CRC32 / CRC32C over the low `bytes` bytes of `data`.
+macro_rules! neon_crc {
+    ($feat:literal: $($name:ident $e:ident $f:ident $bytes:literal);* $(;)?) => {$(
+        #[inline]
+        #[cfg_attr(target_arch = "aarch64", target_feature(enable = $feat))]
+        pub fn $name(crc: u32, data: $e) -> u32 {
+            unsafe {
+                $f::<$bytes>(crc, data as u64)
+            }
+        }
+    )*};
+}
+
+/// Two-lane vtrn / vuzp: lane `i` of `a`, then lane `i` of `b`.
+macro_rules! neon_lane_pair {
+    ($feat:literal: $($name:ident $v:ident $i:literal);* $(;)?) => {$(
+        #[cfg_attr(target_arch = "aarch64", target_feature(enable = $feat))]
+        pub fn $name(a: $v, b: $v) -> $v {
+            $v([a.0[$i], b.0[$i]])
+        }
+    )*};
+}
+
+/// Splats written as a lane array.
+macro_rules! neon_array_splat {
+    ($feat:literal: $($name:ident $e:ident $v:ident $l:literal);* $(;)?) => {$(
+        #[cfg_attr(target_arch = "aarch64", target_feature(enable = $feat))]
+        pub fn $name(value: $e) -> $v {
+            $v([value; $l])
+        }
+    )*};
+}
+
+/// Float max / min across two lanes: `f(lane 0, lane 1, max, number-preferring)`.
+macro_rules! neon_minmax_pair {
+    ($feat:literal: $($name:ident $v:ident $e:ident $f:ident $max:literal $nm:literal);* $(;)?) => {$(
+        #[cfg_attr(target_arch = "aarch64", target_feature(enable = $feat))]
+        pub fn $name(a: $v) -> $e {
+            $f(a.0[0], a.0[1], $max, $nm)
+        }
+    )*};
+}
+
 // ---- CRC32 halves and words, polynomial multiplication ----------------------------------------
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "crc"))]
-pub fn __crc32h(crc: u32, data: u16) -> u32 {
-    unsafe {
-        crc32::<2>(crc, data as u64)
-    }
-}
-
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "crc"))]
-pub fn __crc32w(crc: u32, data: u32) -> u32 {
-    unsafe {
-        crc32::<4>(crc, data as u64)
-    }
-}
 
 /// 64 x 64 -> 128-bit carry-less product (PMULL).
 #[inline]
@@ -6990,7 +5066,11 @@ neon_reinterpret! { "neon":
     vreinterpretq_p128_u64 uint64x2_t => p128; vreinterpretq_p128_f32 float32x4_t => p128;
     vreinterpretq_f32_p128 p128 => float32x4_t; vreinterpretq_p128_f64 float64x2_t => p128;
     vreinterpretq_f64_p128 p128 => float64x2_t; vreinterpretq_p128_p8 poly8x16_t => p128;
-    vreinterpretq_p128_p16 poly16x8_t => p128;
+    vreinterpretq_p128_p16 poly16x8_t => p128; vcreate_s8 u64 => int8x8_t;
+    vcreate_s32 u64 => int32x2_t; vcreate_s64 u64 => int64x1_t; vcreate_u8 u64 => uint8x8_t;
+    vcreate_u16 u64 => uint16x4_t; vcreate_u32 u64 => uint32x2_t; vcreate_u64 u64 => uint64x1_t;
+    vcreate_f32 u64 => float32x2_t; vcreate_f64 u64 => float64x1_t; vcreate_p8 u64 => poly8x8_t;
+    vcreate_p16 u64 => poly16x4_t;
 }
 neon_reinterpret! { "neon,aes":
     vreinterpretq_s8_p128 p128 => int8x16_t; vreinterpretq_s16_p128 p128 => int16x8_t;
@@ -6999,6 +5079,7 @@ neon_reinterpret! { "neon,aes":
     vreinterpretq_u32_p128 p128 => uint32x4_t; vreinterpretq_u64_p128 p128 => uint64x2_t;
     vreinterpretq_p8_p128 p128 => poly8x16_t; vreinterpretq_p16_p128 p128 => poly16x8_t;
     vreinterpretq_p128_p64 poly64x2_t => p128; vreinterpretq_p64_p128 p128 => poly64x2_t;
+    vcreate_p64 u64 => poly64x1_t;
 }
 // vld1 / vst1 and their _dup, _lane and _x2.._x4 forms; vld2..4 / vst2..4 (de)interleave
 neon_ext! { "neon":
@@ -7007,25 +5088,77 @@ neon_ext! { "neon":
     vext_u8 uint8x8_t 8; vextq_u8 uint8x16_t 16; vext_u16 uint16x4_t 4; vextq_u16 uint16x8_t 8;
     vext_u32 uint32x2_t 2; vextq_u32 uint32x4_t 4; vext_u64 uint64x1_t 1; vextq_u64 uint64x2_t 2;
     vext_p8 poly8x8_t 8; vextq_p8 poly8x16_t 16; vext_p16 poly16x4_t 4; vextq_p16 poly16x8_t 8;
-    vext_f32 float32x2_t 2; vextq_f32 float32x4_t 4; vext_f64 float64x1_t 1; vextq_f64 float64x2_t 2;
-    vext_p64 poly64x1_t 1; vextq_p64 poly64x2_t 2;
+    vext_f32 float32x2_t 2; vextq_f32 float32x4_t 4; vext_f64 float64x1_t 1;
+    vextq_f64 float64x2_t 2; vext_p64 poly64x1_t 1; vextq_p64 poly64x2_t 2;
 }
 neon_ld1! { "neon":
     vld1_s16 i16 int16x4_t; vld1_s32 i32 int32x2_t; vld1_s64 i64 int64x1_t; vld1_u32 u32 uint32x2_t;
     vld1_u64 u64 uint64x1_t; vld1_f32 f32 float32x2_t; vld1_f64 f64 float64x1_t;
     vld1_p8 p8 poly8x8_t; vld1q_p8 p8 poly8x16_t; vld1_p16 p16 poly16x4_t; vld1q_p16 p16 poly16x8_t;
+    vld1_s8_x2 i8 int8x8x2_t; vld1q_s8_x2 i8 int8x16x2_t; vld1_s16_x2 i16 int16x4x2_t;
+    vld1_s32_x2 i32 int32x2x2_t; vld1_s64_x2 i64 int64x1x2_t; vld1q_s64_x2 i64 int64x2x2_t;
+    vld1_u8_x2 u8 uint8x8x2_t; vld1q_u8_x2 u8 uint8x16x2_t; vld1_u16_x2 u16 uint16x4x2_t;
+    vld1q_u16_x2 u16 uint16x8x2_t; vld1_u32_x2 u32 uint32x2x2_t; vld1q_u32_x2 u32 uint32x4x2_t;
+    vld1_u64_x2 u64 uint64x1x2_t; vld1q_u64_x2 u64 uint64x2x2_t; vld1_f32_x2 f32 float32x2x2_t;
+    vld1q_f32_x2 f32 float32x4x2_t; vld1_f64_x2 f64 float64x1x2_t; vld1q_f64_x2 f64 float64x2x2_t;
+    vld1_p8_x2 p8 poly8x8x2_t; vld1q_p8_x2 p8 poly8x16x2_t; vld1_p16_x2 p16 poly16x4x2_t;
+    vld1q_p16_x2 p16 poly16x8x2_t; vld1_s8_x3 i8 int8x8x3_t; vld1q_s8_x3 i8 int8x16x3_t;
+    vld1_s16_x3 i16 int16x4x3_t; vld1q_s16_x3 i16 int16x8x3_t; vld1_s32_x3 i32 int32x2x3_t;
+    vld1q_s32_x3 i32 int32x4x3_t; vld1_s64_x3 i64 int64x1x3_t; vld1q_s64_x3 i64 int64x2x3_t;
+    vld1_u8_x3 u8 uint8x8x3_t; vld1q_u8_x3 u8 uint8x16x3_t; vld1_u16_x3 u16 uint16x4x3_t;
+    vld1q_u16_x3 u16 uint16x8x3_t; vld1_u32_x3 u32 uint32x2x3_t; vld1q_u32_x3 u32 uint32x4x3_t;
+    vld1_u64_x3 u64 uint64x1x3_t; vld1q_u64_x3 u64 uint64x2x3_t; vld1_f32_x3 f32 float32x2x3_t;
+    vld1q_f32_x3 f32 float32x4x3_t; vld1_f64_x3 f64 float64x1x3_t; vld1q_f64_x3 f64 float64x2x3_t;
+    vld1_p8_x3 p8 poly8x8x3_t; vld1q_p8_x3 p8 poly8x16x3_t; vld1_p16_x3 p16 poly16x4x3_t;
+    vld1q_p16_x3 p16 poly16x8x3_t; vld1_s8_x4 i8 int8x8x4_t; vld1q_s8_x4 i8 int8x16x4_t;
+    vld1_s16_x4 i16 int16x4x4_t; vld1q_s16_x4 i16 int16x8x4_t; vld1_s32_x4 i32 int32x2x4_t;
+    vld1q_s32_x4 i32 int32x4x4_t; vld1_s64_x4 i64 int64x1x4_t; vld1q_s64_x4 i64 int64x2x4_t;
+    vld1_u8_x4 u8 uint8x8x4_t; vld1q_u8_x4 u8 uint8x16x4_t; vld1_u16_x4 u16 uint16x4x4_t;
+    vld1q_u16_x4 u16 uint16x8x4_t; vld1_u32_x4 u32 uint32x2x4_t; vld1q_u32_x4 u32 uint32x4x4_t;
+    vld1_u64_x4 u64 uint64x1x4_t; vld1q_u64_x4 u64 uint64x2x4_t; vld1_f32_x4 f32 float32x2x4_t;
+    vld1q_f32_x4 f32 float32x4x4_t; vld1_f64_x4 f64 float64x1x4_t; vld1q_f64_x4 f64 float64x2x4_t;
+    vld1_p8_x4 p8 poly8x8x4_t; vld1q_p8_x4 p8 poly8x16x4_t; vld1_p16_x4 p16 poly16x4x4_t;
+    vld1q_p16_x4 p16 poly16x8x4_t;
 }
 neon_ld1! { "neon,aes":
-    vld1_p64 p64 poly64x1_t; vld1q_p64 p64 poly64x2_t;
+    vld1_p64 p64 poly64x1_t; vld1q_p64 p64 poly64x2_t; vld1_p64_x2 p64 poly64x1x2_t;
+    vld1q_p64_x2 p64 poly64x2x2_t; vld1_p64_x3 p64 poly64x1x3_t; vld1q_p64_x3 p64 poly64x2x3_t;
+    vld1_p64_x4 p64 poly64x1x4_t; vld1q_p64_x4 p64 poly64x2x4_t;
 }
 neon_st1! { "neon":
     vst1_s8 i8 int8x8_t; vst1_s16 i16 int16x4_t; vst1_s32 i32 int32x2_t; vst1_s64 i64 int64x1_t;
     vst1_u16 u16 uint16x4_t; vst1_u32 u32 uint32x2_t; vst1_u64 u64 uint64x1_t;
     vst1_f32 f32 float32x2_t; vst1_f64 f64 float64x1_t; vst1_p8 p8 poly8x8_t;
     vst1q_p8 p8 poly8x16_t; vst1_p16 p16 poly16x4_t; vst1q_p16 p16 poly16x8_t;
+    vst1_s8_x2 i8 int8x8x2_t; vst1q_s8_x2 i8 int8x16x2_t; vst1_s16_x2 i16 int16x4x2_t;
+    vst1_s32_x2 i32 int32x2x2_t; vst1q_s32_x2 i32 int32x4x2_t; vst1_s64_x2 i64 int64x1x2_t;
+    vst1q_s64_x2 i64 int64x2x2_t; vst1_u8_x2 u8 uint8x8x2_t; vst1q_u8_x2 u8 uint8x16x2_t;
+    vst1_u16_x2 u16 uint16x4x2_t; vst1q_u16_x2 u16 uint16x8x2_t; vst1_u32_x2 u32 uint32x2x2_t;
+    vst1q_u32_x2 u32 uint32x4x2_t; vst1_u64_x2 u64 uint64x1x2_t; vst1q_u64_x2 u64 uint64x2x2_t;
+    vst1_f32_x2 f32 float32x2x2_t; vst1q_f32_x2 f32 float32x4x2_t; vst1_f64_x2 f64 float64x1x2_t;
+    vst1q_f64_x2 f64 float64x2x2_t; vst1_p8_x2 p8 poly8x8x2_t; vst1q_p8_x2 p8 poly8x16x2_t;
+    vst1_p16_x2 p16 poly16x4x2_t; vst1q_p16_x2 p16 poly16x8x2_t; vst1_s8_x3 i8 int8x8x3_t;
+    vst1q_s8_x3 i8 int8x16x3_t; vst1_s16_x3 i16 int16x4x3_t; vst1q_s16_x3 i16 int16x8x3_t;
+    vst1_s32_x3 i32 int32x2x3_t; vst1q_s32_x3 i32 int32x4x3_t; vst1_s64_x3 i64 int64x1x3_t;
+    vst1q_s64_x3 i64 int64x2x3_t; vst1_u8_x3 u8 uint8x8x3_t; vst1q_u8_x3 u8 uint8x16x3_t;
+    vst1_u16_x3 u16 uint16x4x3_t; vst1q_u16_x3 u16 uint16x8x3_t; vst1_u32_x3 u32 uint32x2x3_t;
+    vst1q_u32_x3 u32 uint32x4x3_t; vst1_u64_x3 u64 uint64x1x3_t; vst1q_u64_x3 u64 uint64x2x3_t;
+    vst1_f32_x3 f32 float32x2x3_t; vst1q_f32_x3 f32 float32x4x3_t; vst1_f64_x3 f64 float64x1x3_t;
+    vst1q_f64_x3 f64 float64x2x3_t; vst1_p8_x3 p8 poly8x8x3_t; vst1q_p8_x3 p8 poly8x16x3_t;
+    vst1_p16_x3 p16 poly16x4x3_t; vst1q_p16_x3 p16 poly16x8x3_t; vst1_s8_x4 i8 int8x8x4_t;
+    vst1q_s8_x4 i8 int8x16x4_t; vst1_s16_x4 i16 int16x4x4_t; vst1q_s16_x4 i16 int16x8x4_t;
+    vst1_s32_x4 i32 int32x2x4_t; vst1q_s32_x4 i32 int32x4x4_t; vst1_s64_x4 i64 int64x1x4_t;
+    vst1q_s64_x4 i64 int64x2x4_t; vst1_u8_x4 u8 uint8x8x4_t; vst1q_u8_x4 u8 uint8x16x4_t;
+    vst1_u16_x4 u16 uint16x4x4_t; vst1q_u16_x4 u16 uint16x8x4_t; vst1_u32_x4 u32 uint32x2x4_t;
+    vst1q_u32_x4 u32 uint32x4x4_t; vst1_u64_x4 u64 uint64x1x4_t; vst1q_u64_x4 u64 uint64x2x4_t;
+    vst1_f32_x4 f32 float32x2x4_t; vst1q_f32_x4 f32 float32x4x4_t; vst1_f64_x4 f64 float64x1x4_t;
+    vst1q_f64_x4 f64 float64x2x4_t; vst1_p8_x4 p8 poly8x8x4_t; vst1q_p8_x4 p8 poly8x16x4_t;
+    vst1_p16_x4 p16 poly16x4x4_t; vst1q_p16_x4 p16 poly16x8x4_t;
 }
 neon_st1! { "neon,aes":
-    vst1_p64 p64 poly64x1_t; vst1q_p64 p64 poly64x2_t;
+    vst1_p64 p64 poly64x1_t; vst1q_p64 p64 poly64x2_t; vst1_p64_x2 p64 poly64x1x2_t;
+    vst1q_p64_x2 p64 poly64x2x2_t; vst1_p64_x3 p64 poly64x1x3_t; vst1q_p64_x3 p64 poly64x2x3_t;
+    vst1_p64_x4 p64 poly64x1x4_t; vst1q_p64_x4 p64 poly64x2x4_t;
 }
 neon_ld1_dup! { "neon":
     vld1_dup_s8 i8 int8x8_t; vld1q_dup_s8 i8 int8x16_t; vld1_dup_s16 i16 int16x4_t;
@@ -7066,84 +5199,6 @@ neon_st1_lane! { "neon":
 neon_st1_lane! { "neon,aes":
     vst1_lane_p64 p64 poly64x1_t; vst1q_lane_p64 p64 poly64x2_t;
 }
-neon_ld1_x! { "neon":
-    vld1_s8_x2 i8 int8x8x2_t; vld1q_s8_x2 i8 int8x16x2_t; vld1_s16_x2 i16 int16x4x2_t;
-    vld1_s32_x2 i32 int32x2x2_t; vld1_s64_x2 i64 int64x1x2_t; vld1q_s64_x2 i64 int64x2x2_t;
-    vld1_u8_x2 u8 uint8x8x2_t; vld1q_u8_x2 u8 uint8x16x2_t; vld1_u16_x2 u16 uint16x4x2_t;
-    vld1q_u16_x2 u16 uint16x8x2_t; vld1_u32_x2 u32 uint32x2x2_t; vld1q_u32_x2 u32 uint32x4x2_t;
-    vld1_u64_x2 u64 uint64x1x2_t; vld1q_u64_x2 u64 uint64x2x2_t; vld1_f32_x2 f32 float32x2x2_t;
-    vld1q_f32_x2 f32 float32x4x2_t; vld1_f64_x2 f64 float64x1x2_t; vld1q_f64_x2 f64 float64x2x2_t;
-    vld1_p8_x2 p8 poly8x8x2_t; vld1q_p8_x2 p8 poly8x16x2_t; vld1_p16_x2 p16 poly16x4x2_t;
-    vld1q_p16_x2 p16 poly16x8x2_t;
-}
-neon_ld1_x! { "neon,aes":
-    vld1_p64_x2 p64 poly64x1x2_t; vld1q_p64_x2 p64 poly64x2x2_t;
-}
-neon_st1_x! { "neon":
-    vst1_s8_x2 i8 int8x8x2_t; vst1q_s8_x2 i8 int8x16x2_t; vst1_s16_x2 i16 int16x4x2_t;
-    vst1_s32_x2 i32 int32x2x2_t; vst1q_s32_x2 i32 int32x4x2_t; vst1_s64_x2 i64 int64x1x2_t;
-    vst1q_s64_x2 i64 int64x2x2_t; vst1_u8_x2 u8 uint8x8x2_t; vst1q_u8_x2 u8 uint8x16x2_t;
-    vst1_u16_x2 u16 uint16x4x2_t; vst1q_u16_x2 u16 uint16x8x2_t; vst1_u32_x2 u32 uint32x2x2_t;
-    vst1q_u32_x2 u32 uint32x4x2_t; vst1_u64_x2 u64 uint64x1x2_t; vst1q_u64_x2 u64 uint64x2x2_t;
-    vst1_f32_x2 f32 float32x2x2_t; vst1q_f32_x2 f32 float32x4x2_t; vst1_f64_x2 f64 float64x1x2_t;
-    vst1q_f64_x2 f64 float64x2x2_t; vst1_p8_x2 p8 poly8x8x2_t; vst1q_p8_x2 p8 poly8x16x2_t;
-    vst1_p16_x2 p16 poly16x4x2_t; vst1q_p16_x2 p16 poly16x8x2_t;
-}
-neon_st1_x! { "neon,aes":
-    vst1_p64_x2 p64 poly64x1x2_t; vst1q_p64_x2 p64 poly64x2x2_t;
-}
-neon_ld1_x! { "neon":
-    vld1_s8_x3 i8 int8x8x3_t; vld1q_s8_x3 i8 int8x16x3_t; vld1_s16_x3 i16 int16x4x3_t;
-    vld1q_s16_x3 i16 int16x8x3_t; vld1_s32_x3 i32 int32x2x3_t; vld1q_s32_x3 i32 int32x4x3_t;
-    vld1_s64_x3 i64 int64x1x3_t; vld1q_s64_x3 i64 int64x2x3_t; vld1_u8_x3 u8 uint8x8x3_t;
-    vld1q_u8_x3 u8 uint8x16x3_t; vld1_u16_x3 u16 uint16x4x3_t; vld1q_u16_x3 u16 uint16x8x3_t;
-    vld1_u32_x3 u32 uint32x2x3_t; vld1q_u32_x3 u32 uint32x4x3_t; vld1_u64_x3 u64 uint64x1x3_t;
-    vld1q_u64_x3 u64 uint64x2x3_t; vld1_f32_x3 f32 float32x2x3_t; vld1q_f32_x3 f32 float32x4x3_t;
-    vld1_f64_x3 f64 float64x1x3_t; vld1q_f64_x3 f64 float64x2x3_t; vld1_p8_x3 p8 poly8x8x3_t;
-    vld1q_p8_x3 p8 poly8x16x3_t; vld1_p16_x3 p16 poly16x4x3_t; vld1q_p16_x3 p16 poly16x8x3_t;
-}
-neon_ld1_x! { "neon,aes":
-    vld1_p64_x3 p64 poly64x1x3_t; vld1q_p64_x3 p64 poly64x2x3_t;
-}
-neon_st1_x! { "neon":
-    vst1_s8_x3 i8 int8x8x3_t; vst1q_s8_x3 i8 int8x16x3_t; vst1_s16_x3 i16 int16x4x3_t;
-    vst1q_s16_x3 i16 int16x8x3_t; vst1_s32_x3 i32 int32x2x3_t; vst1q_s32_x3 i32 int32x4x3_t;
-    vst1_s64_x3 i64 int64x1x3_t; vst1q_s64_x3 i64 int64x2x3_t; vst1_u8_x3 u8 uint8x8x3_t;
-    vst1q_u8_x3 u8 uint8x16x3_t; vst1_u16_x3 u16 uint16x4x3_t; vst1q_u16_x3 u16 uint16x8x3_t;
-    vst1_u32_x3 u32 uint32x2x3_t; vst1q_u32_x3 u32 uint32x4x3_t; vst1_u64_x3 u64 uint64x1x3_t;
-    vst1q_u64_x3 u64 uint64x2x3_t; vst1_f32_x3 f32 float32x2x3_t; vst1q_f32_x3 f32 float32x4x3_t;
-    vst1_f64_x3 f64 float64x1x3_t; vst1q_f64_x3 f64 float64x2x3_t; vst1_p8_x3 p8 poly8x8x3_t;
-    vst1q_p8_x3 p8 poly8x16x3_t; vst1_p16_x3 p16 poly16x4x3_t; vst1q_p16_x3 p16 poly16x8x3_t;
-}
-neon_st1_x! { "neon,aes":
-    vst1_p64_x3 p64 poly64x1x3_t; vst1q_p64_x3 p64 poly64x2x3_t;
-}
-neon_ld1_x! { "neon":
-    vld1_s8_x4 i8 int8x8x4_t; vld1q_s8_x4 i8 int8x16x4_t; vld1_s16_x4 i16 int16x4x4_t;
-    vld1q_s16_x4 i16 int16x8x4_t; vld1_s32_x4 i32 int32x2x4_t; vld1q_s32_x4 i32 int32x4x4_t;
-    vld1_s64_x4 i64 int64x1x4_t; vld1q_s64_x4 i64 int64x2x4_t; vld1_u8_x4 u8 uint8x8x4_t;
-    vld1q_u8_x4 u8 uint8x16x4_t; vld1_u16_x4 u16 uint16x4x4_t; vld1q_u16_x4 u16 uint16x8x4_t;
-    vld1_u32_x4 u32 uint32x2x4_t; vld1q_u32_x4 u32 uint32x4x4_t; vld1_u64_x4 u64 uint64x1x4_t;
-    vld1q_u64_x4 u64 uint64x2x4_t; vld1_f32_x4 f32 float32x2x4_t; vld1q_f32_x4 f32 float32x4x4_t;
-    vld1_f64_x4 f64 float64x1x4_t; vld1q_f64_x4 f64 float64x2x4_t; vld1_p8_x4 p8 poly8x8x4_t;
-    vld1q_p8_x4 p8 poly8x16x4_t; vld1_p16_x4 p16 poly16x4x4_t; vld1q_p16_x4 p16 poly16x8x4_t;
-}
-neon_ld1_x! { "neon,aes":
-    vld1_p64_x4 p64 poly64x1x4_t; vld1q_p64_x4 p64 poly64x2x4_t;
-}
-neon_st1_x! { "neon":
-    vst1_s8_x4 i8 int8x8x4_t; vst1q_s8_x4 i8 int8x16x4_t; vst1_s16_x4 i16 int16x4x4_t;
-    vst1q_s16_x4 i16 int16x8x4_t; vst1_s32_x4 i32 int32x2x4_t; vst1q_s32_x4 i32 int32x4x4_t;
-    vst1_s64_x4 i64 int64x1x4_t; vst1q_s64_x4 i64 int64x2x4_t; vst1_u8_x4 u8 uint8x8x4_t;
-    vst1q_u8_x4 u8 uint8x16x4_t; vst1_u16_x4 u16 uint16x4x4_t; vst1q_u16_x4 u16 uint16x8x4_t;
-    vst1_u32_x4 u32 uint32x2x4_t; vst1q_u32_x4 u32 uint32x4x4_t; vst1_u64_x4 u64 uint64x1x4_t;
-    vst1q_u64_x4 u64 uint64x2x4_t; vst1_f32_x4 f32 float32x2x4_t; vst1q_f32_x4 f32 float32x4x4_t;
-    vst1_f64_x4 f64 float64x1x4_t; vst1q_f64_x4 f64 float64x2x4_t; vst1_p8_x4 p8 poly8x8x4_t;
-    vst1q_p8_x4 p8 poly8x16x4_t; vst1_p16_x4 p16 poly16x4x4_t; vst1q_p16_x4 p16 poly16x8x4_t;
-}
-neon_st1_x! { "neon,aes":
-    vst1_p64_x4 p64 poly64x1x4_t; vst1q_p64_x4 p64 poly64x2x4_t;
-}
 neon_ld_n! { "neon":
     vld2_s8 i8 int8x8x2_t 8 2; vld2q_s8 i8 int8x16x2_t 16 2; vld2_s16 i16 int16x4x2_t 4 2;
     vld2q_s16 i16 int16x8x2_t 8 2; vld2_s32 i32 int32x2x2_t 2 2; vld2q_s32 i32 int32x4x2_t 4 2;
@@ -7153,24 +5208,6 @@ neon_ld_n! { "neon":
     vld2q_u64 u64 uint64x2x2_t 2 2; vld2_f32 f32 float32x2x2_t 2 2; vld2q_f32 f32 float32x4x2_t 4 2;
     vld2_f64 f64 float64x1x2_t 1 2; vld2q_f64 f64 float64x2x2_t 2 2; vld2_p8 p8 poly8x8x2_t 8 2;
     vld2q_p8 p8 poly8x16x2_t 16 2; vld2_p16 p16 poly16x4x2_t 4 2; vld2q_p16 p16 poly16x8x2_t 8 2;
-}
-neon_ld_n! { "neon,aes":
-    vld2_p64 p64 poly64x1x2_t 1 2; vld2q_p64 p64 poly64x2x2_t 2 2;
-}
-neon_st_n! { "neon":
-    vst2_s8 i8 int8x8x2_t 8 2; vst2q_s8 i8 int8x16x2_t 16 2; vst2_s16 i16 int16x4x2_t 4 2;
-    vst2q_s16 i16 int16x8x2_t 8 2; vst2_s32 i32 int32x2x2_t 2 2; vst2q_s32 i32 int32x4x2_t 4 2;
-    vst2_s64 i64 int64x1x2_t 1 2; vst2q_s64 i64 int64x2x2_t 2 2; vst2_u8 u8 uint8x8x2_t 8 2;
-    vst2q_u8 u8 uint8x16x2_t 16 2; vst2_u16 u16 uint16x4x2_t 4 2; vst2q_u16 u16 uint16x8x2_t 8 2;
-    vst2_u32 u32 uint32x2x2_t 2 2; vst2q_u32 u32 uint32x4x2_t 4 2; vst2_u64 u64 uint64x1x2_t 1 2;
-    vst2q_u64 u64 uint64x2x2_t 2 2; vst2_f32 f32 float32x2x2_t 2 2; vst2q_f32 f32 float32x4x2_t 4 2;
-    vst2_f64 f64 float64x1x2_t 1 2; vst2q_f64 f64 float64x2x2_t 2 2; vst2_p8 p8 poly8x8x2_t 8 2;
-    vst2q_p8 p8 poly8x16x2_t 16 2; vst2_p16 p16 poly16x4x2_t 4 2; vst2q_p16 p16 poly16x8x2_t 8 2;
-}
-neon_st_n! { "neon,aes":
-    vst2_p64 p64 poly64x1x2_t 1 2; vst2q_p64 p64 poly64x2x2_t 2 2;
-}
-neon_ld_n! { "neon":
     vld3_s8 i8 int8x8x3_t 8 3; vld3q_s8 i8 int8x16x3_t 16 3; vld3_s16 i16 int16x4x3_t 4 3;
     vld3q_s16 i16 int16x8x3_t 8 3; vld3_s32 i32 int32x2x3_t 2 3; vld3q_s32 i32 int32x4x3_t 4 3;
     vld3_s64 i64 int64x1x3_t 1 3; vld3q_s64 i64 int64x2x3_t 2 3; vld3_u8 u8 uint8x8x3_t 8 3;
@@ -7179,24 +5216,6 @@ neon_ld_n! { "neon":
     vld3q_u64 u64 uint64x2x3_t 2 3; vld3_f32 f32 float32x2x3_t 2 3; vld3q_f32 f32 float32x4x3_t 4 3;
     vld3_f64 f64 float64x1x3_t 1 3; vld3q_f64 f64 float64x2x3_t 2 3; vld3_p8 p8 poly8x8x3_t 8 3;
     vld3q_p8 p8 poly8x16x3_t 16 3; vld3_p16 p16 poly16x4x3_t 4 3; vld3q_p16 p16 poly16x8x3_t 8 3;
-}
-neon_ld_n! { "neon,aes":
-    vld3_p64 p64 poly64x1x3_t 1 3; vld3q_p64 p64 poly64x2x3_t 2 3;
-}
-neon_st_n! { "neon":
-    vst3_s8 i8 int8x8x3_t 8 3; vst3q_s8 i8 int8x16x3_t 16 3; vst3_s16 i16 int16x4x3_t 4 3;
-    vst3q_s16 i16 int16x8x3_t 8 3; vst3_s32 i32 int32x2x3_t 2 3; vst3q_s32 i32 int32x4x3_t 4 3;
-    vst3_s64 i64 int64x1x3_t 1 3; vst3q_s64 i64 int64x2x3_t 2 3; vst3_u8 u8 uint8x8x3_t 8 3;
-    vst3_u16 u16 uint16x4x3_t 4 3; vst3q_u16 u16 uint16x8x3_t 8 3; vst3_u32 u32 uint32x2x3_t 2 3;
-    vst3q_u32 u32 uint32x4x3_t 4 3; vst3_u64 u64 uint64x1x3_t 1 3; vst3q_u64 u64 uint64x2x3_t 2 3;
-    vst3_f32 f32 float32x2x3_t 2 3; vst3_f64 f64 float64x1x3_t 1 3; vst3q_f64 f64 float64x2x3_t 2 3;
-    vst3_p8 p8 poly8x8x3_t 8 3; vst3q_p8 p8 poly8x16x3_t 16 3; vst3_p16 p16 poly16x4x3_t 4 3;
-    vst3q_p16 p16 poly16x8x3_t 8 3;
-}
-neon_st_n! { "neon,aes":
-    vst3_p64 p64 poly64x1x3_t 1 3; vst3q_p64 p64 poly64x2x3_t 2 3;
-}
-neon_ld_n! { "neon":
     vld4_s8 i8 int8x8x4_t 8 4; vld4q_s8 i8 int8x16x4_t 16 4; vld4_s16 i16 int16x4x4_t 4 4;
     vld4q_s16 i16 int16x8x4_t 8 4; vld4_s32 i32 int32x2x4_t 2 4; vld4q_s32 i32 int32x4x4_t 4 4;
     vld4_s64 i64 int64x1x4_t 1 4; vld4q_s64 i64 int64x2x4_t 2 4; vld4_u8 u8 uint8x8x4_t 8 4;
@@ -7207,20 +5226,37 @@ neon_ld_n! { "neon":
     vld4q_p8 p8 poly8x16x4_t 16 4; vld4_p16 p16 poly16x4x4_t 4 4; vld4q_p16 p16 poly16x8x4_t 8 4;
 }
 neon_ld_n! { "neon,aes":
-    vld4_p64 p64 poly64x1x4_t 1 4; vld4q_p64 p64 poly64x2x4_t 2 4;
+    vld2_p64 p64 poly64x1x2_t 1 2; vld2q_p64 p64 poly64x2x2_t 2 2; vld3_p64 p64 poly64x1x3_t 1 3;
+    vld3q_p64 p64 poly64x2x3_t 2 3; vld4_p64 p64 poly64x1x4_t 1 4; vld4q_p64 p64 poly64x2x4_t 2 4;
 }
 neon_st_n! { "neon":
-    vst4_s8 i8 int8x8x4_t 8 4; vst4q_s8 i8 int8x16x4_t 16 4; vst4_s16 i16 int16x4x4_t 4 4;
-    vst4q_s16 i16 int16x8x4_t 8 4; vst4_s32 i32 int32x2x4_t 2 4; vst4q_s32 i32 int32x4x4_t 4 4;
-    vst4_s64 i64 int64x1x4_t 1 4; vst4q_s64 i64 int64x2x4_t 2 4; vst4_u8 u8 uint8x8x4_t 8 4;
-    vst4_u16 u16 uint16x4x4_t 4 4; vst4q_u16 u16 uint16x8x4_t 8 4; vst4_u32 u32 uint32x2x4_t 2 4;
-    vst4q_u32 u32 uint32x4x4_t 4 4; vst4_u64 u64 uint64x1x4_t 1 4; vst4q_u64 u64 uint64x2x4_t 2 4;
-    vst4_f32 f32 float32x2x4_t 2 4; vst4q_f32 f32 float32x4x4_t 4 4; vst4_f64 f64 float64x1x4_t 1 4;
-    vst4q_f64 f64 float64x2x4_t 2 4; vst4_p8 p8 poly8x8x4_t 8 4; vst4q_p8 p8 poly8x16x4_t 16 4;
-    vst4_p16 p16 poly16x4x4_t 4 4; vst4q_p16 p16 poly16x8x4_t 8 4;
+    vst2_s8 i8 int8x8x2_t 8 2; vst2q_s8 i8 int8x16x2_t 16 2; vst2_s16 i16 int16x4x2_t 4 2;
+    vst2q_s16 i16 int16x8x2_t 8 2; vst2_s32 i32 int32x2x2_t 2 2; vst2q_s32 i32 int32x4x2_t 4 2;
+    vst2_s64 i64 int64x1x2_t 1 2; vst2q_s64 i64 int64x2x2_t 2 2; vst2_u8 u8 uint8x8x2_t 8 2;
+    vst2q_u8 u8 uint8x16x2_t 16 2; vst2_u16 u16 uint16x4x2_t 4 2; vst2q_u16 u16 uint16x8x2_t 8 2;
+    vst2_u32 u32 uint32x2x2_t 2 2; vst2q_u32 u32 uint32x4x2_t 4 2; vst2_u64 u64 uint64x1x2_t 1 2;
+    vst2q_u64 u64 uint64x2x2_t 2 2; vst2_f32 f32 float32x2x2_t 2 2; vst2q_f32 f32 float32x4x2_t 4 2;
+    vst2_f64 f64 float64x1x2_t 1 2; vst2q_f64 f64 float64x2x2_t 2 2; vst2_p8 p8 poly8x8x2_t 8 2;
+    vst2q_p8 p8 poly8x16x2_t 16 2; vst2_p16 p16 poly16x4x2_t 4 2; vst2q_p16 p16 poly16x8x2_t 8 2;
+    vst3_s8 i8 int8x8x3_t 8 3; vst3q_s8 i8 int8x16x3_t 16 3; vst3_s16 i16 int16x4x3_t 4 3;
+    vst3q_s16 i16 int16x8x3_t 8 3; vst3_s32 i32 int32x2x3_t 2 3; vst3q_s32 i32 int32x4x3_t 4 3;
+    vst3_s64 i64 int64x1x3_t 1 3; vst3q_s64 i64 int64x2x3_t 2 3; vst3_u8 u8 uint8x8x3_t 8 3;
+    vst3_u16 u16 uint16x4x3_t 4 3; vst3q_u16 u16 uint16x8x3_t 8 3; vst3_u32 u32 uint32x2x3_t 2 3;
+    vst3q_u32 u32 uint32x4x3_t 4 3; vst3_u64 u64 uint64x1x3_t 1 3; vst3q_u64 u64 uint64x2x3_t 2 3;
+    vst3_f32 f32 float32x2x3_t 2 3; vst3_f64 f64 float64x1x3_t 1 3; vst3q_f64 f64 float64x2x3_t 2 3;
+    vst3_p8 p8 poly8x8x3_t 8 3; vst3q_p8 p8 poly8x16x3_t 16 3; vst3_p16 p16 poly16x4x3_t 4 3;
+    vst3q_p16 p16 poly16x8x3_t 8 3; vst4_s8 i8 int8x8x4_t 8 4; vst4q_s8 i8 int8x16x4_t 16 4;
+    vst4_s16 i16 int16x4x4_t 4 4; vst4q_s16 i16 int16x8x4_t 8 4; vst4_s32 i32 int32x2x4_t 2 4;
+    vst4q_s32 i32 int32x4x4_t 4 4; vst4_s64 i64 int64x1x4_t 1 4; vst4q_s64 i64 int64x2x4_t 2 4;
+    vst4_u8 u8 uint8x8x4_t 8 4; vst4_u16 u16 uint16x4x4_t 4 4; vst4q_u16 u16 uint16x8x4_t 8 4;
+    vst4_u32 u32 uint32x2x4_t 2 4; vst4q_u32 u32 uint32x4x4_t 4 4; vst4_u64 u64 uint64x1x4_t 1 4;
+    vst4q_u64 u64 uint64x2x4_t 2 4; vst4_f32 f32 float32x2x4_t 2 4; vst4q_f32 f32 float32x4x4_t 4 4;
+    vst4_f64 f64 float64x1x4_t 1 4; vst4q_f64 f64 float64x2x4_t 2 4; vst4_p8 p8 poly8x8x4_t 8 4;
+    vst4q_p8 p8 poly8x16x4_t 16 4; vst4_p16 p16 poly16x4x4_t 4 4; vst4q_p16 p16 poly16x8x4_t 8 4;
 }
 neon_st_n! { "neon,aes":
-    vst4_p64 p64 poly64x1x4_t 1 4; vst4q_p64 p64 poly64x2x4_t 2 4;
+    vst2_p64 p64 poly64x1x2_t 1 2; vst2q_p64 p64 poly64x2x2_t 2 2; vst3_p64 p64 poly64x1x3_t 1 3;
+    vst3q_p64 p64 poly64x2x3_t 2 3; vst4_p64 p64 poly64x1x4_t 1 4; vst4q_p64 p64 poly64x2x4_t 2 4;
 }
 // vector from lanes and lanes from vectors
 neon_dup_n! { "neon":
@@ -7229,22 +5265,12 @@ neon_dup_n! { "neon":
     vdup_n_u64 u64 uint64x1_t; vdup_n_f32 f32 float32x2_t; vdup_n_f64 f64 float64x1_t;
     vdup_n_p8 p8 poly8x8_t; vdupq_n_p8 p8 poly8x16_t; vdup_n_p16 p16 poly16x4_t;
     vdupq_n_p16 p16 poly16x8_t; vdup_n_p64 p64 poly64x1_t; vdupq_n_p64 p64 poly64x2_t;
-}
-neon_dup_n! { "neon":
     vmov_n_s8 i8 int8x8_t; vmovq_n_s8 i8 int8x16_t; vmov_n_s16 i16 int16x4_t;
     vmov_n_s32 i32 int32x2_t; vmov_n_s64 i64 int64x1_t; vmov_n_u8 u8 uint8x8_t;
     vmovq_n_u8 u8 uint8x16_t; vmov_n_u16 u16 uint16x4_t; vmovq_n_u16 u16 uint16x8_t;
     vmov_n_u32 u32 uint32x2_t; vmov_n_u64 u64 uint64x1_t; vmovq_n_u64 u64 uint64x2_t;
     vmov_n_f32 f32 float32x2_t; vmov_n_f64 f64 float64x1_t; vmov_n_p8 p8 poly8x8_t;
     vmovq_n_p8 p8 poly8x16_t; vmov_n_p16 p16 poly16x4_t; vmovq_n_p16 p16 poly16x8_t;
-}
-neon_create! { "neon":
-    vcreate_s8 int8x8_t; vcreate_s32 int32x2_t; vcreate_s64 int64x1_t; vcreate_u8 uint8x8_t;
-    vcreate_u16 uint16x4_t; vcreate_u32 uint32x2_t; vcreate_u64 uint64x1_t; vcreate_f32 float32x2_t;
-    vcreate_f64 float64x1_t; vcreate_p8 poly8x8_t; vcreate_p16 poly16x4_t;
-}
-neon_create! { "neon,aes":
-    vcreate_p64 poly64x1_t;
 }
 neon_combine! { "neon":
     vcombine_s32 int32x2_t int32x4_t; vcombine_s64 int64x1_t int64x2_t;
@@ -7256,13 +5282,10 @@ neon_get_half! { "neon":
     vget_low_s64 0 int64x1_t int64x2_t; vget_low_u64 0 uint64x1_t uint64x2_t;
     vget_low_f32 0 float32x2_t float32x4_t; vget_low_f64 0 float64x1_t float64x2_t;
     vget_low_p8 0 poly8x8_t poly8x16_t; vget_low_p16 0 poly16x4_t poly16x8_t;
-    vget_low_p64 0 poly64x1_t poly64x2_t;
-}
-neon_get_half! { "neon":
-    vget_high_s64 1 int64x1_t int64x2_t; vget_high_u64 1 uint64x1_t uint64x2_t;
-    vget_high_f32 1 float32x2_t float32x4_t; vget_high_f64 1 float64x1_t float64x2_t;
-    vget_high_p8 1 poly8x8_t poly8x16_t; vget_high_p16 1 poly16x4_t poly16x8_t;
-    vget_high_p64 1 poly64x1_t poly64x2_t;
+    vget_low_p64 0 poly64x1_t poly64x2_t; vget_high_s64 1 int64x1_t int64x2_t;
+    vget_high_u64 1 uint64x1_t uint64x2_t; vget_high_f32 1 float32x2_t float32x4_t;
+    vget_high_f64 1 float64x1_t float64x2_t; vget_high_p8 1 poly8x8_t poly8x16_t;
+    vget_high_p16 1 poly16x4_t poly16x8_t; vget_high_p64 1 poly64x1_t poly64x2_t;
 }
 neon_get_lane! { "neon":
     vget_lane_s8 i8 int8x8_t; vgetq_lane_s8 i8 int8x16_t; vget_lane_s16 i16 int16x4_t;
@@ -7305,7 +5328,9 @@ neon_binary! { "neon", simd_add:
 }
 neon_binary! { "neon", simd_xor:
     vadd_p8 poly8x8_t; vaddq_p8 poly8x16_t; vadd_p16 poly16x4_t; vaddq_p16 poly16x8_t;
-    vadd_p64 poly64x1_t; vaddq_p64 poly64x2_t;
+    vadd_p64 poly64x1_t; vaddq_p64 poly64x2_t; veor_s8 int8x8_t; veor_s16 int16x4_t;
+    veor_s32 int32x2_t; veor_s64 int64x1_t; veor_u8 uint8x8_t; veor_u16 uint16x4_t;
+    veor_u32 uint32x2_t; veor_u64 uint64x1_t;
 }
 neon_binary! { "neon", simd_sub:
     vsub_s8 int8x8_t; vsub_s16 int16x4_t; vsub_s32 int32x2_t; vsub_s64 int64x1_t; vsub_u8 uint8x8_t;
@@ -7325,10 +5350,6 @@ neon_binary! { "neon", simd_or:
     vorr_s8 int8x8_t; vorr_s16 int16x4_t; vorr_s32 int32x2_t; vorr_s64 int64x1_t;
     vorr_u16 uint16x4_t; vorr_u32 uint32x2_t; vorr_u64 uint64x1_t;
 }
-neon_binary! { "neon", simd_xor:
-    veor_s8 int8x8_t; veor_s16 int16x4_t; veor_s32 int32x2_t; veor_s64 int64x1_t; veor_u8 uint8x8_t;
-    veor_u16 uint16x4_t; veor_u32 uint32x2_t; veor_u64 uint64x1_t;
-}
 neon_binary! { "neon", simd_saturating_add:
     vqadd_s8 int8x8_t; vqadd_s16 int16x4_t; vqadd_s32 int32x2_t; vqaddq_s32 int32x4_t;
     vqadd_s64 int64x1_t; vqaddq_s64 int64x2_t; vqadd_u8 uint8x8_t; vqadd_u16 uint16x4_t;
@@ -7343,8 +5364,6 @@ neon_max_min! { "neon":
     vmax_s8 simd_gt int8x8_t uint8x8_t; vmax_s16 simd_gt int16x4_t uint16x4_t;
     vmax_s32 simd_gt int32x2_t uint32x2_t; vmax_u8 simd_gt uint8x8_t uint8x8_t;
     vmax_u16 simd_gt uint16x4_t uint16x4_t; vmax_u32 simd_gt uint32x2_t uint32x2_t;
-}
-neon_max_min! { "neon":
     vmin_s8 simd_lt int8x8_t uint8x8_t; vmin_s16 simd_lt int16x4_t uint16x4_t;
     vmin_s32 simd_lt int32x2_t uint32x2_t; vmin_u8 simd_lt uint8x8_t uint8x8_t;
     vmin_u16 simd_lt uint16x4_t uint16x4_t; vmin_u32 simd_lt uint32x2_t uint32x2_t;
@@ -7352,15 +5371,12 @@ neon_max_min! { "neon":
 neon_with_not! { "neon":
     vbic_s8 simd_and int8x8_t; vbic_s16 simd_and int16x4_t; vbic_s32 simd_and int32x2_t;
     vbic_s64 simd_and int64x1_t; vbic_u8 simd_and uint8x8_t; vbic_u16 simd_and uint16x4_t;
-    vbic_u32 simd_and uint32x2_t; vbic_u64 simd_and uint64x1_t;
-}
-neon_with_not! { "neon":
-    vorn_s8 simd_or int8x8_t; vornq_s8 simd_or int8x16_t; vorn_s16 simd_or int16x4_t;
-    vornq_s16 simd_or int16x8_t; vorn_s32 simd_or int32x2_t; vornq_s32 simd_or int32x4_t;
-    vorn_s64 simd_or int64x1_t; vornq_s64 simd_or int64x2_t; vorn_u8 simd_or uint8x8_t;
-    vornq_u8 simd_or uint8x16_t; vorn_u16 simd_or uint16x4_t; vornq_u16 simd_or uint16x8_t;
-    vorn_u32 simd_or uint32x2_t; vornq_u32 simd_or uint32x4_t; vorn_u64 simd_or uint64x1_t;
-    vornq_u64 simd_or uint64x2_t;
+    vbic_u32 simd_and uint32x2_t; vbic_u64 simd_and uint64x1_t; vorn_s8 simd_or int8x8_t;
+    vornq_s8 simd_or int8x16_t; vorn_s16 simd_or int16x4_t; vornq_s16 simd_or int16x8_t;
+    vorn_s32 simd_or int32x2_t; vornq_s32 simd_or int32x4_t; vorn_s64 simd_or int64x1_t;
+    vornq_s64 simd_or int64x2_t; vorn_u8 simd_or uint8x8_t; vornq_u8 simd_or uint8x16_t;
+    vorn_u16 simd_or uint16x4_t; vornq_u16 simd_or uint16x8_t; vorn_u32 simd_or uint32x2_t;
+    vornq_u32 simd_or uint32x4_t; vorn_u64 simd_or uint64x1_t; vornq_u64 simd_or uint64x2_t;
 }
 neon_not! { "neon":
     vmvn_s8 int8x8_t; vmvnq_s8 int8x16_t; vmvn_s16 int16x4_t; vmvnq_s16 int16x8_t;
@@ -7368,7 +5384,7 @@ neon_not! { "neon":
     vmvn_u16 uint16x4_t; vmvnq_u16 uint16x8_t; vmvn_u32 uint32x2_t; vmvn_p8 poly8x8_t;
     vmvnq_p8 poly8x16_t;
 }
-neon_neg! { "neon":
+neon_unary! { "neon", simd_neg:
     vneg_s8 int8x8_t; vnegq_s8 int8x16_t; vneg_s16 int16x4_t; vnegq_s16 int16x8_t;
     vneg_s32 int32x2_t; vneg_s64 int64x1_t; vnegq_s64 int64x2_t; vneg_f32 float32x2_t;
     vneg_f64 float64x1_t; vnegq_f64 float64x2_t;
@@ -7377,7 +5393,7 @@ neon_abs! { "neon":
     vabs_s8 int8x8_t uint8x8_t; vabs_s16 int16x4_t uint16x4_t; vabs_s32 int32x2_t uint32x2_t;
     vabs_s64 int64x1_t uint64x1_t;
 }
-neon_fabs! { "neon":
+neon_unary! { "neon", simd_fabs:
     vabs_f32 float32x2_t; vabs_f64 float64x1_t;
 }
 neon_mul_acc! { "neon":
@@ -7386,8 +5402,6 @@ neon_mul_acc! { "neon":
     vmlaq_u8 simd_add uint8x16_t; vmla_u16 simd_add uint16x4_t; vmlaq_u16 simd_add uint16x8_t;
     vmla_u32 simd_add uint32x2_t; vmlaq_u32 simd_add uint32x4_t; vmla_f32 simd_add float32x2_t;
     vmlaq_f32 simd_add float32x4_t; vmla_f64 simd_add float64x1_t; vmlaq_f64 simd_add float64x2_t;
-}
-neon_mul_acc! { "neon":
     vmls_s8 simd_sub int8x8_t; vmlsq_s8 simd_sub int8x16_t; vmls_s16 simd_sub int16x4_t;
     vmlsq_s16 simd_sub int16x8_t; vmls_s32 simd_sub int32x2_t; vmlsq_s32 simd_sub int32x4_t;
     vmls_u8 simd_sub uint8x8_t; vmlsq_u8 simd_sub uint8x16_t; vmls_u16 simd_sub uint16x4_t;
@@ -7406,8 +5420,6 @@ neon_mul_acc_n! { "neon":
     vmla_n_u16 simd_add u16 uint16x4_t; vmlaq_n_u16 simd_add u16 uint16x8_t;
     vmla_n_u32 simd_add u32 uint32x2_t; vmlaq_n_u32 simd_add u32 uint32x4_t;
     vmla_n_f32 simd_add f32 float32x2_t; vmlaq_n_f32 simd_add f32 float32x4_t;
-}
-neon_mul_acc_n! { "neon":
     vmls_n_s16 simd_sub i16 int16x4_t; vmlsq_n_s16 simd_sub i16 int16x8_t;
     vmls_n_s32 simd_sub i32 int32x2_t; vmlsq_n_s32 simd_sub i32 int32x4_t;
     vmls_n_u16 simd_sub u16 uint16x4_t; vmlsq_n_u16 simd_sub u16 uint16x8_t;
@@ -7417,16 +5429,12 @@ neon_mul_acc_n! { "neon":
 neon_sat_doubling_mul_high! { "neon":
     vqdmulh_s16 i16 i64 int16x4_t false; vqdmulhq_s16 i16 i64 int16x8_t false;
     vqdmulh_s32 i32 i128 int32x2_t false; vqdmulhq_s32 i32 i128 int32x4_t false;
-}
-neon_sat_doubling_mul_high_n! { "neon":
-    vqdmulh_n_s16 vqdmulh_s16 i16 int16x4_t; vqdmulhq_n_s16 vqdmulhq_s16 i16 int16x8_t;
-    vqdmulh_n_s32 vqdmulh_s32 i32 int32x2_t; vqdmulhq_n_s32 vqdmulhq_s32 i32 int32x4_t;
-}
-neon_sat_doubling_mul_high! { "neon":
     vqrdmulh_s16 i16 i64 int16x4_t true; vqrdmulh_s32 i32 i128 int32x2_t true;
     vqrdmulhq_s32 i32 i128 int32x4_t true;
 }
 neon_sat_doubling_mul_high_n! { "neon":
+    vqdmulh_n_s16 vqdmulh_s16 i16 int16x4_t; vqdmulhq_n_s16 vqdmulhq_s16 i16 int16x8_t;
+    vqdmulh_n_s32 vqdmulh_s32 i32 int32x2_t; vqdmulhq_n_s32 vqdmulhq_s32 i32 int32x4_t;
     vqrdmulh_n_s16 vqrdmulh_s16 i16 int16x4_t; vqrdmulh_n_s32 vqrdmulh_s32 i32 int32x2_t;
     vqrdmulhq_n_s32 vqrdmulhq_s32 i32 int32x4_t;
 }
@@ -7661,4 +5669,136 @@ pub fn vzipq_u16(a: uint16x8_t, b: uint16x8_t) -> uint16x8x2_t {
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vzipq_u32(a: uint32x4_t, b: uint32x4_t) -> uint32x4x2_t {
     uint32x4x2_t(uint32x4_t([a.0[0], b.0[0], a.0[1], b.0[1]]), uint32x4_t([a.0[2], b.0[2], a.0[3], b.0[3]]))
+}
+
+neon_crc! { "crc":
+    __crc32b u8 crc32 1; __crc32cb u8 crc32c 1; __crc32ch u16 crc32c 2; __crc32cw u32 crc32c 4;
+    __crc32h u16 crc32 2; __crc32w u32 crc32 4;
+}
+neon_vx_binary! { "neon":
+    vaddq_s16 int16x8_t int16x8_t 0 16; vaddq_s32 int32x4_t int32x4_t 0 32;
+    vaddq_u32 uint32x4_t uint32x4_t 0 32; vmaxq_s16 int16x8_t int16x8_t 14 16;
+    vminq_s16 int16x8_t int16x8_t 12 16; vmulq_s16 int16x8_t int16x8_t 26 16;
+    vmulq_s32 int32x4_t int32x4_t 26 32; vorrq_s32 int32x4_t int32x4_t 7 32;
+    vsubq_s16 int16x8_t int16x8_t 1 16; vsubq_s32 int32x4_t int32x4_t 1 32;
+    vzip1q_s16 int16x8_t int16x8_t 17 16; vzip2q_s16 int16x8_t int16x8_t 18 16;
+    vaddq_f32 float32x4_t float32x4_t 60 32; vaddq_s64 int64x2_t int64x2_t 0 64;
+    vaddq_s8 int8x16_t int8x16_t 0 8; vaddq_u16 uint16x8_t uint16x8_t 0 16;
+    vaddq_u64 uint64x2_t uint64x2_t 0 64; vaddq_u8 uint8x16_t uint8x16_t 0 8;
+    vandq_s16 int16x8_t int16x8_t 6 16; vandq_s32 int32x4_t int32x4_t 6 32;
+    vandq_s64 int64x2_t int64x2_t 6 64; vandq_s8 int8x16_t int8x16_t 6 8;
+    vandq_u16 uint16x8_t uint16x8_t 6 16; vandq_u32 uint32x4_t uint32x4_t 6 32;
+    vandq_u64 uint64x2_t uint64x2_t 6 64; vandq_u8 uint8x16_t uint8x16_t 6 8;
+    vbicq_u32 uint32x4_t uint32x4_t 9 32; vceqq_f32 float32x4_t uint32x4_t 46 32;
+    vceqq_s16 int16x8_t uint16x8_t 10 16; vceqq_s32 int32x4_t uint32x4_t 10 32;
+    vceqq_s64 int64x2_t uint64x2_t 10 64; vceqq_s8 int8x16_t uint8x16_t 10 8;
+    vceqq_u16 uint16x8_t uint16x8_t 10 16; vceqq_u32 uint32x4_t uint32x4_t 10 32;
+    vceqq_u64 uint64x2_t uint64x2_t 10 64; vceqq_u8 uint8x16_t uint8x16_t 10 8;
+    vcgtq_f32 float32x4_t uint32x4_t 50 32; vcgtq_s16 int16x8_t uint16x8_t 11 16;
+    vcgtq_s32 int32x4_t uint32x4_t 11 32; vcgtq_s64 int64x2_t uint64x2_t 11 64;
+    vcgtq_s8 int8x16_t uint8x16_t 11 8; vcgtq_u32 uint32x4_t uint32x4_t 29 32;
+    vcgtq_u64 uint64x2_t uint64x2_t 29 64; vcltq_f32 float32x4_t uint32x4_t 48 32;
+    vdivq_f32 float32x4_t float32x4_t 63 32; veorq_s16 int16x8_t int16x8_t 8 16;
+    veorq_s32 int32x4_t int32x4_t 8 32; veorq_s64 int64x2_t int64x2_t 8 64;
+    veorq_s8 int8x16_t int8x16_t 8 8; veorq_u16 uint16x8_t uint16x8_t 8 16;
+    veorq_u32 uint32x4_t uint32x4_t 8 32; veorq_u64 uint64x2_t uint64x2_t 8 64;
+    veorq_u8 uint8x16_t uint8x16_t 8 8; vmaxq_s8 int8x16_t int8x16_t 14 8;
+    vmaxq_u16 uint16x8_t uint16x8_t 15 16; vmaxq_u32 uint32x4_t uint32x4_t 15 32;
+    vmaxq_u8 uint8x16_t uint8x16_t 15 8; vminq_s32 int32x4_t int32x4_t 12 32;
+    vminq_s8 int8x16_t int8x16_t 12 8; vminq_u16 uint16x8_t uint16x8_t 13 16;
+    vminq_u32 uint32x4_t uint32x4_t 13 32; vminq_u8 uint8x16_t uint8x16_t 13 8;
+    vmulq_f32 float32x4_t float32x4_t 62 32; vmulq_u16 uint16x8_t uint16x8_t 26 16;
+    vmulq_u32 uint32x4_t uint32x4_t 26 32; vorrq_s16 int16x8_t int16x8_t 7 16;
+    vorrq_s64 int64x2_t int64x2_t 7 64; vorrq_s8 int8x16_t int8x16_t 7 8;
+    vorrq_u16 uint16x8_t uint16x8_t 7 16; vorrq_u32 uint32x4_t uint32x4_t 7 32;
+    vorrq_u64 uint64x2_t uint64x2_t 7 64; vorrq_u8 uint8x16_t uint8x16_t 7 8;
+    vqaddq_s16 int16x8_t int16x8_t 2 16; vqaddq_s8 int8x16_t int8x16_t 2 8;
+    vqaddq_u16 uint16x8_t uint16x8_t 3 16; vqaddq_u8 uint8x16_t uint8x16_t 3 8;
+    vqsubq_s16 int16x8_t int16x8_t 4 16; vqsubq_s8 int8x16_t int8x16_t 4 8;
+    vqsubq_u16 uint16x8_t uint16x8_t 5 16; vqsubq_u8 uint8x16_t uint8x16_t 5 8;
+    vsubq_f32 float32x4_t float32x4_t 61 32; vsubq_s64 int64x2_t int64x2_t 1 64;
+    vsubq_s8 int8x16_t int8x16_t 1 8; vsubq_u16 uint16x8_t uint16x8_t 1 16;
+    vsubq_u32 uint32x4_t uint32x4_t 1 32; vsubq_u64 uint64x2_t uint64x2_t 1 64;
+    vsubq_u8 uint8x16_t uint8x16_t 1 8; vzip1q_f64 float64x2_t float64x2_t 17 64;
+    vzip2q_f64 float64x2_t float64x2_t 18 64; vzip2q_u64 uint64x2_t uint64x2_t 18 64;
+    vcgtq_u8 uint8x16_t uint8x16_t 29 8; vcgtq_u16 uint16x8_t uint16x8_t 29 16;
+    vrhaddq_u8 uint8x16_t uint8x16_t 16 8; vrhaddq_u16 uint16x8_t uint16x8_t 16 16;
+    vbicq_s8 int8x16_t int8x16_t 9 8; vzip1q_s8 int8x16_t int8x16_t 17 8;
+    vzip2q_s8 int8x16_t int8x16_t 18 8; vbicq_s16 int16x8_t int16x8_t 9 16;
+    vbicq_s32 int32x4_t int32x4_t 9 32; vzip1q_s32 int32x4_t int32x4_t 17 32;
+    vzip2q_s32 int32x4_t int32x4_t 18 32; vbicq_s64 int64x2_t int64x2_t 9 64;
+    vzip1q_s64 int64x2_t int64x2_t 17 64; vzip2q_s64 int64x2_t int64x2_t 18 64;
+    vbicq_u8 uint8x16_t uint8x16_t 9 8; vzip1q_u8 uint8x16_t uint8x16_t 17 8;
+    vzip2q_u8 uint8x16_t uint8x16_t 18 8; vbicq_u16 uint16x8_t uint16x8_t 9 16;
+    vzip1q_u16 uint16x8_t uint16x8_t 17 16; vzip2q_u16 uint16x8_t uint16x8_t 18 16;
+    vzip1q_u32 uint32x4_t uint32x4_t 17 32; vzip2q_u32 uint32x4_t uint32x4_t 18 32;
+    vbicq_u64 uint64x2_t uint64x2_t 9 64; vzip1q_u64 uint64x2_t uint64x2_t 17 64;
+    vmaxq_s32 int32x4_t int32x4_t 14 32;
+}
+neon_array_splat! { "neon":
+    vdup_n_u8 u8 uint8x8_t 8; vmovq_n_f32 f32 float32x4_t 4; vmovq_n_f64 f64 float64x2_t 2;
+    vmovq_n_s16 i16 int16x8_t 8; vmovq_n_s32 i32 int32x4_t 4; vmovq_n_s64 i64 int64x2_t 2;
+    vmovq_n_u32 u32 uint32x4_t 4;
+}
+neon_vx_splat! { "neon":
+    vdupq_n_s16 i16 int16x8_t 16; vdupq_n_s32 i32 int32x4_t 32; vdupq_n_u16 u16 uint16x8_t 16;
+    vdupq_n_u32 u32 uint32x4_t 32; vdupq_n_u8 u8 uint8x16_t 8; vdupq_n_s64 i64 int64x2_t 64;
+    vdupq_n_s8 i8 int8x16_t 8; vdupq_n_u64 u64 uint64x2_t 64;
+}
+neon_vx_load! { "neon":
+    vld1q_s16 i16 int16x8_t; vld1q_u16 u16 uint16x8_t; vld1q_u32 u32 uint32x4_t;
+    vld1q_u8 u8 uint8x16_t; vld1q_s32 i32 int32x4_t; vld1q_s8 i8 int8x16_t; vld1q_s64 i64 int64x2_t;
+    vld1q_u64 u64 uint64x2_t;
+}
+neon_vx_narrow! { "neon":
+    vqmovn_s32 int32x4_t int16x4_t 21; vqmovn_u16 uint16x8_t uint8x8_t 30;
+    vqmovn_s16 int16x8_t int8x8_t 20; vqmovun_s16 int16x8_t uint8x8_t 19;
+}
+neon_vx_shift_n! { "neon":
+    vshlq_n_u32 uint32x4_t 1 32; vshrq_n_s16 int16x8_t 3 16; vshrq_n_s32 int32x4_t 3 32;
+    vshlq_n_s32 int32x4_t 1 32; vshrq_n_u32 uint32x4_t 2 32; vshlq_n_s8 int8x16_t 1 8;
+    vshrq_n_s8 int8x16_t 3 8; vshlq_n_s16 int16x8_t 1 16; vshlq_n_s64 int64x2_t 1 64;
+    vshrq_n_s64 int64x2_t 3 64; vshlq_n_u8 uint8x16_t 1 8; vshrq_n_u8 uint8x16_t 2 8;
+    vshlq_n_u16 uint16x8_t 1 16; vshrq_n_u16 uint16x8_t 2 16; vshlq_n_u64 uint64x2_t 1 64;
+    vshrq_n_u64 uint64x2_t 2 64;
+}
+neon_vx_store! { "neon":
+    vst1q_s16 i16 int16x8_t; vst1q_u32 u32 uint32x4_t; vst1q_s32 i32 int32x4_t;
+    vst1q_u8 u8 uint8x16_t; vst1q_s8 i8 int8x16_t; vst1q_s64 i64 int64x2_t;
+    vst1q_u16 u16 uint16x8_t; vst1q_u64 u64 uint64x2_t;
+}
+neon_lane_pair! { "neon":
+    vtrn1q_s64 int64x2_t 0; vtrn2q_s64 int64x2_t 1; vtrn1q_f64 float64x2_t 0;
+    vtrn2q_f64 float64x2_t 1; vtrn1q_u64 uint64x2_t 0; vtrn2q_u64 uint64x2_t 1;
+    vuzp1q_s64 int64x2_t 0; vuzp2q_s64 int64x2_t 1; vuzp1q_u64 uint64x2_t 0;
+    vuzp2q_u64 uint64x2_t 1; vuzp1q_f64 float64x2_t 0; vuzp2q_f64 float64x2_t 1;
+}
+neon_vx_unary! { "neon":
+    vabsq_s16 int16x8_t 0 16; vabsq_s32 int32x4_t 0 32; vabsq_s64 int64x2_t 0 64;
+    vabsq_s8 int8x16_t 0 8; vnegq_f32 float32x4_t 10 32;
+}
+neon_vx_bsl! { "neon":
+    vbslq_f32 uint32x4_t float32x4_t; vbslq_f64 uint64x2_t float64x2_t;
+    vbslq_s16 uint16x8_t int16x8_t; vbslq_s32 uint32x4_t int32x4_t; vbslq_s64 uint64x2_t int64x2_t;
+    vbslq_s8 uint8x16_t int8x16_t;
+}
+neon_vx_ternary! { "neon":
+    vbslq_u16 uint16x8_t 10; vbslq_u32 uint32x4_t 10; vbslq_u64 uint64x2_t 10;
+    vbslq_u8 uint8x16_t 10;
+}
+neon_vx_binary_rev! { "neon":
+    vcltq_s16 int16x8_t uint16x8_t 11 16; vcltq_s32 int32x4_t uint32x4_t 11 32;
+    vcltq_s64 int64x2_t uint64x2_t 11 64; vcltq_s8 int8x16_t uint8x16_t 11 8;
+    vcltq_u8 uint8x16_t uint8x16_t 29 8; vcltq_u16 uint16x8_t uint16x8_t 29 16;
+    vcltq_u32 uint32x4_t uint32x4_t 29 32; vcltq_u64 uint64x2_t uint64x2_t 29 64;
+}
+neon_minmax_pair! { "neon":
+    vmaxnmv_f32 float32x2_t f32 neon_minmax_f32 true true;
+    vmaxnmvq_f64 float64x2_t f64 neon_minmax_f64 true true;
+    vmaxv_f32 float32x2_t f32 neon_minmax_f32 true false;
+    vmaxvq_f64 float64x2_t f64 neon_minmax_f64 true false;
+    vminnmv_f32 float32x2_t f32 neon_minmax_f32 false true;
+    vminnmvq_f64 float64x2_t f64 neon_minmax_f64 false true;
+    vminv_f32 float32x2_t f32 neon_minmax_f32 false false;
+    vminvq_f64 float64x2_t f64 neon_minmax_f64 false false;
 }

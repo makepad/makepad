@@ -33,13 +33,40 @@ use crate::layouts::*;
 use crate::time::{SimTime, StepDt};
 use crate::world::{bounding_radius, Kind, PhysWorld};
 use makepad_box3d::id::BodyId;
-use makepad_render_kernels::compute::boundary::LayoutView;
-use makepad_render_kernels::dispatch::sched::InlineExecutor;
-use makepad_render_kernels::pipeline::Count;
-use makepad_render_kernels::Pipeline;
+#[cfg(feature = "kernels")]
+use makepad_render_kernels::{dispatch::sched::InlineExecutor, pipeline::Count, Pipeline};
+use makepad_script_compute::boundary::LayoutView;
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
+
+struct Clock {
+    #[cfg(not(target_arch = "wasm32"))]
+    t0: Instant,
+}
+
+impl Clock {
+    fn now() -> Self {
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            t0: Instant::now(),
+        }
+    }
+
+    fn nanos(&self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.elapsed().as_nanos() as u64;
+        #[cfg(target_arch = "wasm32")]
+        0
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn elapsed(&self) -> Duration {
+        self.t0.elapsed()
+    }
+}
 
 /// The host's pose for kinematic bodies at a sim time: evaluated from the
 /// document (pure and bounded), so the same time gives the same pose.
@@ -119,11 +146,13 @@ pub fn stamp_of(desc: &PhysicsDesc) -> u64 {
     h.word(desc.dt.den());
     h.word(desc.substeps);
     h.word(std::mem::size_of::<makepad_box3d::math_functions::Pos>() as u32);
+    #[cfg(feature = "kernels")]
     for s in &desc.spawns {
         if let SpawnFrom::Kernel(k) = &s.from {
             h.u64(k.program);
         }
     }
+    #[cfg(feature = "kernels")]
     for s in &desc.sims {
         h.u64(s.init.program);
         h.u64(s.update.program);
@@ -221,6 +250,7 @@ struct Frame {
     ids: Vec<u32>,
     poses: Vec<[f32; 7]>,
     speeds: Vec<f32>,
+    #[cfg(feature = "kernels")]
     sims: Vec<Arc<Vec<u32>>>,
 }
 
@@ -242,6 +272,7 @@ struct Checkpoint {
     pending: Vec<Pending>,
     next_order: u64,
     history: History,
+    #[cfg(feature = "kernels")]
     sims: Vec<Arc<Vec<u32>>>,
     bytes: usize,
 }
@@ -346,6 +377,7 @@ pub struct Stepper {
     pending: Vec<Pending>,
     next_order: u64,
     history: History,
+    #[cfg(feature = "kernels")]
     sims: Vec<Arc<Vec<u32>>>,
     recent: VecDeque<Frame>,
     spare: Vec<Frame>,
@@ -377,6 +409,7 @@ impl Stepper {
             pending: Vec::new(),
             next_order: 0,
             history: History::default(),
+            #[cfg(feature = "kernels")]
             sims: Vec::new(),
             recent: VecDeque::new(),
             spare: Vec::new(),
@@ -420,6 +453,7 @@ impl Stepper {
                 }
             }
         }
+        #[cfg(feature = "kernels")]
         for s in &desc.sims {
             let state = match self.run_call(&s.init, s.count as usize, 0, None) {
                 Ok((words, _)) if words.len() >= s.count as usize * s.state.stride as usize => words,
@@ -560,6 +594,7 @@ impl Stepper {
                     }
                     self.spawn_records(step, group, &sp.shape, sp.fixed, sp.size, &words, recs.len(), &what);
                 }
+                #[cfg(feature = "kernels")]
                 SpawnFrom::Kernel(call) => match self.run_call(call, sp.count as usize, step, Some(idx as u64)) {
                     Ok((words, n)) => self.spawn_records(step, group, &sp.shape, sp.fixed, sp.size, &words, n, &what),
                     Err(e) => {
@@ -600,6 +635,7 @@ impl Stepper {
 
     /// Runs a kernel call at step `step`; returns its buffer's words and
     /// record count (what it emitted, or its elements).
+    #[cfg(feature = "kernels")]
     fn run_call(&mut self, call: &KernelCall, count: usize, step: u64, spawn: Option<u64>) -> Result<(Vec<u32>, usize), String> {
         let (words, n, _) = self.run_pipeline(call, count, step, spawn, None, None)?;
         Ok((words, n))
@@ -610,6 +646,7 @@ impl Stepper {
     /// when given; returns the call's buffer, its record count and the
     /// words of `also` (a second buffer, e.g. a sim's spawns) with its
     /// count.
+    #[cfg(feature = "kernels")]
     #[allow(clippy::type_complexity)]
     fn run_pipeline(&mut self, call: &KernelCall, count: usize, step: u64, salt: Option<u64>, prev: Option<(&str, Vec<u32>)>, also: Option<&str>) -> Result<(Vec<u32>, usize, Option<(Vec<u32>, usize)>), String> {
         let t = self.desc.dt.time_of(step);
@@ -652,6 +689,7 @@ impl Stepper {
     }
 
     /// The words a kernel input reads at `step` (records, count, stride).
+    #[cfg(feature = "kernels")]
     fn input_words(&self, inp: &SimInput, step: u64) -> (Vec<u32>, usize, usize) {
         let t = self.desc.dt.time_of(step);
         match inp {
@@ -756,6 +794,7 @@ impl Stepper {
 
     /// Rigid records of the live world at `step` (a kernel's input; no
     /// interpolation), with the poses of the frame before as `prev`.
+    #[cfg(feature = "kernels")]
     fn live_rigid(&self, group: &str, step: u64, out: &mut Vec<RigidRecord>) {
         let Some(g) = self.group_filter(group) else { return };
         let t = self.desc.dt.time_of(step);
@@ -771,6 +810,7 @@ impl Stepper {
         }
     }
 
+    #[cfg(feature = "kernels")]
     fn sims_at(&mut self, step: u64) {
         let desc = self.desc.clone();
         for (k, s) in desc.sims.iter().enumerate() {
@@ -804,7 +844,7 @@ impl Stepper {
     // -----------------------------------------------------------------
 
     fn step_once(&mut self, drive: &mut dyn Drive) {
-        let t0 = Instant::now();
+        let t0 = Clock::now();
         let dt = self.desc.dt;
         let next = self.head + 1;
         let tn = dt.time_of(next);
@@ -833,14 +873,15 @@ impl Stepper {
         self.head = next;
         self.expire_at(next);
         self.spawns_at(next);
+        #[cfg(feature = "kernels")]
         self.sims_at(next);
         // Keep what any view within the kept frames can still ask for.
         let window = dt.steps_in(self.desc.retain) + self.keep as u64 + 1;
         self.history.prune(next.saturating_sub(window));
-        let te = Instant::now();
+        let te = Clock::now();
         self.record(next);
-        let ns = t0.elapsed().as_nanos() as u64;
-        self.stats.extract_ns += te.elapsed().as_nanos() as u64;
+        let ns = t0.nanos();
+        self.stats.extract_ns += te.nanos();
         self.stats.steps += 1;
         self.stats.step_ns += ns;
         self.stats.step_ns_max = self.stats.step_ns_max.max(ns);
@@ -860,8 +901,8 @@ impl Stepper {
                 f.speeds.push(self.world.speed(body));
             }
         }
-        f.sims.clear();
-        f.sims.extend(self.sims.iter().cloned());
+        #[cfg(feature = "kernels")]
+        f.sims.clone_from(&self.sims);
         self.recent.push_back(f);
         while self.recent.len() > self.keep {
             let old = self.recent.pop_front().unwrap();
@@ -883,7 +924,9 @@ impl Stepper {
         }
         let (image, geometry) = self.world.save();
         let history = self.history.clone();
-        let bytes = image.len() + geometry.len() + self.reg.bytes() + history.bytes() + self.sims.iter().map(|s| s.len() * 4).sum::<usize>() + self.pending.len() * std::mem::size_of::<Pending>();
+        let bytes = image.len() + geometry.len() + self.reg.bytes() + history.bytes() + self.pending.len() * std::mem::size_of::<Pending>();
+        #[cfg(feature = "kernels")]
+        let bytes = bytes + self.sims.iter().map(|s| s.len() * 4).sum::<usize>();
         let cp = Checkpoint {
             step: self.head,
             stamp: self.stamp,
@@ -894,6 +937,7 @@ impl Stepper {
             pending: self.pending.clone(),
             next_order: self.next_order,
             history,
+            #[cfg(feature = "kernels")]
             sims: self.sims.clone(),
             bytes,
         };
@@ -932,7 +976,10 @@ impl Stepper {
             self.pending = cp.pending;
             self.next_order = cp.next_order;
             self.history = cp.history;
-            self.sims = cp.sims;
+            #[cfg(feature = "kernels")]
+            {
+                self.sims = cp.sims;
+            }
             while let Some(f) = self.recent.pop_front() {
                 self.spare.push(f);
             }
@@ -1004,10 +1051,19 @@ impl Stepper {
         if self.have(lo, hi) {
             return Progress::Ready;
         }
-        let start = Instant::now();
+        #[cfg(not(target_arch = "wasm32"))]
+        let start = Clock::now();
+        #[cfg(target_arch = "wasm32")]
+        let max_steps = if budget.is_zero() { 0 } else { (budget.as_millis() as u64).max(1) };
         self.plan(lo, hi, drive);
+        #[cfg(target_arch = "wasm32")]
+        let start_head = self.head;
         while self.head < hi {
-            if start.elapsed() >= budget {
+            #[cfg(not(target_arch = "wasm32"))]
+            let spent = start.elapsed() >= budget;
+            #[cfg(target_arch = "wasm32")]
+            let spent = self.head - start_head >= max_steps;
+            if spent {
                 return Progress::Behind { head: self.head };
             }
             self.step_once(drive);
@@ -1073,6 +1129,7 @@ impl Stepper {
             e.to_words(&mut ew);
             h.words(&ew);
         }
+        #[cfg(feature = "kernels")]
         for s in &self.sims {
             h.words(s);
         }
@@ -1210,6 +1267,7 @@ impl<'a> View<'a> {
     }
 
     /// A sim's state at `step(t)`.
+    #[cfg(feature = "kernels")]
     pub fn sim(&self, name: &str) -> Option<&'a [u32]> {
         let k = self.st.desc.sims.iter().position(|s| s.name == name)?;
         let f = self.st.frame(self.s)?;
@@ -1237,6 +1295,7 @@ impl<'a> View<'a> {
         h.words(&cw);
         let (ew, _) = self.event_words("");
         h.words(&ew);
+        #[cfg(feature = "kernels")]
         for s in &self.st.desc.sims {
             if let Some(v) = self.sim(&s.name) {
                 h.words(v);

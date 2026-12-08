@@ -73,15 +73,16 @@ impl<'a> MirBorrowckCtxt<'a> {
     /// slice): the first projections where the places differ are both indices.
     fn builtin_index_pair(&self, p1: &Place, at1: Location, p2: &Place, at2: Location) -> Option<((Operand, Location, Span), (Operand, Location, Span))> {
         if p1.local != p2.local { return None; }
-        let k = p1.projection.iter().zip(&p2.projection).position(|(a, b)| a != b)?;
+        let (e1, e2) = (self.body.projs.elems(p1.proj), self.body.projs.elems(p2.proj));
+        let k = e1.iter().zip(e2).position(|(a, b)| a != b)?;
         let index = |e: &PlaceElem| match *e {
             PlaceElem::Index(l) => Some(Operand::Copy(Place::local(l))),
             PlaceElem::ConstantIndex { offset, from_end: false, .. } => Some(Operand::Constant(Box::new(ConstOperand { span: Span::default(), user_ty: None,
                 const_: Const::Val(ConstValue::Scalar(Scalar::Int { bits: offset as u128, size: 8 }), self.tcx.tys.usize_) }))),
             _ => None,
         };
-        let (i1, i2) = (index(&p1.projection[k])?, index(&p2.projection[k])?);
-        let base = Place { local: p1.local, projection: p1.projection[..k].to_vec() };
+        let (i1, i2) = (index(&e1[k])?, index(&e2[k])?);
+        let base = p1.prefix(&self.body.projs, k);
         if !matches!(self.tcx.tys.kind(self.ty(&base)), TyKind::Array(..) | TyKind::Slice(_)) { return None; }
         Some(((i1, at1, self.span_at(at1)), (i2, at2, self.span_at(at2))))
     }
@@ -95,7 +96,7 @@ impl<'a> MirBorrowckCtxt<'a> {
         let l2 = self.borrows.borrows_at_location(&at)?.iter().copied().find(|&i| self.borrows[i].borrowed_place == *place)?;
         let call = |this: &mut Self, loan: usize| -> Option<(Operand, Location, Span)> {
             let assigned = this.borrows[loan].assigned_place.clone();
-            if !assigned.projection.is_empty() { return None; }
+            if !assigned.proj.is_empty() { return None; }
             if this.d3_feeds.is_none() { this.d3_feeds = Some(find_feeds(this.body)); }
             let Some(Feed::Call(bi, 0)) = this.d3_feeds.as_ref()?.get(&assigned.local).copied() else { return None };
             let block = &this.body.basic_blocks[bi];
@@ -126,11 +127,11 @@ impl<'a> MirBorrowckCtxt<'a> {
         let trees = std::iter::once(ast).chain(ast.part.get().map(|p| &**p));
         let mut best: Option<Span> = None;
         for t in trees {
-            for i in 0..t.exprs.len() {
-                let e = t.expr(crate::ast::ExprId(t.base[0] + i as u32));
-                if matches!(e.kind, crate::ast::ExprKind::Index(..)) && span.lo <= e.lo && e.hi <= span.hi
-                    && best.map_or(true, |b| e.hi - e.lo > b.hi - b.lo) {
-                    best = Some(Span { file: span.file, lo: e.lo, hi: e.hi });
+            for (i, e) in t.exprs.iter().enumerate() {
+                if !matches!(e.kind(), crate::ast::ExprKind::Index(..)) || e.lo < span.lo { continue; }
+                let hi = t.expr_hi(crate::ast::ExprId(t.base[0] + i as u32));
+                if hi <= span.hi && best.map_or(true, |b| hi.saturating_sub(e.lo) > b.hi.saturating_sub(b.lo)) {
+                    best = Some(Span { file: span.file, lo: e.lo, hi });
                 }
             }
         }
@@ -144,14 +145,14 @@ impl<'a> MirBorrowckCtxt<'a> {
         let mut cur = b.block.0 as usize;
         // back from b to a: every block entered only from the previous one
         while cur != a.block.0 as usize {
-            let [p] = self.cfg.dominators.predecessors[cur][..] else { return None };
+            let [p] = self.cfg.dominators().predecessors[cur][..] else { return None };
             cur = p.0 as usize;
             if blocks.contains(&cur) { return None; }
             blocks.push(cur);
         }
         // and further back while the run has no side entry
         for _ in 0..64 {
-            let [p] = self.cfg.dominators.predecessors[cur][..] else { break };
+            let [p] = self.cfg.dominators().predecessors[cur][..] else { break };
             if blocks.contains(&(p.0 as usize)) { break; }
             cur = p.0 as usize;
             blocks.push(cur);
@@ -174,7 +175,7 @@ impl<'a> MirBorrowckCtxt<'a> {
                 Const::Val(ConstValue::Scalar(Scalar::Int { bits, .. }), _) => Some(Sym { base: None, off: *bits as i128 }),
                 _ => None,
             },
-            Operand::Copy(p) | Operand::Move(p) if p.projection.is_empty() => self.sym_local(run, p.local, at, depth),
+            Operand::Copy(p) | Operand::Move(p) if p.proj.is_empty() => self.sym_local(run, p.local, at, depth),
             _ => None,
         }
     }
@@ -195,7 +196,7 @@ impl<'a> MirBorrowckCtxt<'a> {
                 if let StatementKind::Assign(dst, rv) = &st.kind {
                     if dst.local == local {
                         version += 1;
-                        if dst.projection.is_empty() { latest = Some((Location { block: BasicBlock(b as u32), statement_index: si }, rv)); redefined_opaque = false; }
+                        if dst.proj.is_empty() { latest = Some((Location { block: BasicBlock(b as u32), statement_index: si }, rv)); redefined_opaque = false; }
                         else { latest = None; redefined_opaque = true; }
                     }
                 }
@@ -215,7 +216,7 @@ impl<'a> MirBorrowckCtxt<'a> {
             _ => None,
         };
         let r = match &rv {
-            Rvalue::Use(Operand::Copy(src) | Operand::Move(src)) if src.projection.len() == 1 && matches!(src.projection[0], PlaceElem::Field(f, _) if f.0 == 0) => {
+            Rvalue::Use(Operand::Copy(src) | Operand::Move(src)) if matches!(self.body.projs.elems(src.proj), [PlaceElem::Field(f, _)] if f.0 == 0) => {
                 // `(_t.0)` of a checked `_t = AddWithOverflow(x, c)`
                 self.sym_checked(run, src.local, d, depth)
             }
@@ -240,7 +241,7 @@ impl<'a> MirBorrowckCtxt<'a> {
             let end = if k == k_at { s_at } else { block.statements.len() };
             for (si, st) in block.statements.iter().enumerate().take(end) {
                 if let StatementKind::Assign(dst, rv) = &st.kind {
-                    if dst.local == tuple { def = Some((Location { block: BasicBlock(b as u32), statement_index: si }, rv.clone(), dst.projection.is_empty())); }
+                    if dst.local == tuple { def = Some((Location { block: BasicBlock(b as u32), statement_index: si }, rv.clone(), dst.proj.is_empty())); }
                 }
             }
         }
@@ -277,7 +278,7 @@ impl<'a> MirBorrowckCtxt<'a> {
             if x.1.is_some() { return None; }
             let (jd, jrv) = j.1?;
             let Rvalue::Use(Operand::Copy(item) | Operand::Move(item)) = jrv else { return None };
-            let [PlaceElem::Downcast(Some(v), _), PlaceElem::Field(f, _)] = &item.projection[..] else { return None };
+            let [PlaceElem::Downcast(Some(v), _), PlaceElem::Field(f, _)] = self.body.projs.elems(item.proj) else { return None };
             if self.prog.syms.str(*v) != "Some" || f.0 != 0 { return None; }
             // item = Iterator::next(&mut it) on a Range<usize> made once, at `made`, from `start..end`
             let (next_at, next_args) = self.only_call_def(item.local)?;
@@ -305,7 +306,7 @@ impl<'a> MirBorrowckCtxt<'a> {
     /// before the read (None: its value when the run is entered).
     fn copy_root(&mut self, run: &Run, op: &Operand, at: Location) -> Option<(Local, Option<(Location, Rvalue)>)> {
         let (Operand::Copy(p) | Operand::Move(p)) = op else { return None };
-        if !p.projection.is_empty() { return None; }
+        if !p.proj.is_empty() { return None; }
         let (mut local, mut at) = (p.local, at);
         for _ in 0..16 {
             if self.address_taken(local) { return None; }
@@ -316,7 +317,7 @@ impl<'a> MirBorrowckCtxt<'a> {
                 let end = if k == k_at { s_at } else { block.statements.len() };
                 for (si, st) in block.statements.iter().enumerate().take(end) {
                     if let StatementKind::Assign(dst, rv) = &st.kind {
-                        if dst.local == local { latest = Some((Location { block: BasicBlock(b as u32), statement_index: si }, dst.projection.is_empty().then(|| rv.clone()))); }
+                        if dst.local == local { latest = Some((Location { block: BasicBlock(b as u32), statement_index: si }, dst.proj.is_empty().then(|| rv.clone()))); }
                     }
                 }
                 if k < k_at {
@@ -327,7 +328,7 @@ impl<'a> MirBorrowckCtxt<'a> {
             }
             match latest {
                 None => return Some((local, None)),
-                Some((d, Some(Rvalue::Use(Operand::Copy(q) | Operand::Move(q))))) if q.projection.is_empty() => { local = q.local; at = d; }
+                Some((d, Some(Rvalue::Use(Operand::Copy(q) | Operand::Move(q))))) if q.proj.is_empty() => { local = q.local; at = d; }
                 Some((d, Some(rv))) => return Some((local, Some((d, rv)))),
                 Some((_, None)) => return None,
             }
@@ -341,11 +342,11 @@ impl<'a> MirBorrowckCtxt<'a> {
         for (b, block) in self.body.basic_blocks.iter().enumerate() {
             for (si, st) in block.statements.iter().enumerate() {
                 if let StatementKind::Assign(dst, _) = &st.kind {
-                    if dst.local == local { out.push((Location { block: BasicBlock(b as u32), statement_index: si }, dst.projection.is_empty())); }
+                    if dst.local == local { out.push((Location { block: BasicBlock(b as u32), statement_index: si }, dst.proj.is_empty())); }
                 }
             }
             if let Some(Terminator { kind: TerminatorKind::Call { destination, .. }, .. }) = &block.terminator {
-                if destination.local == local { out.push((Location { block: BasicBlock(b as u32), statement_index: block.statements.len() }, destination.projection.is_empty())); }
+                if destination.local == local { out.push((Location { block: BasicBlock(b as u32), statement_index: block.statements.len() }, destination.proj.is_empty())); }
             }
         }
         out
@@ -379,13 +380,13 @@ impl<'a> MirBorrowckCtxt<'a> {
     /// borrows.
     fn mut_borrowed_local(&self, arg: &Operand) -> Option<Local> {
         let Operand::Move(p) = arg else { return None };
-        if !p.projection.is_empty() { return None; }
+        if !p.proj.is_empty() { return None; }
         let mut local = p.local;
         for _ in 0..3 {
             let [(at, true)] = self.defs_of(local)[..] else { return None };
             let st = self.body.basic_blocks[at.block.0 as usize].statements.get(at.statement_index)?;
             let StatementKind::Assign(_, Rvalue::Ref(_, BorrowKind::Mut { .. }, q)) = &st.kind else { return None };
-            match &q.projection[..] {
+            match self.body.projs.elems(q.proj) {
                 [] => return Some(q.local),
                 [PlaceElem::Deref] => local = q.local,
                 _ => return None,
@@ -397,7 +398,7 @@ impl<'a> MirBorrowckCtxt<'a> {
     /// The iterator `it` is made once: `it = into_iter(start..end)` of a `Range<usize>` (or the range
     /// itself), through single-assignment temps. Returns where the range value is built and its bounds.
     fn range_made(&mut self, it: Local) -> Option<(Location, Operand, Operand)> {
-        if !self.is_usize_range(self.body.local_decls[it.0 as usize].ty) { return None; }
+        if !self.is_usize_range(self.body.local_decls.ty(it)) { return None; }
         let mut local = it;
         for _ in 0..4 {
             // the values the iterator is made from are not reachable through pointers
@@ -409,13 +410,13 @@ impl<'a> MirBorrowckCtxt<'a> {
                 if !self.lang_call(at, crate::lang_items::LangItem::IntoIterIntoIter)? { return None; }
                 let Some(Terminator { kind: TerminatorKind::Call { args, .. }, .. }) = &block.terminator else { return None };
                 let [Operand::Move(r)] = &args[..] else { return None };
-                if !r.projection.is_empty() { return None; }
+                if !r.proj.is_empty() { return None; }
                 local = r.local;
                 continue;
             }
             let StatementKind::Assign(_, rv) = &block.statements[at.statement_index].kind else { return None };
             match rv {
-                Rvalue::Use(Operand::Move(q)) if q.projection.is_empty() => local = q.local,
+                Rvalue::Use(Operand::Move(q)) if q.proj.is_empty() => local = q.local,
                 Rvalue::Aggregate(kind, ops) if ops.len() == 2 && matches!(&**kind, AggregateKind::Adt(d, v, ..) if v.0 == 0 && self.tcx.lang_items.get(crate::lang_items::LangItem::Range) == Some(*d)) => {
                     return Some((at, ops[0].clone(), ops[1].clone()));
                 }
@@ -437,7 +438,7 @@ impl<'a> MirBorrowckCtxt<'a> {
         }
         let mut m = Mentions(it, Vec::new());
         for (b, block) in self.body.basic_blocks.iter().enumerate() {
-            m.visit_basic_block_data(BasicBlock(b as u32), block);
+            m.visit_basic_block_data(&self.body.projs, BasicBlock(b as u32), block);
         }
         m.1.iter().all(|&(at, cx)| {
             use crate::mir::visit::{NonUseContext as U, PlaceContext as C};
@@ -447,8 +448,8 @@ impl<'a> MirBorrowckCtxt<'a> {
             match &st.kind {
                 StatementKind::FakeRead(_, q) | StatementKind::PlaceMention(q) => q.local == it,
                 // its one assignment (range_made checked it is the only one)
-                StatementKind::Assign(dst, _) if dst.local == it && dst.projection.is_empty() => true,
-                StatementKind::Assign(dst, Rvalue::Ref(_, BorrowKind::Mut { .. }, q)) if q.local == it && q.projection.is_empty() => self.feeds_next(dst) == Some(true),
+                StatementKind::Assign(dst, _) if dst.local == it && dst.proj.is_empty() => true,
+                StatementKind::Assign(dst, Rvalue::Ref(_, BorrowKind::Mut { .. }, q)) if q.local == it && q.proj.is_empty() => self.feeds_next(dst) == Some(true),
                 _ => false,
             }
         })
@@ -456,11 +457,11 @@ impl<'a> MirBorrowckCtxt<'a> {
 
     /// A `&mut it` temp: it is reborrowed once and the reborrow is `Iterator::next`'s argument.
     fn feeds_next(&self, temp: &Place) -> Option<bool> {
-        if !temp.projection.is_empty() { return Some(false); }
+        if !temp.proj.is_empty() { return Some(false); }
         for (b, block) in self.body.basic_blocks.iter().enumerate() {
             for st in &block.statements {
                 if let StatementKind::Assign(re, Rvalue::Ref(_, BorrowKind::Mut { .. }, q)) = &st.kind {
-                    if q.local == temp.local && q.projection == [PlaceElem::Deref] {
+                    if q.local == temp.local && self.body.projs.elems(q.proj) == [PlaceElem::Deref] {
                         // the reborrow's one use: next(move re)
                         let user = self.body.basic_blocks.iter().enumerate().find_map(|(bb, blk)| match &blk.terminator {
                             Some(Terminator { kind: TerminatorKind::Call { args, .. }, .. }) if args.iter().any(|a| matches!(a, Operand::Move(x) if x == re)) => Some(bb),
@@ -496,7 +497,7 @@ impl<'a> MirBorrowckCtxt<'a> {
             impl crate::mir::visit::Visitor for Edges { fn visit_target(&mut self, t: &BasicBlock, _: bool, _: Location) { self.0.push(t.0 as usize); } }
             let mut e = Edges(Vec::new());
             let block = &self.body.basic_blocks[b];
-            e.visit_terminator(block.terminator.as_ref().unwrap(), Location { block: BasicBlock(b as u32), statement_index: block.statements.len() });
+            e.visit_terminator(&self.body.projs, block.terminator.as_ref().unwrap(), Location { block: BasicBlock(b as u32), statement_index: block.statements.len() });
             e.0
         };
         // the rest of `from`'s block
@@ -531,7 +532,7 @@ impl<'a> MirBorrowckCtxt<'a> {
             for block in &self.body.basic_blocks {
                 for st in &block.statements {
                     if let StatementKind::Assign(_, Rvalue::Ref(_, _, p) | Rvalue::RawPtr(_, p)) = &st.kind {
-                        if !p.projection.first().is_some_and(|e| *e == PlaceElem::Deref) { taken.insert(p.local.0 as usize); }
+                        if !self.body.projs.elems(p.proj).first().is_some_and(|e| *e == PlaceElem::Deref) { taken.insert(p.local.0 as usize); }
                     }
                 }
             }

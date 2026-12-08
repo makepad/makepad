@@ -100,6 +100,22 @@ onmessage = async function (e) {
 
     let env = {
         memory: thread_info.memory,
+        js_web_glyph_measure() { return 0; },
+        js_web_glyph_rasterize() { return 0; },
+
+        // A worker's memory is shared, and getRandomValues refuses a view of one and fills at
+        // most 65536 bytes a call: filled through a copy, a chunk at a time.
+        js_crypto_random(ptr, len) {
+            ptr >>>= 0;
+            len >>>= 0;
+            const out = new Uint8Array(env.memory.buffer, ptr, len);
+            for (let at = 0; at < len; at += 65536) {
+                const n = Math.min(65536, len - at);
+                const copy = new Uint8Array(n);
+                crypto.getRandomValues(copy);
+                out.set(copy, at);
+            }
+        },
 
         js_wake_ui() {
             postMessage({ kind: 'wake_ui' });

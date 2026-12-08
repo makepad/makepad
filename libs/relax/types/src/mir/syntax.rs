@@ -33,18 +33,9 @@ pub enum Variance {
     Bivariant,
 }
 
-/// rustc_middle/src/mir/syntax.rs:1178,1187. Field carries its instantiated type.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Place {
-    pub local: Local,
-    pub projection: Vec<PlaceElem>,
-}
-impl Place {
-    pub fn local(local: Local) -> Place {
-        Place { local, projection: Vec::new() }
-    }
-}
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// rustc_middle/src/mir/syntax.rs:1187. Field carries its instantiated type. `Place` (an 8-byte
+/// local + projection id pair) lives in `place_table.rs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PlaceElem {
     Deref,
     Field(FieldIdx, TyId),

@@ -5,35 +5,22 @@
 use core::ffi::{c_int, c_void};
 use core::fmt;
 
-use crate::io::{IoSlice, IoSliceMut, Read, Result, Write};
+use super::{PipeReader, PipeWriter};
+use crate::io::{IoSlice, Result};
 use crate::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use crate::sys;
 
 /// Real std's unix Pipe is a FileDesc(OwnedFd); Debug prints the same nesting.
-struct FileDesc(OwnedFd);
+pub(super) struct Pipe(OwnedFd);
 
-impl fmt::Debug for FileDesc {
+impl fmt::Debug for Pipe {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("FileDesc").field(&self.0).finish()
     }
 }
 
-pub struct PipeReader(FileDesc);
-pub struct PipeWriter(FileDesc);
-
-impl fmt::Debug for PipeReader {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("PipeReader").field(&self.0).finish()
-    }
-}
-impl fmt::Debug for PipeWriter {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("PipeWriter").field(&self.0).finish()
-    }
-}
-
 /// An anonymous pipe: (read end, write end), both close-on-exec.
-pub fn pipe() -> Result<(PipeReader, PipeWriter)> {
+pub(super) fn pipe() -> Result<(Pipe, Pipe)> {
     let mut fds = [0 as c_int; 2];
     unsafe {
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -58,7 +45,7 @@ pub fn pipe() -> Result<(PipeReader, PipeWriter)> {
                 }
             }
         }
-        Ok((PipeReader(FileDesc(r)), PipeWriter(FileDesc(w))))
+        Ok((Pipe(r), Pipe(w)))
     }
 }
 
@@ -77,64 +64,23 @@ fn write_fd(fd: RawFd, buf: &[u8]) -> Result<usize> {
     if n < 0 { Err(crate::io::Error::last_os_error()) } else { Ok(n as usize) }
 }
 
-impl PipeReader {
-    pub fn try_clone(&self) -> Result<PipeReader> {
-        Ok(PipeReader(FileDesc(self.0 .0.try_clone()?)))
+impl Pipe {
+    pub(super) fn try_clone(&self) -> Result<Pipe> {
+        self.0.try_clone().map(Pipe)
     }
-}
-impl PipeWriter {
-    pub fn try_clone(&self) -> Result<PipeWriter> {
-        Ok(PipeWriter(FileDesc(self.0 .0.try_clone()?)))
+    pub(super) fn read(&self, buf: &mut [u8]) -> Result<usize> {
+        read_fd(self.0.as_raw_fd(), buf)
     }
-}
-
-impl Read for &PipeReader {
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-        read_fd(self.0 .0.as_raw_fd(), buf)
+    pub(super) fn write(&self, buf: &[u8]) -> Result<usize> {
+        write_fd(self.0.as_raw_fd(), buf)
     }
-    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize> {
-        for b in bufs.iter_mut() {
-            if !b.is_empty() {
-                return self.read(&mut **b);
-            }
-        }
-        Ok(0)
+    pub(super) fn write_vectored(&self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        crate::io::fd_write_vectored(self.0.as_raw_fd(), bufs)
     }
-}
-impl Read for PipeReader {
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-        (&*self).read(buf)
-    }
-    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize> {
-        (&*self).read_vectored(bufs)
-    }
-}
-impl Write for &PipeWriter {
-    fn write(&mut self, buf: &[u8]) -> Result<usize> {
-        write_fd(self.0 .0.as_raw_fd(), buf)
-    }
-    /// One writev(2) of the buffers, as real std's pipe
-    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
-        crate::io::fd_write_vectored(self.0 .0.as_raw_fd(), bufs)
-    }
-    fn is_write_vectored(&self) -> bool {
+    pub(super) fn is_write_vectored(&self) -> bool {
         true
     }
-    fn flush(&mut self) -> Result<()> {
-        Ok(())
-    }
-}
-impl Write for PipeWriter {
-    fn write(&mut self, buf: &[u8]) -> Result<usize> {
-        (&*self).write(buf)
-    }
-    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
-        (&*self).write_vectored(bufs)
-    }
-    fn is_write_vectored(&self) -> bool {
-        true
-    }
-    fn flush(&mut self) -> Result<()> {
+    pub(super) fn flush(&self) -> Result<()> {
         Ok(())
     }
 }
@@ -151,12 +97,12 @@ impl AsRawFd for PipeWriter {
 }
 impl FromRawFd for PipeReader {
     unsafe fn from_raw_fd(fd: RawFd) -> PipeReader {
-        PipeReader(FileDesc(OwnedFd::from_raw_fd(fd)))
+        PipeReader(Pipe(OwnedFd::from_raw_fd(fd)))
     }
 }
 impl FromRawFd for PipeWriter {
     unsafe fn from_raw_fd(fd: RawFd) -> PipeWriter {
-        PipeWriter(FileDesc(OwnedFd::from_raw_fd(fd)))
+        PipeWriter(Pipe(OwnedFd::from_raw_fd(fd)))
     }
 }
 impl IntoRawFd for PipeReader {
@@ -191,11 +137,11 @@ impl From<PipeWriter> for OwnedFd {
 }
 impl From<OwnedFd> for PipeReader {
     fn from(fd: OwnedFd) -> PipeReader {
-        PipeReader(FileDesc(fd))
+        PipeReader(Pipe(fd))
     }
 }
 impl From<OwnedFd> for PipeWriter {
     fn from(fd: OwnedFd) -> PipeWriter {
-        PipeWriter(FileDesc(fd))
+        PipeWriter(Pipe(fd))
     }
 }

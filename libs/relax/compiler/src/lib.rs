@@ -12,44 +12,9 @@
 #[macro_use(thread_local)]
 extern crate makepad_thread_local;
 
-// Diagnostics never panic: std's print macros panic when a write fails (ENOSPC on the session
-// log in a full tmpfs /tmp aborted a fleet run inside a lazy compile, 2026-10-23), so in this
-// crate every print is a write whose error is dropped. Test builds keep std's captured macros.
-#[cfg(not(test))]
-#[allow(unused_macros)]
-macro_rules! eprintln {
-    ($($t:tt)*) => { stderr_line!($($t)*) };
-}
-/// One stderr line that never panics; for modules whose own `eprintln!` gates on diag::enabled.
-/// The line (newline included) is formatted first and written in one call: stderr is
-/// unbuffered, and a `write_fmt` there is one write per piece, so another thread's stdout line
-/// (a test's `... FAILED`) landed inside a multi-line `report:` message in a shared log.
-#[cfg(not(test))]
-#[allow(unused_macros)]
-macro_rules! stderr_line {
-    () => {{ use ::std::io::Write as _; let _ = ::std::io::stderr().write_all(b"\n"); }};
-    ($($t:tt)+) => {{ use ::std::io::Write as _; let _ = ::std::io::stderr().write_all($crate::vfs::shown(&::std::fmt::format(format_args!("{}\n", format_args!($($t)+)))).as_bytes()); }};
-}
-#[cfg(test)]
-macro_rules! stderr_line {
-    ($($t:tt)*) => { ::std::eprintln!($($t)*) };
-}
-#[cfg(not(test))]
-#[allow(unused_macros)]
-macro_rules! eprint {
-    ($($t:tt)+) => { $crate::vfs::write_err(format_args!($($t)+)) };
-}
-#[cfg(not(test))]
-#[allow(unused_macros)]
-macro_rules! println {
-    () => {{ use ::std::io::Write as _; let _ = ::std::io::stdout().write_all(b"\n"); }};
-    ($($t:tt)+) => { $crate::vfs::write_out(format_args!("{}\n", format_args!($($t)+))) };
-}
-#[cfg(not(test))]
-#[allow(unused_macros)]
-macro_rules! print {
-    ($($t:tt)+) => { $crate::vfs::write_out(format_args!($($t)+)) };
-}
+#[macro_use]
+#[path = "../../print_vfs.rs"]
+mod _print;
 
 /// First statement of a test that builds, runs or drops a JIT unit: the test runs alone in a
 /// child process of this test binary, and the calling process only checks its verdict. The JIT
@@ -361,11 +326,16 @@ mod ctfe_twin;
 mod valtrees;
 pub mod syms;
 pub mod wasm_export;
+pub mod aot_kernel;
+#[cfg(test)]
+mod aot_kernel_tests;
 pub mod pack;
 pub mod store;
 pub mod codegen_id;
 pub mod kernel_store;
 pub mod cache;
+// Tier 4: LLM superoptimisation and its durable cache (superopt/mod.rs)
+pub mod superopt;
 /// the digest gate's digests and its patch count (JITPERF)
 pub(crate) mod gate;
 pub mod clean;
@@ -847,7 +817,7 @@ pub fn cli_main(sess: &std::sync::Arc<crate::Session>) {
         // lib and integration tests, each a harness program (run.rs `--harness`)
         "test" if args[2..].iter().take_while(|a| a.as_str() != "--").any(|a| a == "--live")
             || !args[2..].iter().any(|a| a.ends_with(".rs")) => {
-            let code = test_pkg::cmd_test_package(&args[2..], &crate::options::grant_words(&sess.options, &sess.runtime));
+            let code = test_pkg::cmd_test_package_with_session(sess, &args[2..], &crate::options::grant_words(&sess.options, &sess.runtime));
             os::proc::exit(code);
         }
         "test" => {

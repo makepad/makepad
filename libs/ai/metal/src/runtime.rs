@@ -147,6 +147,12 @@ mod imp {
             Err("Metal runtime is unavailable on this target".to_string())
         }
 
+        pub fn compile_msl_pipeline(
+            &self, _cache_key: &str, _msl_source: &str, _entry_name: &str, _smem_bytes: usize,
+        ) -> MetalResult<MetalPipeline> {
+            Err("Metal is only available on macOS".into())
+        }
+
         pub fn get_or_compile_pipeline(
             &self,
             _desc: &MetalPipelineDescriptor,
@@ -227,8 +233,24 @@ mod imp {
 
         pub fn dispatch_compute(
             &self,
+            pipeline: &MetalPipeline,
+            args_bytes: &[u8],
+            buffers: &[MetalBufferBindingRef<'_>],
+            threadgroup_memory_lengths: &[(u64, usize)],
+            threadgroups: MetalSize,
+            threads_per_threadgroup: MetalSize,
+        ) -> MetalResult<()> {
+            self.dispatch_compute_at_param_index(
+                pipeline, args_bytes, 0, buffers,
+                threadgroup_memory_lengths, threadgroups, threads_per_threadgroup,
+            )
+        }
+
+        pub fn dispatch_compute_at_param_index(
+            &self,
             _pipeline: &MetalPipeline,
             _args_bytes: &[u8],
+            _param_index: u64,
             _buffers: &[MetalBufferBindingRef<'_>],
             _threadgroup_memory_lengths: &[(u64, usize)],
             _threadgroups: MetalSize,
@@ -239,8 +261,25 @@ mod imp {
 
         pub fn dispatch_compute_tracked(
             &self,
+            pipeline: &MetalPipeline,
+            args_bytes: &[u8],
+            input_buffers: &[MetalBufferBindingRef<'_>],
+            output_buffers: &[MetalBufferBindingRef<'_>],
+            threadgroup_memory_lengths: &[(u64, usize)],
+            threadgroups: MetalSize,
+            threads_per_threadgroup: MetalSize,
+        ) -> MetalResult<()> {
+            self.dispatch_compute_tracked_at_param_index(
+                pipeline, args_bytes, 0, input_buffers, output_buffers,
+                threadgroup_memory_lengths, threadgroups, threads_per_threadgroup,
+            )
+        }
+
+        pub fn dispatch_compute_tracked_at_param_index(
+            &self,
             _pipeline: &MetalPipeline,
             _args_bytes: &[u8],
+            _param_index: u64,
             _input_buffers: &[MetalBufferBindingRef<'_>],
             _output_buffers: &[MetalBufferBindingRef<'_>],
             _threadgroup_memory_lengths: &[(u64, usize)],
@@ -675,6 +714,7 @@ mod imp {
         command_queue: StrongId,
         library: StrongId,
         pipeline_cache: HashMap<String, MetalPipeline>,
+        splash_pipeline_cache: HashMap<String, MetalPipeline>,
         active_command_buffer: Option<StrongId>,
         active_compute_encoder: Option<StrongId>,
         active_compute_encoder_fence: Option<StrongId>,
@@ -774,6 +814,7 @@ mod imp {
                         command_queue,
                         library,
                         pipeline_cache: HashMap::new(),
+                        splash_pipeline_cache: HashMap::new(),
                         active_command_buffer: None,
                         active_compute_encoder: None,
                         active_compute_encoder_fence: None,
@@ -878,6 +919,19 @@ mod imp {
             })
         }
 
+        pub fn compile_msl_pipeline(
+            &self, cache_key: &str, msl_source: &str, entry_name: &str, smem_bytes: usize,
+        ) -> MetalResult<MetalPipeline> {
+            let mut ctx = self.ctx.borrow_mut();
+            if let Some(pipeline) = ctx.splash_pipeline_cache.get(cache_key) { return Ok(pipeline.clone()) }
+            let library = MetalContext::compile_library(ctx.device.as_id(), msl_source)?;
+            let obj = ctx.compile_pipeline(library.as_id(), entry_name, &[])?;
+            let max_threads_per_threadgroup = MetalContext::pipeline_max_threads(obj.as_id());
+            let pipeline = MetalPipeline { obj, smem_bytes, nr0: 0, nr1: 0, nsg: 0, max_threads_per_threadgroup };
+            ctx.splash_pipeline_cache.insert(cache_key.to_owned(), pipeline.clone());
+            Ok(pipeline)
+        }
+
         pub fn get_or_compile_pipeline(
             &self,
             desc: &MetalPipelineDescriptor,
@@ -887,7 +941,7 @@ mod imp {
                 return Ok(pipeline.clone());
             }
 
-            let obj = ctx.compile_pipeline(&desc.base_name, &desc.constants)?;
+            let obj = ctx.compile_pipeline(ctx.library.as_id(), &desc.base_name, &desc.constants)?;
             let max_threads_per_threadgroup = MetalContext::pipeline_max_threads(obj.as_id());
             let pipeline = MetalPipeline {
                 obj,
@@ -1031,9 +1085,26 @@ mod imp {
             threadgroups: MetalSize,
             threads_per_threadgroup: MetalSize,
         ) -> MetalResult<()> {
+            self.dispatch_compute_at_param_index(
+                pipeline, args_bytes, 0, buffers,
+                threadgroup_memory_lengths, threadgroups, threads_per_threadgroup,
+            )
+        }
+
+        pub fn dispatch_compute_at_param_index(
+            &self,
+            pipeline: &MetalPipeline,
+            args_bytes: &[u8],
+            param_index: u64,
+            buffers: &[MetalBufferBindingRef<'_>],
+            threadgroup_memory_lengths: &[(u64, usize)],
+            threadgroups: MetalSize,
+            threads_per_threadgroup: MetalSize,
+        ) -> MetalResult<()> {
             self.ctx.borrow_mut().dispatch_compute(
                 pipeline,
                 args_bytes,
+                param_index,
                 buffers,
                 threadgroup_memory_lengths,
                 threadgroups,
@@ -1051,9 +1122,27 @@ mod imp {
             threadgroups: MetalSize,
             threads_per_threadgroup: MetalSize,
         ) -> MetalResult<()> {
+            self.dispatch_compute_tracked_at_param_index(
+                pipeline, args_bytes, 0, input_buffers, output_buffers,
+                threadgroup_memory_lengths, threadgroups, threads_per_threadgroup,
+            )
+        }
+
+        pub fn dispatch_compute_tracked_at_param_index(
+            &self,
+            pipeline: &MetalPipeline,
+            args_bytes: &[u8],
+            param_index: u64,
+            input_buffers: &[MetalBufferBindingRef<'_>],
+            output_buffers: &[MetalBufferBindingRef<'_>],
+            threadgroup_memory_lengths: &[(u64, usize)],
+            threadgroups: MetalSize,
+            threads_per_threadgroup: MetalSize,
+        ) -> MetalResult<()> {
             self.ctx.borrow_mut().dispatch_compute_tracked(
                 pipeline,
                 args_bytes,
+                param_index,
                 input_buffers,
                 output_buffers,
                 threadgroup_memory_lengths,
@@ -1929,6 +2018,7 @@ mod imp {
 
         fn compile_pipeline(
             &self,
+            library: ObjcId,
             base_name: &str,
             constants: &[FunctionConstant],
         ) -> MetalResult<StrongId> {
@@ -1938,7 +2028,7 @@ mod imp {
 
             let mut error: ObjcId = nil;
             let func_obj: ObjcId = if constants.is_empty() {
-                unsafe { msg_send![self.library.as_id(), newFunctionWithName: base_obj.as_id()] }
+                unsafe { msg_send![library, newFunctionWithName: base_obj.as_id()] }
             } else {
                 let cv_obj: ObjcId = unsafe { msg_send![class!(MTLFunctionConstantValues), new] };
                 let cv = unsafe { StrongId::from_owned(cv_obj) }
@@ -1978,7 +2068,7 @@ mod imp {
 
                 unsafe {
                     msg_send![
-                        self.library.as_id(),
+                        library,
                         newFunctionWithName: base_obj.as_id()
                         constantValues: cv.as_id()
                         error: &mut error
@@ -2020,6 +2110,7 @@ mod imp {
             &mut self,
             pipeline: &MetalPipeline,
             args_bytes: &[u8],
+            param_index: u64,
             buffers: &[MetalBufferBindingRef<'_>],
             threadgroup_memory_lengths: &[(u64, usize)],
             threadgroups: MetalSize,
@@ -2067,7 +2158,7 @@ mod imp {
                         encoder.as_id(),
                         setBytes: args_bytes.as_ptr() as *const c_void
                         length: args_bytes.len() as u64
-                        atIndex: 0u64
+                        atIndex: param_index
                     ];
                 }
 
@@ -2126,6 +2217,7 @@ mod imp {
             &mut self,
             pipeline: &MetalPipeline,
             args_bytes: &[u8],
+            param_index: u64,
             input_buffers: &[MetalBufferBindingRef<'_>],
             output_buffers: &[MetalBufferBindingRef<'_>],
             threadgroup_memory_lengths: &[(u64, usize)],
@@ -2163,6 +2255,7 @@ mod imp {
             self.dispatch_compute(
                 pipeline,
                 args_bytes,
+                param_index,
                 all_bindings.as_slice(),
                 threadgroup_memory_lengths,
                 threadgroups,

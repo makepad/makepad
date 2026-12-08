@@ -326,7 +326,7 @@ impl Cx<'_> {
     fn is_rest_assignee(&self, x: ast::ExprId) -> bool {
         let ast = self.ast();
         let x = super::strip_paren(ast, x);
-        matches!(ast.expr(x).kind, A::Range(ast::OptExprId::NONE, ast::OptExprId::NONE, false))
+        matches!(ast.expr(x).kind(), A::Range(ast::OptExprId::NONE, ast::OptExprId::NONE, false))
     }
 
     /// The pattern the assignee `a` of type `ty` destructures with; each plain assignee becomes a
@@ -335,7 +335,7 @@ impl Cx<'_> {
         let (ast, tcx, prog) = (self.ast(), self.tcx(), self.prog());
         let span = self.espan(a);
         let node = |kind| Pat { ty, span, extra: None, kind };
-        match ast.expr(a).kind {
+        match ast.expr(a).kind() {
             // `(..)`: the empty tuple pattern with a rest, not an assignment to `..`
             A::Paren(x) if self.is_rest_assignee(x) => match *tcx.tys.kind(ty) {
                 TyKind::Tuple(_) => Ok(node(PatKind::Leaf { subpatterns: Vec::new() })),
@@ -656,7 +656,7 @@ impl Cx<'_> {
             stmts.push(this.thir.alloc_stmt(Stmt { kind: StmtKind::Expr { scope: stmt_scope, expr: borrow } }));
         };
         for &x in args {
-            if matches!(ast.expr(super::strip_paren(ast, x)).kind, A::Lit(_)) {
+            if matches!(ast.expr(super::strip_paren(ast, x)).kind(), A::Lit(_)) {
                 continue;
             }
             let arg_ty = self.ety_adjusted(x)?;

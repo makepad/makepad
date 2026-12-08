@@ -8,7 +8,7 @@ pub fn define_regex_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
     let std = heap.module(id!(std));
 
     // regex(pattern, flags) -> ScriptRegex
-    native.add_method(
+    native.add_method_fn(
         heap,
         std,
         id_lut!(regex),
@@ -58,7 +58,7 @@ pub fn define_regex_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
     // Type methods on regex values
 
     // regex.test(str) -> bool
-    native.add_type_method(
+    native.add_type_method_fn(
         heap,
         ScriptValueType::REDUX_REGEX,
         id!(test),
@@ -85,7 +85,7 @@ pub fn define_regex_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
     );
 
     // regex.exec(str) -> object {value, index, captures} or nil
-    native.add_type_method(
+    native.add_type_method_fn(
         heap,
         ScriptValueType::REDUX_REGEX,
         id!(exec),

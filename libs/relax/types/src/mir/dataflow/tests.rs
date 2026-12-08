@@ -14,7 +14,7 @@ fn block(statements: Vec<StatementKind>, kind: TerminatorKind) -> BasicBlockData
     BasicBlockData { statements: stmts, terminator: Some(Terminator { source_info: SourceInfo::default(), kind }), is_cleanup: false }
 }
 fn body(locals: u32, blocks: Vec<BasicBlockData>) -> Body {
-    let mut decls = Vec::new();
+    let mut decls = LocalDecls::with_capacity(locals as usize);
     for i in 0..locals {
         decls.push(LocalDecl {
             ty: TyId(0), mutability: Mutability::Mut, user_ty: Vec::new(), source_info: SourceInfo::default(),
@@ -26,7 +26,7 @@ fn body(locals: u32, blocks: Vec<BasicBlockData>) -> Body {
         basic_blocks: blocks, local_decls: decls,
         source_scopes: vec![SourceScopeData { span: Span::default(), parent_scope: None }],
         user_type_annotations: Vec::new(), span: Span::default(), upvars: Vec::new(), allocs: AllocMap::default(), var_debug_info: Vec::new(), arg_count: 0,
-        spread_arg: None, promoted: Vec::new(), coroutine: None,
+        spread_arg: None, promoted: Vec::new(), coroutine: None, projs: crate::mir::place_table::fixture::projs(),
     }
 }
 fn goto(target: u32) -> TerminatorKind { TerminatorKind::Goto { target: BasicBlock(target) } }
@@ -42,9 +42,10 @@ fn call(destination: Place, target: Option<u32>, unwind: UnwindAction) -> Termin
     }
 }
 fn at(block: u32, statement_index: usize) -> Location { Location { block: BasicBlock(block), statement_index } }
-fn set(bits: &BitSet, expected: &[usize]) { assert_eq!(bits.iter().collect::<Vec<_>>(), expected); }
+fn set_row(bits: BitRow<'_>, expected: &[usize]) { assert_eq!(bits.iter().collect::<Vec<_>>(), expected); }
+fn set(bits: &BitSet, expected: &[usize]) { set_row(bits.as_row(), expected); }
 fn entries(results: &Results<'_>, expected: &[&[usize]]) {
-    for (i, bits) in expected.iter().enumerate() { set(results.entry_state(BasicBlock(i as u32)), bits); }
+    for (i, bits) in expected.iter().enumerate() { set_row(results.entry_state(BasicBlock(i as u32)), bits); }
 }
 
 #[test]
@@ -218,8 +219,8 @@ fn storage_arguments_and_unreachable_annotations() {
     let dead = MaybeStorageDead::new(&b);
     let l = iterate_to_fixpoint(&b, &live);
     let d = iterate_to_fixpoint(&b, &dead);
-    set(l.entry_state(BasicBlock(0)), &[0, 1, 3]);
-    set(d.entry_state(BasicBlock(0)), &[2]);
+    set_row(l.entry_state(BasicBlock(0)), &[0, 1, 3]);
+    set_row(d.entry_state(BasicBlock(0)), &[2]);
     let mut c = l.cursor(); c.seek_to_block_end(BasicBlock(0)); set(c.get(), &[0, 3]);
     let mut c = d.cursor(); c.seek_to_block_end(BasicBlock(0)); set(c.get(), &[1, 2]);
     assert!(!l.is_reachable(BasicBlock(1)));
@@ -289,7 +290,7 @@ fn call_return_assignment_does_not_reach_cleanup_or_cursor_end() {
     b.basic_blocks[0].terminator.as_mut().unwrap().kind = call(place(2), None, UnwindAction::Cleanup(BasicBlock(2)));
     let r = iterate_to_fixpoint(&b, &ToyCalls);
     assert!(!r.is_reachable(BasicBlock(1)));
-    set(r.entry_state(BasicBlock(2)), &[]);
+    set_row(r.entry_state(BasicBlock(2)), &[]);
 }
 
 #[test]
@@ -299,13 +300,15 @@ fn backward_liveness_keeps_call_destination_on_cleanup_only() {
         block(vec![StatementKind::PlaceMention(place(2))], TerminatorKind::Return),
         block(vec![StatementKind::PlaceMention(place(2))], TerminatorKind::UnwindResume),
     ]);
-    let r = iterate_to_fixpoint(&b, &MaybeLiveLocals);
+    let r_analysis = MaybeLiveLocals::new(&b);
+    let r = iterate_to_fixpoint(&b, &r_analysis);
     entries(&r, &[&[0, 2], &[], &[]]);
     let mut c = r.cursor(); c.seek_to_block_start(BasicBlock(0)); set(c.get(), &[0, 1, 2]);
     let mut b = b;
     b.basic_blocks[0].terminator.as_mut().unwrap().kind = call(place(2), Some(1), UnwindAction::Continue);
-    let r = iterate_to_fixpoint(&b, &MaybeLiveLocals);
-    set(r.entry_state(BasicBlock(0)), &[0]);
+    let r_analysis = MaybeLiveLocals::new(&b);
+    let r = iterate_to_fixpoint(&b, &r_analysis);
+    set_row(r.entry_state(BasicBlock(0)), &[0]);
     let mut c = r.cursor(); c.seek_to_block_start(BasicBlock(0)); set(c.get(), &[0, 1]);
 }
 
@@ -316,7 +319,8 @@ fn backward_liveness_propagates_exit_use_around_loop() {
         block(vec![], switch(1, 2)),
         block(vec![StatementKind::Assign(place(0), Rvalue::Use(copy(1)))], TerminatorKind::Return),
     ]);
-    let r = iterate_to_fixpoint(&b, &MaybeLiveLocals);
+    let r_analysis = MaybeLiveLocals::new(&b);
+    let r = iterate_to_fixpoint(&b, &r_analysis);
     entries(&r, &[&[1], &[1], &[]]);
     let mut c = r.cursor();
     c.seek_to_block_start(BasicBlock(0)); set(c.get(), &[2]);
@@ -326,8 +330,8 @@ fn backward_liveness_propagates_exit_use_around_loop() {
 
 #[test]
 fn liveness_projected_writes_indices_self_assign_and_nonuses() {
-    let indexed = Place { local: Local(1), projection: vec![PlaceElem::Index(Local(2))] };
-    let indirect = Place { local: Local(3), projection: vec![PlaceElem::Deref, PlaceElem::Field(FieldIdx(0), TyId(0))] };
+    let indexed = crate::mir::place_table::fixture::place(Local(1), &[PlaceElem::Index(Local(2))]);
+    let indirect = crate::mir::place_table::fixture::place(Local(3), &[PlaceElem::Deref, PlaceElem::Field(FieldIdx(0), TyId(0))]);
     let b = body(6, vec![block(vec![
         StatementKind::Assign(place(4), Rvalue::Use(copy(4))),
         StatementKind::Assign(indexed, Rvalue::Use(constant())),
@@ -336,14 +340,15 @@ fn liveness_projected_writes_indices_self_assign_and_nonuses() {
         StatementKind::StorageDead(Local(2)),
         StatementKind::AscribeUserType(place(5), UserTypeProjection { base: UserTypeAnnotationIndex(0), projection: vec![UserTypeProjectionElem::Index] }, Variance::Invariant),
     ], TerminatorKind::Unreachable)]);
-    let r = iterate_to_fixpoint(&b, &MaybeLiveLocals);
+    let r_analysis = MaybeLiveLocals::new(&b);
+    let r = iterate_to_fixpoint(&b, &r_analysis);
     let mut c = r.cursor(); c.seek_to_block_start(BasicBlock(0)); set(c.get(), &[2, 3, 4]);
 }
 
 #[test]
 fn borrowed_raw_pointers_fake_borrows_storage_dead_and_drop() {
-    let indirect = Place { local: Local(2), projection: vec![PlaceElem::Deref] };
-    let field = Place { local: Local(5), projection: vec![PlaceElem::Field(FieldIdx(0), TyId(0))] };
+    let indirect = crate::mir::place_table::fixture::place(Local(2), &[PlaceElem::Deref]);
+    let field = crate::mir::place_table::fixture::place(Local(5), &[PlaceElem::Field(FieldIdx(0), TyId(0))]);
     let b = body(6, vec![
         block(vec![
             StatementKind::Assign(place(2), Rvalue::RawPtr(RawPtrKind::Mut, place(1))),
@@ -355,7 +360,8 @@ fn borrowed_raw_pointers_fake_borrows_storage_dead_and_drop() {
         ], TerminatorKind::Drop { place: place(3), target: BasicBlock(1), unwind: UnwindAction::Cleanup(BasicBlock(2)), replace: false }),
         block(vec![], TerminatorKind::Return), block(vec![], TerminatorKind::UnwindResume),
     ]);
-    let r = iterate_to_fixpoint(&b, &MaybeBorrowedLocals);
+    let r_analysis = MaybeBorrowedLocals::new(&b);
+    let r = iterate_to_fixpoint(&b, &r_analysis);
     entries(&r, &[&[], &[3, 4, 5], &[3, 4, 5]]);
     let mut c = r.cursor();
     c.seek_after_primary_effect(at(0, 0)); set(c.get(), &[1]);
@@ -371,12 +377,13 @@ fn borrowed_join_and_indirect_drop() {
         block(vec![StatementKind::Assign(place(2), Rvalue::RawPtr(RawPtrKind::Const, place(1)))], goto(3)),
         block(vec![], goto(3)),
         block(vec![], TerminatorKind::Drop {
-            place: Place { local: Local(3), projection: vec![PlaceElem::Deref] },
+            place: crate::mir::place_table::fixture::place(Local(3), &[PlaceElem::Deref]),
             target: BasicBlock(4), unwind: UnwindAction::Continue, replace: false,
         }),
         block(vec![], TerminatorKind::Return),
     ]);
-    let r = iterate_to_fixpoint(&b, &MaybeBorrowedLocals);
+    let r_analysis = MaybeBorrowedLocals::new(&b);
+    let r = iterate_to_fixpoint(&b, &r_analysis);
     entries(&r, &[&[], &[], &[], &[1], &[1]]);
 }
 
@@ -391,10 +398,11 @@ fn yield_resume_assignment_and_projection_are_edge_local() {
     let mut c = r.cursor(); c.seek_to_block_end(BasicBlock(0)); set(c.get(), &[1]);
     b.basic_blocks[0].terminator.as_mut().unwrap().kind = TerminatorKind::Yield {
         value: copy(3), resume: BasicBlock(1),
-        resume_arg: Place { local: Local(1), projection: vec![PlaceElem::Deref, PlaceElem::Index(Local(2))] },
+        resume_arg: b.projs.place_from_slice(Local(1), &[PlaceElem::Deref, PlaceElem::Index(Local(2))]),
         drop: Some(BasicBlock(2)),
     };
-    let r = iterate_to_fixpoint(&b, &MaybeLiveLocals);
+    let r_analysis = MaybeLiveLocals::new(&b);
+    let r = iterate_to_fixpoint(&b, &r_analysis);
     entries(&r, &[&[1, 2], &[], &[]]);
     let mut c = r.cursor(); c.seek_to_block_start(BasicBlock(0)); set(c.get(), &[1, 2, 3]);
     b.basic_blocks[0].terminator.as_mut().unwrap().kind = TerminatorKind::Yield {
@@ -402,7 +410,8 @@ fn yield_resume_assignment_and_projection_are_edge_local() {
     };
     b.basic_blocks[1].statements.push(stmt(StatementKind::PlaceMention(place(1))));
     b.basic_blocks[2].statements.push(stmt(StatementKind::PlaceMention(place(1))));
-    let r = iterate_to_fixpoint(&b, &MaybeLiveLocals);
+    let r_analysis = MaybeLiveLocals::new(&b);
+    let r = iterate_to_fixpoint(&b, &r_analysis);
     entries(&r, &[&[1], &[], &[]]);
     let mut c = r.cursor(); c.seek_to_block_start(BasicBlock(0)); set(c.get(), &[1, 3]);
 }
@@ -418,9 +427,11 @@ fn false_edges_assert_and_drop_cleanup_all_propagate() {
         block(vec![], TerminatorKind::Drop { place: place(2), target: BasicBlock(5), unwind: UnwindAction::Cleanup(BasicBlock(4)), replace: false }),
         block(vec![], TerminatorKind::UnwindResume), block(vec![], TerminatorKind::Return),
     ]);
-    let r = iterate_to_fixpoint(&b, &MaybeBorrowedLocals);
+    let r_analysis = MaybeBorrowedLocals::new(&b);
+    let r = iterate_to_fixpoint(&b, &r_analysis);
     entries(&r, &[&[], &[1], &[1], &[1], &[1, 2], &[1, 2]]);
-    let r = iterate_to_fixpoint(&b, &MaybeLiveLocals);
+    let r_analysis = MaybeLiveLocals::new(&b);
+    let r = iterate_to_fixpoint(&b, &r_analysis);
     entries(&r, &[&[0, 2], &[0, 2], &[0, 2], &[0], &[], &[]]);
     let mut c = r.cursor(); c.seek_to_block_start(BasicBlock(0)); set(c.get(), &[0, 1, 2]);
 }
@@ -428,7 +439,8 @@ fn false_edges_assert_and_drop_cleanup_all_propagate() {
 #[test]
 fn backward_nonterminating_loop_generates_liveness_from_bottom() {
     let b = body(2, vec![block(vec![], goto(1)), block(vec![StatementKind::PlaceMention(place(1))], goto(1))]);
-    let r = iterate_to_fixpoint(&b, &MaybeLiveLocals);
+    let r_analysis = MaybeLiveLocals::new(&b);
+    let r = iterate_to_fixpoint(&b, &r_analysis);
     entries(&r, &[&[1], &[1]]);
 }
 
@@ -436,7 +448,7 @@ struct MustStorage;
 impl Analysis for MustStorage {
     fn bottom_value(&self, body: &Body) -> BitSet { BitSet::new_filled(body.local_decls.len()) }
     fn initialize_start_block(&self, _: &Body, state: &mut BitSet) { state.clear(); }
-    fn join(&self, state: &mut BitSet, incoming: &BitSet) -> bool { state.intersect(incoming) }
+    fn join(&self, state: &mut BitRowMut<'_>, incoming: &BitSet) -> bool { state.intersect(incoming) }
     fn apply_primary_statement_effect(&self, state: &mut BitSet, stmt: &Statement, _: Location) {
         if let StatementKind::StorageLive(local) = stmt.kind { state.insert(local.0 as usize); }
     }
@@ -451,6 +463,65 @@ fn concrete_bitset_domain_supports_intersection_join() {
     ]);
     let r = iterate_to_fixpoint(&b, &MustStorage);
     entries(&r, &[&[], &[1], &[1], &[1]]);
+}
+
+#[test]
+fn bitmatrix_dataflow_entry_states_and_cursor_parity() {
+    struct PruneExit;
+    impl Analysis for PruneExit {
+        fn bottom_is_unreachable(&self) -> bool { true }
+        fn bottom_value(&self, body: &Body) -> BitSet { BitSet::new_empty(body.local_decls.len()) }
+        fn apply_primary_terminator_effect<'a>(&self, _: &mut BitSet, term: &'a Terminator, _: Location) -> TerminatorEdges<'a> {
+            match &term.kind {
+                TerminatorKind::SwitchInt { targets, .. } => TerminatorEdges::Single(targets.targets[0]),
+                _ => TerminatorEdges::for_terminator(term),
+            }
+        }
+    }
+
+    for n in [0, 1, 63, 64, 65, 130] {
+        let empty = BitSet::new_empty(n);
+        let full = BitSet::new_filled(n);
+        let mut initial_live = full.clone();
+        let mut first = empty.clone();
+        let mut last = empty.clone();
+        let mut start = Vec::new();
+        let mut back_edge = Vec::new();
+        if n > 0 {
+            let high = Local((n - 1) as u32);
+            first.insert(0);
+            last.insert(n - 1);
+            initial_live.remove(0);
+            initial_live.remove(n - 1);
+            start.push(StatementKind::StorageLive(Local(0)));
+            back_edge.push(StatementKind::StorageLive(high));
+            back_edge.push(StatementKind::PlaceMention(Place::local(high)));
+        }
+        let b = body(n as u32, vec![
+            block(start, goto(1)), block(vec![], switch(2, 3)),
+            block(back_edge, goto(1)), block(vec![], TerminatorKind::Unreachable),
+        ]);
+        let check = |analysis: &dyn Analysis, expected: [Option<&BitSet>; 4]| {
+            let results = iterate_to_fixpoint(&b, analysis);
+            let mut cursor = results.cursor();
+            for (i, expected) in expected.into_iter().enumerate() {
+                let block = BasicBlock(i as u32);
+                assert_eq!(results.is_reachable(block), expected.is_some(), "reachability at {block:?}, n={n}");
+                let Some(expected) = expected else { continue };
+                let entry = results.entry_state(block);
+                assert_eq!(entry, expected.as_row(), "entry at {block:?}, n={n}");
+                match analysis.direction() {
+                    Direction::Forward => cursor.seek_to_block_start(block),
+                    Direction::Backward => cursor.seek_to_block_end(block),
+                }
+                assert_eq!(cursor.get().as_row(), entry, "cursor at {block:?}, n={n}");
+            }
+        };
+        check(&MaybeStorageLive::new(&b), [Some(&initial_live), Some(&full), Some(&full), Some(&full)]);
+        check(&MustStorage, [Some(&empty), Some(&first), Some(&first), Some(&first)]);
+        check(&MaybeLiveLocals::new(&b), [Some(&last), Some(&last), Some(&last), Some(&empty)]);
+        check(&PruneExit, [Some(&empty), Some(&empty), Some(&empty), None]);
+    }
 }
 
 struct Prune;
@@ -488,6 +559,7 @@ fn backward_initialization_rejected_like_rustc() {
 #[should_panic(expected = "unreachable block")]
 fn cursor_rejects_unreachable_state() {
     let b = body(1, vec![block(vec![], TerminatorKind::Return), block(vec![], TerminatorKind::Return)]);
-    let r = iterate_to_fixpoint(&b, &MaybeLiveLocals);
+    let r_analysis = MaybeLiveLocals::new(&b);
+    let r = iterate_to_fixpoint(&b, &r_analysis);
     r.cursor().seek_to_block_start(BasicBlock(1));
 }

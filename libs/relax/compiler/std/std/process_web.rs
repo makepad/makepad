@@ -4,13 +4,13 @@
 //! process_windows.rs.
 
 use alloc::vec::Vec;
+use super::{Output, Stdio};
 use core::fmt;
 
 use crate::collections::BTreeMap;
 use crate::ffi::{OsStr, OsString};
 use crate::fs::File;
 use crate::io::{self, Read, Write};
-use crate::path::Path;
 
 /// rustc's `getpid` on this target: there are no process ids.
 pub fn id() -> u32 {
@@ -31,7 +31,7 @@ pub fn abort() -> ! {
 // ---- Stdio
 
 #[derive(Debug)]
-enum StdioKind {
+pub(super) enum StdioKind {
     Inherit,
     Null,
     MakePipe,
@@ -41,23 +41,15 @@ enum StdioKind {
     InheritFile(File),
 }
 
-pub struct Stdio(StdioKind);
-
-impl fmt::Debug for Stdio {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.debug_struct("Stdio").finish_non_exhaustive()
+impl StdioKind {
+    pub(super) fn piped() -> Self {
+        Self::MakePipe
     }
-}
-
-impl Stdio {
-    pub fn piped() -> Stdio {
-        Stdio(StdioKind::MakePipe)
+    pub(super) fn inherit() -> Self {
+        Self::Inherit
     }
-    pub fn inherit() -> Stdio {
-        Stdio(StdioKind::Inherit)
-    }
-    pub fn null() -> Stdio {
-        Stdio(StdioKind::Null)
+    pub(super) fn null() -> Self {
+        Self::Null
     }
 }
 
@@ -155,112 +147,6 @@ impl fmt::Display for ExitStatusError {
 
 impl core::error::Error for ExitStatusError {}
 
-#[derive(PartialEq, Eq, Clone, Copy)]
-pub struct ExitCode(u8);
-
-// std::process::ExitCode(imp::ExitCode) derives Debug over rustc's derived `ExitCode(u8)`
-impl fmt::Debug for ExitCode {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        struct Platform(u8);
-        impl fmt::Debug for Platform {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.debug_tuple("ExitCode").field(&self.0).finish()
-            }
-        }
-        f.debug_tuple("ExitCode").field(&Platform(self.0)).finish()
-    }
-}
-
-impl ExitCode {
-    pub const SUCCESS: ExitCode = ExitCode(0);
-    pub const FAILURE: ExitCode = ExitCode(1);
-    pub fn exit_process(self) -> ! {
-        exit(self.0 as i32)
-    }
-}
-
-impl ExitCode {
-    #[doc(hidden)]
-    pub fn to_i32(self) -> i32 {
-        self.0 as i32
-    }
-}
-
-/// rustc library/std/src/process.rs: what `fn main` may return.
-#[lang = "termination"]
-pub trait Termination {
-    fn report(self) -> ExitCode;
-}
-
-impl Termination for () {
-    fn report(self) -> ExitCode {
-        ExitCode::SUCCESS
-    }
-}
-
-impl Termination for ! {
-    fn report(self) -> ExitCode {
-        self
-    }
-}
-
-impl Termination for ExitCode {
-    fn report(self) -> ExitCode {
-        self
-    }
-}
-
-impl<T: Termination, E: fmt::Debug> Termination for Result<T, E> {
-    fn report(self) -> ExitCode {
-        match self {
-            Ok(val) => val.report(),
-            Err(err) => {
-                eprintln!("Error: {:?}", err);
-                ExitCode::FAILURE
-            }
-        }
-    }
-}
-
-/// `makepad run` calls this instead of `main` when main returns a value (rustc rt.rs lang_start:
-/// `main().report().to_i32()` becomes the process exit status).
-#[doc(hidden)]
-pub fn __relax_lang_start<T: Termination>(main: fn() -> T) {
-    let code = main().report().to_i32();
-    if code != 0 {
-        exit(code)
-    }
-}
-
-impl From<u8> for ExitCode {
-    fn from(c: u8) -> ExitCode {
-        ExitCode(c)
-    }
-}
-
-#[derive(PartialEq, Eq, Clone)]
-pub struct Output {
-    pub status: ExitStatus,
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
-}
-
-impl fmt::Debug for Output {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let mut d = f.debug_struct("Output");
-        d.field("status", &self.status);
-        match core::str::from_utf8(&self.stdout) {
-            Ok(s) => d.field("stdout", &s),
-            Err(_) => d.field("stdout", &self.stdout),
-        };
-        match core::str::from_utf8(&self.stderr) {
-            Ok(s) => d.field("stderr", &s),
-            Err(_) => d.field("stderr", &self.stderr),
-        };
-        d.finish()
-    }
-}
-
 // ---- Command
 
 #[derive(Clone, Default)]
@@ -276,13 +162,13 @@ impl fmt::Debug for CommandEnv {
 }
 
 pub struct Command {
-    program: OsString,
-    args: Vec<OsString>,
+    pub(super) program: OsString,
+    pub(super) args: Vec<OsString>,
     env: CommandEnv,
-    cwd: Option<OsString>,
-    stdin: Option<Stdio>,
-    stdout: Option<Stdio>,
-    stderr: Option<Stdio>,
+    pub(super) cwd: Option<OsString>,
+    pub(super) stdin: Option<Stdio>,
+    pub(super) stdout: Option<Stdio>,
+    pub(super) stderr: Option<Stdio>,
 }
 
 impl Command {
@@ -294,20 +180,8 @@ impl Command {
         self.args.push(arg.as_ref().to_os_string());
         self
     }
-    pub fn args<I: IntoIterator<Item = S>, S: AsRef<OsStr>>(&mut self, args: I) -> &mut Command {
-        for a in args {
-            self.arg(a);
-        }
-        self
-    }
     pub fn env<K: AsRef<OsStr>, V: AsRef<OsStr>>(&mut self, key: K, val: V) -> &mut Command {
         self.env.vars.insert(key.as_ref().to_os_string(), Some(val.as_ref().to_os_string()));
-        self
-    }
-    pub fn envs<I: IntoIterator<Item = (K, V)>, K: AsRef<OsStr>, V: AsRef<OsStr>>(&mut self, vars: I) -> &mut Command {
-        for (k, v) in vars {
-            self.env(k, v);
-        }
         self
     }
     pub fn env_remove<K: AsRef<OsStr>>(&mut self, key: K) -> &mut Command {
@@ -324,35 +198,9 @@ impl Command {
         self.env.vars.clear();
         self
     }
-    pub fn current_dir<P: AsRef<Path>>(&mut self, dir: P) -> &mut Command {
-        self.cwd = Some(dir.as_ref().as_os_str().to_os_string());
-        self
-    }
-    pub fn stdin<T: Into<Stdio>>(&mut self, cfg: T) -> &mut Command {
-        self.stdin = Some(cfg.into());
-        self
-    }
-    pub fn stdout<T: Into<Stdio>>(&mut self, cfg: T) -> &mut Command {
-        self.stdout = Some(cfg.into());
-        self
-    }
-    pub fn stderr<T: Into<Stdio>>(&mut self, cfg: T) -> &mut Command {
-        self.stderr = Some(cfg.into());
-        self
-    }
-    pub fn get_program(&self) -> &OsStr {
-        &self.program
-    }
-    /// The arguments after the program (std: `get_args`).
-    pub fn get_args(&self) -> CommandArgs<'_> {
-        CommandArgs { inner: self.args[1..].iter() }
-    }
     /// The variables set or removed explicitly, in key order.
     pub fn get_envs(&self) -> CommandEnvs<'_> {
         CommandEnvs { iter: self.env.vars.iter() }
-    }
-    pub fn get_current_dir(&self) -> Option<&Path> {
-        self.cwd.as_ref().map(|d| Path::new(d))
     }
 
     pub fn spawn(&mut self) -> io::Result<Child> {
@@ -365,34 +213,6 @@ impl Command {
 
     pub fn status(&mut self) -> io::Result<ExitStatus> {
         Err(io::Error::UNSUPPORTED_PLATFORM)
-    }
-}
-
-/// Iterator over a Command's arguments (Command::get_args).
-#[must_use = "iterators are lazy and do nothing unless consumed"]
-pub struct CommandArgs<'a> {
-    inner: core::slice::Iter<'a, OsString>,
-}
-
-impl<'a> Iterator for CommandArgs<'a> {
-    type Item = &'a OsStr;
-    fn next(&mut self) -> Option<&'a OsStr> {
-        self.inner.next().map(|s| s.as_os_str())
-    }
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-}
-
-impl<'a> ExactSizeIterator for CommandArgs<'a> {
-    fn len(&self) -> usize {
-        self.inner.len()
-    }
-}
-
-impl<'a> fmt::Debug for CommandArgs<'a> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CommandArgs").field("inner", &self.inner.as_slice()).finish()
     }
 }
 
@@ -505,16 +325,6 @@ impl Child {
     }
 }
 
-impl fmt::Debug for Child {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.debug_struct("Child")
-            .field("stdin", &self.stdin)
-            .field("stdout", &self.stdout)
-            .field("stderr", &self.stderr)
-            .finish_non_exhaustive()
-    }
-}
-
 pub struct ChildStdin(io::PipeWriter);
 pub struct ChildStdout(io::PipeReader);
 pub struct ChildStderr(io::PipeReader);
@@ -526,14 +336,6 @@ impl Write for &ChildStdin {
     }
     fn flush(&mut self) -> io::Result<()> {
         (&self.0).flush()
-    }
-}
-impl Write for ChildStdin {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        (&*self).write(buf)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        (&*self).flush()
     }
 }
 impl Read for ChildStdout {
@@ -560,21 +362,5 @@ impl From<ChildStdout> for Stdio {
 impl From<ChildStderr> for Stdio {
     fn from(c: ChildStderr) -> Stdio {
         Stdio::from(c.0)
-    }
-}
-
-impl fmt::Debug for ChildStdin {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.debug_struct("ChildStdin").finish_non_exhaustive()
-    }
-}
-impl fmt::Debug for ChildStdout {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.debug_struct("ChildStdout").finish_non_exhaustive()
-    }
-}
-impl fmt::Debug for ChildStderr {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.debug_struct("ChildStderr").finish_non_exhaustive()
     }
 }

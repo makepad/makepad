@@ -4,7 +4,8 @@
 //! never leaves the box it was built on.
 //!
 //! Dev JIT inputs are the path-package closure's Rust files, Cargo.toml and literal
-//! include!/include_str!/include_bytes! targets (include! .rs targets followed transitively).
+//! include!/include_str!/include_bytes! and #[path = "..."] targets (include! and #[path] .rs
+//! targets followed transitively).
 //! Rust walks exclude hidden entries, target, nested packages and top-level tests/benches/examples.
 //! Unreferenced scripts, documentation, licenses and other non-Rust files do not count.
 //! package.metadata.commercial.include still adds named files and whole named directories.
@@ -273,8 +274,7 @@ fn blob_includes(path: &str, oid: &str, bytes: &dyn Fn(&str) -> Result<Vec<u8>, 
         if let Some(list) = cache.lock().unwrap().get(oid) { return Ok(list.clone()); }
     }
     let bytes = bytes(path)?;
-    let list = if std::str::from_utf8(&bytes).is_ok_and(|s| !s.contains("include")) { Vec::new() }
-        else { relax_base::srchash::includes(&String::from_utf8_lossy(&bytes)) };
+    let list = relax_base::srchash::includes(&String::from_utf8_lossy(&bytes));
     if !oid.is_empty() { cache.lock().unwrap().insert(oid.into(), list.clone()); }
     Ok(list)
 }
@@ -1425,6 +1425,54 @@ mod tests {
             assert_eq!(own, commit_ids(&root, &head(), &compilers).unwrap(), "{what}: the lane's own JIT is its commit's");
             assert_ne!(own, pin_ids, "{what}");
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A `#[path = "..."]` file outside its crate is an input, in a file with no include macro at all.
+    #[test]
+    fn inputs_follow_path_attributes_without_include_keyword() {
+        let d = std::env::temp_dir().join(format!("devhub-path-inputs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let root = d.join("r");
+        let write = |dir: &Path, path: &str, text: &str| {
+            std::fs::create_dir_all(dir.join(path).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(path), text).unwrap();
+        };
+        let lib = "#[macro_use]\n#[path = \"../../shared_print.rs\"]\nmod _print;\n";
+        assert!(!lib.contains("include"));
+        let tree = [
+            ("Cargo.toml", "[workspace]\nmembers = [\"tools/run\", \"libs/a\"]\n"),
+            ("tools/run/Cargo.toml", "[package]\nname = \"makepad-run\"\n[dependencies]\na = { path = \"../../libs/a\" }\n"),
+            ("tools/run/src/main.rs", "fn main() {}\n"),
+            ("libs/a/Cargo.toml", "[package]\nname = \"a\"\n"),
+            ("libs/a/src/lib.rs", lib),
+            ("libs/shared_print.rs", "macro_rules! say { () => {} }\n"),
+            ("libs/unused.rs", "pub fn unused() {}\n"),
+        ];
+        for (path, text) in tree { write(&root, path, text); }
+        // an empty oid is an edited tree file: read from disk, outside the blob cache
+        let index: std::collections::BTreeMap<String, String> = tree.iter().map(|(p, _)| (p.to_string(), String::new())).collect();
+        let files = inputs(&index, &|p| std::fs::read(root.join(p)).map_err(|e| e.to_string())).unwrap().files;
+        assert!(files.iter().any(|f| f == "libs/shared_print.rs"), "the #[path] target is an input: {files:?}");
+        assert!(!files.iter().any(|f| f == "libs/unused.rs"), "an unreferenced file is none: {files:?}");
+        let g = |a: &[&str]| assert!(std::process::Command::new("git").args(a).current_dir(&root).output().unwrap().status.success(), "{a:?}");
+        g(&["init", "-q"]);
+        g(&["add", "-A"]);
+        g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "pin"]);
+        let head = || git(&root, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        let pin = head();
+        let compilers = vec!["c1".to_string()];
+        let pin_ids = commit_ids(&root, &pin, &compilers).unwrap();
+        let edit = "macro_rules! say { () => { () } }\n";
+        write(&d.join("e"), "libs/shared_print.rs", edit);
+        let shipped = [("libs/shared_print.rs".to_string(), Some(d.join("e/libs/shared_print.rs")))];
+        let (pin_again, own) = shipped_ids(&root, &pin, &compilers, &shipped).unwrap();
+        write(&root, "libs/shared_print.rs", edit);
+        g(&["add", "-A"]);
+        g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "edit"]);
+        assert_eq!(pin_again, pin_ids, "the pin's ids stay");
+        assert_ne!(own, pin_ids, "a shipped edit of the #[path] target changes the key");
+        assert_eq!(own, commit_ids(&root, &head(), &compilers).unwrap(), "and it is the key of the commit holding that edit");
         let _ = std::fs::remove_dir_all(&d);
     }
 

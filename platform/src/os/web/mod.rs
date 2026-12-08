@@ -4,6 +4,7 @@ pub mod from_wasm;
 pub mod to_wasm;
 pub mod web_audio;
 pub mod web_gl;
+pub mod web_glyph;
 pub mod web_media;
 pub mod web_midi;
 pub mod web_network;

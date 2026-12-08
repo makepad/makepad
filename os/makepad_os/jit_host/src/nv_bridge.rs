@@ -1,0 +1,5744 @@
+//! Slice 3B inside MakepadOS: the NVIDIA driver (`makepad-os-nv`) over `KernelPalTable` v4,
+//! and the guest half of the KVM gate (`/s3b/verify` on the disk).
+//!
+//! Two gates share the binary. `/s3b/verify` on the disk: Layer A, the Mock-Blackwell of
+//! `makepad-kvm --mock-nv` with the synthetic firmware. `/s3b/hw` (`tools/nv_vfio_bringup.sh`):
+//! Layer B, a real GB20x passed through, with the signed GSP image the script put at
+//! `/lib/firmware/nvidia/gsp_gb20x.bin`.
+//!
+//! `PalNvTransport` is the whole hardware seam: configuration space, BAR0 (uncached) and BAR1
+//! (write-combining) as the kernel mapped them, coherent DMA, and MSI-X entries the kernel
+//! routes to the boot core. The same driver binary runs on the Mock-Blackwell of
+//! `makepad-kvm --mock-nv` and, in Layer B, on a real GB202.
+//!
+//! Slice 3F (`/s3f/verify` on the disk, `s3f_main`): MKPSASS1 kernel containers in the store,
+//! command buffers and VRAM graphs behind one doorbell, a framebuffer shader shown on the
+//! screen, and the GPU as a domain resource. Relax domains reach it through the `mkp_gpu_*`
+//! host functions (twelve since Slice 4B's `mkp_gpu_channel_id`); every buffer and kernel
+//! belongs to the domain that made it (its static block's base, `relax_domain_base()`), each
+//! domain has a VRAM quota, and a domain that crashes is reclaimed (`reclaim_domain_gpu`).
+//!
+//! Slice 4B (`/s4b/verify`, `gpu_iso_main` in `main.rs`): every domain's GPU work runs on a
+//! hardware channel of its own, in a GPU address space of its own that maps only its buffers
+//! (writable) and its kernels' code (read-only: GPU W^X). A kernel that reaches for anything
+//! else stops its own channel on a GPU MMU fault; the driver's channel 0 (the compositor, the
+//! copies) and every other domain's channel run on. `mkp_gpu_wait_fence` sleeps without the
+//! bridge's lock, so a domain's wait never holds up another domain or the window manager.
+
+use crate::domains::{self, UnitPtr};
+use crate::{ensure, step};
+use makepad_os_core::abi::{KernelPalTable, PciDeviceDesc, PixelFormat};
+use makepad_os_core::gpu_types::GpuCmdEncoder;
+use makepad_os_core::pci::{PCI_CMD_MEM_SPACE, PCI_COMMAND, PCI_VENDOR_NVIDIA};
+use makepad_os_nv::{FirmwareMode, ScanoutState};
+use makepad_os_nv::cmd::{NvCmdBuffer, NvGraph};
+use makepad_os_nv::eng3d::{Blend, Compare, Cull, Push3d, RasterState, Stage, StageCode, VertexStream};
+use makepad_os_nv::gfx_bin::NvDrawBinary;
+use makepad_os_nv::gsp_boot::{inspect_fw_elf, synthetic_firmware};
+use makepad_os_nv::kernel_bin::{NvKernelBinary, ParamSlotKind, ParamSlotDesc, MKPSASS_MAX_SLOTS};
+use makepad_os_nv::launch::{
+    canary_sass, f32_bytes, fb_gradient_params, fb_gradient_pixel, fb_gradient_sass, hostile_poke_kernel_binary, rms_norm_cpu_ref, rms_norm_params, rms_norm_sass, silu_mul_cpu_ref,
+    silu_mul_params, silu_mul_sass, vec_add_inputs, vec_add_ir, vec_add_params, wm_blend_rect_params, wm_blend_rect_sass, wm_fill_rect_params, wm_fill_rect_sass, wm_sdf_card_sass,
+    FB_MARKERS, WM_KERNEL_WG,
+};
+use makepad_os_nv::mmu::{GmmuAperture, GpuPageSize};
+use makepad_os_nv::pushbuf::PushBuf;
+use makepad_os_nv::regs::{FirmwareAbiKind, NV_PMC_BOOT_0, NV_PMC_BOOT_42, NV_USERMODE_NOTIFY_CHANNEL_PENDING, THREED_CLASSES};
+use makepad_os_nv::surface::{Surface3d, SurfaceFormat, SwapChain, MAX_SURFACE_DIM};
+use makepad_os_nv::tic::{self, Tic};
+use makepad_os_nv::transport::{volatile_read_bytes, volatile_write_bytes};
+use makepad_os_nv::{ChannelPriority, DmaAlloc, DomainChannelId, GpuArch, GpuPtr, GspBootMode, NvConfig, NvDevice, NvError, NvKernel, NvTransport, PinnedId, PinnedInfo, PipelineId};
+use makepad_os_nv_sass::{compile_ir, CompileOptions, CompiledSass};
+use makepad_os_std_shim as shim;
+use makepad_shader::makepad_live_id::LiveId;
+use makepad_shader::shader_ir_compute::ComputeLayout;
+use relax_compiler::domain;
+use relax_compiler::jit::{self, FnKey, Unit};
+use relax_compiler::owner;
+use relax_compiler::program::{DefId, Program};
+use relax_compiler::tcx::Tcx;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
+
+const ETIMEDOUT: i64 = 110;
+/// The device the mock gate expects: GB202 as the Mock-Blackwell presents it.
+const MOCK_DEVICE: (u16, u16) = (PCI_VENDOR_NVIDIA, 0x2B85);
+/// Marks the disk of the hardware gate; the firmware it stages.
+pub const HW_VERIFY: &str = "/s3b/hw";
+const HW_FIRMWARE: &str = "/lib/firmware/nvidia/gsp_gb20x.bin";
+const CANARY: u32 = 0x1337_BEEF;
+const LEAK_CYCLES: usize = 5;
+
+/// The first NVIDIA display controller the kernel found, with its BARs mapped.
+pub struct PalNvTransport {
+    pal: &'static KernelPalTable,
+    index: u32,
+    desc: PciDeviceDesc,
+    bar0: (u64, u64),
+    bar1: (u64, u64),
+    /// The BAR0 offset of the channel's doorbell once a device was booted on this transport
+    /// (`u32::MAX` before), and how many times it was rung: what the gate counts submissions by.
+    doorbell_offset: AtomicU32,
+    doorbells: AtomicU64,
+    dma_pages: AtomicU64,
+}
+
+impl PalNvTransport {
+    pub fn open(pal: &'static KernelPalTable) -> Result<Self, NvError> {
+        if pal.version < 4 {
+            return Err(NvError::NoDevice);
+        }
+        let count = (pal.pci_device_count)();
+        let (index, desc) = (0..count)
+            .filter_map(|i| {
+                let mut d = PciDeviceDesc::default();
+                ((pal.pci_device_info)(i, &mut d) == 0).then_some((i, d))
+            })
+            .find(|(_, d)| d.vendor_id == PCI_VENDOR_NVIDIA && d.class == 0x03)
+            .ok_or(NvError::NoDevice)?;
+        let map = |bar: u8, wc: u32| -> Result<(u64, u64), NvError> {
+            let (mut va, mut size) = (0u64, 0u64);
+            let r = (pal.pci_map_bar)(index, bar, wc, &mut va, &mut size);
+            if r < 0 || va == 0 {
+                return Err(NvError::Pci(r));
+            }
+            Ok((va, size))
+        };
+        let bar0 = map(0, 0)?;
+        let bar1 = map(1, 1)?;
+        Ok(Self { pal, index, desc, bar0, bar1, doorbell_offset: AtomicU32::new(u32::MAX), doorbells: AtomicU64::new(0), dma_pages: AtomicU64::new(0) })
+    }
+
+    /// Counts the rings of `dev`'s doorbell from now on.
+    fn watch_doorbell(&self, dev: &NvDevice<'_, PalNvTransport>) {
+        self.doorbell_offset.store(dev.info().usermode_offset + NV_USERMODE_NOTIFY_CHANNEL_PENDING, Ordering::Relaxed);
+    }
+
+    fn doorbells(&self) -> u64 {
+        self.doorbells.load(Ordering::Relaxed)
+    }
+
+    /// Interrupts entry `entry` has taken (0 before its first).
+    fn irq_count(&self, entry: u16) -> Result<u32, NvError> {
+        let handle = self.enable_irq(entry)?;
+        self.irq_seq(handle)
+    }
+
+    fn bar1_span(&self, offset: u64, len: usize) -> Result<*mut u8, NvError> {
+        match offset.checked_add(len as u64) {
+            Some(end) if end <= self.bar1.1 => Ok((self.bar1.0 + offset) as *mut u8),
+            _ => Err(NvError::InvalidArg("an access past BAR1")),
+        }
+    }
+}
+
+impl NvTransport for PalNvTransport {
+    fn pci_desc(&self) -> PciDeviceDesc {
+        self.desc
+    }
+    fn pci_cfg_read32(&self, offset: u16) -> Result<u32, NvError> {
+        let mut v = 0;
+        match (self.pal.pci_config_read32)(self.index, offset, &mut v) {
+            0 => Ok(v),
+            r => Err(NvError::Pci(r)),
+        }
+    }
+    fn pci_cfg_write32(&self, offset: u16, val: u32) -> Result<(), NvError> {
+        match (self.pal.pci_config_write32)(self.index, offset, val) {
+            0 => Ok(()),
+            r => Err(NvError::Pci(r)),
+        }
+    }
+    fn bar0_read32(&self, offset: u32) -> u32 {
+        if offset % 4 != 0 || u64::from(offset) + 4 > self.bar0.1 {
+            return u32::MAX;
+        }
+        unsafe { ((self.bar0.0 + u64::from(offset)) as *const u32).read_volatile() }
+    }
+    fn bar0_write32(&self, offset: u32, val: u32) {
+        if offset % 4 == 0 && u64::from(offset) + 4 <= self.bar0.1 {
+            unsafe { ((self.bar0.0 + u64::from(offset)) as *mut u32).write_volatile(val) };
+            if offset == self.doorbell_offset.load(Ordering::Relaxed) {
+                self.doorbells.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    fn bar1_read(&self, offset: u64, dst: &mut [u8]) -> Result<(), NvError> {
+        let p = self.bar1_span(offset, dst.len())?;
+        unsafe { volatile_read_bytes(p, dst) };
+        Ok(())
+    }
+    fn bar1_write(&self, offset: u64, src: &[u8]) -> Result<(), NvError> {
+        let p = self.bar1_span(offset, src.len())?;
+        unsafe { volatile_write_bytes(p, src) };
+        // Write-combined stores reach the device before anything the driver does next.
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+    fn dma_alloc(&self, bytes: usize, flags: u32) -> Result<DmaAlloc, NvError> {
+        let (mut va, mut dma) = (0u64, 0u64);
+        if (self.pal.dma_alloc)(bytes, flags, &mut va, &mut dma) < 0 || va == 0 {
+            return Err(NvError::DmaOutOfMemory);
+        }
+        let pages = bytes.max(1).div_ceil(self.pal.page_size as usize);
+        self.dma_pages.fetch_add(pages as u64, Ordering::Relaxed);
+        Ok(DmaAlloc { va: va as *mut u8, dma, len: pages * self.pal.page_size as usize })
+    }
+    fn dma_free(&self, alloc: DmaAlloc) {
+        let r = (self.pal.dma_free)(alloc.va as u64);
+        if r < 0 {
+            println!("[nv] dma_free {:#x}: error {r}", alloc.va as u64);
+        } else {
+            self.dma_pages.fetch_sub(alloc.len as u64 / self.pal.page_size, Ordering::Relaxed);
+        }
+    }
+    fn enable_irq(&self, entry: u16) -> Result<u32, NvError> {
+        let mut handle = 0;
+        match (self.pal.pci_enable_irq)(self.index, entry, &mut handle) {
+            0 => Ok(handle),
+            r => Err(NvError::Pci(r)),
+        }
+    }
+    fn wait_irq(&self, handle: u32, last_seq: u32, timeout_ms: u32) -> Result<u32, NvError> {
+        match (self.pal.pci_irq_wait)(handle, last_seq, i64::from(timeout_ms) * 1_000_000) {
+            r if r >= 0 => Ok(r as u32),
+            r if r == -ETIMEDOUT => Err(NvError::GspTimeout("irq")),
+            r => Err(NvError::Pci(r as i32)),
+        }
+    }
+    fn monotonic_ns(&self) -> u64 {
+        (self.pal.monotonic_ns)()
+    }
+    fn delay_us(&self, us: u64) {
+        let word = 0u32;
+        let _ = (self.pal.futex_wait)(&word, 0, (us.saturating_mul(1000)).min(i64::MAX as u64) as i64);
+    }
+}
+
+fn console(line: &str) {
+    println!("[nv] {line}");
+}
+
+fn e(err: NvError) -> String {
+    err.to_string()
+}
+
+/// A deterministic byte pattern (xorshift).
+fn pattern(len: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+/// What differs between the mock gate and the hardware gate.
+struct Gate {
+    hw: bool,
+    firmware: Option<Vec<u8>>,
+    cfg: NvConfig,
+    vec_add_n: u32,
+    names: [&'static str; 6],
+}
+
+impl Gate {
+    fn mock() -> Gate {
+        Gate {
+            hw: false,
+            firmware: None,
+            cfg: NvConfig { log_sink: Some(console), ..NvConfig::mock() },
+            vec_add_n: 4096,
+            names: [
+                "s3b_pci_ecam_mcfg_and_bars_ok",
+                "s3b_msix_kvm_irq_and_gsp_fmc_boot_ok",
+                "s3b_gmmu_4level_and_ce_dma_roundtrip_ok",
+                // The mock gate checks the canary and vec_add in one step.
+                "s3b_sass_compile_qmdv5_doorbell_vec_add_ok",
+                "s3b_sass_compile_qmdv5_doorbell_vec_add_ok",
+                "s3b_dma_teardown_zero_leak_and_rt_zero_ipis_ok",
+            ],
+        }
+    }
+
+    fn hw() -> Result<Gate, String> {
+        let firmware = std::fs::read(HW_FIRMWARE).map_err(|err| format!("{HW_FIRMWARE}: {err}"))?;
+        // What the staged image is, before anything of it reaches the GPU.
+        match inspect_fw_elf(&firmware) {
+            Ok(info) => console(&format!(
+                "firmware inspect: {} bytes of image, {} of signature, version {:?}, {:?}, {} sections, crc32 {:#010x}, bare-metal profile {}",
+                info.image_bytes,
+                info.signature_bytes,
+                info.version_str,
+                info.abi,
+                info.section_count,
+                info.image_crc32,
+                if info.bare_metal_supported { "locked" } else { "none" }
+            )),
+            Err(err) => console(&format!("firmware inspect: {HW_FIRMWARE} is not a GSP image: {err}")),
+        }
+        Ok(Gate {
+            hw: true,
+            firmware: Some(firmware),
+            cfg: NvConfig { log_sink: Some(console), ..NvConfig::bare_metal() },
+            vec_add_n: 65537,
+            names: [
+                "hw_pci_bar_msix_ok",
+                "hw_gsp_fmc_init_done_ok",
+                "hw_gmmu_ce_dma_roundtrip_ok",
+                "hw_qmdv5_sass_canary_ok",
+                "hw_qmdv5_splash_vec_add_ok",
+                "hw_dma_teardown_zero_leak_and_rt_zero_ipis_ok",
+            ],
+        })
+    }
+
+    fn boot<'a>(&self, tx: &'a PalNvTransport) -> Result<NvDevice<'a, PalNvTransport>, NvError> {
+        NvDevice::probe_and_boot_with(tx, self.firmware.as_deref(), self.cfg)
+    }
+}
+
+/// The canary: one thread stores `CANARY` to `out`; returns what came back.
+fn run_canary(dev: &mut NvDevice<'_, PalNvTransport>, sass: &CompiledSass) -> Result<u32, String> {
+    let kernel = dev.upload_sass(sass).map_err(e)?;
+    let out = dev.alloc_vram(256, 256).map_err(e)?;
+    let mut got = [0u8; 4];
+    let run = (|| -> Result<(), NvError> {
+        let f = dev.memset32(out, 0, 64)?;
+        dev.wait_fence(f, dev.config().rpc_timeout_ms)?;
+        let f = dev.launch_kernel(&kernel, [1, 1, 1], &out.0.to_le_bytes())?;
+        dev.wait_fence(f, dev.config().rpc_timeout_ms)?;
+        dev.dma_d2h(&mut got, out)
+    })();
+    dev.free_vram(out).map_err(e)?;
+    dev.free_kernel(kernel).map_err(e)?;
+    run.map_err(e)?;
+    Ok(u32::from_le_bytes(got))
+}
+
+/// Compiles the canary, runs it and keeps it for the teardown cycles.
+fn canary_step(d: &mut NvDevice<'_, PalNvTransport>, keep: &mut Option<CompiledSass>) -> Result<String, String> {
+    let sass = canary_sass(CANARY).map_err(e)?;
+    let got = run_canary(d, &sass)?;
+    ensure(got == CANARY, || format!("the canary stored {got:#010x}"))?;
+    *keep = Some(sass);
+    Ok(format!("canary {got:#010x} through QMDV05, cbuf0 and the doorbell"))
+}
+
+/// `vec_add` compiled here from its shader IR, `n` elements, checked bit-exact.
+fn run_vec_add(d: &mut NvDevice<'_, PalNvTransport>, n: u32) -> Result<String, String> {
+    let (module, entry, layout) = vec_add_ir().map_err(e)?;
+    let sass = compile_ir(&module, entry, &layout, CompileOptions::default())?;
+    let (a, b) = vec_add_inputs(n);
+    let bytes = 4 * u64::from(n);
+    let kernel = d.upload_sass(&sass).map_err(e)?;
+    let mut bufs = Vec::new();
+    let mut out = vec![0u8; bytes as usize];
+    let run = (|| -> Result<(), NvError> {
+        for _ in 0..3 {
+            bufs.push(d.alloc_vram(bytes, 256)?);
+        }
+        d.dma_h2d(bufs[0], &f32_bytes(&a))?;
+        d.dma_h2d(bufs[1], &f32_bytes(&b))?;
+        let params = vec_add_params(&layout, bufs[2], bufs[0], bufs[1], n)?;
+        let groups = n.div_ceil(kernel.desc.workgroup[0].max(1));
+        let f = d.launch_kernel(&kernel, [groups, 1, 1], &params)?;
+        d.wait_fence(f, d.config().rpc_timeout_ms)?;
+        d.dma_d2h(&mut out, bufs[2])
+    })();
+    for p in bufs {
+        d.free_vram(p).map_err(e)?;
+    }
+    d.free_kernel(kernel).map_err(e)?;
+    run.map_err(e)?;
+    for i in 0..n as usize {
+        let got = u32::from_le_bytes(out[4 * i..4 * i + 4].try_into().unwrap());
+        let want = (a[i] + b[i]).to_bits();
+        ensure(got == want, || format!("c[{i}] = {got:#010x}, a + b = {want:#010x}"))?;
+    }
+    Ok(format!("vec_add compiled in the guest ({} SM120 words, no .cubin), n={n} bit-exact", sass.words.len()))
+}
+
+pub fn nv_main(pal: &'static KernelPalTable, hw: bool) -> bool {
+    let gate = if hw {
+        match Gate::hw() {
+            Ok(gate) => gate,
+            Err(why) => {
+                println!("[FAIL] hw_pci_bar_msix_ok: {why}");
+                return false;
+            }
+        }
+    } else {
+        Gate::mock()
+    };
+    let gate = &gate;
+    let tx = match PalNvTransport::open(pal) {
+        Ok(tx) => tx,
+        Err(err) => {
+            println!("[FAIL] {}: {err}", gate.names[0]);
+            return false;
+        }
+    };
+    let tx = &tx;
+    let mut dev: Option<NvDevice<'_, PalNvTransport>> = None;
+    let dev = &mut dev;
+    let mut found = (0u16, 0u16, 0u32);
+    let mut sm_count = 0;
+
+    let pci_ok = step(
+        gate.names[0],
+        AssertUnwindSafe(|| {
+            let d = tx.desc;
+            let cmd = tx.pci_cfg_read32(PCI_COMMAND).map_err(e)?;
+            tx.pci_cfg_write32(PCI_COMMAND, (cmd & 0xFFFF) | u32::from(PCI_CMD_MEM_SPACE)).map_err(e)?;
+            let (boot0, boot42) = (tx.bar0_read32(NV_PMC_BOOT_0), tx.bar0_read32(NV_PMC_BOOT_42));
+            let arch = GpuArch::from_boot42(boot42).map_err(e)?;
+            found = (d.vendor_id, d.device_id, boot42);
+            ensure(gate.hw || (d.vendor_id, d.device_id) == MOCK_DEVICE, || format!("found {:04x}:{:04x}", d.vendor_id, d.device_id))?;
+            ensure(arch == GpuArch::BlackwellGb20x, || format!("boot42 {boot42:#x} is {arch:?}"))?;
+            ensure(tx.bar0.1 >= 16 << 20 && tx.bar1.1 >= 16 << 20, || format!("BAR0 {} KiB, BAR1 {} KiB", tx.bar0.1 >> 10, tx.bar1.1 >> 10))?;
+            ensure(d.msix_cap != 0 && d.msix_table_size >= 2, || format!("MSI-X cap {:#x} with {} entries", d.msix_cap, d.msix_table_size))?;
+            Ok(format!(
+                "{:04x}:{:04x} at {:02x}:{:02x}.{} boot0={boot0:#010x} boot42={boot42:#010x} BAR0 {} MiB UC, BAR1 {} MiB WC, MSI-X {} entries, ReBAR cap {:#x}",
+                d.vendor_id,
+                d.device_id,
+                d.addr.bus,
+                d.addr.dev,
+                d.addr.func,
+                tx.bar0.1 >> 20,
+                tx.bar1.1 >> 20,
+                d.msix_table_size,
+                d.rebar_cap
+            ))
+        }),
+    );
+
+    let gsp_ok = pci_ok
+        && step(
+            gate.names[1],
+            AssertUnwindSafe(|| {
+                let d = gate.boot(tx).map_err(e)?;
+                let info = d.info().clone();
+                let stats = d.rpc_stats();
+                *dev = Some(d);
+                sm_count = info.sm_count;
+                ensure(info.boot_mode == GspBootMode::BlackwellFmc, || format!("boot mode {:?}", info.boot_mode))?;
+                ensure((info.cc_major, info.cc_minor) == (12, 0), || format!("cc {}.{}", info.cc_major, info.cc_minor))?;
+                let gsp_irqs = tx.irq_count(0).map_err(e)?;
+                let fence_irqs = tx.irq_count(1).map_err(e)?;
+                ensure(gsp_irqs > 0, || "GSP_INIT_DONE came without an MSI-X interrupt".into())?;
+                ensure(fence_irqs > 0, || "the first fence came without an MSI-X interrupt".into())?;
+                Ok(format!(
+                    "GSP-FMC up: {} MiB VRAM, {} SMs, cc {}.{}, compute {:#x} copy {:#x} gpfifo {:#x}, chid {} token {:#x}; {stats:?}; MSI-X entry 0 {gsp_irqs}, entry 1 {fence_irqs} interrupts",
+                    info.vram_bytes >> 20,
+                    info.sm_count,
+                    info.cc_major,
+                    info.cc_minor,
+                    info.compute_class,
+                    info.copy_class,
+                    info.gpfifo_class,
+                    info.chid,
+                    info.work_submit_token
+                ))
+            }),
+        );
+
+    let dma_ok = gsp_ok
+        && step(
+            gate.names[2],
+            AssertUnwindSafe(|| {
+                let d = dev.as_mut().ok_or("no device")?;
+                const LEN: usize = 64 << 10;
+                let src = pattern(LEN, 0x5EED_3B);
+                let irqs_before = tx.irq_count(1).map_err(e)?;
+                let mut bufs = Vec::new();
+                let mut back = vec![0u8; LEN];
+                let run = (|| -> Result<(), NvError> {
+                    for _ in 0..2 {
+                        bufs.push(d.alloc_vram(LEN as u64, 4096)?);
+                    }
+                    d.dma_h2d(bufs[0], &src)?;
+                    let f = d.dma_d2d(bufs[1], bufs[0], LEN as u64)?;
+                    d.wait_fence(f, d.config().rpc_timeout_ms)?;
+                    d.dma_d2h(&mut back, bufs[1])
+                })();
+                let probe_va = bufs.get(1).map_or(0, |p| p.0 + 0x1234);
+                let walk = d.gpu_va_walk(probe_va);
+                let tables = d.gmmu_table_pages();
+                for p in bufs {
+                    d.free_vram(p).map_err(e)?;
+                }
+                run.map_err(e)?;
+                let irqs = tx.irq_count(1).map_err(e)?.wrapping_sub(irqs_before);
+                let bad = src.iter().zip(&back).position(|(x, y)| x != y);
+                ensure(bad.is_none(), || format!("byte {} differs after H2D -> D2D -> D2H", bad.unwrap_or(0)))?;
+                let Some((aperture, phys, size, _)) = walk else { return Err("the VRAM copy's VA does not walk".into()) };
+                ensure(aperture == GmmuAperture::VidMem && size == GpuPageSize::Page2M, || format!("VRAM walks to {aperture:?} {size:?}"))?;
+                ensure(irqs >= 3, || format!("{irqs} fence interrupts for 3 submissions"))?;
+                Ok(format!("64 KiB H2D -> D2D -> D2H byte-exact; {tables} GMMU tables (PD3/PD2/PD1/PD0/PT), VRAM va {probe_va:#x} -> {aperture:?} {phys:#x} {size:?}; {irqs} MSI-X fence interrupts"))
+            }),
+        );
+
+    let mut canary = None;
+    let sass_ok = dma_ok
+        && if gate.hw {
+            step(gate.names[3], AssertUnwindSafe(|| canary_step(dev.as_mut().ok_or("no device")?, &mut canary)))
+                && step(gate.names[4], AssertUnwindSafe(|| run_vec_add(dev.as_mut().ok_or("no device")?, gate.vec_add_n)))
+        } else {
+            step(
+                gate.names[3],
+                AssertUnwindSafe(|| {
+                    let d = dev.as_mut().ok_or("no device")?;
+                    let vec_add = run_vec_add(d, gate.vec_add_n)?;
+                    Ok(format!("{vec_add}; {}", canary_step(d, &mut canary)?))
+                }),
+            )
+        };
+
+    let frames_at_start = (pal.free_frames)();
+    let leak_ok = sass_ok
+        && step(
+            gate.names[5],
+            AssertUnwindSafe(|| {
+                let d = dev.take().ok_or("no device")?;
+                d.shutdown().map_err(e)?;
+                let canary = canary.as_ref().ok_or("no canary")?;
+                let mut warm = 0;
+                for cycle in 0..LEAK_CYCLES {
+                    let mut d = gate.boot(tx).map_err(|err| format!("cycle {cycle}: {err}"))?;
+                    let src = pattern(16 << 10, cycle as u64 + 7);
+                    let mut back = vec![0u8; src.len()];
+                    let buf = d.alloc_vram(src.len() as u64, 4096).map_err(e)?;
+                    let copied = d.dma_h2d(buf, &src).and_then(|_| d.dma_d2h(&mut back, buf));
+                    d.free_vram(buf).map_err(e)?;
+                    copied.map_err(e)?;
+                    ensure(back == src, || format!("cycle {cycle}: the round trip differs"))?;
+                    let got = run_canary(&mut d, canary)?;
+                    ensure(got == CANARY, || format!("cycle {cycle}: the canary stored {got:#010x}"))?;
+                    ensure(d.vram_live_allocs() == 0, || format!("cycle {cycle}: {} VRAM blocks live", d.vram_live_allocs()))?;
+                    d.shutdown().map_err(|err| format!("cycle {cycle} shutdown: {err}"))?;
+                    if cycle == 0 {
+                        warm = (pal.free_frames)();
+                    }
+                }
+                let after = (pal.free_frames)();
+                let delta = warm as i64 - after as i64;
+                let rt_ipis = (pal.rt_core_ipi_count)();
+                ensure(delta == 0, || format!("{delta} frames leaked over {} cycles after the first", LEAK_CYCLES - 1))?;
+                ensure(rt_ipis == 0, || format!("the realtime core took {rt_ipis} interrupts"))?;
+                Ok(format!(
+                    "{LEAK_CYCLES} boot/DMA/launch/shutdown cycles; free frames {frames_at_start} -> {warm} after the first, {after} after the last (delta 0); 0 realtime-core IPIs"
+                ))
+            }),
+        );
+
+    if let Some(d) = dev.take() {
+        if let Err(err) = d.shutdown() {
+            println!("[nv] shutdown after a failed step: {err}");
+        }
+    }
+    let passed = pci_ok && gsp_ok && dma_ok && sass_ok && leak_ok;
+    if passed && gate.hw {
+        let (vendor, device, _) = found;
+        println!(
+            "MAKEPADOS_SLICE3B_HW_PASS: pci={vendor:04x}:{device:04x} arch=gb202 cc=12.0 sm={sm_count} gsp=ok ce=ok qmdv5=ok vec_add=0ulp rms_norm=n/a dma_leak=0 rt_no_ipi=ok"
+        );
+    } else if passed {
+        println!("MAKEPADOS_SLICE3B_PASS: pci=10de:2b85 msix=ok gsp_rpc=ok gmmu=4lvl ce_dma=ok qmdv5=ok sass_exec=ok dma_leak=0 rt_no_ipi=ok");
+    }
+    passed
+}
+
+// =============================================================================================
+// Slice 3F: the GPU as a domain resource
+// =============================================================================================
+
+const GPU_APP_ROOT: &str = "/apps/gpu_app/src/main.rs";
+const GPU_APP_FOLDER: &str = "/apps/gpu_app";
+const GPU_CRASH_ROOT: &str = "/apps/gpu_crash/src/main.rs";
+const GPU_CRASH_FOLDER: &str = "/apps/gpu_crash";
+/// The smallest stack the kernel gives a thread: what the crashing domain runs into.
+const CRASH_STACK: usize = 256 << 10;
+/// VRAM one domain may hold (its buffers and its kernels' code) unless the image sets another.
+pub const GPU_DOMAIN_QUOTA: u64 = 2 << 20;
+/// The unit a domain's VRAM is counted in: a GPU page (`GpuPageSize::Page4K`), so no page of
+/// one domain's address space ever holds another's bytes.
+const QUOTA_GRAIN: u64 = 4096;
+/// The gradient's seed on the gate's screen (`r = (x ^ seed) & 0xff`).
+const FB_SEED: u32 = 0x5A;
+/// Where `gpu_app` puts its 128 x 64 emerald banner.
+const BANNER: (u32, u32, u32, u32) = (256, 208, 128, 64);
+const INLINE_SEM_PAYLOAD: u64 = 0xCAFE_0001;
+const TEARDOWN_CYCLES: usize = 3;
+
+const EPERM: i32 = 1;
+const ENOENT: i32 = 2;
+const EIO: i32 = 5;
+const ENOMEM: i32 = 12;
+const EFAULT: i32 = 14;
+const ENODEV: i32 = 19;
+const EINVAL: i32 = 22;
+const ETIMEDOUT_I32: i32 = 110;
+const ENOSPC: i32 = 28;
+/// The most bytes one present (or the compositor's scanout) moves through pinned memory at a
+/// time: a 2 MiB block, which the DMA allocator always has, on a screen of any size.
+pub const PRESENT_STRIP_BYTES: usize = 2 << 20;
+
+/// What `mkp_gpu_info` writes: the GPU and the screen a domain draws to (40 bytes, no padding).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuDeviceInfoAbi {
+    pub vram_bytes: u64,
+    pub sm_count: u32,
+    pub cc_major: u32,
+    pub cc_minor: u32,
+    pub compute_class: u32,
+    pub copy_class: u32,
+    pub fb_width: u32,
+    pub fb_height: u32,
+    /// `PixelFormat` as u32: 1 RGBX, 2 BGRX (0: no screen).
+    pub fb_format: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<GpuDeviceInfoAbi>() == 40);
+
+/// A VRAM buffer of a domain.
+struct DomainAlloc {
+    owner: u64,
+    ptr: GpuPtr,
+    len: u64,
+}
+
+/// Keep the quota owner even after the channel closes and the display still holds a surface.
+struct HalAllocation {
+    owner: u64,
+    kind: AllocKind,
+    ptr: GpuPtr,
+    len: u64,
+    origin: DomainChannelId,
+    owned: bool,
+    quarantined: bool,
+    kernel_fence: u64,
+    display_held: bool,
+    readers: BTreeSet<DomainChannelId>,
+}
+
+struct HalSession {
+    ch: DomainChannelId,
+    quota: u64,
+    used: u64,
+    // A destructive operation or a header rewrite excludes new submits from this
+    // session while we wait outside the bridge for its previous submits to drain.
+    maintenance: bool,
+    staging: Option<PinnedId>,
+}
+
+/// Raw kernels are launched directly on their domain channel, outside the graph registry.
+struct DomainPipe {
+    owner: u64,
+    kernel: NvKernel,
+    slots: Vec<ParamSlotDesc>,
+    param_size: u32,
+}
+
+/// A window's swap chain (Slice 6A): two colour targets of `owner`. It draws into the back one
+/// on its own channel; channel 0 reads the front one (`present_swap`).
+struct DomainSwap {
+    owner: u64,
+    chain: SwapChain,
+    /// The two targets' buffers (handles in `allocs`).
+    bufs: [u32; 2],
+}
+
+/// A domain's own hardware channel and GPU address space, made at its first buffer or kernel.
+struct DomainCtx {
+    ch: DomainChannelId,
+    /// The newest fence its dispatches were given (0: none yet).
+    last_fence: u64,
+    /// Last channel-zero present or raw DMA touching this owner. A later
+    /// dispatch can reach every owned page and must follow that transfer.
+    transfer_fence: u64,
+    /// Where its channel stopped on a GPU MMU fault; it takes no more work after that.
+    fault_va: Option<u64>,
+}
+
+/// The booted device and what every domain holds on it.
+pub(crate) struct GpuBridgeState {
+    pal: &'static KernelPalTable,
+    dev: NvDevice<'static, PalNvTransport>,
+    /// Buffers, kernels and swap chains share one handle space, so a handle never names two.
+    allocs: BTreeMap<u32, DomainAlloc>,
+    pipes: BTreeMap<u32, DomainPipe>,
+    swaps: BTreeMap<u32, DomainSwap>,
+    next_handle: u32,
+    hal_sessions: BTreeMap<u64, HalSession>,
+    hal_allocs: BTreeMap<u32, HalAllocation>,
+    hal_start_free: u64,
+    quota: u64,
+    /// The pinned buffer a present lands in (kept and grown, never per present).
+    staging: Option<PinnedInfo>,
+    /// Calls refused because the handle was another domain's, and allocations past a quota.
+    refused_eperm: u64,
+    refused_enomem: u64,
+    /// The window manager's GPU compositor (Slice 4A), when the image set one up.
+    compositor: Option<GpuCompositor>,
+    screen: Option<ScreenPresenter>,
+    /// Each domain's channel, by its static block's base (Slice 4B).
+    domains: BTreeMap<u64, DomainCtx>,
+    // Serializes multi-step raw syscalls only with the same owner. Never lock
+    // one of these mutexes while holding GPU_BRIDGE.
+    raw_calls: BTreeMap<u64, Arc<Mutex<()>>>,
+    pending_dma: BTreeMap<u64, PendingDma>,
+    /// VRAM kept out of the heap, `(address, bytes)`: the buffers and kernel code of a domain
+    /// whose channel RM refused to free at its reclaim. That channel may still run and write
+    /// them, so no other domain ever gets them: they go with the device at its shutdown.
+    quarantined_vram: Vec<(GpuPtr, u64)>,
+    /// Frames' reads of a domain's buffer while that domain's own channel was still drawing
+    /// (`domain_ready` said no and the frame did not wait).
+    unready_reads: u64,
+}
+
+// SAFETY: the device holds raw pointers to its DMA buffers and BAR mappings, which stay valid
+// for its whole life and are not tied to the thread that booted it. The state is only ever
+// reached through `GPU_BRIDGE`'s mutex, so one thread at a time uses it.
+unsafe impl Send for GpuBridgeState {}
+
+/// The transport the bridge's device lives on: opened once, for the image's life.
+static TX: OnceLock<PalNvTransport> = OnceLock::new();
+static GPU_BRIDGE: Mutex<Option<GpuBridgeState>> = Mutex::new(None);
+
+pub(crate) fn bridge() -> MutexGuard<'static, Option<GpuBridgeState>> {
+    GPU_BRIDGE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub(crate) fn nv_errno(err: NvError) -> i32 {
+    match err {
+        NvError::InvalidArg(_) => -EINVAL,
+        NvError::Mmu(_) => -EFAULT,
+        NvError::VramOutOfMemory | NvError::DmaOutOfMemory => -ENOMEM,
+        NvError::GspTimeout(_) => -ETIMEDOUT_I32,
+        _ => -EIO,
+    }
+}
+
+/// `bytes` in whole quota grains; None when that does not fit a u64 (a request no quota holds).
+fn grain(bytes: u64) -> Option<u64> {
+    bytes.checked_next_multiple_of(QUOTA_GRAIN)
+}
+
+/// `w x h` at `(x, y)` lies on the screen, which the image can write.
+fn fb_rect_ok(pal: &KernelPalTable, x: u32, y: u32, w: u32, h: u32) -> bool {
+    let fb = &pal.fb;
+    fb.present == 1
+        && fb.bpp == 32
+        && pal.fb_va != 0
+        && PixelFormat::from_u32(fb.format) != PixelFormat::Unknown
+        && fb.stride_pixels >= fb.width
+        && u64::from(fb.stride_pixels) * u64::from(fb.height) * 4 <= fb.size
+        && w > 0
+        && h > 0
+        && u64::from(x) + u64::from(w) <= u64::from(fb.width)
+        && u64::from(y) + u64::from(h) <= u64::from(fb.height)
+}
+
+fn fb_pixel(pal: &KernelPalTable, x: u32, y: u32) -> u32 {
+    let at = pal.fb_va + (u64::from(y) * u64::from(pal.fb.stride_pixels) + u64::from(x)) * 4;
+    unsafe { (at as *const u32).read_volatile() }
+}
+
+impl GpuBridgeState {
+    fn new(pal: &'static KernelPalTable, dev: NvDevice<'static, PalNvTransport>) -> Self {
+        let hal_start_free = dev.free_vram_bytes();
+        GpuBridgeState {
+            pal,
+            dev,
+            allocs: BTreeMap::new(),
+            pipes: BTreeMap::new(),
+            swaps: BTreeMap::new(),
+            next_handle: 1,
+            hal_sessions: BTreeMap::new(),
+            hal_allocs: BTreeMap::new(),
+            hal_start_free,
+            quota: GPU_DOMAIN_QUOTA,
+            staging: None,
+            refused_eperm: 0,
+            refused_enomem: 0,
+            compositor: None,
+            screen: None,
+            domains: BTreeMap::new(),
+            raw_calls: BTreeMap::new(),
+            pending_dma: BTreeMap::new(),
+            quarantined_vram: Vec::new(),
+            unready_reads: 0,
+        }
+    }
+
+    /// `owner`'s channel, made on its first buffer or kernel; `-EFAULT` once it faulted.
+    fn ensure_domain(&mut self, owner: u64) -> Result<DomainChannelId, i32> {
+        if let Some(ctx) = self.domains.get(&owner) {
+            return if ctx.fault_va.is_some() { Err(-EFAULT) } else { Ok(ctx.ch) };
+        }
+        let ch = self.dev.create_domain_channel().map_err(nv_errno)?;
+        self.domains.insert(owner, DomainCtx { ch, last_fence: 0, transfer_fence: 0, fault_va: None });
+        Ok(ch)
+    }
+
+    /// Takes the device's events and records `owner`'s fault (logged once): where its channel
+    /// stopped, if it did.
+    fn domain_fault(&mut self, owner: u64) -> Option<u64> {
+        let _ = self.dev.poll_events();
+        let ctx = self.domains.get_mut(&owner)?;
+        if ctx.fault_va.is_none() {
+            if let Some(va) = self.dev.domain_fault_va(ctx.ch) {
+                ctx.fault_va = Some(va);
+                let chid = self.dev.domain_chid(ctx.ch).unwrap_or(u32::MAX);
+                console(&format!("domain {owner:#x} chid={chid} GPU MMU fault at {va:#x} (isolated)"));
+            }
+        }
+        ctx.fault_va
+    }
+
+    /// Waits until `owner`'s channel has done everything it was given (at once for a channel
+    /// that stopped on a fault: it touches no memory any more).
+    fn drain_domain(&mut self, owner: u64) -> Result<(), NvError> {
+        let Some(ch) = self.domains.get(&owner).map(|c| c.ch) else { return Ok(()) };
+        if self.domain_fault(owner).is_some() {
+            return Ok(());
+        }
+        match self.dev.drain_domain_channel(ch) {
+            Err(NvError::Mmu(_)) => {
+                self.domain_fault(owner);
+                Ok(())
+            }
+            r => r,
+        }
+    }
+
+    fn release_domain(&mut self, owner: u64) -> bool {
+        let Some(ctx) = self.domains.remove(&owner) else { return true };
+        match self.dev.release_domain_channel(ctx.ch) {
+            Ok(()) => true,
+            Err(err) => {
+                console(&format!("domain {owner:#x}: RM did not free its GPU channel: {err}"));
+                false
+            }
+        }
+    }
+
+    fn handle(&mut self) -> u32 {
+        let mut h = self.next_handle;
+        while h == 0 || self.allocs.contains_key(&h) || self.hal_allocs.contains_key(&h) || self.pipes.contains_key(&h) || self.swaps.contains_key(&h) {
+            h = h.wrapping_add(1);
+        }
+        self.next_handle = h.wrapping_add(1);
+        h
+    }
+
+    /// VRAM `owner` holds: its buffers and its kernels' code.
+    fn domain_bytes(&self, owner: u64) -> u64 {
+        let buffers: u64 = self.allocs.values().filter(|a| a.owner == owner).map(|a| a.len).sum();
+        let code = self.pipes.values().filter(|p| p.owner == owner).fold(0u64, |n, p| n.saturating_add(grain(p.kernel.code_len as u64).unwrap_or(u64::MAX)));
+        buffers.saturating_add(code)
+    }
+
+    fn charge(&mut self, owner: u64, bytes: u64) -> Result<(), i32> {
+        if self.domain_bytes(owner).saturating_add(bytes) > self.quota {
+            self.refused_enomem += 1;
+            return Err(-ENOMEM);
+        }
+        Ok(())
+    }
+
+    fn owned_alloc(&mut self, owner: u64, handle: u32) -> Result<(GpuPtr, u64), i32> {
+        match self.allocs.get(&handle) {
+            None => Err(-ENOENT),
+            Some(a) if a.owner != owner => {
+                self.refused_eperm += 1;
+                Err(-EPERM)
+            }
+            Some(a) => Ok((a.ptr, a.len)),
+        }
+    }
+
+    fn owned_pipe(&mut self, owner: u64, handle: u32) -> Result<(), i32> {
+        match self.pipes.get(&handle) {
+            None => Err(-ENOENT),
+            Some(p) if p.owner != owner => {
+                self.refused_eperm += 1;
+                Err(-EPERM)
+            }
+            Some(_) => Ok(()),
+        }
+    }
+
+    /// A zeroed VRAM buffer of `bytes` (in quota grains) for `owner`: no domain reads what
+    /// another left behind.
+    fn alloc(&mut self, owner: u64, bytes: u64, align: u64) -> Result<(u32, GpuPtr), i32> {
+        if bytes == 0 || !align.is_power_of_two() {
+            return Err(-EINVAL);
+        }
+        let Some(len) = grain(bytes) else {
+            self.refused_enomem += 1;
+            return Err(-ENOMEM);
+        };
+        self.charge(owner, len)?;
+        let ch = self.ensure_domain(owner)?;
+        let ptr = self.dev.alloc_vram(len, align.max(QUOTA_GRAIN)).map_err(nv_errno)?;
+        let zeroed = u32::try_from(len / 4).map_err(|_| -EINVAL).and_then(|words| self.dev.memset32(ptr, 0, words).map_err(nv_errno));
+        let waited = zeroed.and_then(|f| {
+            let t = self.dev.config().rpc_timeout_ms;
+            self.dev.wait_fence(f, t).map_err(nv_errno)
+        });
+        // Mapped writable into the domain's own address space only.
+        let mapped = waited.and_then(|()| self.dev.map_domain_vram(ch, ptr, len, true).map_err(nv_errno));
+        if let Err(errno) = mapped {
+            let _ = self.dev.free_vram(ptr);
+            return Err(errno);
+        }
+        let handle = self.handle();
+        self.allocs.insert(handle, DomainAlloc { owner, ptr, len });
+        Ok((handle, ptr))
+    }
+
+    fn free(&mut self, owner: u64, handle: u32) -> Result<(), i32> {
+        self.owned_alloc(owner, handle)?;
+        // The GPU may still use it: the domain's work and channel 0's finish first.
+        self.drain_domain(owner).and_then(|()| self.dev.drain()).map_err(nv_errno)?;
+        let a = self.allocs.remove(&handle).ok_or(-ENOENT)?;
+        self.free_unlinked(a)
+    }
+
+    fn free_unlinked(&mut self, a: DomainAlloc) -> Result<(), i32> {
+        self.forget_graph_reading(a.ptr);
+        let unmapped = match self.domains.get(&a.owner) {
+            Some(ctx) => self.dev.unmap_domain_vram(ctx.ch, a.ptr, a.len).map_err(nv_errno),
+            None => Ok(()),
+        };
+        if let Err(errno) = unmapped {
+            self.quarantined_vram.push((a.ptr, a.len));
+            return Err(errno);
+        }
+        self.dev.free_vram(a.ptr).map_err(nv_errno)
+    }
+
+    /// One grid of `owner`'s kernel. `values` holds one value per parameter slot, in the
+    /// container's slot order; a buffer slot must point into one of `owner`'s buffers.
+    fn dispatch(&mut self, owner: u64, handle: u32, grid: [u32; 3], values: &[u64]) -> Result<u64, i32> {
+        self.owned_pipe(owner, handle)?;
+        if grid.contains(&0) {
+            return Err(-EINVAL);
+        }
+        let pipe = self.pipes.get(&handle).ok_or(-ENOENT)?;
+        if values.len() != pipe.slots.len() {
+            return Err(-EINVAL);
+        }
+        let mut block = vec![0u8; pipe.param_size as usize];
+        for (slot, &value) in pipe.slots.iter().zip(values) {
+            if slot.kind != ParamSlotKind::ParamScalar {
+                let inside = self.allocs.values().any(|a| a.owner == owner && value >= a.ptr.0 && value - a.ptr.0 < a.len);
+                if !inside {
+                    self.refused_eperm += 1;
+                    return Err(-EPERM);
+                }
+            }
+            let at = slot.offset as usize;
+            let dst = block.get_mut(at..at + slot.size as usize).ok_or(-EINVAL)?;
+            match slot.size {
+                8 => dst.copy_from_slice(&value.to_le_bytes()),
+                4 => dst.copy_from_slice(&(value as u32).to_le_bytes()),
+                _ => return Err(-EINVAL),
+            }
+        }
+        let kernel = pipe.kernel.clone();
+        // On the domain's own channel: what its page tables do not map, it cannot reach.
+        if self.domain_fault(owner).is_some() {
+            return Err(-EFAULT);
+        }
+        let ch = self.ensure_domain(owner)?;
+        let fence = self.dev.launch_kernel_on(ch, &kernel, grid, &block).map_err(nv_errno)?;
+        if let Some(ctx) = self.domains.get_mut(&owner) {
+            ctx.last_fence = fence;
+        }
+        Ok(fence)
+    }
+
+    /// Whether `owner`'s `fence` is done: `-EFAULT` once its channel stopped on a fault,
+    /// `-EINVAL` for a fence it was never given.
+    fn domain_fence_done(&mut self, owner: u64, fence: u64) -> Result<bool, i32> {
+        let (ch, last) = self.domains.get(&owner).map(|c| (c.ch, c.last_fence)).ok_or(-EINVAL)?;
+        if fence > last {
+            return Err(-EINVAL);
+        }
+        if self.domain_fault(owner).is_some() {
+            return Err(-EFAULT);
+        }
+        Ok(self.dev.domain_completed_fence(ch).map_err(nv_errno)? >= fence)
+    }
+
+    /// Takes every buffer and kernel `owner` holds, and its channel; returns how many buffers
+    /// and kernels. Their VRAM goes back to the heap once the channel is gone; if RM refused to
+    /// free the channel it goes into `quarantined_vram` instead, for no one to get again.
+    fn reclaim(&mut self, owner: u64) -> (usize, usize) {
+        // A fault it stopped on is recorded (and logged) before its channel goes.
+        self.domain_fault(owner);
+        // The channel first, with the one wait its work gets: it unmaps everything the domain's
+        // address space still maps.
+        let _ = self.drain_domain(owner);
+        let stopped = self.release_domain(owner);
+        // Channel 0 may still read the domain's buffers (the compositor's blits).
+        let kernel_safe = match self.dev.drain() {
+            Ok(()) => true,
+            Err(err) => {
+                console(&format!("reclaim {owner:#x}: channel 0 did not drain: {err}"));
+                self.dev.fault_va().is_some()
+            }
+        };
+        self.reclaim_blocks(owner, stopped, kernel_safe)
+    }
+
+    fn release_pending_dma(&mut self, owner: u64) -> Result<(), i32> {
+        if let Some(dma) = self.pending_dma.remove(&owner) {
+            if self.dev.completed_fence() >= dma.fence || self.dev.fault_va().is_some() {
+                if let Some(id) = dma.staging { self.dev.release_pinned(id).map_err(nv_errno)?; }
+                if let Some((ptr, _)) = dma.unpublished { self.dev.free_vram(ptr).map_err(nv_errno)?; }
+            } else {
+                self.quarantined_vram.extend(dma.unpublished);
+                console("raw DMA did not retire; its memory stays with the device until shutdown");
+            }
+        }
+        Ok(())
+    }
+
+    fn reclaim_blocks(&mut self, owner: u64, stopped: bool, kernel_safe: bool) -> (usize, usize) {
+        if let Err(errno) = self.release_pending_dma(owner) {
+            console(&format!("reclaim {owner:#x}: DMA cleanup failed ({errno})"));
+        }
+        // Its swap chains go; their targets are buffers of its like any other.
+        self.swaps.retain(|_, s| s.owner != owner);
+        let allocs: Vec<u32> = self.allocs.iter().filter(|(_, a)| a.owner == owner).map(|(&h, _)| h).collect();
+        let pipes: Vec<u32> = self.pipes.iter().filter(|(_, p)| p.owner == owner).map(|(&h, _)| h).collect();
+        let (blocks, mut bytes) = (self.quarantined_vram.len(), 0u64);
+        for h in &allocs {
+            if let Some(a) = self.allocs.remove(h) {
+                self.forget_graph_reading(a.ptr);
+                if !stopped || !kernel_safe {
+                    self.quarantined_vram.push((a.ptr, a.len));
+                    bytes += a.len;
+                } else if let Err(err) = self.dev.free_vram(a.ptr) {
+                    console(&format!("reclaim {owner:#x}: buffer {h}: {err}"));
+                }
+            }
+        }
+        for h in &pipes {
+            if let Some(p) = self.pipes.remove(h) {
+                if !stopped {
+                    // The unreleased channel may still fetch this code.
+                    let len = grain(p.kernel.code_len as u64).unwrap_or(u64::MAX);
+                    self.quarantined_vram.push((p.kernel.program_va, len));
+                    bytes = bytes.saturating_add(len);
+                } else if let Err(err) = self.dev.free_kernel(p.kernel) {
+                    console(&format!("reclaim {owner:#x}: kernel {h}: {err}"));
+                }
+            }
+        }
+        if !stopped {
+            console(&format!("reclaim {owner:#x}: its GPU channel may still run: {} VRAM blocks ({bytes} bytes) quarantined until the device shuts down", self.quarantined_vram.len() - blocks));
+        }
+        (allocs.len(), pipes.len())
+    }
+
+    /// The window manager's compositor, everything the domains still hold, the staging buffer,
+    /// then the device.
+    fn shutdown(mut self) -> Result<(), String> {
+        let screen = ScreenDevice::Owned(&mut self).close().map_err(e);
+        let composed = self.shutdown_compositor();
+        for owner in self.hal_sessions.keys().copied().collect::<Vec<_>>() {
+            if let Err(err) = self.release_hal_session(owner) {
+                console(&format!("shutdown: HAL session {owner:#x}: {err}"));
+            }
+        }
+        self.reclaim_all();
+        let staged = match self.staging.take() {
+            Some(s) => self.dev.free_pinned(s.id).map_err(e),
+            None => Ok(()),
+        };
+        if !self.quarantined_vram.is_empty() {
+            let bytes = self.quarantined_vram.iter().fold(0u64, |n, q| n.saturating_add(q.1));
+            console(&format!("shutdown: {} quarantined VRAM blocks ({bytes} bytes, the first at {:#x}) go with the device", self.quarantined_vram.len(), self.quarantined_vram[0].0 .0));
+        }
+        // The device goes down whatever failed before: its shutdown halts the GSP, and only
+        // then is the quarantined VRAM (it goes with the heap) no channel's to write.
+        let down = self.dev.shutdown().map_err(e);
+        screen.and(composed).and(staged).and(down)
+    }
+
+    /// Reclaims every domain that still holds a buffer, a kernel or a channel; returns how many
+    /// buffers and kernels they held.
+    fn reclaim_all(&mut self) -> usize {
+        let owners: BTreeSet<u64> = self.allocs.values().map(|a| a.owner).chain(self.pipes.values().map(|p| p.owner)).chain(self.domains.keys().copied()).collect();
+        let mut held = 0;
+        for owner in owners {
+            let (a, p) = self.reclaim(owner);
+            if a + p > 0 {
+                console(&format!("shutdown: domain {owner:#x} still held {a} buffers and {p} kernels"));
+            }
+            held += a + p;
+        }
+        held
+    }
+}
+
+// =============================================================================================
+// Slice 6A: swap chains, and the 3D methods of a domain
+// =============================================================================================
+
+impl GpuBridgeState {
+    /// The colour format the screen takes as it is.
+    fn screen_format(&self) -> SurfaceFormat {
+        if PixelFormat::from_u32(self.pal.fb.format) == PixelFormat::Rgbx8888 {
+            SurfaceFormat::Rgba8
+        } else {
+            SurfaceFormat::Bgra8
+        }
+    }
+
+    fn owned_swap(&mut self, owner: u64, handle: u32) -> Result<(), i32> {
+        match self.swaps.get(&handle) {
+            None => Err(-ENOENT),
+            Some(s) if s.owner != owner => {
+                self.refused_eperm += 1;
+                Err(-EPERM)
+            }
+            Some(_) => Ok(()),
+        }
+    }
+
+    /// A swap chain of `w x h` for `owner`, in the screen's format: two zeroed targets charged
+    /// to its quota and mapped in its address space only, and a 3D object on its channel (made
+    /// here when it has none).
+    fn swap_create(&mut self, owner: u64, w: u32, h: u32) -> Result<u32, i32> {
+        if w == 0 || h == 0 || w > MAX_SURFACE_DIM || h > MAX_SURFACE_DIM {
+            return Err(-EINVAL);
+        }
+        let format = self.screen_format();
+        let bytes = Surface3d::color_bytes(w, h, format);
+        let (ha, pa) = self.alloc(owner, bytes, 4096)?;
+        let (hb, pb) = match self.alloc(owner, bytes, 4096) {
+            Ok(v) => v,
+            Err(errno) => {
+                let _ = self.free(owner, ha);
+                return Err(errno);
+            }
+        };
+        let chain = Surface3d::color(pa, w, h, format).and_then(|a| Surface3d::color(pb, w, h, format).and_then(|b| SwapChain::new(a, b))).map_err(nv_errno);
+        let ready = chain.and_then(|chain| {
+            let ch = self.ensure_domain(owner)?;
+            self.dev.ensure_domain_3d(ch).map_err(nv_errno)?;
+            Ok(chain)
+        });
+        match ready {
+            Ok(chain) => {
+                let handle = self.handle();
+                self.swaps.insert(handle, DomainSwap { owner, chain, bufs: [ha, hb] });
+                Ok(handle)
+            }
+            Err(errno) => {
+                let _ = self.free(owner, ha);
+                let _ = self.free(owner, hb);
+                Err(errno)
+            }
+        }
+    }
+
+    /// Frees a swap chain and its two targets (after the domain's and channel 0's work on them).
+    fn swap_destroy(&mut self, owner: u64, handle: u32) -> Result<(), i32> {
+        self.owned_swap(owner, handle)?;
+        let swap = self.swaps.remove(&handle).ok_or(-ENOENT)?;
+        let [a, b] = swap.bufs;
+        self.free(owner, a).and(self.free(owner, b))
+    }
+
+    /// The target `owner` draws its next frame into. None when it has to skip this frame: its
+    /// last one is still rendering, or channel 0 still reads that buffer. Never waits.
+    pub(crate) fn swap_acquire(&mut self, owner: u64, handle: u32) -> Result<Option<Surface3d>, i32> {
+        self.owned_swap(owner, handle)?;
+        let ch = self.ensure_domain(owner)?;
+        if self.domain_fault(owner).is_some() {
+            return Err(-EFAULT);
+        }
+        let (render_done, reader_done) = (self.dev.domain_completed_fence(ch).map_err(nv_errno)?, self.dev.completed_fence());
+        let swap = self.swaps.get_mut(&handle).ok_or(-ENOENT)?;
+        swap.chain.poll(render_done);
+        let back = swap.chain.acquire_back(reader_done).copied();
+        Ok(back.filter(|s| !swap.bufs.iter().any(|h| self.hal_allocs.get(h).is_some_and(|a| a.ptr == s.ptr && a.display_held))))
+    }
+
+    /// 3D methods of `owner`, on its own channel: they reach only what its address space
+    /// maps. Returns the fence. Waits only when its 3D ring wraps before the GPU is done with
+    /// what the ring holds.
+    fn submit_3d(&mut self, owner: u64, methods: &PushBuf) -> Result<u64, i32> {
+        let ch = self.ensure_domain(owner)?;
+        let f = self.dev.submit_3d_on(ch, methods).map_err(nv_errno)?;
+        if let Some(ctx) = self.domains.get_mut(&owner) {
+            ctx.last_fence = ctx.last_fence.max(f);
+        }
+        Ok(f)
+    }
+
+    /// The frame drawn into the acquired target completes at `fence`. False: an earlier frame
+    /// is still pending, so this one is skipped; the caller goes on to its next and nothing
+    /// here waits.
+    pub(crate) fn swap_commit(&mut self, owner: u64, handle: u32, fence: u64) -> Result<bool, i32> {
+        self.owned_swap(owner, handle)?;
+        let swap = self.swaps.get_mut(&handle).ok_or(-ENOENT)?;
+        Ok(swap.chain.commit(fence).is_ok())
+    }
+
+}
+
+// The raw guest present call and the firmware presenter both write packed GOP rows.
+// Never hold this mutex while waiting for the GPU or while taking GPU_BRIDGE.
+static GOP_PIXEL_WRITER: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, Copy)]
+enum PresentSource {
+    Buffer { owner: u64, handle: u32, pitch: u32, w: u32, h: u32 },
+    Swap(u32),
+    // A diagnostic owns this allocation until its present returns.
+    Gate { ptr: GpuPtr, pitch: u32, w: u32, h: u32 },
+}
+
+enum PresentStep {
+    NoFront,
+    Wait(Option<DomainChannelId>, u64),
+    Copy { staging: PinnedInfo, pages: Arc<makepad_os_nv::GpuBuf<'static, PalNvTransport>>, fence: u64, w: u32, h: u32 },
+}
+
+impl GpuBridgeState {
+    fn return_present_staging(&mut self, staging: PinnedInfo) -> Result<(), NvError> {
+        if self.staging.is_none_or(|old| old.len < staging.len) {
+            if let Some(old) = self.staging.replace(staging) { self.dev.release_pinned(old.id)?; }
+        } else {
+            self.dev.release_pinned(staging.id)?;
+        }
+        Ok(())
+    }
+
+    /// Validate the source again on each retry. Selection, submission and marking the
+    /// swap reader happen under the same lock, so no renderer or free can slip between.
+    fn issue_present(&mut self, source: PresentSource, x: u32, y: u32) -> Result<PresentStep, i32> {
+        let (ptr, pitch, w, h) = match source {
+            PresentSource::Buffer { owner, handle, pitch, w, h } => {
+                let (ptr, len) = self.owned_alloc(owner, handle)?;
+                let row = u64::from(w) * 4;
+                let span = h.checked_sub(1).and_then(|n| (u64::from(n) * u64::from(pitch)).checked_add(row));
+                if row > u64::from(pitch) || span.is_none_or(|n| n > len) { return Err(-EINVAL); }
+                let ch = self.domains.get(&owner).ok_or(-ENOENT)?.ch;
+                let f = self.dev.domain_last_fence(ch).ok_or(-ENOENT)?;
+                if self.dev.domain_completed_fence(ch).map_err(nv_errno)? < f && self.domain_fault(owner).is_none() {
+                    return Ok(PresentStep::Wait(Some(ch), f));
+                }
+                (ptr, pitch, w, h)
+            }
+            PresentSource::Swap(h) => {
+                let s = self.swaps.get_mut(&h).ok_or(-ENOENT)?;
+                let ch = self.domains.get(&s.owner).ok_or(-ENOENT)?.ch;
+                s.chain.poll(self.dev.domain_completed_fence(ch).map_err(nv_errno)?);
+                let Some(front) = s.chain.front() else { return Ok(PresentStep::NoFront) };
+                (front.ptr, front.pitch, front.w, front.h)
+            }
+            PresentSource::Gate { ptr, pitch, w, h } => (ptr, pitch, w, h),
+        };
+        if !fb_rect_ok(self.pal, x, y, w, h) { return Err(-EINVAL); }
+        let row = w.checked_mul(4).ok_or(-EINVAL)?;
+        let bytes = row as usize * h as usize;
+        let staging = match self.staging.take() {
+            Some(s) if s.len >= bytes => s,
+            old => {
+                if let Some(s) = old { self.dev.release_pinned(s.id).map_err(nv_errno)?; }
+                self.dev.alloc_pinned(bytes, 0).map_err(nv_errno)?
+            }
+        };
+        let submission = (|| {
+            let pages = self.dev.screen_readback(staging.id)?;
+            let mut pb = PushBuf::new();
+            makepad_os_nv::ce::ce_copy_2d(&mut pb, ptr.0, pitch, staging.gpu_va.0, row, row, h)?;
+            let f = self.dev.try_kernel_copy(pb)?;
+            Ok::<_, NvError>((pages, f))
+        })();
+        match submission {
+            Ok((pages, Some(fence))) => {
+                match source {
+                    PresentSource::Swap(handle) => self.swaps.get_mut(&handle).unwrap().chain.mark_read(fence),
+                    PresentSource::Buffer { owner, .. } => self.domains.get_mut(&owner).unwrap().transfer_fence = fence,
+                    PresentSource::Gate { .. } => {}
+                }
+                Ok(PresentStep::Copy { staging, pages, fence, w, h })
+            }
+            other => {
+                self.return_present_staging(staging).map_err(nv_errno)?;
+                other.map(|_| PresentStep::Wait(None, self.dev.last_fence())).map_err(nv_errno)
+            }
+        }
+    }
+}
+
+fn present_region(source: PresentSource, x: u32, y: u32) -> Result<bool, i32> {
+    let (pal, staging, pages, fence_value, w, h) = loop {
+        let (pal, step) = {
+            let mut guard = bridge();
+            let st = guard.as_mut().ok_or(-ENODEV)?;
+            let before = st.dev.fence_waits();
+            let step = st.issue_present(source, x, y);
+            WAITS_UNDER_BRIDGE.fetch_add(st.dev.fence_waits() - before, Ordering::Relaxed);
+            (st.pal, step?)
+        };
+        match step {
+            PresentStep::NoFront => return Ok(false),
+            PresentStep::Wait(ch, f) => ScreenDevice::Published.wait(ch, f).map_err(nv_errno)?,
+            PresentStep::Copy { staging, pages, fence, w, h } => break (pal, staging, pages, fence, w, h),
+        }
+    };
+    let waited = ScreenDevice::Published.wait(None, fence_value);
+    let shown = waited.and_then(|()| {
+        let _writer = GOP_PIXEL_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+        let row_bytes = w as usize * 4;
+        for r in 0..h as usize {
+            let dst = pal.fb_va as usize + 4 * ((y as usize + r) * pal.fb.stride_pixels as usize + x as usize);
+            let row = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, row_bytes) };
+            pages.buf.read(r * row_bytes, row)?;
+        }
+        fence(Ordering::SeqCst);
+        Ok(())
+    });
+    let mut guard = bridge();
+    if let Some(st) = guard.as_mut() {
+        // A reboot may already have reused the numeric pinned id in another device.
+        if st.dev.screen_readback(staging.id).is_ok_and(|p| Arc::ptr_eq(&p, &pages))
+            && (st.dev.completed_fence() >= fence_value || st.dev.fault_va().is_some()) {
+            st.return_present_staging(staging).map_err(nv_errno)?;
+        }
+        // An unreached fence keeps its destination pinned until shutdown.
+    }
+    shown.map(|()| true).map_err(nv_errno)
+}
+
+fn present_swap(handle: u32, x: u32, y: u32) -> Result<bool, String> {
+    present_region(PresentSource::Swap(handle), x, y).map_err(errno("presenting a swap chain"))
+}
+
+fn present_gate(ptr: GpuPtr, pitch: u32, x: u32, y: u32, w: u32, h: u32) -> Result<(), String> {
+    let strip = (PRESENT_STRIP_BYTES / (w as usize * 4)).max(1) as u32;
+    for start in (0..h).step_by(strip as usize) {
+        let source = PresentSource::Gate { ptr: GpuPtr(ptr.0 + u64::from(start) * u64::from(pitch)), pitch, w, h: (h - start).min(strip) };
+        present_region(source, x, y + start).map_err(errno("presenting a diagnostic surface"))?;
+    }
+    Ok(())
+}
+
+/// A diagnostic's direct target can still be a CE source when its present timed out.
+fn release_gate_target(st: &mut GpuBridgeState, ptr: GpuPtr, len: u64) -> Result<(), String> {
+    if st.dev.completed_fence() < st.dev.last_fence() && st.dev.fault_va().is_none() {
+        st.quarantined_vram.push((ptr, len));
+        return Ok(());
+    }
+    st.dev.free_vram(ptr).map_err(e)
+}
+
+/// A trusted screen producer retries on its next frame if the bridge is occupied. Polling
+/// here serves the display even on a tick where the producer has nothing to submit.
+pub(crate) fn try_screen_frame<R>(
+    action: impl FnOnce(&mut ScreenPresenter, &mut NvDevice<'_, PalNvTransport>) -> Result<Option<R>, NvError>,
+) -> Result<Option<R>, NvError> {
+    let Some(mut guard) = try_bridge() else { return Ok(None) };
+    let st = guard.as_mut().ok_or(NvError::NoDevice)?;
+    let before = st.dev.fence_waits();
+    let mut gop_work = None;
+    let result = (|| {
+        let screen = st.screen.as_ref().ok_or(NvError::NoDevice)?;
+        if Arc::strong_count(&screen.gop_writer) != 1 { return Ok(None) }
+        st.poll_presenter()?;
+        let screen = st.screen.as_mut().ok_or(NvError::NoDevice)?;
+        if screen.gop_ready {
+            let pages = st.dev.screen_readback(screen.staging.id)?;
+            gop_work = Some((screen.gop_writer.clone(), pages, FirmwarePresenter(st.pal)));
+            screen.gop_ready = false;
+            return Ok(None);
+        }
+        action(screen, &mut st.dev)
+    })();
+    WAITS_UNDER_BRIDGE.fetch_add(st.dev.fence_waits() - before, Ordering::Relaxed);
+    if let Some((writer, pages, gop)) = gop_work {
+        let _writer = writer.lock().unwrap_or_else(|e| e.into_inner());
+        drop(guard);
+        gop.present(|at, row| pages.buf.read(at, row))?;
+    }
+    result
+}
+
+/// Plain GOP output, also available when no GPU channel or VRAM target could be created.
+/// Rows are in the boot framebuffer's native packed pixel order and omit its stride padding.
+#[derive(Clone, Copy)]
+pub(crate) struct FirmwarePresenter(&'static KernelPalTable);
+
+impl FirmwarePresenter {
+    pub(crate) fn present(&self, mut write_row: impl FnMut(usize, &mut [u8]) -> Result<(), NvError>) -> Result<(), NvError> {
+        let _writer = GOP_PIXEL_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+        let pal = self.0;
+        let row_bytes = pal.fb.width as usize * 4;
+        for y in 0..pal.fb.height as usize {
+            let at = pal.fb_va as usize + y * pal.fb.stride_pixels as usize * 4;
+            let row = unsafe { std::slice::from_raw_parts_mut(at as *mut u8, row_bytes) };
+            write_row(y * row_bytes, row)?;
+        }
+        fence(Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// A selected full-screen window lends its own completed surfaces to the display.
+struct DirectWindow {
+    owner: u64,
+    window: makepad_hal::Id,
+    scratch_handle: u32,
+    scratch: Surface3d,
+    scratch_acquired: bool,
+    scratch_pending: Option<(DomainChannelId, u64)>,
+    scratch_copying: bool,
+    copying_handle: Option<u32>,
+    logged_mismatch: bool,
+    frames: VecDeque<WindowFlip>,
+    submitted: u64,
+    beat_ns: u64,
+}
+
+#[derive(Default)]
+struct WindowHandback {
+    held: Vec<u32>,
+    handback_seq: Option<u64>,
+    retiring_scratch: Option<(u64, u32, DomainChannelId, u64)>,
+}
+
+#[derive(Clone, Copy)]
+struct WindowFlip {
+    handle: u32,
+    channel: DomainChannelId,
+    render_fence: u64,
+    surface: Surface3d,
+    sequence: Option<u64>,
+}
+
+fn zero_hal_block(methods: &mut PushBuf, ptr: GpuPtr, len: u64) {
+    for offset in (0..len).step_by(makepad_os_nv::ce::CE_MAX_LINE as usize) {
+        let bytes = (len - offset).min(u64::from(makepad_os_nv::ce::CE_MAX_LINE));
+        makepad_os_nv::ce::ce_memset32(methods, ptr.0 + offset, 0, (bytes / 4) as u32);
+    }
+}
+
+pub(crate) fn select_screen_window(owner: u64, window: makepad_hal::Id, beat_ns: u64) -> Result<(), String> {
+    let _lifecycle = SCREEN_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut device = ScreenDevice::Published;
+    let (ptr, len, mode, ch) = device.section(|st| {
+        let mode = st.direct_window_mode()?;
+        let len = Surface3d::color_bytes(mode.w, mode.h, mode.format).max(QUOTA_GRAIN)
+            .checked_next_power_of_two().ok_or(NvError::VramOutOfMemory)?;
+        let sess = st.hal_sessions.get_mut(&owner)
+            .ok_or(NvError::InvalidArg("direct window owner has no open GPU session"))?;
+        if len > sess.quota - sess.used { return Err(NvError::VramOutOfMemory) }
+        let ptr = st.dev.alloc_vram(len, QUOTA_GRAIN)?;
+        sess.used += len;
+        Ok((ptr, len, mode, sess.ch))
+    }).map_err(e)?;
+    let zero = loop {
+        let step = device.section(|st| {
+            let mut methods = PushBuf::new();
+            zero_hal_block(&mut methods, ptr, len);
+            Ok((st.dev.try_kernel_copy(methods)?, st.dev.last_fence()))
+        });
+        match step {
+            Ok((Some(f), _)) => break Ok(f),
+            Ok((None, busy)) => if let Err(err) = device.wait(None, busy) { break Err(err) },
+            Err(err) => break Err(err),
+        }
+    };
+    let zero_issued = zero.as_ref().ok().copied();
+    let cleared = zero.and_then(|f| device.wait(None, f).map(|()| f));
+    device.section(|st| {
+        let setup = cleared.and_then(|zero_fence| {
+            st.direct_window_mode()?;
+            if st.hal_channel(owner)? != ch { return Err(NvError::InvalidArg("direct window owner closed before selection completed")) }
+            let scratch = Surface3d::color(ptr, mode.w, mode.h, mode.format)?;
+            st.dev.map_domain_vram(ch, ptr, len, true)?;
+            Ok((scratch, zero_fence))
+        });
+        let (scratch, zero_fence) = match setup {
+            Ok(v) => v,
+            Err(err) => {
+                let can_free = zero_issued.is_none_or(|f| st.dev.completed_fence() >= f || st.dev.fault_va().is_some());
+                if can_free {
+                    st.dev.free_vram(ptr)?;
+                    if let Some(s) = st.hal_sessions.get_mut(&owner).filter(|s| s.ch == ch) { s.used -= len; }
+                } else {
+                    st.quarantined_vram.push((ptr, len));
+                }
+                return Err(err);
+            }
+        };
+        let scratch_handle = st.handle();
+        st.hal_allocs.insert(scratch_handle, HalAllocation {
+            owner, kind: AllocKind::Buffer, ptr, len, origin: ch, owned: true, quarantined: false,
+            kernel_fence: zero_fence, display_held: false, readers: BTreeSet::new(),
+        });
+        st.screen.as_mut().unwrap().window = Some(DirectWindow {
+            owner, window, scratch_handle, scratch, scratch_acquired: false, scratch_pending: None,
+            scratch_copying: false, copying_handle: None, logged_mismatch: false,
+            frames: VecDeque::with_capacity(2), submitted: 0, beat_ns,
+        });
+        Ok(())
+    }).map_err(e)
+}
+
+pub(crate) fn window_flip_progress() -> Result<Option<(bool, u64, u64, u64)>, String> {
+    try_screen_frame(|s, dev| {
+        let submitted = s.window.as_ref().map_or(0, |w| w.submitted);
+        Ok(Some((dev.scanout_state() == ScanoutState::Live, submitted, s.front_sent, dev.flip_completed())))
+    }).map_err(e)
+}
+
+/// The trusted presenter owns the compositor targets. A selected window keeps its own
+/// mappings and lends only its completed front to the display engine.
+pub(crate) struct ScreenPresenter {
+    window: Option<DirectWindow>,
+    handback: Option<WindowHandback>,
+    chain: SwapChain,
+    channel: DomainChannelId,
+    /// Both chain buffers can be display readers if a submitted flip is late. Reserve a
+    /// separate render target at startup so fallback never allocates on a frame.
+    scratch: Surface3d,
+    state: ScanoutState,
+    firmware_only: bool,
+    acquired: Option<Surface3d>,
+    reader_done: u64,
+    front_sent: u64,
+    /// A frame in flight, retained until its render fence completes and its present is issued.
+    pending: Option<(Surface3d, u64)>,
+    /// Channel zero reads the completed image and writes all fallback destinations in one submission.
+    copy_fence: u64,
+    staging: PinnedInfo,
+    gop_queued: bool,
+    gop_ready: bool,
+    gop_writer: Arc<Mutex<()>>,
+    last_frame: Surface3d,
+    copied_bytes: u64,
+}
+
+impl ScreenPresenter {
+    fn update_state(&mut self, state: ScanoutState) {
+        if self.state != state {
+            console(match state {
+                ScanoutState::Unknown => "first display latch late; presenting to GOP and the probe surface",
+                ScanoutState::Degraded => "display latch stopped; copying completed frames to the possible scanout surfaces",
+                _ => "display latched the selected surface",
+            });
+            self.state = state;
+        }
+    }
+
+    pub(crate) fn acquire(&mut self) -> Option<Surface3d> {
+        if self.window.is_some() || self.handback.is_some() || self.pending.is_some() || self.copy_fence != 0 || self.acquired.is_some() {
+            return None;
+        }
+        self.acquired = match self.state {
+            ScanoutState::Unknown | ScanoutState::Degraded => Some(self.scratch),
+            _ => self.chain.acquire_back(self.reader_done).copied(),
+        };
+        self.acquired
+    }
+
+    pub(crate) fn try_draw(&self, dev: &mut NvDevice<'_, PalNvTransport>, methods: &PushBuf) -> Result<Option<u64>, NvError> {
+        if self.acquired.is_none() {
+            return Err(NvError::InvalidArg("screen render without an acquired target"));
+        }
+        dev.try_submit_3d_on(self.channel, methods)
+    }
+
+    pub(crate) fn commit(&mut self, target: Surface3d, fence: u64) -> Result<(), NvError> {
+        if self.acquired != Some(target) {
+            return Err(NvError::InvalidArg("screen render target is no longer available"));
+        }
+        if target != self.scratch {
+            self.chain.commit(fence)?;
+        }
+        self.acquired = None;
+        self.pending = Some((target, fence));
+        Ok(())
+    }
+
+    /// Advance the render and display timelines without waiting. A completed frame remains
+    /// pending if the display or the fallback copy channel is busy.
+    fn poll(&mut self, dev: &mut NvDevice<'_, PalNvTransport>) -> Result<(), NvError> {
+        dev.poll_events()?;
+        if dev.domain_fault_va(self.channel).is_some() {
+            return Err(NvError::Mmu("the screen render channel stopped"));
+        }
+        if self.window.is_some() { return Ok(()) }
+        if self.copy_fence != 0 {
+            if dev.fault_va().is_some() { return Err(NvError::Mmu("the screen copy channel stopped")) }
+            if dev.completed_fence() < self.copy_fence { return Ok(()) }
+            self.copy_fence = 0;
+            self.gop_ready = std::mem::take(&mut self.gop_queued);
+            if self.gop_ready {
+                self.copied_bytes += self.staging.len as u64;
+                return Ok(());
+            }
+        }
+        let render_done = dev.domain_completed_fence(self.channel)?;
+        self.chain.poll(render_done);
+        let ready = self.pending.filter(|(_, f)| *f <= render_done).map(|p| p.0);
+        let old_state = self.state;
+        let mut submitted = None;
+        if !self.firmware_only && matches!(old_state, ScanoutState::Firmware | ScanoutState::Live) {
+            let (state, done, flip) = dev.poll_scanout(ready.as_ref())?;
+            self.state = state;
+            self.reader_done = done;
+            submitted = flip;
+        } else if old_state == ScanoutState::Degraded && self.pending.is_none() && self.acquired.is_none()
+            && dev.scanout_state() == ScanoutState::Live {
+            // Fallback may have copied a scratch frame into both buffers. Re-establish
+            // exactly which chain buffer the reader owns before handing the back out.
+            if let Some(front) = self.chain.front() {
+                let (state, done, flip) = dev.poll_scanout(Some(front))?;
+                if let Some(seq) = flip {
+                    self.chain.mark_read(seq + 1);
+                    self.front_sent = seq;
+                    self.last_frame = *self.chain.front().unwrap();
+                    if let Some(hb) = self.handback.as_mut() { hb.handback_seq.get_or_insert(seq); }
+                    self.reader_done = done;
+                    self.state = state;
+                }
+            }
+        }
+        if old_state != self.state {
+            console(match self.state {
+                ScanoutState::Unknown => "first display latch late; presenting to GOP and the probe surface",
+                ScanoutState::Degraded => "display latch stopped; copying completed frames to the possible scanout surfaces",
+                _ => "display latched the compositor surface",
+            });
+        }
+        if self.handback.is_none() && self.pending.is_none() && old_state != self.state && matches!(self.state, ScanoutState::Unknown | ScanoutState::Degraded) {
+            self.pending = Some((self.last_frame, render_done));
+        }
+        let Some((front, _)) = self.pending.filter(|(_, f)| *f <= render_done) else { return Ok(()) };
+        if !self.firmware_only && matches!(self.state, ScanoutState::Live | ScanoutState::Firmware) {
+            let Some(seq) = submitted else { return Ok(()) };
+            self.chain.mark_read(seq + 1);
+            self.front_sent = seq;
+        } else {
+            let count = match self.state {
+                ScanoutState::Degraded => 2,
+                ScanoutState::Unknown => 1,
+                _ => 0,
+            };
+            let gop = self.state != ScanoutState::Degraded;
+            let Some(f) = self.queue_copy(dev, front, count, gop)? else { return Ok(()) };
+            self.copy_fence = f;
+            self.gop_queued = gop;
+        }
+        self.pending = None;
+        self.last_frame = front;
+        Ok(())
+    }
+
+    fn queue_copy(&self, dev: &mut NvDevice<'_, PalNvTransport>, front: Surface3d, chain_count: usize, gop: bool) -> Result<Option<u64>, NvError> {
+        let mut methods = PushBuf::new();
+        let row = front.w * 4;
+        let mut copy = |dst, pitch| makepad_os_nv::ce::ce_copy_2d(&mut methods, front.ptr.0, front.pitch, dst, pitch, row, front.h);
+        for dst in &self.chain.buffers()[..chain_count] {
+            if dst.ptr != front.ptr { copy(dst.ptr.0, dst.pitch)?; }
+        }
+        if gop { copy(self.staging.gpu_va.0, row)?; }
+        dev.try_kernel_copy(methods)
+    }
+
+}
+
+// Opening and retiring the trusted presenter can wait for several engines. Serialize only
+// these two lifecycle operations; a render tick and every HAL owner keep using the bridge.
+static SCREEN_LIFECYCLE: Mutex<()> = Mutex::new(());
+
+enum ScreenDevice<'a> {
+    Published,
+    // At shutdown the caller has already removed the whole bridge state from GPU_BRIDGE.
+    Owned(&'a mut GpuBridgeState),
+}
+
+impl ScreenDevice<'_> {
+    fn section<R>(&mut self, work: impl FnOnce(&mut GpuBridgeState) -> Result<R, NvError>) -> Result<R, NvError> {
+        match self {
+            Self::Owned(st) => work(st),
+            Self::Published => {
+                let mut guard = bridge();
+                let st = guard.as_mut().ok_or(NvError::NoDevice)?;
+                let before = st.dev.fence_waits();
+                let result = work(st);
+                WAITS_UNDER_BRIDGE.fetch_add(st.dev.fence_waits() - before, Ordering::Relaxed);
+                result
+            }
+        }
+    }
+
+    fn wait(&mut self, channel: Option<DomainChannelId>, fence: u64) -> Result<(), NvError> {
+        if fence == 0 { return Ok(()) }
+        let tx = TX.get().ok_or(NvError::NoDevice)?;
+        let (irq, timeout) = self.section(|st| Ok((st.dev.fence_irq_handle(), st.dev.config().rpc_timeout_ms)))?;
+        let deadline = tx.monotonic_ns() + u64::from(timeout) * 1_000_000;
+        loop {
+            let seq = tx.irq_seq(irq)?;
+            let done = self.section(|st| {
+                st.dev.poll_events()?;
+                let (done, fault) = match channel {
+                    Some(ch) => (st.dev.domain_completed_fence(ch)?, st.dev.domain_fault_va(ch)),
+                    None => (st.dev.completed_fence(), st.dev.fault_va()),
+                };
+                if done < fence && fault.is_some() { return Err(NvError::Mmu("the screen channel stopped")); }
+                Ok(done >= fence)
+            })?;
+            if done { return Ok(()) }
+            let left = deadline.saturating_sub(tx.monotonic_ns());
+            if left == 0 { return Err(NvError::GspTimeout("a screen fence")); }
+            match tx.wait_irq(irq, seq, left.div_ceil(1_000_000).min(u64::from(u32::MAX)) as u32) {
+                Ok(_) | Err(NvError::GspTimeout(_)) => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn open(&mut self) -> Result<Option<FirmwarePresenter>, NvError> {
+        let (pal, format, existing) = self.section(|st| {
+            st.dev.poll_events()?;
+            Ok((st.pal, st.screen_format(), st.screen.as_ref().map(|s| st.dev.domain_fault_va(s.channel).is_some())))
+        })?;
+        let gop = FirmwarePresenter(pal);
+        if let Some(faulted) = existing {
+            if !faulted { return Ok(None) }
+            console("render channel faulted; returning the screen to the firmware");
+            self.close()?;
+            return Ok(Some(gop));
+        }
+        let (w, h) = (pal.fb.width, pal.fb.height);
+        if !fb_rect_ok(pal, 0, 0, w, h) { return Err(NvError::InvalidArg("no packed 32-bit boot framebuffer")) }
+        if matches!(self.section(|st| Ok(st.dev.scanout_state()))?, ScanoutState::Unknown | ScanoutState::Degraded) {
+            return Err(NvError::InvalidArg("display still owns buffers from its previous session"));
+        }
+        let Some(tx) = TX.get() else { return Ok(Some(gop)) };
+        let (ch, initial) = match self.section(|st| st.dev.issue_domain_channel()) {
+            Ok(binding) => binding,
+            Err(err) => {
+                console(&format!("screen render channel unavailable ({err}); using CPU GOP"));
+                return Ok(Some(gop));
+            }
+        };
+        let mode = FirmwareMode { w, h, format };
+        let bytes = Surface3d::color_bytes(w, h, format).next_multiple_of(4096);
+        let mut allocated = Vec::new();
+        let build = (|| {
+            self.wait(Some(ch), initial)?;
+            let bind = self.section(|st| st.dev.issue_domain_3d(ch))?.ok_or(NvError::InvalidArg("idle screen channel has no bind space"))?;
+            self.wait(Some(ch), bind)?;
+            self.section(|st| {
+                st.dev.finish_domain_3d(ch)?;
+                let mut surface = || {
+                    let ptr = st.dev.alloc_vram(bytes, 4096)?;
+                    allocated.push(ptr);
+                    st.dev.map_domain_vram(ch, ptr, bytes, true)?;
+                    Surface3d::color(ptr, w, h, format)
+                };
+                let (a, b, scratch) = (surface()?, surface()?, surface()?);
+                let chain = SwapChain::new(a, b)?;
+                let offset = st.dev.bar1_offset(a.ptr).ok_or(NvError::InvalidArg("probe surface outside BAR1"))?;
+                Ok((a, chain, scratch, offset))
+            }).and_then(|(a, chain, scratch, offset)| {
+                // Snapshot a whole firmware picture before publishing the private targets.
+                {
+                    let _writer = GOP_PIXEL_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+                    for y in 0..u64::from(h) {
+                        let src = pal.fb_va + y * u64::from(pal.fb.stride_pixels) * 4;
+                        let row = unsafe { std::slice::from_raw_parts(src as *const u8, w as usize * 4) };
+                        tx.bar1_write(offset + y * u64::from(a.pitch), row)?;
+                    }
+                }
+                let staging = self.section(|st| st.dev.alloc_pinned(w as usize * h as usize * 4, 0))?;
+                Ok((chain, a, scratch, staging))
+            })
+        })();
+        let (chain, probe, scratch, staging) = match build {
+            Ok(built) => built,
+            Err(err) => {
+                self.section(|st| {
+                    let retired = st.dev.release_domain_channel(ch);
+                    for ptr in allocated {
+                        if retired.is_ok() { st.dev.free_vram(ptr)?; }
+                        else { st.quarantined_vram.push((ptr, bytes)); }
+                    }
+                    Ok(())
+                })?;
+                console(&format!("screen initialization failed ({err}); using CPU GOP"));
+                return Ok(Some(gop));
+            }
+        };
+        let (state, firmware_only) = self.section(|st| {
+            let setup = st.dev.ensure_scanout(mode);
+            if let Err(err) = &setup { console(&format!("display setup refused ({err}); using GOP")); }
+            Ok((st.dev.scanout_state(), setup.is_err()))
+        })?;
+        let mut screen = ScreenPresenter { window: None, handback: None, chain, channel: ch, scratch, state, firmware_only, acquired: None, reader_done: 0, front_sent: 0,
+            pending: None, copy_fence: 0, staging, gop_queued: false, gop_ready: false, gop_writer: Arc::new(Mutex::new(())), last_frame: probe, copied_bytes: 0 };
+        if !firmware_only {
+            let probe = (|| {
+                let target = screen.acquire().ok_or(NvError::InvalidArg("no initial display target"))?;
+                screen.commit(target, 0)?;
+                while screen.state == ScanoutState::Firmware {
+                    self.section(|st| screen.poll(&mut st.dev))?;
+                    if screen.state == ScanoutState::Firmware { tx.delay_us(100); }
+                }
+                Ok::<_, NvError>(())
+            })();
+            if let Err(err) = probe {
+                console(&format!("screen probe failed ({err}); restoring GOP"));
+                self.retire(screen, pal)?;
+                return Ok(Some(gop));
+            }
+        }
+        self.section(|st| { st.screen = Some(screen); Ok(()) })?;
+        Ok(None)
+    }
+
+    fn close(&mut self) -> Result<(), NvError> {
+        let (screen, pal) = self.section(|st| Ok((st.screen.take(), st.pal)))?;
+        if let Some(screen) = screen { self.retire(screen, pal)?; }
+        Ok(())
+    }
+
+    fn retire(&mut self, screen: ScreenPresenter, pal: &'static KernelPalTable) -> Result<(), NvError> {
+        // Once detached, no new GOP writer can start. Let an existing one complete
+        // without the bridge before issuing a final copy into the same staging pages.
+        drop(screen.gop_writer.lock().unwrap_or_else(|e| e.into_inner()));
+        let render = self.section(|st| Ok(st.dev.domain_last_fence(screen.channel).unwrap_or(0)))?;
+        let _ = self.wait(Some(screen.channel), render);
+        let done = self.section(|st| st.dev.domain_completed_fence(screen.channel))?;
+        let last = if let Some(w) = &screen.window {
+            // Dropping the lifecycle lock's bridge sections lets the guest close.
+            // Only a display-held swap surface is guaranteed to survive that close.
+            w.frames.iter().rev().find(|f| f.sequence.is_some()).map(|f| f.surface)
+                .or_else(|| screen.chain.front().copied()).unwrap_or(screen.chain.buffers()[0])
+        } else {
+            screen.pending.filter(|(_, fence)| *fence <= done).map_or(screen.last_frame, |p| p.0)
+        };
+        // A latched guest flip superseded every compositor scanout. Until a
+        // hand-back is submitted, only the guest targets may still be scanned.
+        let guest_latched = screen.window.as_ref().is_some_and(|w|
+            w.frames.iter().any(|f| f.sequence.is_some_and(|n| n <= screen.reader_done)));
+        let mut copy_fence = screen.copy_fence;
+        let copied = (|| {
+            loop {
+                let (issued, busy) = self.section(|st| Ok((screen.queue_copy(&mut st.dev, last, 0, true)?, st.dev.last_fence())))?;
+                if let Some(f) = issued { copy_fence = f; break }
+                self.wait(None, busy)?;
+            }
+            self.wait(None, copy_fence)?;
+            let pages = self.section(|st| st.dev.screen_readback(screen.staging.id))?;
+            FirmwarePresenter(pal).present(|at, row| pages.buf.read(at, row))
+        })();
+        let restored = loop {
+            match self.section(|st| st.dev.poll_release_scanout()) {
+                Ok(Some(safe)) => break Ok(safe),
+                Ok(None) => TX.get().expect("booted screen transport").delay_us(100),
+                Err(err) => break Err(err),
+            }
+        };
+        self.section(|st| {
+            let copy_safe = st.dev.completed_fence() >= copy_fence || st.dev.fault_va().is_some();
+            let retired = st.dev.release_domain_channel(screen.channel);
+            let render_safe = retired.is_ok() && copy_safe;
+            let display_safe = matches!(restored, Ok(true));
+            let mut result = copied.and(restored.map(|_| ())).and(retired);
+            let mut scratch = None;
+            if let Some(window) = screen.window {
+                scratch = Some((window.owner, window.scratch_handle));
+                if let Some(h) = window.copying_handle {
+                    result = result.and(st.release_display_alloc(h, false));
+                }
+                for frame in window.frames {
+                    result = result.and(st.release_display_alloc(frame.handle, frame.sequence.is_some() && !display_safe));
+                }
+            }
+            if let Some(hb) = screen.handback {
+                for h in hb.held { result = result.and(st.release_display_alloc(h, !display_safe)); }
+                scratch = hb.retiring_scratch.map(|(owner, h, _, _)| (owner, h));
+            }
+            if let Some((owner, h)) = scratch {
+                if let Some(a) = st.hal_allocs.get(&h).filter(|a| a.owned) {
+                    let ch = a.origin;
+                    let outstanding = st.dev.domain_last_fence(ch).unwrap_or(0);
+                    if st.dev.domain_fault_va(ch).is_some() || st.dev.domain_completed_fence(ch).is_ok_and(|done| done >= outstanding) {
+                        result = result.and(st.retire_hal_alloc(owner, h));
+                    } else {
+                        // The guest channel still owns its mapping until session teardown.
+                        result = result.and(st.release_display_alloc(h, true));
+                    }
+                }
+            }
+            if copy_safe { result = result.and(st.dev.release_pinned(screen.staging.id)); }
+            for (i, buf) in screen.chain.buffers().iter().chain([&screen.scratch]).enumerate() {
+                if render_safe && (i == 2 || display_safe || guest_latched || (i == 1 && screen.state == ScanoutState::Unknown)) {
+                    result = result.and(st.dev.free_vram(buf.ptr));
+                } else {
+                    st.quarantined_vram.push((buf.ptr, buf.byte_len()));
+                }
+            }
+            result
+        })
+    }
+}
+
+/// A plain GOP presenter is returned when render resources are unavailable.
+pub(crate) fn open_screen() -> Result<Option<FirmwarePresenter>, String> {
+    let _lifecycle = SCREEN_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    ScreenDevice::Published.open().map_err(e)
+}
+
+pub(crate) fn close_screen() -> Result<(), String> {
+    let _lifecycle = SCREEN_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    ScreenDevice::Published.close().map_err(e)
+}
+
+// =============================================================================================
+// Slice 6C: what the HAL's channel backend (`hal_nv`) asks of the bridge
+// =============================================================================================
+
+/// The bridge if no one holds it, for a caller under the HAL's lock: it never sleeps for the
+/// bridge, and it calls only the functions below that say they never wait.
+pub(crate) fn try_bridge() -> Option<MutexGuard<'static, Option<GpuBridgeState>>> {
+    match GPU_BRIDGE.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+/// The transport of the bridge's device, once a gate opened it.
+pub(crate) fn transport() -> Option<&'static PalNvTransport> {
+    TX.get()
+}
+
+pub(crate) static WAITS_UNDER_BRIDGE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy)]
+pub enum WaitChan { Kernel, Domain(u64) }
+
+#[derive(Clone, Copy)]
+pub struct Wait {
+    pub chan: WaitChan,
+    pub fence: u64,
+    pub deadline_ms: u64,
+}
+
+pub enum Step<T> { Done(T), Wait(Wait) }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AllocKind { Buffer, SampledTexture }
+
+pub enum HalOp {
+    Open { owner: u64 },
+    Alloc { owner: u64, bytes: u64, kind: AllocKind },
+    Code { owner: u64, vertex: Vec<u8>, fragment: Vec<u8> },
+    Write { owner: u64, handle: u64, at: u64, bytes: Vec<u8> },
+    Share { owner: u64, from: u64, handle: u64 },
+    Unshare { owner: u64, handle: u64 },
+    Swap { owner: u64, w: u32, h: u32 },
+    SwapFree { owner: u64, swap: u64 },
+    Free { owner: u64, handle: u64 },
+    Close { owner: u64 },
+    ReadFront { owner: u64, swap: u64 },
+}
+
+// Operation handles are 64-bit. The device table issues 32-bit handles shared with the
+// raw ABI. Reject high bits before lookup so a stale or invalid handle cannot alias one.
+fn hal_handle(value: u64) -> Result<u32, NvError> {
+    u32::try_from(value).map_err(|_| NvError::InvalidArg("invalid GPU handle"))
+}
+
+impl HalOp {
+    fn owner(&self) -> u64 {
+        match *self {
+            Self::Open { owner, .. } | Self::Alloc { owner, .. } | Self::Code { owner, .. }
+            | Self::Write { owner, .. } | Self::Share { owner, .. } | Self::Unshare { owner, .. }
+            | Self::Swap { owner, .. } | Self::SwapFree { owner, .. } | Self::Free { owner, .. }
+            | Self::Close { owner } | Self::ReadFront { owner, .. } => owner,
+        }
+    }
+}
+
+pub struct HalOpened {
+    pub chid: u32,
+    pub staging: PinnedId,
+    pub quota: u64,
+}
+
+pub enum HalOut {
+    Opened(HalOpened),
+    Alloc(u32, GpuPtr),
+    Code([(u32, GpuPtr); 2]),
+    Shared(GpuPtr),
+    Swap(u32),
+    Front(Option<(u32, u32, Vec<u8>)>),
+    Unit,
+}
+
+pub struct HalTask {
+    op: HalOp,
+    progress: HalProgress,
+}
+
+#[derive(Default)]
+struct HalProgress {
+    stage: u8,
+    waiting: Option<Wait>,
+    // Unpublished resources. A failed operation gives them all back or quarantines
+    // them when an uncompleted submission can still reach them.
+    blocks: Vec<(GpuPtr, u64)>,
+    mapped_blocks: usize,
+    scratch: Option<PinnedInfo>,
+    copy_fence: u64,
+    front: Option<Surface3d>,
+}
+
+impl HalTask {
+    pub(crate) fn new(op: HalOp) -> Self {
+        Self { op, progress: HalProgress::default() }
+    }
+
+    pub(crate) fn waiting_mut(&mut self) -> &mut Option<Wait> {
+        &mut self.progress.waiting
+    }
+}
+
+impl GpuBridgeState {
+    /// The calls that entered a fence wait so far (`NvDevice::fence_waits`).
+    pub(crate) fn fence_waits(&self) -> u64 {
+        self.dev.fence_waits()
+    }
+
+    /// The interrupt a completed fence raises (`NvDevice::fence_irq_handle`).
+    pub(crate) fn fence_irq(&self) -> u32 {
+        self.dev.fence_irq_handle()
+    }
+
+    /// VRAM blocks, pinned buffers, domain channels and page-table pages live, and the VRAM
+    /// blocks in quarantine: what a session's close gives back.
+    pub(crate) fn hal_live(&self) -> [usize; 5] {
+        [self.dev.vram_live_allocs(), self.dev.pinned_live_count(), self.dev.domain_channel_count(), self.dev.gmmu_table_pages(), self.quarantined_vram.len()]
+    }
+
+    pub(crate) fn fence_timeout_ms(&self) -> u32 {
+        self.dev.config().rpc_timeout_ms
+    }
+
+    pub(crate) fn free_host_bytes(&self) -> u64 {
+        (self.pal.free_frames)() * 4096
+    }
+
+    pub(crate) fn hal_quota(&self, host: bool) -> u64 {
+        let share = self.hal_start_free / 4;
+        if host { share.clamp(4 << 20, 256 << 20) } else { share.min(self.dev.free_vram_bytes()) }
+    }
+
+    pub(crate) fn hal_budget(&self, owner: u64) -> Option<(u64, u64)> {
+        self.hal_sessions.get(&owner).map(|s| (s.quota, s.used))
+    }
+
+    fn hal_channel(&self, owner: u64) -> Result<DomainChannelId, NvError> {
+        self.hal_sessions.get(&owner).map(|s| s.ch).ok_or(NvError::InvalidArg("no such HAL session"))
+    }
+
+    fn hal_owned(&self, owner: u64, handle: u32) -> Result<&HalAllocation, NvError> {
+        let ch = self.hal_channel(owner)?;
+        self.hal_allocs.get(&handle).filter(|a| a.owned && a.origin == ch)
+            .ok_or(NvError::InvalidArg("the allocation is not owned by this session"))
+    }
+
+    fn hal_wait(&self, chan: WaitChan, fence: u64) -> Wait {
+        let now = (self.pal.monotonic_ns)() / 1_000_000;
+        Wait { chan, fence, deadline_ms: now.saturating_add(u64::from(self.fence_timeout_ms())) }
+    }
+
+    pub fn wait_reached(&mut self, w: &Wait) -> Result<bool, NvError> {
+        fence(Ordering::Acquire);
+        match w.chan {
+            WaitChan::Kernel => {
+                if self.dev.completed_fence() >= w.fence { return Ok(true); }
+                self.dev.poll_events()?;
+                if self.dev.fault_va().is_some() { return Err(NvError::Mmu("the kernel channel stopped")); }
+            }
+            WaitChan::Domain(owner) => {
+                let ch = self.hal_channel(owner)?;
+                if self.dev.domain_completed_fence(ch)? >= w.fence { return Ok(true); }
+                if self.domain_fault(owner).is_some() { return Err(NvError::Mmu("the HAL channel stopped")); }
+            }
+        }
+        Ok(false)
+    }
+
+    fn wait_expired(&mut self, op: &HalOp, w: &Wait) -> NvError {
+        let owner = op.owner();
+        if !matches!(op, HalOp::Share { .. }) && matches!(w.chan, WaitChan::Domain(id) if id == owner) {
+            if let Err(err) = self.release_hal_session(owner) {
+                console(&format!("HAL session {owner:#x} timeout recovery: {err}"));
+            }
+        }
+        NvError::GspTimeout("a HAL fence")
+    }
+
+    /// The worker calls this once per owner each turn. Each outstanding copy owns its
+    /// staging and unpublished memory until the fence completes.
+    pub fn hal_step(&mut self, task: &mut HalTask) -> Result<Step<HalOut>, NvError> {
+        let before = self.dev.fence_waits();
+        let result = self.advance_hal_task(&task.op, &mut task.progress);
+        match &result {
+            Ok(Step::Wait(w)) => task.progress.waiting = Some(*w),
+            _ => {
+                let owner = task.op.owner();
+                self.finish_hal_scratch(owner, &mut task.progress);
+                // A failed issued write may still change a live texture header. Stop
+                // the consumer before dropping maintenance. Its target and staging
+                // remain quarantined if channel zero can still reach them.
+                let failed_write = matches!(task.op, HalOp::Write { .. }) && task.progress.copy_fence != 0;
+                let opening = matches!(task.op, HalOp::Open { .. }) && task.progress.stage > 0;
+                if result.is_err() && (failed_write || opening) {
+                    let _ = self.release_hal_session(owner);
+                } else if let Some(sess) = self.hal_sessions.get_mut(&owner) {
+                    sess.maintenance = false;
+                }
+            }
+        }
+        WAITS_UNDER_BRIDGE.fetch_add(self.dev.fence_waits() - before, Ordering::Relaxed);
+        result
+    }
+
+    fn finish_hal_scratch(&mut self, owner: u64, p: &mut HalProgress) {
+        let safe = self.dev.completed_fence() >= p.copy_fence || self.dev.fault_va().is_some();
+        if let Some(s) = p.scratch.take() {
+            if safe {
+                if let Err(err) = self.dev.release_pinned(s.id) { console(&format!("HAL pinned release: {err}")); }
+            } else {
+                console("HAL copy timed out: its DMA staging stays pinned until shutdown");
+            }
+        }
+        let ch = self.hal_channel(owner).ok();
+        for (i, (ptr, len)) in p.blocks.drain(..).enumerate() {
+            let unmapped = i >= p.mapped_blocks || ch.is_some_and(|ch| self.dev.unmap_domain_vram(ch, ptr, len).is_ok());
+            if safe && unmapped {
+                if let Err(err) = self.dev.free_vram(ptr) { console(&format!("HAL allocation rollback: {err}")); }
+                if let Some(sess) = self.hal_sessions.get_mut(&owner) { sess.used -= len; }
+            } else {
+                self.quarantined_vram.push((ptr, len));
+            }
+        }
+    }
+
+    fn advance_hal_task(&mut self, op: &HalOp, p: &mut HalProgress) -> Result<Step<HalOut>, NvError> {
+        let owner = op.owner();
+        let retiring = matches!(op, HalOp::Free { .. } | HalOp::SwapFree { .. } | HalOp::Unshare { .. } | HalOp::Close { .. });
+        if let Some(w) = p.waiting.take() {
+            match self.wait_reached(&w) {
+                Ok(true) => {}
+                Ok(false) if (self.pal.monotonic_ns)() / 1_000_000 < w.deadline_ms => return Ok(Step::Wait(w)),
+                Ok(false) if retiring && matches!(w.chan, WaitChan::Kernel) => {
+                    // The specific block's last kernel copy decides whether it can be
+                    // recycled below. Unrelated kernel work cannot pin a whole session.
+                }
+                Ok(false) => return Err(self.wait_expired(op, &w)),
+                Err(NvError::Mmu(_)) if retiring => {}
+                Err(err) => return Err(err),
+            }
+        }
+        if matches!(op, HalOp::Open { .. }) {
+            let host = owner == crate::hal_nv::owner_of(makepad_hal::session::HOST);
+            return self.open_hal_session(owner, crate::hal_nv::STAGING_BYTES, host, p);
+        }
+        if matches!(op, HalOp::Close { .. }) && !self.hal_sessions.contains_key(&owner) {
+            return Ok(Step::Done(HalOut::Unit));
+        }
+        let ch = self.hal_channel(owner)?;
+        if p.stage == 0 && (retiring || matches!(op, HalOp::Write { .. })) {
+            self.hal_sessions.get_mut(&owner).unwrap().maintenance = true;
+            let last = self.dev.domain_last_fence(ch).ok_or(NvError::NoDevice)?;
+            if self.dev.domain_completed_fence(ch)? < last && self.domain_fault(owner).is_none() {
+                return Ok(Step::Wait(self.hal_wait(WaitChan::Domain(owner), last)));
+            }
+            p.stage = 1;
+            if retiring && !matches!(op, HalOp::Unshare { .. }) {
+                let last = self.dev.last_fence();
+                if self.dev.completed_fence() < last && self.dev.fault_va().is_none() {
+                    return Ok(Step::Wait(self.hal_wait(WaitChan::Kernel, last)));
+                }
+            }
+        }
+        match op {
+            HalOp::Alloc { .. } | HalOp::Code { .. } | HalOp::Swap { .. } => self.allocate_hal_resources(op, p),
+            HalOp::Write { handle, at, bytes, .. } => {
+                let handle = hal_handle(*handle)?;
+                let a = self.hal_owned(owner, handle)?;
+                if at.checked_add(bytes.len() as u64).is_none_or(|end| end > a.len) {
+                    return Err(NvError::InvalidArg("write outside a HAL allocation"));
+                }
+                if p.copy_fence == 0 && !bytes.is_empty() {
+                    let dst = a.ptr.0 + at;
+                    if p.scratch.is_none() {
+                        let s = self.dev.alloc_pinned(bytes.len(), 0)?;
+                        p.scratch = Some(s);
+                        self.dev.pinned_write(s.id, 0, bytes)?;
+                    }
+                    let mut methods = PushBuf::new();
+                    makepad_os_nv::ce::ce_copy(&mut methods, p.scratch.unwrap().gpu_va.0, dst, bytes.len() as u64);
+                    let step = self.issue_hal_copy(methods, p)?;
+                    if p.copy_fence != 0 { self.hal_alloc_mut(handle)?.kernel_fence = p.copy_fence; }
+                    return Ok(step);
+                }
+                Ok(Step::Done(HalOut::Unit))
+            }
+            HalOp::Share { from, handle, .. } => {
+                let handle = hal_handle(*handle)?;
+                let a = self.hal_owned(*from, handle)?;
+                if a.kind != AllocKind::SampledTexture { return Err(NvError::InvalidArg("only sampled textures can be lent")); }
+                if a.origin == ch { return Err(NvError::InvalidArg("a session cannot borrow its own allocation")); }
+                let (ptr, len) = (a.ptr, a.len);
+                if !a.readers.contains(&ch) {
+                    // prepare_borrows ordered this mapping after its atlas upload.
+                    self.dev.map_domain_vram(ch, ptr, len, false)?;
+                    self.hal_alloc_mut(handle)?.readers.insert(ch);
+                }
+                Ok(Step::Done(HalOut::Shared(ptr)))
+            }
+            HalOp::Unshare { handle, .. } => {
+                let handle = hal_handle(*handle)?;
+                if let Some(a) = self.hal_allocs.get_mut(&handle).filter(|a| a.readers.contains(&ch)) {
+                    self.dev.unmap_domain_vram(ch, a.ptr, a.len)?;
+                    a.readers.remove(&ch);
+                    self.release_unused_alloc(handle)?;
+                }
+                Ok(Step::Done(HalOut::Unit))
+            }
+            HalOp::Free { handle, .. } => {
+                let handle = hal_handle(*handle)?;
+                self.retire_hal_alloc(owner, handle)?;
+                Ok(Step::Done(HalOut::Unit))
+            }
+            HalOp::SwapFree { swap, .. } => {
+                let swap = hal_handle(*swap)?;
+                let bufs = self.swaps.get(&swap).filter(|s| s.owner == owner)
+                    .ok_or(NvError::InvalidArg("not this session's swap"))?.bufs;
+                for h in bufs { self.retire_hal_alloc(owner, h)?; }
+                self.swaps.remove(&swap);
+                Ok(Step::Done(HalOut::Unit))
+            }
+            HalOp::Close { .. } => {
+                self.release_hal_session(owner)?;
+                Ok(Step::Done(HalOut::Unit))
+            }
+            HalOp::ReadFront { swap, .. } => self.read_hal_front(owner, hal_handle(*swap)?, p),
+            HalOp::Open { .. } => unreachable!(),
+        }
+    }
+
+    fn open_hal_session(&mut self, owner: u64, bytes: usize, host: bool, p: &mut HalProgress) -> Result<Step<HalOut>, NvError> {
+        if p.stage == 0 {
+            if self.domains.contains_key(&owner) { return Err(NvError::InvalidArg("a HAL owner already has a channel")); }
+            let (ch, first) = self.dev.issue_domain_channel()?;
+            let quota = self.hal_quota(host);
+            self.hal_sessions.insert(owner, HalSession { ch, quota, staging: None, used: 0, maintenance: false });
+            self.domains.insert(owner, DomainCtx { ch, last_fence: first, transfer_fence: 0, fault_va: None });
+            p.stage = 1;
+            return Ok(Step::Wait(self.hal_wait(WaitChan::Domain(owner), first)));
+        }
+        let ch = self.hal_channel(owner)?;
+        if p.stage == 1 {
+            let Some(f) = self.dev.issue_domain_3d(ch)? else {
+                return Ok(Step::Wait(self.hal_wait(WaitChan::Domain(owner), self.dev.domain_last_fence(ch).ok_or(NvError::NoDevice)?)));
+            };
+            p.stage = 2;
+            return Ok(Step::Wait(self.hal_wait(WaitChan::Domain(owner), f)));
+        }
+        self.dev.finish_domain_3d(ch)?;
+        let chid = self.dev.domain_chid(ch).ok_or(NvError::NoDevice)?;
+        let staging = self.dev.alloc_pinned(bytes, 0)?.id;
+        self.hal_sessions.get_mut(&owner).unwrap().staging = Some(staging);
+        self.dev.map_domain_pinned(ch, staging)?;
+        Ok(Step::Done(HalOut::Opened(HalOpened { chid, staging, quota: self.hal_sessions[&owner].quota })))
+    }
+
+    fn issue_hal_copy(&mut self, methods: PushBuf, p: &mut HalProgress) -> Result<Step<HalOut>, NvError> {
+        let f = match self.dev.try_kernel_copy(methods)? {
+            Some(f) => { p.copy_fence = f; f }
+            None => self.dev.last_fence(),
+        };
+        Ok(Step::Wait(self.hal_wait(WaitChan::Kernel, f)))
+    }
+
+    fn allocate_hal_resources(&mut self, op: &HalOp, p: &mut HalProgress) -> Result<Step<HalOut>, NvError> {
+        let owner = op.owner();
+        let ch = self.hal_channel(owner)?;
+        if p.blocks.is_empty() {
+            let (sizes, count) = match op {
+                HalOp::Alloc { bytes, .. } => ([*bytes, 0], 1),
+                HalOp::Code { vertex, fragment, .. } => ([vertex.len() as u64, fragment.len() as u64], 2),
+                HalOp::Swap { w, h, .. } => {
+                    if *w == 0 || *h == 0 || *w > MAX_SURFACE_DIM || *h > MAX_SURFACE_DIM { return Err(NvError::InvalidArg("invalid swap dimensions")); }
+                    ([Surface3d::color_bytes(*w, *h, self.screen_format()); 2], 2)
+                }
+                _ => unreachable!(),
+            };
+            for &bytes in &sizes[..count] {
+                if bytes == 0 { return Err(NvError::InvalidArg("zero-byte HAL allocation")); }
+                // VramAllocator uses buddy blocks. Charge the real block reserved on the card.
+                let len = bytes.max(QUOTA_GRAIN).checked_next_power_of_two().ok_or(NvError::VramOutOfMemory)?;
+                let sess = self.hal_sessions.get_mut(&owner).unwrap();
+                if len > sess.quota - sess.used {
+                    self.refused_enomem += 1;
+                    return Err(NvError::VramOutOfMemory);
+                }
+                let ptr = self.dev.alloc_vram(len, QUOTA_GRAIN)?;
+                sess.used += len;
+                p.blocks.push((ptr, len));
+            }
+            if let HalOp::Code { vertex, fragment, .. } = op {
+                let s = self.dev.alloc_pinned(vertex.len().checked_add(fragment.len()).ok_or(NvError::DmaOutOfMemory)?, 0)?;
+                p.scratch = Some(s);
+                self.dev.pinned_write(s.id, 0, vertex)?;
+                self.dev.pinned_write(s.id, vertex.len(), fragment)?;
+            }
+        }
+        if p.copy_fence == 0 {
+            let mut methods = PushBuf::new();
+            for &(ptr, len) in &p.blocks {
+                zero_hal_block(&mut methods, ptr, len);
+            }
+            if let HalOp::Code { vertex, fragment, .. } = op {
+                let src = p.scratch.unwrap().gpu_va.0;
+                makepad_os_nv::ce::ce_copy(&mut methods, src, p.blocks[0].0.0, vertex.len() as u64);
+                makepad_os_nv::ce::ce_copy(&mut methods, src + vertex.len() as u64, p.blocks[1].0.0, fragment.len() as u64);
+            }
+            return self.issue_hal_copy(methods, p);
+        }
+        let chain = if let HalOp::Swap { w, h, .. } = op {
+            let surface = |ptr| Surface3d::color(ptr, *w, *h, self.screen_format());
+            Some(SwapChain::new(surface(p.blocks[0].0)?, surface(p.blocks[1].0)?)?)
+        } else { None };
+        for &(ptr, len) in &p.blocks {
+            self.dev.map_domain_vram(ch, ptr, len, !matches!(op, HalOp::Code { .. }))?;
+            p.mapped_blocks += 1;
+        }
+        let kind = match op { HalOp::Alloc { kind, .. } => *kind, _ => AllocKind::Buffer };
+        let mut handles = [(0, GpuPtr(0)); 2];
+        for (out, (ptr, len)) in handles.iter_mut().zip(p.blocks.drain(..)) {
+            let handle = self.handle();
+            self.hal_allocs.insert(handle, HalAllocation { owner, kind, ptr, len, origin: ch, owned: true, quarantined: false, kernel_fence: p.copy_fence, display_held: false, readers: BTreeSet::new() });
+            *out = (handle, ptr);
+        }
+        let out = if let Some(chain) = chain {
+            let handle = self.handle();
+            self.swaps.insert(handle, DomainSwap { owner, chain, bufs: handles.map(|(h, _)| h) });
+            HalOut::Swap(handle)
+        } else if matches!(op, HalOp::Code { .. }) { HalOut::Code(handles) }
+        else { HalOut::Alloc(handles[0].0, handles[0].1) };
+        Ok(Step::Done(out))
+    }
+
+    fn retire_hal_alloc(&mut self, owner: u64, handle: u32) -> Result<(), NvError> {
+        let a = self.hal_owned(owner, handle)?;
+        self.dev.unmap_domain_vram(a.origin, a.ptr, a.len)?;
+        self.hal_alloc_mut(handle)?.owned = false;
+        self.release_unused_alloc(handle)
+    }
+
+    fn hal_alloc_mut(&mut self, handle: u32) -> Result<&mut HalAllocation, NvError> {
+        self.hal_allocs.get_mut(&handle).ok_or_else(|| {
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            if !LOGGED.swap(true, Ordering::Relaxed) { console(&format!("missing HAL allocation {handle}")); }
+            NvError::InvalidArg("missing HAL allocation")
+        })
+    }
+
+    fn release_display_alloc(&mut self, handle: u32, quarantine: bool) -> Result<(), NvError> {
+        if let Ok(a) = self.hal_alloc_mut(handle) {
+            a.display_held = false;
+            if quarantine && !a.quarantined {
+                a.quarantined = true;
+                let block = (a.ptr, a.len);
+                self.quarantined_vram.push(block);
+            }
+        }
+        self.release_unused_alloc(handle)
+    }
+
+    fn release_unused_alloc(&mut self, handle: u32) -> Result<(), NvError> {
+        if let Some(a) = self.hal_allocs.get(&handle).filter(|a| !a.owned && !a.display_held && a.readers.is_empty()) {
+            let charged = if a.quarantined {
+                true
+            } else if a.kernel_fence > self.dev.completed_fence() && self.dev.fault_va().is_none() {
+                self.quarantined_vram.push((a.ptr, a.len));
+                true
+            } else {
+                self.dev.free_vram(a.ptr)?;
+                false
+            };
+            let a = self.hal_allocs.remove(&handle).unwrap();
+            if !charged {
+                if let Some(sess) = self.hal_sessions.get_mut(&a.owner).filter(|s| s.ch == a.origin) { sess.used -= a.len; }
+            }
+        }
+        Ok(())
+    }
+
+    fn release_hal_session(&mut self, owner: u64) -> Result<(), NvError> {
+        self.deselect_screen_window(owner)?;
+        let Some(sess) = self.hal_sessions.remove(&owner) else { return Ok(()) };
+        self.domains.remove(&owner);
+        self.swaps.retain(|_, s| s.owner != owner);
+        let stopped = self.dev.release_domain_channel(sess.ch);
+        // An orphaned RM channel keeps every mapping, including read-only mappings of
+        // another session. Hardware channel identities survive reuse of a HAL session id.
+        let mut released = Vec::new();
+        for (&h, a) in &mut self.hal_allocs {
+            if a.owner == owner && a.origin == sess.ch && a.owned {
+                a.owned = false;
+                if stopped.is_err() {
+                    a.quarantined = true;
+                    self.quarantined_vram.push((a.ptr, a.len));
+                }
+                released.push(h);
+            }
+            if stopped.is_ok() && a.readers.remove(&sess.ch) { released.push(h); }
+        }
+        for h in released { self.release_unused_alloc(h)?; }
+        if stopped.is_ok() {
+            if let Some(id) = sess.staging { self.dev.release_pinned(id)?; }
+        }
+        stopped
+    }
+
+    fn read_hal_front(&mut self, owner: u64, handle: u32, p: &mut HalProgress) -> Result<Step<HalOut>, NvError> {
+        let ch = self.hal_channel(owner)?;
+        if p.copy_fence == 0 {
+            // A scratch render does not rotate the swap. Order the readback on
+            // channel zero after the copy that makes the new front visible.
+            if self.screen.as_ref().and_then(|s| s.window.as_ref()).is_some_and(|w| w.owner == owner && w.scratch_pending.is_some()) {
+                self.advance_window_scanout(owner)?;
+                if let Some((_, f)) = self.screen.as_ref().and_then(|s| s.window.as_ref()).and_then(|w| w.scratch_pending) {
+                    let wait = if self.dev.domain_completed_fence(ch)? < f { self.hal_wait(WaitChan::Domain(owner), f) }
+                        else { self.hal_wait(WaitChan::Kernel, self.dev.last_fence()) };
+                    return Ok(Step::Wait(wait));
+                }
+            }
+            let done = self.dev.domain_completed_fence(ch)?;
+            let swap = self.swaps.get_mut(&handle).filter(|s| s.owner == owner).ok_or(NvError::InvalidArg("not this session's swap"))?;
+            swap.chain.poll(done);
+            let Some(front) = swap.chain.front().copied() else { return Ok(Step::Done(HalOut::Front(None))) };
+            let pitch = 4 * front.w;
+            let bytes = pitch as usize * front.h as usize;
+            if p.scratch.is_none() { p.scratch = Some(self.dev.alloc_pinned(bytes, 0)?); }
+            let mut methods = PushBuf::new();
+            makepad_os_nv::ce::ce_copy_2d(&mut methods, front.ptr.0, front.pitch, p.scratch.unwrap().gpu_va.0, pitch, pitch, front.h)?;
+            let step = self.issue_hal_copy(methods, p)?;
+            if p.copy_fence != 0 {
+                let swap = self.swaps.get_mut(&handle).unwrap();
+                swap.chain.mark_read(p.copy_fence);
+                for h in swap.bufs {
+                    if let Some(a) = self.hal_allocs.get_mut(&h).filter(|a| a.ptr == front.ptr) { a.kernel_fence = p.copy_fence; }
+                }
+                p.front = Some(front);
+            }
+            return Ok(step);
+        }
+        let front = p.front.unwrap();
+        let s = p.scratch.unwrap();
+        let mut rgba = vec![0; s.len];
+        self.dev.pinned_read(s.id, 0, &mut rgba)?;
+        if matches!(front.format, SurfaceFormat::Bgra8) { rgba.chunks_exact_mut(4).for_each(|t| t.swap(0, 2)); }
+        Ok(Step::Done(HalOut::Front(Some((front.w, front.h, rgba)))))
+    }
+
+    // --- These never wait: what a frame calls under the HAL's lock ---
+
+    /// The last fence `owner`'s channel completed and where it stopped on a fault, if it did;
+    /// None while it has no channel. Never waits.
+    pub(crate) fn hal_poll(&mut self, owner: u64) -> Option<(u64, Option<u64>)> {
+        let fault = self.domain_fault(owner);
+        let ch = self.domains.get(&owner)?.ch;
+        Some((self.dev.domain_completed_fence(ch).unwrap_or(0), fault))
+    }
+
+    /// Bytes into a staging buffer, in place. Never waits.
+    pub(crate) fn hal_stage(&mut self, staging: PinnedId, offset: usize, bytes: &[u8]) -> Result<(), i32> {
+        self.dev.pinned_write(staging, offset, bytes).map_err(nv_errno)
+    }
+
+    /// `len` staged bytes to `dst` on `owner`'s own channel, ordered ahead of what it submits
+    /// next (`NvDevice::upload_on`). `Ok(None)`: no room until the GPU is done with earlier
+    /// work. Never waits, and never makes a channel.
+    pub(crate) fn hal_upload(&mut self, owner: u64, staging: PinnedId, offset: u64, dst: GpuPtr, len: u64) -> Result<Option<u64>, i32> {
+        if self.hal_sessions.get(&owner).is_some_and(|s| s.maintenance) { return Ok(None); }
+        let ch = self.domains.get(&owner).map(|c| c.ch).ok_or(-ENOENT)?;
+        let fence = self.dev.upload_on(ch, staging, offset, dst, len).map_err(nv_errno)?;
+        if let (Some(f), Some(ctx)) = (fence, self.domains.get_mut(&owner)) {
+            ctx.last_fence = ctx.last_fence.max(f);
+        }
+        Ok(fence)
+    }
+
+    pub(crate) fn hal_upload_rect(&mut self, owner: u64, staging: PinnedId, offset: usize, dst: GpuPtr, pitch: u32, row: u32, rows: u32) -> Result<Option<u64>, i32> {
+        if self.hal_sessions.get(&owner).is_some_and(|s| s.maintenance) { return Ok(None); }
+        let ctx = self.domains.get_mut(&owner).ok_or(-ENOENT)?;
+        let (base, len) = self.dev.domain_pinned_range(ctx.ch, staging).map_err(nv_errno)?;
+        if (offset as u64).checked_add(u64::from(row) * u64::from(rows)).is_none_or(|end| end > len) {
+            return Err(-EINVAL);
+        }
+        let fence = self.dev.upload_rect_on(ctx.ch, base + offset as u64, row, dst.0, pitch, row, rows).map_err(nv_errno)?;
+        if let Some(value) = fence {
+            ctx.last_fence = ctx.last_fence.max(value);
+        }
+        Ok(fence)
+    }
+
+    /// The words of 3D methods one `hal_submit` takes at most on `owner`'s channel.
+    pub(crate) fn hal_submit_words(&self, owner: u64) -> Result<usize, i32> {
+        let ch = self.domains.get(&owner).map(|c| c.ch).ok_or(-ENOENT)?;
+        self.dev.domain_3d_submit_words(ch).map_err(nv_errno)
+    }
+
+    /// 3D methods on `owner`'s own channel behind one doorbell (`NvDevice::try_submit_3d_on`).
+    /// `Ok(None)`: no room until the GPU is done with earlier work. Never waits.
+    pub(crate) fn hal_submit(&mut self, owner: u64, methods: &PushBuf) -> Result<Option<u64>, i32> {
+        if self.hal_sessions.get(&owner).is_some_and(|s| s.maintenance) { return Ok(None); }
+        let ch = self.domains.get(&owner).map(|c| c.ch).ok_or(-ENOENT)?;
+        let fence = self.dev.try_submit_3d_on(ch, methods).map_err(nv_errno)?;
+        if let (Some(f), Some(ctx)) = (fence, self.domains.get_mut(&owner)) {
+            ctx.last_fence = ctx.last_fence.max(f);
+        }
+        Ok(fence)
+    }
+
+    /// The frames `owner`'s swap chains have shown, each chain told what its channel has
+    /// completed first. Never waits.
+    pub(crate) fn hal_flips(&mut self, owner: u64) -> u64 {
+        let Some(ch) = self.domains.get(&owner).map(|c| c.ch) else { return 0 };
+        let done = self.dev.domain_completed_fence(ch).unwrap_or(0);
+        let mut flips = 0;
+        for swap in self.swaps.values_mut().filter(|s| s.owner == owner) {
+            swap.chain.poll(done);
+            flips += swap.chain.flips();
+        }
+        flips
+    }
+
+    fn direct_window_mode(&self) -> Result<Surface3d, NvError> {
+        let s = self.screen.as_ref().ok_or(NvError::NoDevice)?;
+        if s.state != ScanoutState::Live || self.dev.scanout_state() != ScanoutState::Live ||
+            s.window.is_some() || s.handback.is_some() || s.pending.is_some() || s.acquired.is_some() ||
+            s.copy_fence != 0 || s.gop_queued || s.gop_ready {
+            return Err(NvError::InvalidArg("display unavailable for direct window scanout"));
+        }
+        Ok(s.chain.buffers()[0])
+    }
+
+    pub(crate) fn acquire_window_target(&mut self, owner: u64, window: makepad_hal::Id, swap: u32) -> Result<Option<Surface3d>, i32> {
+        if let Some(back) = self.swap_acquire(owner, swap)? { return Ok(Some(back)) }
+        let Some(s) = &mut self.screen else { return Ok(None) };
+        let Some(w) = s.window.as_mut().filter(|w| (w.owner, w.window) == (owner, window)) else { return Ok(None) };
+        let mode = self.swaps.get(&swap).ok_or(-ENOENT)?.chain.buffers()[0];
+        if matches!(s.state, ScanoutState::Degraded | ScanoutState::Unknown) && s.copy_fence == 0 &&
+            !w.scratch_acquired && w.scratch_pending.is_none() && !w.scratch_copying &&
+            (mode.w, mode.h, mode.format) == (w.scratch.w, w.scratch.h, w.scratch.format) {
+            w.scratch_acquired = true;
+            return Ok(Some(w.scratch));
+        }
+        Ok(None)
+    }
+
+    // A partially submitted frame may resume after the presenter was closed or deselected.
+    pub(crate) fn window_target_active(&self, owner: u64, swap: u32, surface: Surface3d) -> bool {
+        self.swaps.get(&swap).is_some_and(|s| s.owner == owner && s.chain.buffers().contains(&surface)) ||
+            self.screen.as_ref().and_then(|s| s.window.as_ref())
+                .is_some_and(|w| w.owner == owner && w.scratch_acquired && w.scratch == surface)
+    }
+
+    pub(crate) fn swap_cancel(&mut self, owner: u64, surface: Surface3d) {
+        if let Some(w) = self.screen.as_mut().and_then(|s| s.window.as_mut()).filter(|w| w.owner == owner && w.scratch == surface) {
+            w.scratch_acquired = false;
+        }
+    }
+
+    pub(crate) fn commit_window_target(&mut self, owner: u64, window: makepad_hal::Id, swap: u32, surface: Surface3d, fence: u64) -> Result<bool, NvError> {
+        if let Some(w) = self.screen.as_mut().and_then(|s| s.window.as_mut()).filter(|w| (w.owner, w.window) == (owner, window) && w.scratch == surface) {
+            if !w.scratch_acquired { return Ok(false) }
+            let ch = self.hal_sessions.get(&owner).ok_or(NvError::NoDevice)?.ch;
+            w.scratch_acquired = false;
+            w.scratch_pending = Some((ch, fence));
+            return Ok(true);
+        }
+        let committed = self.swap_commit(owner, swap, fence);
+        if committed != Ok(false) { self.queue_window_flip(owner, window, swap, surface, fence)?; }
+        Ok(committed == Ok(true))
+    }
+
+    fn queue_window_flip(&mut self, owner: u64, window: makepad_hal::Id, swap: u32, surface: Surface3d, render_fence: u64) -> Result<(), NvError> {
+        let Some(w) = self.screen.as_mut().and_then(|s| s.window.as_mut()).filter(|w| (w.owner, w.window) == (owner, window)) else { return Ok(()) };
+        let mode = w.scratch;
+        if (surface.w, surface.h, surface.format) == (mode.w, mode.h, mode.format) {
+            if let Some(chain) = self.swaps.get(&swap).filter(|s| s.owner == owner) {
+                for handle in chain.bufs {
+                    if let Some(a) = self.hal_allocs.get_mut(&handle).filter(|a| a.ptr == surface.ptr && a.owner == owner && a.owned) {
+                        a.display_held = true;
+                        w.frames.push_back(WindowFlip { handle, channel: a.origin, surface, render_fence, sequence: None });
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        if !w.logged_mismatch {
+            w.logged_mismatch = true;
+            console("selected window no longer has a matching display surface; returning to the compositor");
+        }
+        self.deselect_screen_window(owner)
+    }
+
+    fn deselect_screen_window(&mut self, owner: u64) -> Result<(), NvError> {
+        let Some(s) = self.screen.as_mut() else { return Ok(()) };
+        if !s.window.as_ref().is_some_and(|w| w.owner == owner) { return Ok(()) }
+        let w = s.window.take().unwrap();
+        // last_frame must remain readable even if the guest closes before the next tick.
+        s.last_frame = w.frames.iter().rev().find(|f| f.sequence.is_some()).map(|f| f.surface)
+            .or_else(|| s.chain.front().copied()).unwrap_or(s.chain.buffers()[0]);
+        let hb = s.handback.get_or_insert_with(WindowHandback::default);
+        hb.held.extend(w.frames.iter().filter(|f| f.sequence.is_some()).map(|f| f.handle));
+        if let Some(a) = self.hal_allocs.get(&w.scratch_handle) {
+            // Includes work issued before a partial frame was cancelled. A resumed
+            // submit checks window_target_active before touching a revoked target.
+            let fence = self.dev.domain_last_fence(a.origin).unwrap_or(0);
+            hb.retiring_scratch = Some((owner, w.scratch_handle, a.origin, fence));
+        }
+        for h in w.copying_handle.into_iter().chain(w.frames.into_iter().filter(|f| f.sequence.is_none()).map(|f| f.handle)) {
+            self.release_display_alloc(h, false)?;
+        }
+        self.poll_window_handback()
+    }
+
+    fn poll_window_handback(&mut self) -> Result<(), NvError> {
+        let Some(s) = self.screen.as_mut() else { return Ok(()) };
+        let Some(hb) = s.handback.as_mut() else { return Ok(()) };
+        let mut release = Vec::new();
+        if hb.handback_seq.is_some_and(|n| self.dev.flip_completed() >= n) {
+            release = std::mem::take(&mut hb.held);
+        } else if !hb.held.is_empty() && hb.handback_seq.is_none() && s.state == ScanoutState::Live &&
+            s.copy_fence == 0 && s.pending.is_none() && s.acquired.is_none() {
+            let target = s.chain.front().copied().unwrap_or(s.chain.buffers()[0]);
+            let (state, done, flip) = self.dev.poll_scanout(Some(&target))?;
+            s.reader_done = done;
+            if state == ScanoutState::Live {
+                if let Some(seq) = flip {
+                    hb.handback_seq = Some(seq);
+                    s.front_sent = seq;
+                    s.chain.mark_read(seq + 1);
+                    s.last_frame = target;
+                }
+            }
+            s.update_state(state);
+        }
+        let s = self.screen.as_mut().unwrap();
+        let hb = s.handback.as_mut().unwrap();
+        let retire = hb.retiring_scratch.filter(|&(_, h, ch, fence)| {
+            self.hal_allocs.get(&h).is_none_or(|a| !a.owned) ||
+                ((self.dev.domain_completed_fence(ch).is_ok_and(|done| done >= fence) || self.dev.domain_fault_va(ch).is_some())
+                && (self.dev.completed_fence() >= s.copy_fence || self.dev.fault_va().is_some()))
+        });
+        if retire.is_some() { hb.retiring_scratch = None; }
+        if hb.held.is_empty() && hb.retiring_scratch.is_none() { s.handback = None; }
+        for h in release { self.release_display_alloc(h, false)?; }
+        if let Some((owner, h, _, _)) = retire {
+            if self.hal_allocs.get(&h).is_some_and(|a| a.owned) { self.retire_hal_alloc(owner, h)?; }
+        }
+        Ok(())
+    }
+
+    fn poll_presenter(&mut self) -> Result<(), NvError> {
+        let s = self.screen.as_mut().ok_or(NvError::NoDevice)?;
+        s.poll(&mut self.dev)?;
+        self.poll_window_flip()?;
+        self.poll_window_handback()
+    }
+
+    pub(crate) fn advance_window_scanout(&mut self, owner: u64) -> Result<(), NvError> {
+        if self.screen.as_ref().is_some_and(|s| s.handback.is_some() || s.window.as_ref().is_some_and(|w| w.owner == owner)) {
+            self.poll_presenter()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn window_scanout_interval(&self, owner: u64) -> Option<u64> {
+        let s = self.screen.as_ref()?;
+        let w = s.window.as_ref().filter(|w| w.owner == owner)?;
+        let pending = w.scratch_pending.is_some() || w.scratch_copying || s.copy_fence != 0 ||
+            w.frames.len() > 1 || w.frames.front().is_some_and(|f| f.sequence.is_none_or(|n| n > self.dev.flip_completed()));
+        pending.then_some(w.beat_ns)
+    }
+
+    /// The guest renders on its own channel. Only a later display latch releases
+    /// a scanned target; a fallback copy instead releases its source at the CE fence.
+    fn poll_window_flip(&mut self) -> Result<(), NvError> {
+        let Some(s) = self.screen.as_mut() else { return Ok(()) };
+        let Some(w) = s.window.as_ref() else { return Ok(()) };
+        let owner = w.owner;
+        let Some(ch) = self.hal_sessions.get(&owner).map(|s| s.ch) else { return self.deselect_screen_window(owner) };
+        let Ok(render_done) = self.dev.domain_completed_fence(ch) else { return self.deselect_screen_window(owner) };
+        if self.dev.domain_fault_va(ch).is_some() { return self.deselect_screen_window(owner) }
+        let (state, done, _) = self.dev.poll_scanout(None)?;
+        s.reader_done = done;
+        // A late latch may recover during a fallback render or copy. Finish that
+        // frame before re-establishing the direct reader and releasing buffers.
+        let recovering = s.state == ScanoutState::Degraded && state == ScanoutState::Live;
+        if !recovering { s.update_state(state); }
+        let w = s.window.as_mut().unwrap();
+        if s.copy_fence != 0 {
+            if self.dev.fault_va().is_some() { return Err(NvError::Mmu("the screen copy channel stopped")) }
+            if self.dev.completed_fence() < s.copy_fence { return Ok(()) }
+            s.copy_fence = 0;
+            w.scratch_copying = false;
+            s.gop_ready |= std::mem::take(&mut s.gop_queued);
+            if let Some(h) = w.copying_handle.take() { return self.release_display_alloc(h, false) }
+        }
+        let can_flip = s.state == ScanoutState::Live ||
+            (recovering && !w.scratch_acquired && w.scratch_pending.is_none());
+        if can_flip && w.frames.get(1).and_then(|f| f.sequence).is_some_and(|n| done >= n) {
+            let h = w.frames.pop_front().unwrap().handle;
+            return self.release_display_alloc(h, false);
+        }
+        let unsent = w.frames.iter().position(|f| f.sequence.is_none());
+        let ready = unsent.filter(|&i| w.frames[i].channel == ch && render_done >= w.frames[i].render_fence);
+        if can_flip {
+            let index = ready.or_else(|| (recovering && w.frames.front().is_some_and(|f| f.sequence.is_some())).then_some(0));
+            let Some(i) = index else { return Ok(()) };
+            let frame = &mut w.frames[i];
+            let (state, done, flip) = self.dev.poll_scanout(Some(&frame.surface))?;
+            s.reader_done = done;
+            if let Some(seq) = flip {
+                if frame.sequence.is_none() { w.submitted += 1; }
+                frame.sequence = Some(seq);
+                s.front_sent = seq;
+                s.last_frame = frame.surface;
+            }
+            s.update_state(state);
+            if state == ScanoutState::Live { return Ok(()) }
+        }
+        let w = s.window.as_mut().unwrap();
+        if !matches!(s.state, ScanoutState::Unknown | ScanoutState::Degraded) || s.gop_ready { return Ok(()) }
+        // An older queued swap precedes any render into scratch.
+        let (src, handle) = if let Some(i) = ready {
+            (w.frames[i].surface, w.frames[i].handle)
+        } else if unsent.is_none() && w.scratch_pending.is_some_and(|(channel, f)| channel == ch && render_done >= f) {
+            (w.scratch, w.scratch_handle)
+        } else { return Ok(()) };
+        let mut methods = PushBuf::new();
+        let mut copies = 0;
+        let mut copy = |dst, pitch| {
+            copies += 1;
+            makepad_os_nv::ce::ce_copy_2d(&mut methods, src.ptr.0, src.pitch, dst, pitch, src.w * 4, src.h)
+        };
+        for frame in w.frames.iter().filter(|f| f.sequence.is_some() && f.surface.ptr != src.ptr) {
+            copy(frame.surface.ptr.0, frame.surface.pitch)?;
+        }
+        let gop = s.state == ScanoutState::Unknown;
+        if gop { copy(s.staging.gpu_va.0, src.w * 4)?; }
+        if copies == 0 {
+            if let Some(i) = ready {
+                w.frames.remove(i);
+                return self.release_display_alloc(handle, false);
+            }
+            w.scratch_pending = None;
+            return Ok(());
+        }
+        if let Some(f) = self.dev.try_kernel_copy(methods)? {
+            if let Some(i) = ready {
+                w.frames.remove(i);
+                w.copying_handle = Some(handle);
+            } else {
+                w.scratch_pending = None;
+                w.scratch_copying = true;
+            }
+            s.copy_fence = f;
+            s.gop_queued = gop;
+            s.last_frame = src;
+            s.copied_bytes += u64::from(src.w) * u64::from(src.h) * 4 * copies;
+            for h in w.frames.iter().filter(|dst| dst.sequence.is_some()).map(|dst| dst.handle).chain([handle]) {
+                if let Some(a) = self.hal_allocs.get_mut(&h) { a.kernel_fence = f; }
+            }
+        }
+        Ok(())
+    }
+}
+
+// =============================================================================================
+// Slice 4A: the window manager's GPU compositor
+// =============================================================================================
+
+/// A window's content where its surface shows nothing (the value of
+/// `os/makepad_os/wm/src/compositor.rs`).
+const WM_CONTENT_EMPTY: u32 = 0x0018_1818;
+/// The scene's operation kinds (`os/makepad_os/wm/src/surface.rs`).
+pub(crate) const WM_OP_FILL: u32 = 1;
+pub(crate) const WM_OP_BLIT_SURFACE: u32 = 2;
+pub(crate) const WM_OP_BLIT_CHROME: u32 = 3;
+
+/// Where the pixels of one compositor operation come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WmSrc {
+    /// None (a fill, or a window with nothing to show: `CONTENT_EMPTY` is drawn).
+    Empty,
+    /// A domain's VRAM buffer as its surface recorded it (`commit_gpu`): checked against the
+    /// bridge's books again every frame, under the bridge's lock.
+    Vram { owner: u64, handle: u32, va: u64, pitch: u32 },
+    /// This frame's upload atlas from `offset`, rows `pitch` bytes apart (a CPU surface's
+    /// pixels, or the window manager's chrome).
+    Atlas { offset: u64, pitch: u32 },
+}
+
+/// One operation of a scene, its source resolved by `wm_bridge`. Rectangles in screen pixels.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WmComposeOp {
+    pub kind: u32,
+    pub src: WmSrc,
+    pub src_x: u32,
+    pub src_y: u32,
+    pub dst_x: u32,
+    pub dst_y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub color: u32,
+    pub alpha: u32,
+}
+
+/// The compositor's running counts (`mkp_wm_gpu_stats`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WmGpuCounts {
+    pub frames_composed: u64,
+    pub graph_replays: u64,
+    pub graph_rebuilds: u64,
+    pub doorbells: u64,
+    pub gpu_surface_blits: u64,
+    pub blend_dispatches: u64,
+    pub fill_dispatches: u64,
+    pub vram_live_allocs: u64,
+}
+
+/// The graph of the current scene and what it reads.
+struct CachedGraph {
+    hash: Option<u64>,
+    graph: NvGraph,
+    /// The domain buffers it reads: freeing one invalidates the cached commands.
+    reads: Vec<u64>,
+    gpu_blits: u64,
+    blends: u64,
+    fills: u64,
+}
+
+/// Which engine an operation runs on: work on one engine is ordered, a switch between them
+/// needs a barrier.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Engine {
+    Copy,
+    Compute,
+}
+
+/// The composited desktop in VRAM, the pinned memory a frame moves through, the two kernels,
+/// and the graph of the current scene.
+struct GpuCompositor {
+    fb_w: u32,
+    fb_h: u32,
+    vram_fb: GpuPtr,
+    /// CPU surfaces' pixels and the chrome of a frame, written by the CPU before the replay.
+    atlas: PinnedInfo,
+    /// Where the graph's last copy puts the frame for the CPU to read back.
+    scanout: PinnedInfo,
+    /// The whole frame fits `scanout` (the graph copies it); else the dirty rows go in strips.
+    scanout_in_graph: bool,
+    fill: (PipelineId, ComputeLayout),
+    blend: (PipelineId, ComputeLayout),
+    graph: Option<CachedGraph>,
+    counts: WmGpuCounts,
+    /// The resolved operations of the frame being composed (kept, not made per frame).
+    resolved: Vec<WmComposeOp>,
+}
+
+/// `a` and `b` (`x, y, w, h`) overlap.
+fn rects_meet(a: [u32; 4], b: [u32; 4]) -> bool {
+    a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+}
+
+/// Inserts a barrier where one is needed before an operation on `engine` that writes (and
+/// a blend also reads) `rect`: after work of the other engine, or after compute work that
+/// touched the same pixels.
+struct Hazards {
+    engine: Option<Engine>,
+    written: Vec<[u32; 4]>,
+}
+
+impl Hazards {
+    fn before(&mut self, cb: &mut NvCmdBuffer, engine: Engine, rect: [u32; 4]) {
+        let need = match self.engine {
+            None => false,
+            Some(e) if e != engine => true,
+            Some(_) => engine == Engine::Compute && self.written.iter().any(|&w| rects_meet(w, rect)),
+        };
+        if need {
+            cb.barrier_all();
+            self.written.clear();
+        }
+        self.engine = Some(engine);
+        self.written.push(rect);
+    }
+}
+
+/// The byte just past what a `w x h` read at `(x, y)` of rows `pitch` apart touches (in u64:
+/// no sum of the u32 inputs wraps).
+fn read_span(x: u32, y: u32, w: u32, h: u32, pitch: u32) -> Option<u64> {
+    let last_row = (u64::from(y) + u64::from(h)).checked_sub(1)?;
+    last_row.checked_mul(u64::from(pitch))?.checked_add((u64::from(x) + u64::from(w)) * 4)
+}
+
+impl GpuBridgeState {
+    /// Rebuild before another replay. The compositor owns and retires the old
+    /// graph in its usual replacement path, including if this VA is reused.
+    fn forget_graph_reading(&mut self, ptr: GpuPtr) {
+        if let Some(graph) = self.compositor.as_mut().and_then(|c| c.graph.as_mut()) {
+            if graph.reads.contains(&ptr.0) { graph.hash = None; }
+        }
+    }
+
+    /// The compositor set up for a `fb_w x fb_h` screen with its two kernels (decoded from
+    /// their containers).
+    fn init_compositor(&mut self, fb_w: u32, fb_h: u32, fill: &GateKernel, blend: &GateKernel) -> Result<String, String> {
+        ensure(self.compositor.is_none(), || "the compositor is up already".into())?;
+        let fb_bytes = u64::from(fb_w) * u64::from(fb_h) * 4;
+        ensure(fb_w > 0 && fb_h > 0 && fb_w <= 1 << 14 && fb_h <= 1 << 14, || format!("a {fb_w}x{fb_h} screen"))?;
+        let mut ids: Vec<PipelineId> = Vec::new();
+        let mut made = || -> Result<GpuCompositor, String> {
+            let mut pipe = |dev: &mut NvDevice<'static, PalNvTransport>, k: &GateKernel| -> Result<(PipelineId, ComputeLayout), String> {
+                let kernel = dev.upload_kernel_binary(&k.bin).map_err(e)?;
+                let id = dev.register_kernel(kernel);
+                ids.push(id);
+                Ok((id, k.layout.clone()))
+            };
+            let fill = pipe(&mut self.dev, fill)?;
+            let blend = pipe(&mut self.dev, blend)?;
+            let vram_fb = self.dev.alloc_vram(fb_bytes, 4096).map_err(e)?;
+            let atlas = match self.dev.alloc_pinned(PRESENT_STRIP_BYTES, 0) {
+                Ok(a) => a,
+                Err(err) => {
+                    let _ = self.dev.free_vram(vram_fb);
+                    return Err(e(err));
+                }
+            };
+            let scanout = match self.dev.alloc_pinned(PRESENT_STRIP_BYTES, 0) {
+                Ok(s) => s,
+                Err(err) => {
+                    let _ = self.dev.free_pinned(atlas.id);
+                    let _ = self.dev.free_vram(vram_fb);
+                    return Err(e(err));
+                }
+            };
+            Ok(GpuCompositor {
+                fb_w,
+                fb_h,
+                vram_fb,
+                atlas,
+                scanout,
+                scanout_in_graph: fb_bytes <= PRESENT_STRIP_BYTES as u64,
+                fill,
+                blend,
+                graph: None,
+                counts: WmGpuCounts::default(),
+                resolved: Vec::with_capacity(128),
+            })
+        };
+        let c = match made() {
+            Ok(c) => c,
+            Err(why) => {
+                for id in ids {
+                    let _ = self.dev.unregister_kernel(id);
+                }
+                return Err(why);
+            }
+        };
+        let detail = format!(
+            "a {fb_w}x{fb_h} desktop in VRAM at {:#x}, a {} KiB upload atlas and a {} KiB scanout buffer pinned, scanout {}",
+            c.vram_fb.0,
+            c.atlas.len >> 10,
+            c.scanout.len >> 10,
+            if c.scanout_in_graph { "in the graph" } else { "in strips" }
+        );
+        self.compositor = Some(c);
+        Ok(detail)
+    }
+
+    /// The compositor's graph, kernels, VRAM and pinned memory, all given back (nothing when it
+    /// is not up).
+    fn shutdown_compositor(&mut self) -> Result<(), String> {
+        let Some(mut c) = self.compositor.take() else { return Ok(()) };
+        if self.unready_reads > 0 {
+            console(&format!("compositor: {} reads of a domain's buffer over {} frames found its channel still drawing (read as it was, no frame waited)", self.unready_reads, c.counts.frames_composed));
+        }
+        let mut r: Result<(), String> = Ok(());
+        let mut keep = |what: &str, x: Result<(), NvError>| {
+            if let Err(err) = x {
+                if r.is_ok() {
+                    r = Err(format!("compositor shutdown: {what}: {err}"));
+                }
+            }
+        };
+        if let Some(g) = c.graph.take() {
+            keep("the graph", self.dev.free_graph(g.graph));
+        }
+        keep("wm_fill_rect", self.dev.unregister_kernel(c.fill.0));
+        keep("wm_blend_rect", self.dev.unregister_kernel(c.blend.0));
+        keep("the desktop", self.dev.free_vram(c.vram_fb));
+        keep("the atlas", self.dev.free_pinned(c.atlas.id));
+        keep("the scanout buffer", self.dev.free_pinned(c.scanout.id));
+        r
+    }
+
+    /// One frame: `ops` in painter's order with `atlas` (the chrome and the CPU surfaces'
+    /// pixels) into the desktop in VRAM, by replaying the scene's graph (one doorbell) or
+    /// building it when the scene changed; then the `dirty` rectangle (`x, y, w, h`) of the
+    /// result read back into `out` (rows `w * 4` bytes apart).
+    fn wm_compose(&mut self, ops: &[WmComposeOp], atlas: &[u8], dirty: [u32; 4], out: &mut Vec<u8>) -> Result<(), i32> {
+        let mut c = self.compositor.take().ok_or(-ENODEV)?;
+        let bells = TX.get().map_or(0, |tx| tx.doorbells());
+        let r = self.compose_with(&mut c, ops, atlas, dirty, out);
+        c.counts.doorbells += TX.get().map_or(0, |tx| tx.doorbells()) - bells;
+        self.compositor = Some(c);
+        r
+    }
+
+    /// Whether everything `owner`'s own channel was given is done (it draws on another channel,
+    /// with fences of its own) and it did not stop on a GPU MMU fault. A look, never a wait: a
+    /// frame asks this under the bridge's lock, where a wait for one domain's work would hold
+    /// up the desktop and every other domain's GPU call for as long as that domain likes. Cost:
+    /// one read of its semaphore; GSP-RM's events are taken only when its newest fence is not
+    /// done (to tell a fault from work in flight).
+    fn domain_ready(&mut self, owner: u64) -> bool {
+        let Some((ch, last, faulted)) = self.domains.get(&owner).map(|c| (c.ch, c.last_fence, c.fault_va.is_some())) else { return true };
+        if faulted {
+            return false;
+        }
+        if self.dev.domain_completed_fence(ch).is_ok_and(|done| done >= last) {
+            return true;
+        }
+        self.domain_fault(owner);
+        false
+    }
+
+    /// Whether `owner`'s channel stopped on a GPU MMU fault, as far as the bridge has seen.
+    fn domain_stopped(&self, owner: u64) -> bool {
+        self.domains.get(&owner).is_some_and(|c| c.fault_va.is_some())
+    }
+
+    fn compose_with(&mut self, c: &mut GpuCompositor, ops: &[WmComposeOp], atlas: &[u8], dirty: [u32; 4], out: &mut Vec<u8>) -> Result<(), i32> {
+        let [dx, dy, dw, dh] = dirty;
+        if atlas.len() > c.atlas.len {
+            return Err(-ENOSPC);
+        }
+        if dx.checked_add(dw).is_none_or(|r| r > c.fb_w) || dy.checked_add(dh).is_none_or(|b| b > c.fb_h) {
+            return Err(-EINVAL);
+        }
+        // 1. Every source checked; a domain buffer gone since its commit shows CONTENT_EMPTY.
+        c.resolved.clear();
+        for op in ops {
+            let fits = op.width > 0 && op.height > 0 && op.dst_x.checked_add(op.width).is_some_and(|r| r <= c.fb_w) && op.dst_y.checked_add(op.height).is_some_and(|b| b <= c.fb_h);
+            if !fits || op.alpha > 255 || !matches!(op.kind, WM_OP_FILL | WM_OP_BLIT_SURFACE | WM_OP_BLIT_CHROME) {
+                return Err(-EINVAL);
+            }
+            let empty = WmComposeOp { kind: WM_OP_FILL, src: WmSrc::Empty, color: WM_CONTENT_EMPTY, alpha: 255, ..*op };
+            let resolved = match op.src {
+                _ if op.kind == WM_OP_FILL => WmComposeOp { src: WmSrc::Empty, ..*op },
+                WmSrc::Empty => empty,
+                WmSrc::Vram { owner, handle, va, pitch } => {
+                    let live = self.domains.contains_key(&owner) && self.allocs.get(&handle).is_some_and(|a| {
+                        a.owner == owner && a.ptr.0 == va && pitch % 4 == 0 && read_span(op.src_x, op.src_y, op.width, op.height, pitch).is_some_and(|end| end <= a.len)
+                    });
+                    let ready = live && self.domain_ready(owner);
+                    if !live || self.domain_stopped(owner) {
+                        empty
+                    } else {
+                        // A domain still drawing keeps its window: the frame reads its buffer
+                        // as it is (its last picture, where the work in flight has not written
+                        // yet) instead of waiting for it or blanking it. A blank would also be
+                        // a new scene: a graph built for it and another when the work is done.
+                        if !ready {
+                            self.unready_reads += 1;
+                        }
+                        *op
+                    }
+                }
+                WmSrc::Atlas { offset, pitch } => {
+                    let inside = pitch % 4 == 0 && read_span(op.src_x, op.src_y, op.width, op.height, pitch).and_then(|n| n.checked_add(offset)).is_some_and(|end| end <= atlas.len() as u64);
+                    if !inside {
+                        return Err(-EINVAL);
+                    }
+                    *op
+                }
+            };
+            c.resolved.push(resolved);
+        }
+        // 2. This frame's pixels where the graph reads them.
+        if !atlas.is_empty() {
+            self.dev.pinned_write(c.atlas.id, 0, atlas).map_err(nv_errno)?;
+        }
+        // 3. The graph: everything its commands bake in goes into the hash.
+        let mut hash = fnv(fnv(FNV_OFFSET, u64::from(c.fb_w) << 32 | u64::from(c.fb_h)), c.resolved.len() as u64);
+        for op in &c.resolved {
+            let (tag, addr, pitch) = match op.src {
+                WmSrc::Empty => (0, 0, 0),
+                WmSrc::Vram { va, pitch, .. } => (1, va, pitch),
+                WmSrc::Atlas { offset, pitch } => (2, offset, pitch),
+            };
+            for v in [u64::from(op.kind) << 32 | tag, addr, u64::from(pitch) << 32 | u64::from(op.color), u64::from(op.src_x) << 32 | u64::from(op.src_y), u64::from(op.dst_x) << 32 | u64::from(op.dst_y), u64::from(op.width) << 32 | u64::from(op.height), u64::from(op.alpha)] {
+                hash = fnv(hash, v);
+            }
+        }
+        if c.graph.as_ref().is_some_and(|g| g.hash == Some(hash)) {
+            c.counts.graph_replays += 1;
+        } else {
+            if let Some(old) = c.graph.take() {
+                self.dev.free_graph(old.graph).map_err(nv_errno)?;
+            }
+            let built = self.build_graph(c, hash).map_err(|err| {
+                console(&format!("compositor: the scene's graph was not built: {err}"));
+                nv_errno(err)
+            })?;
+            c.graph = Some(built);
+            c.counts.graph_rebuilds += 1;
+        }
+        let g = c.graph.as_ref().ok_or(-EIO)?;
+        let f = self.dev.launch_graph(&g.graph).map_err(nv_errno)?;
+        let t = self.dev.config().rpc_timeout_ms;
+        self.dev.wait_fence(f, t).map_err(nv_errno)?;
+        c.counts.frames_composed += 1;
+        c.counts.gpu_surface_blits += g.gpu_blits;
+        c.counts.blend_dispatches += g.blends;
+        c.counts.fill_dispatches += g.fills;
+        // 4. The dirty rectangle back for the CPU.
+        let row = dw as usize * 4;
+        out.clear();
+        out.resize(row * dh as usize, 0);
+        if row == 0 || dh == 0 {
+            return Ok(());
+        }
+        let pitch = c.fb_w as usize * 4;
+        if c.scanout_in_graph {
+            for r in 0..dh as usize {
+                let at = (dy as usize + r) * pitch + dx as usize * 4;
+                self.dev.pinned_read(c.scanout.id, at, &mut out[r * row..(r + 1) * row]).map_err(nv_errno)?;
+            }
+        } else {
+            let per_strip = (c.scanout.len / row).clamp(1, dh as usize) as u32;
+            let mut done = 0u32;
+            while done < dh {
+                let n = (dh - done).min(per_strip);
+                let src = c.vram_fb.0 + (u64::from(dy + done) * u64::from(c.fb_w) + u64::from(dx)) * 4;
+                let mut cb = NvCmdBuffer::new();
+                cb.barrier_all();
+                cb.copy_2d(GpuPtr(src), pitch as u32, c.scanout.gpu_va, row as u32, row as u32, n);
+                let f = self.dev.submit_cmd_buffer(&cb).map_err(nv_errno)?;
+                self.dev.wait_fence(f, t).map_err(nv_errno)?;
+                let at = done as usize * row;
+                self.dev.pinned_read(c.scanout.id, 0, &mut out[at..at + n as usize * row]).map_err(nv_errno)?;
+                done += n;
+            }
+        }
+        Ok(())
+    }
+
+    /// The scene in `c.resolved` as one graph: full-width fills on the copy engine, other fills
+    /// with `wm_fill_rect`, opaque blits as 2D copies, translucent ones with `wm_blend_rect`,
+    /// barriers where the engine changes or compute work meets pixels compute wrote, and last
+    /// the desktop to the scanout buffer.
+    fn build_graph(&mut self, c: &GpuCompositor, hash: u64) -> Result<CachedGraph, NvError> {
+        let (fb_w, fb, pitch) = (c.fb_w, c.vram_fb, c.fb_w * 4);
+        let at = |x: u32, y: u32| GpuPtr(fb.0 + (u64::from(y) * u64::from(fb_w) + u64::from(x)) * 4);
+        let grid = |w: u32, h: u32| [w.div_ceil(WM_KERNEL_WG), h.div_ceil(WM_KERNEL_WG), 1];
+        let mut cb = NvCmdBuffer::new();
+        // A graph that reads a domain's buffer starts with a barrier: whatever channel 0 ran
+        // before it (that buffer's zeroing, an upload) is done before the first read.
+        if c.resolved.iter().any(|op| matches!(op.src, WmSrc::Vram { .. })) {
+            cb.barrier_all();
+        }
+        let mut hz = Hazards { engine: None, written: Vec::new() };
+        let (mut reads, mut gpu_blits, mut blends, mut fills) = (Vec::new(), 0u64, 0u64, 0u64);
+        for op in &c.resolved {
+            let rect = [op.dst_x, op.dst_y, op.width, op.height];
+            let src = match op.src {
+                WmSrc::Empty => None,
+                WmSrc::Vram { va, pitch, .. } => {
+                    if !reads.contains(&va) {
+                        reads.push(va);
+                    }
+                    if op.kind == WM_OP_BLIT_SURFACE {
+                        gpu_blits += 1;
+                    }
+                    Some((va, pitch))
+                }
+                WmSrc::Atlas { offset, pitch } => Some((c.atlas.gpu_va.0 + offset, pitch)),
+            };
+            match (op.kind, src) {
+                (WM_OP_FILL, _) | (_, None) if op.dst_x == 0 && op.width == fb_w => {
+                    hz.before(&mut cb, Engine::Copy, rect);
+                    cb.memset32(at(0, op.dst_y), op.color, op.width * op.height);
+                }
+                (WM_OP_FILL, _) | (_, None) => {
+                    hz.before(&mut cb, Engine::Compute, rect);
+                    let params = wm_fill_rect_params(&c.fill.1, fb, op.dst_x, op.dst_y, fb_w, op.width, op.height, op.color)?;
+                    cb.dispatch_params(c.fill.0, grid(op.width, op.height), &params);
+                    fills += 1;
+                }
+                (_, Some((base, src_pitch))) if op.alpha == 255 => {
+                    hz.before(&mut cb, Engine::Copy, rect);
+                    let from = base + u64::from(op.src_y) * u64::from(src_pitch) + u64::from(op.src_x) * 4;
+                    cb.copy_2d(GpuPtr(from), src_pitch, at(op.dst_x, op.dst_y), pitch, op.width * 4, op.height);
+                }
+                (_, Some((base, src_pitch))) => {
+                    // The blend reads what is under it: whatever wrote there is done first.
+                    if hz.engine.is_some() {
+                        cb.barrier_all();
+                        hz.written.clear();
+                    }
+                    hz.engine = Some(Engine::Compute);
+                    hz.written.push(rect);
+                    let params = wm_blend_rect_params(&c.blend.1, GpuPtr(base), fb, op.src_x, op.src_y, src_pitch / 4, op.dst_x, op.dst_y, fb_w, op.width, op.height, op.alpha)?;
+                    cb.dispatch_params(c.blend.0, grid(op.width, op.height), &params);
+                    blends += 1;
+                }
+            }
+        }
+        if c.scanout_in_graph {
+            cb.barrier_all();
+            cb.copy_2d(fb, pitch, c.scanout.gpu_va, pitch, pitch, c.fb_h);
+        }
+        if cb.is_empty() {
+            return Err(NvError::InvalidArg("a scene with nothing to draw"));
+        }
+        let graph = self.dev.instantiate_graph(&cb)?;
+        Ok(CachedGraph { hash: Some(hash), graph, reads, gpu_blits, blends, fills })
+    }
+}
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// `hash` with the 8 little-endian bytes of `v` folded in (FNV-1a).
+fn fnv(hash: u64, v: u64) -> u64 {
+    v.to_le_bytes().iter().fold(hash, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3))
+}
+
+/// Whether the window manager's frames are composed on the GPU.
+pub(crate) fn compositor_active() -> bool {
+    bridge().as_ref().is_some_and(|st| st.compositor.is_some())
+}
+
+/// The GPU address and length of `owner`'s buffer `handle` (`-EPERM`: another domain's;
+/// `-ENOENT`: none; `-ENODEV`: no compositor).
+pub(crate) fn gpu_buffer_of(owner: u64, handle: u32) -> Result<(u64, u64), i32> {
+    let mut guard = bridge();
+    let st = guard.as_mut().filter(|st| st.compositor.is_some()).ok_or(-ENODEV)?;
+    st.owned_alloc(owner, handle).map(|(ptr, len)| (ptr.0, len))
+}
+
+/// One frame of the window manager on the GPU (see `GpuBridgeState::wm_compose`).
+pub(crate) fn wm_compose(ops: &[WmComposeOp], atlas: &[u8], dirty: [u32; 4], out: &mut Vec<u8>) -> Result<(), i32> {
+    let mut guard = bridge();
+    let st = guard.as_mut().ok_or(-ENODEV)?;
+    st.wm_compose(ops, atlas, dirty, out)
+}
+
+/// The compositor's counts, with the VRAM blocks live now; None without a compositor.
+pub(crate) fn wm_gpu_counts() -> Option<WmGpuCounts> {
+    let guard = bridge();
+    let st = guard.as_ref()?;
+    let c = st.compositor.as_ref()?;
+    Some(WmGpuCounts { vram_live_allocs: st.dev.vram_live_allocs() as u64, ..c.counts })
+}
+
+/// Slice 4A's GPU: the device booted on the mock, the compositor's kernels and `fb_gradient`
+/// put in the store as MKPSASS1 containers (the latter also in `demo_gpu`'s and
+/// `demo_gpu_crash`'s folders, where they read it) and read back, the compositor set up for
+/// the screen.
+pub(crate) fn s4a_gpu_up(pal: &'static KernelPalTable) -> Result<String, String> {
+    let tx: &'static PalNvTransport = match TX.get() {
+        Some(tx) => tx,
+        None => {
+            let tx = PalNvTransport::open(pal).map_err(e)?;
+            TX.get_or_init(|| tx)
+        }
+    };
+    ensure(bridge().is_none(), || "the GPU bridge is up already".into())?;
+    let fb = &pal.fb;
+    ensure(fb.present == 1 && pal.fb_va != 0 && fb.width > 0 && fb.height > 0, || "no screen to compose for".into())?;
+    let dev = NvDevice::probe_and_boot_with(tx, None, s3f_cfg()).map_err(e)?;
+    tx.watch_doorbell(&dev);
+    *bridge() = Some(GpuBridgeState::new(pal, dev));
+    let key = |n: &str| format!("/gpu/kernels/{n}.mkpsass");
+    let (fs, fl) = wm_fill_rect_sass().map_err(e)?;
+    let (bs, bl) = wm_blend_rect_sass().map_err(e)?;
+    let (gs, gl) = fb_gradient_sass().map_err(e)?;
+    let (fill, fill_n) = persist_kernel(pal, "wm_fill_rect", &fs, fl, &["dst", "dst_x", "dst_y", "dst_stride", "width", "height", "color"], &[key("wm_fill_rect")])?;
+    let (blend, blend_n) = persist_kernel(pal, "wm_blend_rect", &bs, bl, &["src", "dst", "src_x", "src_y", "src_stride", "dst_x", "dst_y", "dst_stride", "width", "height", "alpha"], &[key("wm_blend_rect")])?;
+    let grad_keys = [key("fb_gradient"), "/apps/demo_gpu/fb_gradient.mkpsass".to_string(), "/apps/demo_gpu_crash/fb_gradient.mkpsass".to_string()];
+    let (grad, grad_n) = persist_kernel(pal, "fb_gradient", &gs, gl, &["fb", "width", "height", "stride", "seed", "is_rgbx"], &grad_keys)?;
+    let order: Vec<&str> = grad.bin.slots.iter().map(|s| s.name.as_str()).collect();
+    // demo_gpu and demo_gpu_crash pass fb_gradient's parameters in this order.
+    ensure(order == ["fb", "width", "height", "stride", "seed", "is_rgbx"], || format!("fb_gradient's slots are {order:?}, not the fb, width, height, stride, seed, is_rgbx the apps pass"))?;
+    let comp = with_bridge(|st| st.init_compositor(fb.width, fb.height, &fill, &blend))?;
+    Ok(format!("MKPSASS1 in the store: wm_fill_rect {fill_n} B, wm_blend_rect {blend_n} B, fb_gradient {grad_n} B (and in the apps' folders); {comp}"))
+}
+
+/// Slice 4A's GPU down: the compositor's graph, kernels, desktop and pinned memory freed, then
+/// whatever a domain still held; the VRAM blocks and pinned buffers live after that (both 0 when
+/// nothing leaked), and then the device shut down.
+pub(crate) fn s4a_gpu_down() -> Result<(usize, usize), String> {
+    gpu_down().map(|(vram, pinned, _)| (vram, pinned))
+}
+
+/// The GPU bridge down, every step taken whatever an earlier one returned (the first error is
+/// kept): the compositor, every domain's buffers, kernels and channel, the staging buffer, the
+/// local memory; the VRAM blocks, pinned buffers and domain channels live after that; then the
+/// device shut down, which always halts the GSP.
+fn gpu_down() -> Result<(usize, usize, usize), String> {
+    let _lifecycle = SCREEN_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut st = bridge().take().ok_or("the GPU bridge is not up")?;
+    let mut r: Result<(), String> = Ok(());
+    let mut keep = |x: Result<(), String>| {
+        if let Err(why) = x {
+            if r.is_ok() {
+                r = Err(why);
+            }
+        }
+    };
+    keep(st.shutdown_compositor());
+    let held = st.reclaim_all();
+    keep(if held == 0 { Ok(()) } else { Err(format!("the domains still held {held} buffers and kernels at the end")) });
+    if let Some(s) = st.staging.take() {
+        keep(st.dev.free_pinned(s.id).map_err(e));
+    }
+    keep(st.dev.release_local_mem().map_err(e));
+    let live = (st.dev.vram_live_allocs(), st.dev.pinned_live_count(), st.dev.domain_channel_count());
+    keep(st.shutdown());
+    r.map(|()| live)
+}
+
+/// The slot order `demo_gpu_ui` passes `wm_sdf_card`'s parameters in.
+const SDF_CARD_SLOTS: [&str; 7] = ["fb", "width", "height", "stride", "accent", "progress", "pulse"];
+/// What `hostile_poke` stores, wherever it is pointed.
+pub(crate) const HOSTILE_POKE: u32 = 0xDEAD_BEEF;
+
+/// Slice 4B's GPU: Slice 4A's (the device, the compositor on channel 0, its kernels and
+/// `fb_gradient` in the store), and `wm_sdf_card` (in `demo_gpu_ui`'s folder) and the hostile
+/// probe `hostile_poke` (in `demo_gpu_hostile`'s) as MKPSASS1 containers in the store.
+pub(crate) fn s4b_gpu_up(pal: &'static KernelPalTable) -> Result<String, String> {
+    let s4a = s4a_gpu_up(pal)?;
+    let key = |n: &str| format!("/gpu/kernels/{n}.mkpsass");
+    let (cs, cl) = wm_sdf_card_sass().map_err(e)?;
+    let (card, card_n) = persist_kernel(pal, "wm_sdf_card", &cs, cl, &SDF_CARD_SLOTS, &[key("wm_sdf_card"), "/apps/demo_gpu_ui/wm_sdf_card.mkpsass".to_string()])?;
+    let order: Vec<&str> = card.bin.slots.iter().map(|s| s.name.as_str()).collect();
+    ensure(order == SDF_CARD_SLOTS, || format!("wm_sdf_card's slots are {order:?}, not the {SDF_CARD_SLOTS:?} demo_gpu_ui passes"))?;
+    let poke = hostile_poke_kernel_binary(HOSTILE_POKE).map_err(e)?;
+    let (poke, poke_n) = store_container(pal, &poke, &[key("hostile_poke"), "/apps/demo_gpu_hostile/hostile_poke.mkpsass".to_string()])?;
+    let kinds: Vec<(ParamSlotKind, u32)> = poke.slots.iter().map(|s| (s.kind, s.size)).collect();
+    ensure(kinds == [(ParamSlotKind::ParamScalar, 8)], || format!("hostile_poke's slots are {kinds:?}, not one 8-byte scalar"))?;
+    let chid0 = with_bridge(|st| Ok(st.dev.info().chid))?;
+    ensure(chid0 == 0, || format!("the driver's own channel is {chid0}, not 0"))?;
+    Ok(format!("{s4a}; wm_sdf_card {card_n} B and hostile_poke {poke_n} B (one 8-byte scalar slot) in the store; the compositor on channel 0"))
+}
+
+/// Slice 4B's GPU down (as `s4a_gpu_down`): the VRAM blocks, pinned buffers and domain channels
+/// live before the device's shutdown (all 0 when nothing leaked).
+pub(crate) fn s4b_gpu_down() -> Result<(usize, usize, usize), String> {
+    gpu_down()
+}
+
+/// Checkpoint 7, GPU W^X: a channel and address space of its own, `canary_sass(0xDEAD_BEEF)`'s
+/// code mapped read-only at its VRAM address and launched to store there. The channel stops on
+/// a GPU MMU fault at exactly that address, channel 0 does not, the code in VRAM is unchanged,
+/// and the channel and the code are given back to the last VRAM block.
+pub(crate) fn s4b_gpu_wx_probe() -> Result<String, String> {
+    with_bridge(|st| {
+        let (vram0, chans0) = (st.dev.vram_live_allocs(), st.dev.domain_channel_count());
+        let bin = hostile_poke_kernel_binary(HOSTILE_POKE).map_err(e)?;
+        let ch = st.dev.create_domain_channel().map_err(e)?;
+        let kernel = match st.dev.upload_kernel_binary(&bin) {
+            Ok(k) => k,
+            Err(err) => {
+                let _ = st.dev.destroy_domain_channel(ch);
+                return Err(e(err));
+            }
+        };
+        let run = (|| -> Result<String, String> {
+            let code = grain(kernel.code_len as u64).ok_or("a kernel too large")?;
+            st.dev.map_domain_vram(ch, kernel.program_va, code, false).map_err(e)?;
+            let walk = st.dev.domain_va_walk(ch, kernel.program_va.0);
+            ensure(walk.is_some_and(|(ap, _, _, writable)| ap == GmmuAperture::VidMem && !writable), || format!("the code maps as {walk:?}, not read-only VRAM"))?;
+            let chid = st.dev.domain_chid(ch).unwrap_or(u32::MAX);
+            let pdb = st.dev.domain_pdb_dma(ch).unwrap_or(0);
+            ensure(chid != 0 && pdb != st.dev.pdb_dma(), || format!("the probe's channel {chid} and page directory {pdb:#x} are channel 0's"))?;
+            let f = st.dev.launch_kernel_on(ch, &kernel, [1, 1, 1], &kernel.program_va.0.to_le_bytes()).map_err(e)?;
+            let t = st.dev.config().rpc_timeout_ms;
+            let waited = st.dev.wait_domain_fence(ch, f, t);
+            ensure(matches!(waited, Err(NvError::Mmu(_))), || format!("the store into read-only code ended in {waited:?}, not a GPU MMU fault"))?;
+            let fault = st.dev.domain_fault_va(ch);
+            ensure(fault == Some(kernel.program_va.0), || format!("the fault is at {fault:x?}, not the code's {:#x}", kernel.program_va.0))?;
+            ensure(st.dev.fault_va().is_none(), || "channel 0 stopped with the probe's channel".into())?;
+            let mut back = vec![0u8; kernel.code_len];
+            st.dev.dma_d2h(&mut back, kernel.program_va).map_err(e)?;
+            ensure(back == bin.code_bytes, || "the code in VRAM changed".into())?;
+            Ok(format!("chid {chid} (page directory {pdb:#x}): STG {HOSTILE_POKE:#x} into its own read-only code at {:#x} stopped its channel on a GPU MMU fault there; channel 0 runs on, the {} code bytes unchanged", kernel.program_va.0, kernel.code_len))
+        })();
+        let destroyed = st.dev.destroy_domain_channel(ch).map_err(e);
+        let freed = match &destroyed {
+            Ok(()) => st.dev.free_kernel(kernel).map_err(e),
+            Err(_) => {
+                // RM still holds the channel, which maps this code: nobody else gets it.
+                st.quarantined_vram.push((kernel.program_va, kernel.code_len as u64));
+                Ok(())
+            }
+        };
+        let detail = run?;
+        destroyed?;
+        freed?;
+        let (vram1, chans1) = (st.dev.vram_live_allocs(), st.dev.domain_channel_count());
+        ensure(vram1 == vram0 && chans1 == chans0, || format!("after the probe {vram1} VRAM blocks and {chans1} domain channels live, {vram0} and {chans0} before"))?;
+        Ok(format!("{detail}; channel destroyed, VRAM blocks back to {vram1}, domain channels back to {chans1}"))
+    })
+}
+
+/// A domain's channel as the gate sees it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GpuDomainView {
+    pub owner: u64,
+    pub chid: u32,
+    pub pdb: u64,
+    pub fault_va: Option<u64>,
+}
+
+/// The GPU's isolation as the gate sees it: channel 0 (its id, page directory, fault), every
+/// domain's channel, the VRAM blocks live and the compositor's desktop in VRAM.
+#[derive(Clone, Debug)]
+pub(crate) struct GpuIsoView {
+    pub chid0: u32,
+    pub pdb0: u64,
+    pub fault0: Option<u64>,
+    pub domains: Vec<GpuDomainView>,
+    pub vram_live_allocs: usize,
+    pub desktop_va: Option<u64>,
+}
+
+impl GpuIsoView {
+    pub fn domain(&self, owner: u64) -> Option<GpuDomainView> {
+        self.domains.iter().copied().find(|d| d.owner == owner)
+    }
+}
+
+/// None when the bridge is not up. Every domain's events are taken first.
+pub(crate) fn gpu_iso_view() -> Option<GpuIsoView> {
+    let mut guard = bridge();
+    let st = guard.as_mut()?;
+    let owners: Vec<u64> = st.domains.keys().copied().collect();
+    let domains = owners
+        .into_iter()
+        .filter_map(|owner| {
+            let fault_va = st.domain_fault(owner);
+            let ch = st.domains.get(&owner)?.ch;
+            Some(GpuDomainView { owner, chid: st.dev.domain_chid(ch)?, pdb: st.dev.domain_pdb_dma(ch)?, fault_va })
+        })
+        .collect();
+    Some(GpuIsoView {
+        chid0: st.dev.info().chid,
+        pdb0: st.dev.pdb_dma(),
+        fault0: st.dev.fault_va(),
+        domains,
+        vram_live_allocs: st.dev.vram_live_allocs(),
+        desktop_va: st.compositor.as_ref().map(|c| c.vram_fb.0),
+    })
+}
+
+/// A raw syscall holds its owner's mutex across its steps. Each device section
+/// checks the same registration so that shutdown/reboot cannot redirect a late
+/// completion (including cleanup of numeric handles) into another device.
+struct RawDomain {
+    owner: u64,
+    calls: Arc<Mutex<()>>,
+}
+
+/// At most one unfinished raw copy per owner. The next transfer waits for this
+/// specific fence before allocating any more scratch.
+struct PendingDma {
+    fence: u64,
+    staging: Option<PinnedId>,
+    unpublished: Option<(GpuPtr, u64)>,
+}
+
+impl RawDomain {
+    fn section<R>(&self, work: impl FnOnce(&mut GpuBridgeState) -> Result<R, i32>) -> Result<R, i32> {
+        let mut guard = bridge();
+        let st = guard.as_mut().ok_or(-ENODEV)?;
+        if !st.raw_calls.get(&self.owner).is_some_and(|calls| Arc::ptr_eq(calls, &self.calls)) {
+            return Err(-ENODEV);
+        }
+        let before = st.dev.fence_waits();
+        let result = work(st);
+        WAITS_UNDER_BRIDGE.fetch_add(st.dev.fence_waits() - before, Ordering::Relaxed);
+        result
+    }
+
+    fn channel(&self) -> Result<DomainChannelId, i32> {
+        let (ch, initial) = self.section(|st| {
+            if let Some(ctx) = st.domains.get(&self.owner) {
+                return if ctx.fault_va.is_some() { Err(-EFAULT) } else { Ok((ctx.ch, 0)) };
+            }
+            let (ch, initial) = st.dev.issue_domain_channel().map_err(nv_errno)?;
+            st.domains.insert(self.owner, DomainCtx { ch, last_fence: initial, transfer_fence: 0, fault_va: None });
+            Ok((ch, initial))
+        })?;
+        if let Err(err) = ScreenDevice::Published.wait(Some(ch), initial) {
+            self.section(|st| { st.release_domain(self.owner); Ok(()) })?;
+            return Err(nv_errno(err));
+        }
+        Ok(ch)
+    }
+
+    fn drain_domain(&self) -> Result<(), i32> {
+        let pending = self.section(|st| {
+            Ok(st.domains.get(&self.owner).map(|ctx| (ctx.ch, ctx.last_fence)))
+        })?;
+        if let Some((ch, last)) = pending {
+            match ScreenDevice::Published.wait(Some(ch), last) {
+                Err(NvError::Mmu(_)) => self.section(|st| { st.domain_fault(self.owner); Ok(()) })?,
+                result => result.map_err(nv_errno)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_previous_copy(&self) -> Result<(), i32> {
+        let pending = self.section(|st| Ok(st.pending_dma.get(&self.owner).map(|dma| dma.fence)))?;
+        if let Some(f) = pending {
+            let idle = ScreenDevice::Published.wait(None, f);
+            self.section(|st| {
+                if st.dev.completed_fence() < f && st.dev.fault_va().is_none() {
+                    return Err(idle.err().map_or(-EIO, nv_errno));
+                }
+                st.release_pending_dma(self.owner)?;
+                idle.map_err(nv_errno)
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Channel zero owns the staging pages until this copy's fence retires.
+    /// The caller can use `issued` to roll back unpublished VRAM on error.
+    fn copy(&self, ptr: GpuPtr, data: RawCopy<'_>, issued: &mut u64) -> Result<(), i32> {
+        let len = match &data {
+            RawCopy::Zero(bytes) => *bytes,
+            RawCopy::Upload(bytes) => bytes.len() as u64,
+            RawCopy::Download(bytes) => bytes.len() as u64,
+        };
+        let mut methods = PushBuf::new();
+        let mut staging = None;
+        if matches!(data, RawCopy::Zero(_)) {
+            makepad_os_nv::ce::ce_memset32(&mut methods, ptr.0, 0, (len / 4) as u32);
+        } else {
+            let (s, pages) = self.section(|st| {
+                let s = st.dev.alloc_pinned(len as usize, 0).map_err(nv_errno)?;
+                match st.dev.screen_readback(s.id) {
+                    Ok(pages) => Ok((s, pages)),
+                    Err(err) => { let _ = st.dev.release_pinned(s.id); Err(nv_errno(err)) }
+                }
+            })?;
+            staging = Some((s, pages));
+        }
+        let copied = (|| {
+            if let Some((s, pages)) = &staging {
+                let (src, dst) = match &data {
+                    RawCopy::Upload(bytes) => {
+                        pages.buf.write(0, bytes).map_err(nv_errno)?;
+                        (s.gpu_va, ptr)
+                    }
+                    RawCopy::Download(_) => (ptr, s.gpu_va),
+                    RawCopy::Zero(_) => unreachable!(),
+                };
+                makepad_os_nv::ce::ce_copy(&mut methods, src.0, dst.0, len);
+            }
+            loop {
+                let fence = self.section(|st| {
+                    let ctx = st.domains.get_mut(&self.owner).ok_or(-ENOENT)?;
+                    if let Some(f) = st.dev.try_kernel_copy(methods.clone()).map_err(nv_errno)? {
+                        ctx.transfer_fence = f;
+                        *issued = f;
+                        Ok(f)
+                    } else { Ok(st.dev.last_fence()) }
+                })?;
+                ScreenDevice::Published.wait(None, fence).map_err(nv_errno)?;
+                if *issued != 0 { break }
+            }
+            if let (RawCopy::Download(dst), Some((_, pages))) = (data, &staging) {
+                pages.buf.read(0, dst).map_err(nv_errno)?;
+            }
+            Ok(())
+        })();
+        let staging = staging.map(|(s, _)| s.id);
+        self.section(|st| {
+            if st.dev.completed_fence() < *issued && st.dev.fault_va().is_none() {
+                st.pending_dma.insert(self.owner, PendingDma { fence: *issued, staging, unpublished: None });
+            } else if let Some(id) = staging {
+                st.dev.release_pinned(id).map_err(nv_errno)?;
+            }
+            Ok(())
+        })?;
+        copied
+    }
+
+    /// Initialize private VRAM before it is mapped or given a handle. The owner
+    /// lock reserves the quota across both the initial bind and the DMA.
+    fn allocate(&self, bytes: u64, align: u64, kernel: Option<&NvKernelBinary>) -> Result<(u32, GpuPtr), i32> {
+        if bytes == 0 || !align.is_power_of_two() { return Err(-EINVAL) }
+        let len = self.section(|st| {
+            let len = grain(bytes).ok_or_else(|| { st.refused_enomem += 1; -ENOMEM })?;
+            st.charge(self.owner, len)?;
+            Ok(len)
+        })?;
+        self.finish_previous_copy()?;
+        let ch = self.channel()?;
+        let ptr = self.section(|st| st.dev.alloc_vram(len, align.max(QUOTA_GRAIN)).map_err(nv_errno))?;
+        let mut issued = 0;
+        // The entire mapped page is visible to the domain, including the tail
+        // after the final instruction.
+        let mut code = Vec::new();
+        let data = match kernel {
+            Some(bin) => {
+                code.extend_from_slice(&bin.code_bytes);
+                code.resize(len as usize, 0);
+                RawCopy::Upload(&code)
+            }
+            None => RawCopy::Zero(len),
+        };
+        let copied = self.copy(ptr, data, &mut issued);
+        self.section(|st| {
+            let mapped = copied.and_then(|()| st.dev.map_domain_vram(ch, ptr, len, kernel.is_none()).map_err(nv_errno));
+            if let Err(errno) = mapped {
+                if st.dev.completed_fence() >= issued || st.dev.fault_va().is_some() {
+                    st.dev.free_vram(ptr).map_err(nv_errno)?;
+                } else {
+                    st.pending_dma.get_mut(&self.owner).ok_or(-EIO)?.unpublished = Some((ptr, len));
+                }
+                return Err(errno);
+            }
+            let handle = st.handle();
+            if let Some(bin) = kernel {
+                let kernel = NvKernel { program_va: ptr, code_len: bin.code_bytes.len(), desc: bin.desc.clone() };
+                st.pipes.insert(handle, DomainPipe { owner: self.owner, kernel, slots: bin.slots.clone(), param_size: bin.desc.param_size });
+            } else {
+                st.allocs.insert(handle, DomainAlloc { owner: self.owner, ptr, len });
+            }
+            Ok((handle, ptr))
+        })
+    }
+
+    fn buffer(&self, handle: u32, offset: u64, len: usize) -> Result<GpuPtr, i32> {
+        self.section(|st| {
+            let (ptr, size) = st.owned_alloc(self.owner, handle)?;
+            if !span_ok(offset, len, size) { return Err(-EINVAL) }
+            Ok(GpuPtr(ptr.0 + offset))
+        })
+    }
+
+    fn free(&self, handle: u32) -> Result<(), i32> {
+        self.section(|st| st.owned_alloc(self.owner, handle))?;
+        self.drain_domain()?;
+        // Unlink before capturing the fence so even a concurrent compositor can
+        // submit no new read. Restore the handle for retry if the wait fails.
+        let (a, last) = self.section(|st| Ok((st.allocs.remove(&handle).ok_or(-ENOENT)?, st.dev.last_fence())))?;
+        let idle = ScreenDevice::Published.wait(None, last);
+        self.section(|st| {
+            if let Err(err) = idle {
+                if st.dev.fault_va().is_none() {
+                    st.allocs.insert(handle, a);
+                    return Err(nv_errno(err));
+                }
+            }
+            st.free_unlinked(a)
+        })
+    }
+
+    fn unload_kernel(&self, handle: u32) -> Result<(), i32> {
+        self.section(|st| st.owned_pipe(self.owner, handle))?;
+        self.drain_domain()?;
+        self.section(|st| {
+            let ch = st.domains.get(&self.owner).ok_or(-ENOENT)?.ch;
+            let p = st.pipes.get(&handle).ok_or(-ENOENT)?;
+            let len = grain(p.kernel.code_len as u64).ok_or(-EINVAL)?;
+            st.dev.unmap_domain_vram(ch, p.kernel.program_va, len).map_err(nv_errno)?;
+            let p = st.pipes.remove(&handle).unwrap();
+            st.dev.free_kernel(p.kernel).map_err(nv_errno)
+        })
+    }
+
+    fn reclaim(&self) -> Result<(usize, usize), i32> {
+        // RM may stop a hung domain after its bounded wait. A refused release
+        // quarantines everything that channel could still address.
+        let _ = self.drain_domain();
+        let (stopped, last) = self.section(|st| {
+            st.domain_fault(self.owner);
+            let stopped = st.release_domain(self.owner);
+            Ok((stopped, st.dev.last_fence()))
+        })?;
+        // The channel is unlinked: new presents and compositor reads cannot
+        // select it. Only the captured channel-zero work can still touch it.
+        let idle = ScreenDevice::Published.wait(None, last);
+        self.section(|st| {
+            let safe = idle.is_ok() || st.dev.completed_fence() >= last || st.dev.fault_va().is_some();
+            let counts = st.reclaim_blocks(self.owner, stopped, safe);
+            st.raw_calls.remove(&self.owner);
+            Ok(counts)
+        })
+    }
+}
+
+enum RawCopy<'a> {
+    Zero(u64),
+    Upload(&'a [u8]),
+    Download(&'a mut [u8]),
+}
+
+fn raw_call<R>(owner: u64, work: impl FnOnce(&RawDomain) -> Result<R, i32>) -> Result<R, i32> {
+    let calls = {
+        let mut guard = bridge();
+        let st = guard.as_mut().ok_or(-ENODEV)?;
+        st.raw_calls.entry(owner).or_default().clone()
+    };
+    let raw = RawDomain { owner, calls };
+    let _call = raw.calls.lock().unwrap_or_else(|e| e.into_inner());
+    work(&raw)
+}
+
+/// Release a domain that has ended. There is nothing to drain for CPU-only domains.
+pub fn reclaim_domain_gpu(owner: u64) -> (usize, usize) {
+    if !bridge().as_ref().is_some_and(|st| st.domains.contains_key(&owner) || st.raw_calls.contains_key(&owner)) {
+        return (0, 0);
+    }
+    raw_call(owner, RawDomain::reclaim).unwrap_or_default()
+}
+
+fn for_domain<R>(work: impl FnOnce(&RawDomain) -> Result<R, i32>) -> Result<R, i32> {
+    let owner = domain::relax_domain_base();
+    if owner == 0 { return Err(-EPERM) }
+    raw_call(owner, work)
+}
+
+fn status(r: Result<(), i32>) -> i32 {
+    r.err().unwrap_or(0)
+}
+
+// --- the domains' functions -------------------------------------------------------------------
+//
+// A domain's memory is read before the bridge's lock is taken and written after it is let go:
+// a bad pointer faults the domain, never a thread that holds the GPU.
+
+/// The GPU and the screen. 0, or a negative errno.
+extern "C" fn mkp_gpu_info(out: *mut GpuDeviceInfoAbi) -> i32 {
+    if out.is_null() {
+        return -EFAULT;
+    }
+    let info = {
+        let guard = bridge();
+        let Some(st) = guard.as_ref() else { return -ENODEV };
+        let i = st.dev.info();
+        let fb = &st.pal.fb;
+        let screen = fb.present == 1 && st.pal.fb_va != 0;
+        GpuDeviceInfoAbi {
+            vram_bytes: i.vram_bytes,
+            sm_count: i.sm_count,
+            cc_major: i.cc_major,
+            cc_minor: i.cc_minor,
+            compute_class: i.compute_class,
+            copy_class: i.copy_class,
+            fb_width: if screen { fb.width } else { 0 },
+            fb_height: if screen { fb.height } else { 0 },
+            fb_format: if screen { fb.format } else { 0 },
+        }
+    };
+    unsafe { out.write_unaligned(info) };
+    0
+}
+
+/// A zeroed VRAM buffer of `bytes` for the calling domain, within its quota (`-ENOMEM` past
+/// it): `*out_handle` names it, `*out_gpu_va` is its GPU address. 0, or a negative errno.
+extern "C" fn mkp_gpu_alloc(bytes: u64, align: u64, out_handle: *mut u32, out_gpu_va: *mut u64) -> i32 {
+    if out_handle.is_null() || out_gpu_va.is_null() {
+        return -EFAULT;
+    }
+    match for_domain(|raw| raw.allocate(bytes, align, None)) {
+        Ok((handle, ptr)) => {
+            unsafe {
+                out_handle.write_unaligned(handle);
+                out_gpu_va.write_unaligned(ptr.0);
+            }
+            0
+        }
+        Err(errno) => errno,
+    }
+}
+
+/// Frees one of the calling domain's buffers (`-EPERM`: another domain's).
+extern "C" fn mkp_gpu_free(handle: u32) -> i32 {
+    status(for_domain(|raw| raw.free(handle)))
+}
+
+fn span_ok(offset: u64, len: usize, buf_len: u64) -> bool {
+    offset.checked_add(len as u64).is_some_and(|end| end <= buf_len)
+}
+
+/// `len` bytes at `src` into the buffer at `offset`.
+extern "C" fn mkp_gpu_upload(handle: u32, offset: u64, src: *const u8, len: usize) -> i32 {
+    if len == 0 {
+        return 0;
+    }
+    if src.is_null() {
+        return -EFAULT;
+    }
+    if len as u64 > GPU_DOMAIN_QUOTA {
+        return -EINVAL;
+    }
+    let data = unsafe { std::slice::from_raw_parts(src, len) }.to_vec();
+    status(for_domain(|raw| {
+        let ptr = raw.buffer(handle, offset, len)?;
+        raw.drain_domain()?;
+        raw.finish_previous_copy()?;
+        raw.copy(ptr, RawCopy::Upload(&data), &mut 0)
+    }))
+}
+
+/// `len` bytes of the buffer at `offset` to `dst`.
+extern "C" fn mkp_gpu_download(handle: u32, offset: u64, dst: *mut u8, len: usize) -> i32 {
+    if len == 0 {
+        return 0;
+    }
+    if dst.is_null() {
+        return -EFAULT;
+    }
+    let got = for_domain(|raw| {
+        let ptr = raw.buffer(handle, offset, len)?;
+        raw.drain_domain()?;
+        raw.finish_previous_copy()?;
+        let mut bytes = vec![0; len];
+        raw.copy(ptr, RawCopy::Download(&mut bytes), &mut 0)?;
+        Ok(bytes)
+    });
+    match got {
+        Ok(data) => {
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), dst, len) };
+            0
+        }
+        Err(errno) => errno,
+    }
+}
+
+/// An MKPSASS1 container (`bin_len` bytes at `bin_ptr`), checked and loaded for the calling
+/// domain: `*out_pipe` names it.
+extern "C" fn mkp_gpu_load_kernel(bin_ptr: *const u8, bin_len: usize, out_pipe: *mut u32) -> i32 {
+    if bin_ptr.is_null() || out_pipe.is_null() {
+        return -EFAULT;
+    }
+    if bin_len as u64 > GPU_DOMAIN_QUOTA {
+        return -EINVAL;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(bin_ptr, bin_len) }.to_vec();
+    let bin = match NvKernelBinary::decode(&bytes) {
+        Ok(bin) => bin,
+        Err(_) => return -EINVAL,
+    };
+    match for_domain(|raw| raw.allocate(bin.code_bytes.len() as u64, QUOTA_GRAIN, Some(&bin))) {
+        Ok((handle, _)) => {
+            unsafe { out_pipe.write_unaligned(handle) };
+            0
+        }
+        Err(errno) => errno,
+    }
+}
+
+/// Unloads one of the calling domain's kernels once the GPU is done with it.
+extern "C" fn mkp_gpu_unload_kernel(pipe: u32) -> i32 {
+    status(for_domain(|raw| raw.unload_kernel(pipe)))
+}
+
+/// A `gx x gy x gz` grid of the calling domain's kernel `pipe`. `params` holds `params_len`
+/// bytes: one little-endian u64 per parameter slot, in the container's slot order (a buffer's
+/// GPU address, which must lie in one of the caller's buffers, or a scalar's bits).
+/// `*out_fence` is what `mkp_gpu_wait_fence` waits for.
+extern "C" fn mkp_gpu_dispatch(pipe: u32, gx: u32, gy: u32, gz: u32, params: *const u8, params_len: usize, out_fence: *mut u64) -> i32 {
+    if out_fence.is_null() || (params_len > 0 && params.is_null()) {
+        return -EFAULT;
+    }
+    if params_len % 8 != 0 || params_len / 8 > MKPSASS_MAX_SLOTS {
+        return -EINVAL;
+    }
+    let raw = if params_len == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(params, params_len) }.to_vec() };
+    let values: Vec<u64> = raw.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+    loop {
+        let issued = for_domain(|raw| raw.section(|st| {
+            let owner = raw.owner;
+            let read = st.domains.get(&owner).map_or(0, |ctx| ctx.transfer_fence);
+            if st.dev.completed_fence() < read { return Ok(Step::Wait(st.hal_wait(WaitChan::Kernel, read))); }
+            st.dispatch(owner, pipe, [gx, gy, gz], &values).map(Step::Done)
+        }));
+        match issued {
+            Ok(Step::Wait(w)) => {
+                if let Err(err) = ScreenDevice::Published.wait(None, w.fence) { return nv_errno(err); }
+            }
+            Ok(Step::Done(f)) => {
+                unsafe { out_fence.write_unaligned(f) };
+                return 0;
+            }
+            Err(errno) => return errno,
+        }
+    }
+}
+
+/// Waits up to `timeout_ms` for `fence` of the calling domain's channel. 0, `-ETIMEDOUT`,
+/// `-EFAULT` (its channel stopped on a GPU MMU fault), or another negative errno. The bridge's
+/// lock is held only to look: the wait sleeps on the fence interrupt without it, at most 50 ms
+/// at a time, so a domain's wait holds up no other domain and no frame of the window manager.
+extern "C" fn mkp_gpu_wait_fence(fence: u64, timeout_ms: u32) -> i32 {
+    let owner = domain::relax_domain_base();
+    if owner == 0 {
+        return -EPERM;
+    }
+    let Some(tx) = TX.get() else { return -ENODEV };
+    let deadline = tx.monotonic_ns().saturating_add(u64::from(timeout_ms) * 1_000_000);
+    loop {
+        let (irq, seq) = {
+            let mut guard = bridge();
+            let Some(st) = guard.as_mut() else { return -ENODEV };
+            let irq = st.dev.fence_irq_handle();
+            // The interrupt's count before the look: a completion after the look wakes the
+            // sleep below at once.
+            let seq = match tx.irq_seq(irq) {
+                Ok(seq) => seq,
+                Err(err) => return nv_errno(err),
+            };
+            match st.domain_fence_done(owner, fence) {
+                Ok(true) => return 0,
+                Ok(false) => {}
+                Err(errno) => return errno,
+            }
+            (irq, seq)
+        };
+        let now = tx.monotonic_ns();
+        if now >= deadline {
+            return -ETIMEDOUT_I32;
+        }
+        let left = ((deadline - now) / 1_000_000).clamp(1, 50) as u32;
+        match tx.wait_irq(irq, seq, left) {
+            Ok(_) | Err(NvError::GspTimeout(_)) => {}
+            Err(err) => return nv_errno(err),
+        }
+    }
+}
+
+/// `width x height` pixels of the calling domain's buffer (rows `src_pitch` bytes apart, in
+/// the screen's pixel order) to the screen at `(dst_x, dst_y)`.
+extern "C" fn mkp_gpu_present_vram_to_fb(handle: u32, src_pitch: u32, dst_x: u32, dst_y: u32, width: u32, height: u32) -> i32 {
+    let owner = domain::relax_domain_base();
+    if owner == 0 { return -EPERM; }
+    let source = PresentSource::Buffer { owner, handle, pitch: src_pitch, w: width, h: height };
+    status(present_region(source, dst_x, dst_y).map(|_| ()))
+}
+
+/// VRAM the calling domain holds (0 outside a domain).
+extern "C" fn mkp_gpu_domain_bytes() -> u64 {
+    for_domain(|raw| raw.section(|st| Ok(st.domain_bytes(raw.owner)))).unwrap_or(0)
+}
+
+/// The hardware channel the calling domain's GPU work runs on (`-ENODEV` before its first
+/// buffer or kernel).
+extern "C" fn mkp_gpu_channel_id() -> i32 {
+    let chid = for_domain(|raw| raw.section(|st| {
+        let ch = st.domains.get(&raw.owner).ok_or(-ENODEV)?.ch;
+        st.dev.domain_chid(ch).and_then(|c| i32::try_from(c).ok()).ok_or(-ENODEV)
+    }));
+    chid.unwrap_or_else(|errno| errno)
+}
+
+pub(crate) fn register_gpu_symbols() -> Result<(), String> {
+    let symbols: [(&'static str, usize); 12] = [
+        ("mkp_gpu_info", mkp_gpu_info as *const () as usize),
+        ("mkp_gpu_alloc", mkp_gpu_alloc as *const () as usize),
+        ("mkp_gpu_free", mkp_gpu_free as *const () as usize),
+        ("mkp_gpu_upload", mkp_gpu_upload as *const () as usize),
+        ("mkp_gpu_download", mkp_gpu_download as *const () as usize),
+        ("mkp_gpu_load_kernel", mkp_gpu_load_kernel as *const () as usize),
+        ("mkp_gpu_unload_kernel", mkp_gpu_unload_kernel as *const () as usize),
+        ("mkp_gpu_dispatch", mkp_gpu_dispatch as *const () as usize),
+        ("mkp_gpu_wait_fence", mkp_gpu_wait_fence as *const () as usize),
+        ("mkp_gpu_present_vram_to_fb", mkp_gpu_present_vram_to_fb as *const () as usize),
+        ("mkp_gpu_domain_bytes", mkp_gpu_domain_bytes as *const () as usize),
+        ("mkp_gpu_channel_id", mkp_gpu_channel_id as *const () as usize),
+    ];
+    for (name, addr) in symbols {
+        if !shim::register_host_symbol(name, addr) {
+            return Err(format!("no place left to register the host function {name}"));
+        }
+    }
+    Ok(())
+}
+
+// --- the Slice 3F gate ---------------------------------------------------------------------------
+
+/// One of the gate's kernels: its container as stored and read back, and its layout (what
+/// its parameter blocks are packed by).
+struct GateKernel {
+    name: &'static str,
+    bin: NvKernelBinary,
+    layout: ComputeLayout,
+}
+
+/// The four kernels, in the order `KERNEL_NAMES` lists them.
+struct GateKernels {
+    rms: GateKernel,
+    silu: GateKernel,
+    add: GateKernel,
+    fb: GateKernel,
+}
+
+fn s3f_cfg() -> NvConfig {
+    NvConfig { log_sink: Some(console), ..NvConfig::mock() }
+}
+
+fn named(names: &[&'static str]) -> Vec<(&'static str, LiveId)> {
+    names.iter().map(|&n| (n, LiveId::from_str(n))).collect()
+}
+
+/// Compiles `sass` into its MKPSASS1 container, puts it in the store under every key in
+/// `keys` and reads the first back through the file system; the container decoded from what
+/// came back.
+fn persist_kernel(pal: &KernelPalTable, name: &'static str, sass: &CompiledSass, layout: ComputeLayout, slots: &[&'static str], keys: &[String]) -> Result<(GateKernel, usize), String> {
+    let bin = NvKernelBinary::from_compiled_sass(sass, &named(slots)).map_err(e)?;
+    let (decoded, len) = store_container(pal, &bin, keys)?;
+    Ok((GateKernel { name, bin: decoded, layout }, len))
+}
+
+/// Puts the container `bin` in the store under every key in `keys` and reads the first back
+/// through the file system; the container decoded from what came back, and its length.
+fn store_container(pal: &KernelPalTable, bin: &NvKernelBinary, keys: &[String]) -> Result<(NvKernelBinary, usize), String> {
+    let bytes = bin.encode().map_err(e)?;
+    for key in keys {
+        let r = (pal.store_put)(key.as_ptr(), key.len(), bytes.as_ptr(), bytes.len());
+        ensure(r == 0, || format!("store_put {key}: error {r}"))?;
+        shim::invalidate_ram_path(key);
+    }
+    let back = std::fs::read(&keys[0]).map_err(|err| format!("{}: {err}", keys[0]))?;
+    ensure(back == bytes, || format!("{} read back {} bytes, not the {} put", keys[0], back.len(), bytes.len()))?;
+    let decoded = NvKernelBinary::decode(&back).map_err(|err| format!("{}: {err}", keys[0]))?;
+    ensure(decoded == *bin, || format!("{} decodes to another kernel", keys[0]))?;
+    // Fail-closed: one flipped bit of code, and the CRC refuses the container.
+    let mut bad = back.clone();
+    let last = bad.len() - 1;
+    bad[last] ^= 0x40;
+    ensure(NvKernelBinary::decode(&bad).is_err(), || format!("{}: a flipped bit was accepted", keys[0]))?;
+    Ok((decoded, bytes.len()))
+}
+
+fn build_gate_kernels(pal: &KernelPalTable) -> Result<(GateKernels, String), String> {
+    let key = |n: &str| format!("/gpu/kernels/{n}.mkpsass");
+    let (rs, rl) = rms_norm_sass().map_err(e)?;
+    let (ss, sl) = silu_mul_sass().map_err(e)?;
+    let (module, entry, al) = vec_add_ir().map_err(e)?;
+    let asass = compile_ir(&module, entry, &al, CompileOptions::default())?;
+    let (fs, fl) = fb_gradient_sass().map_err(e)?;
+    let (rms, rn) = persist_kernel(pal, "rms_norm", &rs, rl, &["x", "w", "y", "dim", "inv_dim", "eps"], &[key("rms_norm")])?;
+    let (silu, sn) = persist_kernel(pal, "silu_mul", &ss, sl, &["gate", "up", "out", "n"], &[key("silu_mul")])?;
+    // The domains read their copies from their own folders: /gpu/kernels is outside them.
+    let add_keys = [key("vec_add"), format!("{GPU_APP_FOLDER}/vec_add.mkpsass"), format!("{GPU_CRASH_FOLDER}/vec_add.mkpsass")];
+    let (add, an) = persist_kernel(pal, "vec_add", &asass, al, &["a", "b", "c", "n"], &add_keys)?;
+    let (fb, fnb) = persist_kernel(pal, "fb_gradient", &fs, fl, &["fb", "width", "height", "stride", "seed", "is_rgbx"], &[key("fb_gradient")])?;
+    let order: Vec<&str> = add.bin.slots.iter().map(|s| s.name.as_str()).collect();
+    // gpu_app passes vec_add's parameters in this order.
+    ensure(order == ["c", "a", "b", "n"], || format!("vec_add's slots are {order:?}, not the c, a, b, n gpu_app passes"))?;
+    let detail = format!("{} {rn} B, {} {sn} B, {} {an} B, {} {fnb} B", rms.name, silu.name, add.name, fb.name);
+    Ok((GateKernels { rms, silu, add, fb }, detail))
+}
+
+/// Deterministic inputs of the three-stage pipeline, and its CPU reference.
+struct Ml {
+    rows: u32,
+    dim: u32,
+    x: Vec<f32>,
+    w: Vec<f32>,
+    up: Vec<f32>,
+    bias: Vec<f32>,
+}
+
+impl Ml {
+    fn new(rows: u32, dim: u32, seed: u32) -> Ml {
+        let n = (rows * dim) as usize;
+        let f = |i: usize, k: u32| ((i as u32).wrapping_mul(2_654_435_761).wrapping_add(seed * k) >> 8) as f32 / (1 << 24) as f32 * 4.0 - 2.0;
+        Ml {
+            rows,
+            dim,
+            x: (0..n).map(|i| f(i, 3)).collect(),
+            w: (0..dim as usize).map(|i| 0.5 + f(i, 5).abs() * 0.5).collect(),
+            up: (0..n).map(|i| f(i, 7)).collect(),
+            bias: (0..n).map(|i| f(i, 11) * 0.25).collect(),
+        }
+    }
+
+    fn reference(&self) -> Vec<f32> {
+        let y = rms_norm_cpu_ref(&self.x, &self.w, self.rows as usize, self.dim as usize, 1e-5);
+        let s = silu_mul_cpu_ref(&y, &self.up);
+        s.iter().zip(&self.bias).map(|(a, b)| a + b).collect()
+    }
+}
+
+fn max_err(got: &[u8], want: &[f32]) -> f32 {
+    got.chunks(4).zip(want).map(|(b, w)| (f32::from_le_bytes(b.try_into().unwrap()) - w).abs()).fold(0.0, f32::max)
+}
+
+/// rms_norm, silu_mul and vec_add loaded from their containers into the registry.
+fn register_ml(d: &mut NvDevice<'_, PalNvTransport>, k: &GateKernels) -> Result<[PipelineId; 3], String> {
+    let mut ids = Vec::new();
+    for g in [&k.rms, &k.silu, &k.add] {
+        match d.upload_kernel_binary(&g.bin) {
+            Ok(kernel) => ids.push(d.register_kernel(kernel)),
+            Err(err) => {
+                for id in ids {
+                    let _ = d.unregister_kernel(id);
+                }
+                return Err(format!("{}: {err}", g.name));
+            }
+        }
+    }
+    Ok([ids[0], ids[1], ids[2]])
+}
+
+/// Checkpoint 14: the pipeline as one command buffer (rms_norm, a barrier, silu_mul releasing
+/// an inline semaphore, an acquire of it, vec_add reading its bias from pinned memory, a copy
+/// to pinned memory) behind one doorbell.
+fn ml_pipeline(tx: &PalNvTransport, d: &mut NvDevice<'_, PalNvTransport>, k: &GateKernels, ids: [PipelineId; 3]) -> Result<String, String> {
+    let ml = Ml::new(4, 128, 1);
+    let n = ml.rows * ml.dim;
+    let bytes = 4 * u64::from(n);
+    let mut vram = Vec::new();
+    let mut pinned = Vec::new();
+    let run = (|| -> Result<String, String> {
+        for b in [bytes, 4 * u64::from(ml.dim), bytes, bytes, bytes, bytes] {
+            vram.push(d.alloc_vram(b, 256).map_err(e)?);
+        }
+        let [x, w, up, y, s, c] = [vram[0], vram[1], vram[2], vram[3], vram[4], vram[5]];
+        d.dma_h2d(x, &f32_bytes(&ml.x)).map_err(e)?;
+        d.dma_h2d(w, &f32_bytes(&ml.w)).map_err(e)?;
+        d.dma_h2d(up, &f32_bytes(&ml.up)).map_err(e)?;
+        for b in [bytes as usize, bytes as usize, 64] {
+            pinned.push(d.alloc_pinned(b, 0).map_err(e)?);
+        }
+        let (bias, out, sem) = (pinned[0], pinned[1], pinned[2]);
+        d.pinned_write(bias.id, 0, &f32_bytes(&ml.bias)).map_err(e)?;
+        d.pinned_write(sem.id, 0, &[0u8; 64]).map_err(e)?;
+        let mut cb = NvCmdBuffer::new();
+        cb.dispatch_params(ids[0], [ml.rows, 1, 1], &rms_norm_params(&k.rms.layout, x, w, y, ml.dim, 1e-5).map_err(e)?);
+        cb.barrier_all();
+        cb.dispatch_signaling(ids[1], [n.div_ceil(64), 1, 1], &silu_mul_params(&k.silu.layout, y, up, s, n).map_err(e)?, sem.gpu_va, INLINE_SEM_PAYLOAD);
+        cb.sem_acquire_geq(sem.gpu_va, INLINE_SEM_PAYLOAD);
+        cb.dispatch_params(ids[2], [n.div_ceil(256), 1, 1], &vec_add_params(&k.add.layout, c, s, bias.gpu_va, n).map_err(e)?);
+        cb.barrier_all();
+        cb.copy_buffer(out.gpu_va, c, bytes);
+        ensure(cb.error().is_none(), || format!("the command buffer recorded an error: {:?}", cb.error()))?;
+        let before = tx.doorbells();
+        let f = d.submit_cmd_buffer(&cb).map_err(e)?;
+        d.wait_fence(f, d.config().rpc_timeout_ms).map_err(e)?;
+        let rung = tx.doorbells() - before;
+        ensure(rung == 1, || format!("{} commands rang the doorbell {rung} times", cb.len()))?;
+        let mut word = [0u8; 8];
+        d.pinned_read(sem.id, 0, &mut word).map_err(e)?;
+        let sem_word = u64::from_le_bytes(word);
+        ensure(sem_word == INLINE_SEM_PAYLOAD, || format!("silu_mul's QMD released {sem_word:#x}, not {INLINE_SEM_PAYLOAD:#x}"))?;
+        let mut got = vec![0u8; bytes as usize];
+        d.pinned_read(out.id, 0, &mut got).map_err(e)?;
+        let err = max_err(&got, &ml.reference());
+        ensure(err <= 1e-5, || format!("rms_norm -> silu_mul -> vec_add against the CPU: max error {err}"))?;
+        Ok(format!(
+            "{} commands ({}x{} rms_norm -> silu_mul {n} with inline semaphore {INLINE_SEM_PAYLOAD:#x} -> vec_add + pinned bias -> copy to pinned) behind 1 doorbell, max error {err:e}",
+            cb.len(),
+            ml.rows,
+            ml.dim
+        ))
+    })();
+    for p in vram {
+        d.free_vram(p).map_err(e)?;
+    }
+    for p in pinned {
+        d.free_pinned(p.id).map_err(e)?;
+    }
+    run
+}
+
+/// Checkpoint 15 (and every teardown cycle): the pipeline captured once into a VRAM graph and
+/// replayed `replays` times with fresh inputs, one doorbell each.
+fn graph_replays(tx: &PalNvTransport, d: &mut NvDevice<'_, PalNvTransport>, k: &GateKernels, ids: [PipelineId; 3], replays: u32) -> Result<String, String> {
+    let ml = Ml::new(2, 96, 1);
+    let n = ml.rows * ml.dim;
+    let bytes = 4 * u64::from(n);
+    let mut vram = Vec::new();
+    let run = (|| -> Result<String, String> {
+        for b in [bytes, 4 * u64::from(ml.dim), bytes, bytes, bytes, bytes, bytes] {
+            vram.push(d.alloc_vram(b, 256).map_err(e)?);
+        }
+        let [x, w, up, y, s, bias, c] = [vram[0], vram[1], vram[2], vram[3], vram[4], vram[5], vram[6]];
+        d.dma_h2d(w, &f32_bytes(&ml.w)).map_err(e)?;
+        d.dma_h2d(up, &f32_bytes(&ml.up)).map_err(e)?;
+        d.dma_h2d(bias, &f32_bytes(&ml.bias)).map_err(e)?;
+        let mut cb = NvCmdBuffer::new();
+        cb.dispatch_params(ids[0], [ml.rows, 1, 1], &rms_norm_params(&k.rms.layout, x, w, y, ml.dim, 1e-5).map_err(e)?);
+        cb.barrier_all();
+        cb.dispatch_params(ids[1], [n.div_ceil(64), 1, 1], &silu_mul_params(&k.silu.layout, y, up, s, n).map_err(e)?);
+        cb.barrier_all();
+        cb.dispatch_params(ids[2], [n.div_ceil(256), 1, 1], &vec_add_params(&k.add.layout, c, s, bias, n).map_err(e)?);
+        let graph = d.instantiate_graph(&cb).map_err(e)?;
+        let replayed = (|| -> Result<(f32, u32), String> {
+            ensure(d.pipeline_graph_refs(ids[0]) == Some(1), || "the graph holds no reference on rms_norm".into())?;
+            ensure(d.unregister_kernel(ids[1]).is_err(), || "a kernel a live graph replays was unregistered".into())?;
+            let mut worst = 0f32;
+            for replay in 0..replays {
+                let fresh = Ml { x: Ml::new(ml.rows, ml.dim, 10 + replay).x, ..Ml::new(ml.rows, ml.dim, 1) };
+                d.dma_h2d(x, &f32_bytes(&fresh.x)).map_err(e)?;
+                let before = tx.doorbells();
+                let f = d.launch_graph(&graph).map_err(e)?;
+                d.wait_fence(f, d.config().rpc_timeout_ms).map_err(e)?;
+                let rung = tx.doorbells() - before;
+                ensure(rung == 1, || format!("replay {replay} rang the doorbell {rung} times"))?;
+                let mut got = vec![0u8; bytes as usize];
+                d.dma_d2h(&mut got, c).map_err(e)?;
+                let err = max_err(&got, &fresh.reference());
+                ensure(err <= 1e-5, || format!("replay {replay}: max error {err}"))?;
+                worst = worst.max(err);
+            }
+            Ok((worst, graph.pushbuf_dwords()))
+        })();
+        d.free_graph(graph).map_err(e)?;
+        let (worst, dwords) = replayed?;
+        ensure(d.pipeline_graph_refs(ids[0]) == Some(0), || "freeing the graph left a reference on rms_norm".into())?;
+        Ok(format!("3 dispatches captured into a {dwords}-dword VRAM pushbuffer, {replays} replays with fresh inputs, 1 doorbell each, max error {worst:e}"))
+    })();
+    for p in vram {
+        d.free_vram(p).map_err(e)?;
+    }
+    run
+}
+
+/// Checkpoint 16: the framebuffer shader fills a screen-sized VRAM image in 16 x 16 CTAs; the
+/// copy engine blits it (2D) to pinned memory and the rows go to the screen. Every pixel on
+/// the screen is checked against the CPU's.
+fn fb_shader(k: &GateKernels) -> Result<String, String> {
+    let (pal, kernel, image) = with_bridge(|st| {
+        let pal = st.pal;
+        let (w, h) = (pal.fb.width, pal.fb.height);
+        ensure(fb_rect_ok(pal, 0, 0, w, h), || format!("no screen to draw on: {:?}, mapped at {:#x}", pal.fb, pal.fb_va))?;
+        let kernel = st.dev.upload_kernel_binary(&k.fb.bin).map_err(e)?;
+        match st.dev.alloc_vram(u64::from(w) * u64::from(h) * 4, 4096) {
+            Ok(image) => Ok((pal, kernel, image)),
+            Err(err) => {
+                st.dev.free_kernel(kernel).map_err(e)?;
+                Err(e(err))
+            }
+        }
+    })?;
+    let (w, h) = (pal.fb.width, pal.fb.height);
+    let is_rgbx = PixelFormat::from_u32(pal.fb.format) == PixelFormat::Rgbx8888;
+    let grid = [w.div_ceil(16), h.div_ceil(16), 1];
+    let run = (|| -> Result<(), String> {
+        let params = fb_gradient_params(&k.fb.layout, image, w, h, w, FB_SEED, is_rgbx).map_err(e)?;
+        let f = with_bridge(|st| st.dev.launch_kernel(&kernel, grid, &params).map_err(e))?;
+        ScreenDevice::Published.wait(None, f).map_err(e)?;
+        present_gate(image, w * 4, 0, 0, w, h)
+    })();
+    with_bridge(|st| {
+        release_gate_target(st, image, u64::from(w) * u64::from(h) * 4)?;
+        st.dev.free_kernel(kernel).map_err(e)
+    })?;
+    run?;
+    let mut wrong = 0usize;
+    let mut first = None;
+    for y in 0..h {
+        for x in 0..w {
+            let (got, want) = (fb_pixel(pal, x, y), fb_gradient_pixel(x, y, w, h, FB_SEED, is_rgbx));
+            if got != want {
+                wrong += 1;
+                first.get_or_insert((x, y, got, want));
+            }
+        }
+    }
+    ensure(wrong == 0, || format!("{wrong} pixels differ from the CPU's; the first {first:x?}"))?;
+    let probe = |x, y| fb_pixel(pal, x, y);
+    Ok(format!(
+        "{w}x{h} {} in [{}, {}, 1] CTAs of 16x16, VRAM -> CE 2D blit -> pinned -> GOP, all {} pixels exact; corners {:#08x} {:#08x} {:#08x} {:#08x}",
+        if is_rgbx { "RGBX" } else { "BGRX" },
+        grid[0],
+        grid[1],
+        u64::from(w) * u64::from(h),
+        probe(16, 16),
+        probe(w - 16, 16),
+        probe(16, h - 16),
+        probe(w - 16, h - 16)
+    ))
+}
+
+/// The unit `gpu_app` and `gpu_crash` are compiled in, the way `domains` makes its units.
+struct GpuUnit {
+    unit: Box<Unit>,
+    _session: Arc<relax_compiler::Session>,
+    app: u32,
+    crash: u32,
+}
+
+fn build_gpu_unit() -> Result<GpuUnit, String> {
+    std::env::set_var("RELAX_STD", "/std");
+    std::env::set_var("HOME", "/tmp");
+    std::env::set_var("RELAX_CACHE_DIR", "/tmp/relax");
+    relax_compiler::pmhost::install();
+    jit::CHECK_FIRST.store(false, Ordering::Relaxed);
+    let session = Arc::new(relax_compiler::Session::default());
+    let cfg = relax_compiler::cfg::CfgSet::host(&session, &[]);
+    let mut prog = Program::new(&session);
+    let (core, base_deps) = relax_compiler::load_std_crates(&session, &mut prog)?;
+    let app = prog.load_crate_deferred("gpu_app", GPU_APP_ROOT, 2021, cfg.clone(), base_deps.clone())?;
+    let crash = prog.load_crate_deferred("gpu_crash", GPU_CRASH_ROOT, 2021, cfg, base_deps)?;
+    prog.prelude_crate = Some(core);
+    prog.resolve_imports();
+    if !prog.errors.is_empty() {
+        return Err(format!("the GPU apps do not load:\n{}", prog.errors.join("\n")));
+    }
+    let mut tcx = Tcx::new();
+    tcx.collect(&prog);
+    let mut unit = Unit::new(prog, tcx, core);
+    // A module load finds the running unit through this.
+    unsafe { jit::set_runtime_unit(&mut *unit as *mut Unit) };
+    if jit::FAULTS_FATAL.load(Ordering::Relaxed) {
+        return Err("faults in compiled code are set to end the image, so a domain's crash cannot be contained".to_string());
+    }
+    Ok(GpuUnit { unit, _session: session, app, crash })
+}
+
+/// The compiled entry of `main` at the root of crate `krate`.
+fn main_of(unit: &mut Unit, krate: u32) -> Result<u64, String> {
+    let def = (0..unit.prog.defs.len())
+        .map(|i| DefId(i as u32))
+        .find(|&d| unit.prog.def(d).krate == krate && unit.prog.name(d) == "main")
+        .ok_or_else(|| format!("crate {krate} defines no `main`"))?;
+    Ok(owner::call(owner::Class::Program, || {
+        let f = unit.fn_id(FnKey::Inst(def, vec![]));
+        unit.entry(f)
+    }))
+}
+
+/// One domain's `main` on a thread of its own, held to `folder`: `Ok` when it returned, the
+/// crash (`kind`, message, fault address) when it did not.
+fn run_domain(name: &str, stack: usize, folder: &'static str, up: *mut Unit, base: u64, entry: u64) -> Result<Result<(), (String, String, u64)>, String> {
+    let up = UnitPtr(up);
+    domains::on_thread(name, stack, Some(folder), move || {
+        let up = up;
+        unsafe { jit::call_jit_in(up.0, base, entry, 0) }.map(|_| ()).map_err(|panic| (panic.kind, panic.message, panic.fault_addr))
+    })
+}
+
+fn with_bridge<R>(f: impl FnOnce(&mut GpuBridgeState) -> Result<R, String>) -> Result<R, String> {
+    let mut guard = bridge();
+    let st = guard.as_mut().ok_or("the GPU bridge is not up")?;
+    f(st)
+}
+
+/// Checkpoint 17: `gpu_app` runs vec_add and shows its banner through the domain functions;
+/// `gpu_crash` is refused another domain's buffer and an allocation past its quota, runs its
+/// stack into the guard page and is reclaimed; another domain's buffer survives all of it.
+fn domain_gpu(gu: &mut GpuUnit) -> Result<String, String> {
+    let app_entry = main_of(&mut gu.unit, gu.app)?;
+    let crash_entry = main_of(&mut gu.unit, gu.crash)?;
+    let up: *mut Unit = &mut *gu.unit;
+    let pal = with_bridge(|st| Ok(st.pal))?;
+    let is_rgbx = PixelFormat::from_u32(pal.fb.format) == PixelFormat::Rgbx8888;
+
+    // A buffer of a third domain (a static block with no thread): what gpu_crash reaches for.
+    let victim_owner = domain::create(unsafe { &*up });
+    let victim_bytes = pattern(4096, 0x3F17);
+    let victim = with_bridge(|st| {
+        let (h, ptr) = st.alloc(victim_owner, victim_bytes.len() as u64, 256).map_err(|errno| format!("the third domain's buffer: errno {errno}"))?;
+        st.dev.dma_h2d(ptr, &victim_bytes).map_err(e)?;
+        Ok((h, ptr))
+    })?;
+
+    let result = (|| -> Result<String, String> {
+        let app_base = domain::create(unsafe { &*up });
+        let app = run_domain("domain-gpu_app", 1 << 20, GPU_APP_FOLDER, up, app_base, app_entry);
+        let left = reclaim_domain_gpu(app_base);
+        domain::destroy(app_base);
+        match app? {
+            Ok(()) => {}
+            Err((kind, message, _)) => return Err(format!("gpu_app ended in a {kind}: {message}")),
+        }
+        ensure(left == (0, 0), || format!("gpu_app returned holding {} buffers and {} kernels", left.0, left.1))?;
+        let (bx, by, bw, bh) = BANNER;
+        let emerald = makepad_os_nv::launch::pack_pixel(FB_MARKERS[1].0, FB_MARKERS[1].1, FB_MARKERS[1].2, is_rgbx);
+        for (x, y) in [(bx, by), (bx + bw / 2, by + bh / 2), (bx + bw - 1, by + bh - 1)] {
+            let got = fb_pixel(pal, x, y);
+            ensure(got == emerald, || format!("the banner's pixel ({x}, {y}) is {got:#08x}, not emerald {emerald:#08x}"))?;
+        }
+        let beside = fb_pixel(pal, bx - 1, by);
+        let want = fb_gradient_pixel(bx - 1, by, pal.fb.width, pal.fb.height, FB_SEED, is_rgbx);
+        ensure(beside == want, || format!("the pixel left of the banner is {beside:#08x}, not the gradient's {want:#08x}"))?;
+
+        let (eperm0, enomem0, vram0) = with_bridge(|st| Ok((st.refused_eperm, st.refused_enomem, st.dev.vram_live_allocs())))?;
+        let crash_base = domain::create(unsafe { &*up });
+        let crash = run_domain("domain-gpu_crash", CRASH_STACK, GPU_CRASH_FOLDER, up, crash_base, crash_entry);
+        let reclaimed = reclaim_domain_gpu(crash_base);
+        let (held, eperm, enomem, vram) = with_bridge(|st| Ok((st.domain_bytes(crash_base), st.refused_eperm - eperm0, st.refused_enomem - enomem0, st.dev.vram_live_allocs())))?;
+        domain::destroy(crash_base);
+        let (kind, message, fault) = match crash? {
+            Ok(()) => return Err("gpu_crash returned instead of crashing".into()),
+            Err(crash) => crash,
+        };
+        ensure(fault != 0, || format!("gpu_crash ended in a {kind} with no fault address: {message}"))?;
+        ensure(eperm >= 1, || "gpu_crash was never refused another domain's buffer".into())?;
+        ensure(enomem >= 1, || "gpu_crash was never refused an allocation past its quota".into())?;
+        ensure(reclaimed == (2, 1), || format!("the crash left {} buffers and {} kernels to reclaim, not 2 and 1", reclaimed.0, reclaimed.1))?;
+        ensure(held == 0 && vram == vram0, || format!("after the reclaim gpu_crash holds {held} bytes; {vram} VRAM blocks live, {vram0} before it ran"))?;
+        let mut back = vec![0u8; victim_bytes.len()];
+        with_bridge(|st| st.dev.dma_d2h(&mut back, victim.1).map_err(e))?;
+        ensure(back == victim_bytes, || "the third domain's buffer changed".into())?;
+        Ok(format!(
+            "gpu_app: vec_add 1024 bit-exact and a {bw}x{bh} emerald banner at ({bx}, {by}) through mkp_gpu_*; gpu_crash: {eperm} cross-domain frees -EPERM, {enomem} over-quota alloc -ENOMEM, {kind} at {fault:#x}, reclaimed {} buffers and {} kernel, VRAM blocks back to {vram}",
+            reclaimed.0, reclaimed.1
+        ))
+    })();
+    let freed = with_bridge(|st| st.free(victim_owner, victim.0).map_err(|errno| format!("freeing the third domain's buffer: errno {errno}")));
+    domain::destroy(victim_owner);
+    let detail = result?;
+    freed?;
+    Ok(detail)
+}
+
+/// Checkpoint 18: the bridge's device down, then boot / graph / shutdown cycles; the free
+/// frames after the last are where they were after the first.
+fn teardown_cycles(pal: &'static KernelPalTable, tx: &'static PalNvTransport, k: &GateKernels) -> Result<String, String> {
+    let st = bridge().take().ok_or("the GPU bridge is not up")?;
+    let pinned = st.dev.pinned_live_count();
+    st.shutdown()?;
+    let frames_at_start = (pal.free_frames)();
+    let mut warm = 0;
+    for cycle in 0..TEARDOWN_CYCLES {
+        let mut d = NvDevice::probe_and_boot_with(tx, None, s3f_cfg()).map_err(|err| format!("cycle {cycle}: {err}"))?;
+        tx.watch_doorbell(&d);
+        let ran = register_ml(&mut d, k).and_then(|ids| {
+            let r = graph_replays(tx, &mut d, k, ids, 1);
+            for id in ids {
+                d.unregister_kernel(id).map_err(e)?;
+            }
+            r
+        });
+        let live = (d.vram_live_allocs(), d.pinned_live_count(), d.pipeline_count());
+        d.shutdown().map_err(|err| format!("cycle {cycle} shutdown: {err}"))?;
+        ran.map_err(|why| format!("cycle {cycle}: {why}"))?;
+        ensure(live == (0, 0, 0), || format!("cycle {cycle}: {live:?} VRAM blocks, pinned buffers and kernels live at shutdown"))?;
+        if cycle == 0 {
+            warm = (pal.free_frames)();
+        }
+    }
+    let after = (pal.free_frames)();
+    let delta = warm as i64 - after as i64;
+    let rt_ipis = (pal.rt_core_ipi_count)();
+    ensure(delta == 0, || format!("{delta} frames leaked over {} cycles after the first", TEARDOWN_CYCLES - 1))?;
+    ensure(rt_ipis == 0, || format!("the realtime core took {rt_ipis} interrupts"))?;
+    Ok(format!(
+        "bridge down ({pinned} pinned staging buffer freed); {TEARDOWN_CYCLES} boot/graph/shutdown cycles, free frames {frames_at_start} -> {warm} after the first, {after} after the last (delta 0), 0 VRAM blocks live at each shutdown; 0 realtime-core IPIs"
+    ))
+}
+
+pub fn s3f_main(pal: &'static KernelPalTable) -> bool {
+    let tx: &'static PalNvTransport = match TX.get() {
+        Some(tx) => tx,
+        None => match PalNvTransport::open(pal) {
+            Ok(tx) => TX.get_or_init(|| tx),
+            Err(err) => {
+                println!("[FAIL] s3f_gsp_abi_profile_and_mkpsass_store_ok: {err}");
+                return false;
+            }
+        },
+    };
+    let mut kernels: Option<GateKernels> = None;
+    let kernels = &mut kernels;
+    let mut ml_ids: Option<[PipelineId; 3]> = None;
+    let ml_ids = &mut ml_ids;
+
+    let abi_ok = step(
+        "s3f_gsp_abi_profile_and_mkpsass_store_ok",
+        AssertUnwindSafe(|| {
+            let fw = synthetic_firmware(64);
+            let info = inspect_fw_elf(&fw).map_err(e)?;
+            console(&format!(
+                "firmware inspect: {} bytes of image, {} of signature, {:?}, {} sections, crc32 {:#010x}, bare-metal profile {}",
+                info.image_bytes,
+                info.signature_bytes,
+                info.abi,
+                info.section_count,
+                info.image_crc32,
+                if info.bare_metal_supported { "locked" } else { "none" }
+            ));
+            ensure(info.abi == FirmwareAbiKind::MockBlackwell && !info.bare_metal_supported, || format!("the synthetic image inspects as {:?}, bare-metal {}", info.abi, info.bare_metal_supported))?;
+            let dev = NvDevice::probe_and_boot_with(tx, None, s3f_cfg()).map_err(e)?;
+            tx.watch_doorbell(&dev);
+            let abi = dev.abi_profile();
+            let ok = abi.kind == FirmwareAbiKind::MockBlackwell && !abi.silicon_headers_locked;
+            let wpr = abi.wpr_meta_revision;
+            *bridge() = Some(GpuBridgeState::new(pal, dev));
+            ensure(ok, || format!("the device booted with the {:?} profile", abi.kind))?;
+            let (k, detail) = build_gate_kernels(pal)?;
+            *kernels = Some(k);
+            register_gpu_symbols()?;
+            Ok(format!("GSP-RM booted through the mock ABI profile (WPR meta revision {wpr}); MKPSASS1 in the store and read back byte-exact, a flipped bit refused: {detail}; 12 mkp_gpu_* host functions"))
+        }),
+    );
+
+    let ml_ok = abi_ok
+        && step(
+            "s3f_cmd_encoder_ml_pipeline_and_inline_sem_ok",
+            AssertUnwindSafe(|| {
+                let k = kernels.as_ref().ok_or("no kernels")?;
+                with_bridge(|st| {
+                    let ids = register_ml(&mut st.dev, k)?;
+                    *ml_ids = Some(ids);
+                    ml_pipeline(tx, &mut st.dev, k, ids)
+                })
+            }),
+        );
+
+    let graph_ok = ml_ok
+        && step(
+            "s3f_nv_graph_single_doorbell_replay_ok",
+            AssertUnwindSafe(|| {
+                let k = kernels.as_ref().ok_or("no kernels")?;
+                let ids = ml_ids.take().ok_or("no pipelines")?;
+                with_bridge(|st| {
+                    let r = graph_replays(tx, &mut st.dev, k, ids, 3);
+                    for id in ids {
+                        st.dev.unregister_kernel(id).map_err(e)?;
+                    }
+                    let left = st.dev.pipeline_count();
+                    let detail = r?;
+                    ensure(left == 0, || format!("{left} kernels still registered"))?;
+                    Ok(detail)
+                })
+            }),
+        );
+
+    let fb_ok = graph_ok
+        && step(
+            "s3f_gpu_compute_fb_shader_2d_blit_gop_ok",
+            AssertUnwindSafe(|| {
+                let k = kernels.as_ref().ok_or("no kernels")?;
+                fb_shader(k)
+            }),
+        );
+
+    let mut gpu_unit: Option<GpuUnit> = None;
+    let domain_ok = fb_ok
+        && step(
+            "s3f_jit_domain_gpu_bridge_and_crash_reclaim_ok",
+            AssertUnwindSafe(|| {
+                let gu = gpu_unit.insert(build_gpu_unit()?);
+                domain_gpu(gu)
+            }),
+        );
+
+    let leak_ok = domain_ok
+        && step(
+            "s3f_teardown_zero_leak_and_rt_zero_ipis_ok",
+            AssertUnwindSafe(|| {
+                let k = kernels.as_ref().ok_or("no kernels")?;
+                teardown_cycles(pal, tx, k)
+            }),
+        );
+
+    // A domain's thread that did start may have left code of this unit on a stack the image
+    // still unwinds through: the unit is never dropped.
+    std::mem::forget(gpu_unit);
+    if let Some(st) = bridge().take() {
+        if let Err(why) = st.shutdown() {
+            println!("[nv] shutdown after a failed step: {why}");
+        }
+    }
+    let passed = abi_ok && ml_ok && graph_ok && fb_ok && domain_ok && leak_ok;
+    if passed {
+        println!(
+            "MAKEPADOS_SLICE3F_PASS: gsp_abi=ok mkpsass=ok cmd_graph=ok ml_pipeline=ok gpu_fb={}x{} domain_cap=ok crash_reclaim=0leak dma_leak=0 rt_no_ipi=ok",
+            pal.fb.width, pal.fb.height
+        );
+    }
+    passed
+}
+
+// =============================================================================================
+// Slice 6A gate: 3D objects, scissored clears, a swap chain read while it is drawn
+// =============================================================================================
+
+/// The two domains of the gate (owners with no thread of their own: static-block bases no
+/// real domain has).
+const S6A_DRAW_OWNER: u64 = 0x6A00_0000_0000_1000;
+const S6A_COMPUTE_OWNER: u64 = 0x6A00_0000_0000_2000;
+/// The clear step's target, where it is shown, and its scissor.
+const S6A_CLEAR: (u32, u32) = (120, 64);
+const S6A_CLEAR_AT: (u32, u32) = (16, 16);
+const S6A_SCISSOR: [u32; 4] = [24, 12, 64, 32];
+const S6A_CLEAR_BASE: (u8, u8, u8) = (0x1E, 0x40, 0xAF);
+const S6A_CLEAR_INSET: (u8, u8, u8) = (0xF5, 0x9E, 0x0B);
+/// The swap chain, where it is shown, and how many frames the renderer draws at least.
+const S6A_SWAP: (u32, u32) = (320, 240);
+const S6A_SWAP_AT: (u32, u32) = (160, 160);
+/// Frame `n` is cleared to colour `n % 3`. Three colours over two buffers: a buffer's next
+/// frame never has the colour of the frame it holds, so a half-drawn buffer is two colours.
+const S6A_SWAP_COLOURS: [(u8, u8, u8); 3] = [(0x10, 0xB9, 0x81), (0xE1, 0x1D, 0x48), (0x0E, 0xA5, 0xE9)];
+const S6A_FRAMES: u32 = 240;
+/// The fronts the compositor shows while the renderer still draws, at least.
+const S6A_LIVE_FRONTS: u32 = 48;
+/// How long the renderer and the compositor of the gate may take together.
+const S6A_SWAP_TIMEOUT_NS: u64 = 120_000_000_000;
+
+fn errno(what: &'static str) -> impl Fn(i32) -> String {
+    move |errno| format!("{what}: errno {errno}")
+}
+
+fn rgb_f32(c: (u8, u8, u8)) -> [f32; 4] {
+    [f32::from(c.0) / 255.0, f32::from(c.1) / 255.0, f32::from(c.2) / 255.0, 1.0]
+}
+
+/// The screen pixel a clear to `c` gives, in a target of the screen's format.
+fn s6a_pixel(c: (u8, u8, u8), is_rgbx: bool) -> u32 {
+    makepad_os_nv::launch::pack_pixel(c.0, c.1, c.2, is_rgbx) | 0xFF00_0000
+}
+
+/// Raster state for clears: the whole target, or `scissor` of it.
+fn s6a_raster(target: &Surface3d, scissor: Option<[u32; 4]>) -> RasterState {
+    RasterState { viewport: [0.0, 0.0, target.w as f32, target.h as f32], scissor, cull: Cull::None, depth_test: false, depth_write: false, depth_func: Compare::Always, blend: None, color_mask: 0xF }
+}
+
+/// One half of a frame: the top or the bottom half of `target` cleared to `c`.
+fn s6a_half(target: &Surface3d, c: (u8, u8, u8), bottom: bool) -> PushBuf {
+    let half = target.h / 2;
+    let (y, rows) = if bottom { (half, target.h - half) } else { (0, half) };
+    let mut pb = PushBuf::new();
+    let mut p = Push3d::new(&mut pb);
+    p.set_targets(&[target], None);
+    p.set_raster(&s6a_raster(target, Some([0, y, target.w, rows])));
+    p.clear(Some((0, rgb_f32(c))), None);
+    pb
+}
+
+/// The screen's pixel at `(x, y)` and the first pixel of `w x h` there that differs from it
+/// (None: the rectangle is one solid colour).
+fn s6a_solid(pal: &KernelPalTable, x: u32, y: u32, w: u32, h: u32) -> (u32, Option<(u32, u32, u32)>) {
+    let first = fb_pixel(pal, x, y);
+    for py in y..y + h {
+        for px in x..x + w {
+            let got = fb_pixel(pal, px, py);
+            if got != first {
+                return (first, Some((px, py, got)));
+            }
+        }
+    }
+    (first, None)
+}
+
+/// Checkpoint 1: the 3D class allocated and bound on channel 0 and on one domain's channel; a
+/// domain that only computes has none.
+fn s6a_objects(tx: &PalNvTransport, st: &mut GpuBridgeState) -> Result<String, String> {
+    let class = st.dev.info().threed_class.ok_or("the GPU lists no 3D class the driver knows")?;
+    ensure(class == THREED_CLASSES[0], || format!("the driver picked 3D class {class:#06x}, not the best one the device lists"))?;
+    ensure(!st.dev.has_3d(), || "channel 0 has a 3D object before anyone asked".into())?;
+    ensure(matches!(st.dev.submit_3d(&PushBuf::new()), Err(NvError::InvalidArg(_))), || "3D methods were taken with no 3D object".into())?;
+    let before = tx.doorbells();
+    st.dev.ensure_3d().map_err(e)?;
+    let bound = tx.doorbells() - before;
+    st.dev.ensure_3d().map_err(e)?;
+    ensure(st.dev.has_3d() && bound == 1 && tx.doorbells() - before == 1, || format!("the bind took {bound} doorbells, a second ensure {}", tx.doorbells() - before - bound))?;
+    let t = st.dev.config().rpc_timeout_ms;
+    // Subchannel 0 carries the 3D class and the fence's host methods: both still work.
+    let f = st.dev.submit_3d(&PushBuf::new()).map_err(e)?;
+    st.dev.wait_fence(f, t).map_err(e)?;
+
+    let draws = st.ensure_domain(S6A_DRAW_OWNER).map_err(errno("the drawing domain's channel"))?;
+    let computes = st.ensure_domain(S6A_COMPUTE_OWNER).map_err(errno("the computing domain's channel"))?;
+    st.dev.ensure_domain_3d(draws).map_err(e)?;
+    ensure(st.dev.domain_has_3d(draws) && !st.dev.domain_has_3d(computes), || "the 3D object is not on the drawing domain's channel alone".into())?;
+    ensure(matches!(st.dev.submit_3d_on(computes, &PushBuf::new()), Err(NvError::InvalidArg(_))), || "the computing domain's channel took 3D methods".into())?;
+    let f = st.dev.submit_3d_on(draws, &PushBuf::new()).map_err(e)?;
+    st.dev.wait_domain_fence(draws, f, t).map_err(e)?;
+    st.dev.set_channel_priority(Some(draws), ChannelPriority::High).map_err(e)?;
+    // The computing domain goes: nothing of a 3D object to free on it.
+    let chid = st.dev.domain_chid(draws).unwrap_or(u32::MAX);
+    let left = st.reclaim(S6A_COMPUTE_OWNER);
+    ensure(left == (0, 0) && st.dev.domain_channel_count() == 1, || format!("the computing domain left {left:?}; {} domain channels", st.dev.domain_channel_count()))?;
+    Ok(format!("3D class {class:#06x} allocated under channel 0 and domain channel {chid}, bound on subchannel 0 with one doorbell each; the compute-only domain allocated none"))
+}
+
+/// Checkpoint 2: a full clear and a scissored clear of a colour target in the screen's format
+/// and of a block-linear depth target, read back texel by texel and shown on the screen.
+fn s6a_clear() -> Result<String, String> {
+    let ((w, h), (at_x, at_y), [sx, sy, sw, sh]) = (S6A_CLEAR, S6A_CLEAR_AT, S6A_SCISSOR);
+    let (pal, format, color_at, depth_at) = with_bridge(|st| {
+        let pal = st.pal;
+        let format = st.screen_format();
+        ensure(fb_rect_ok(pal, at_x, at_y, w, h), || format!("no screen to show the clear on: {:?}", pal.fb))?;
+        let color_at = st.dev.alloc_vram(Surface3d::color_bytes(w, h, format), 4096).map_err(e)?;
+        match st.dev.alloc_vram(Surface3d::depth_bytes(w, h, 2), 4096) {
+            Ok(depth_at) => Ok((pal, format, color_at, depth_at)),
+            Err(err) => {
+                st.dev.free_vram(color_at).map_err(e)?;
+                Err(e(err))
+            }
+        }
+    })?;
+    let is_rgbx = PixelFormat::from_u32(pal.fb.format) == PixelFormat::Rgbx8888;
+    let run = (|| -> Result<String, String> {
+        let color = Surface3d::color(color_at, w, h, format).map_err(e)?;
+        let depth = Surface3d::depth(depth_at, w, h, 2).map_err(e)?;
+        let (px, z) = with_bridge(|st| {
+            let t = st.dev.config().rpc_timeout_ms;
+            // Every byte starts as 0xEE, so what a clear did not write shows.
+            for s in [&color, &depth] {
+                let f = st.dev.memset32(s.ptr, 0xEEEE_EEEE, (s.byte_len() / 4) as u32).map_err(e)?;
+                st.dev.wait_fence(f, t).map_err(e)?;
+            }
+            let mut pb = PushBuf::new();
+            let mut p = Push3d::new(&mut pb);
+            p.set_targets(&[&color], Some(&depth));
+            p.set_raster(&s6a_raster(&color, None));
+            p.clear(Some((0, rgb_f32(S6A_CLEAR_BASE))), Some(1.0));
+            p.set_raster(&s6a_raster(&color, Some(S6A_SCISSOR)));
+            p.clear(Some((0, rgb_f32(S6A_CLEAR_INSET))), Some(0.25));
+            let f = st.dev.submit_3d(&pb).map_err(e)?;
+            st.dev.wait_fence(f, t).map_err(e)?;
+
+            let mut px = vec![0u8; color.byte_len() as usize];
+            st.dev.dma_d2h(&mut px, color.ptr).map_err(e)?;
+            let mut z = vec![0u8; depth.byte_len() as usize];
+            st.dev.dma_d2h(&mut z, depth.ptr).map_err(e)?;
+            Ok((px, z))
+        })?;
+        let (base, inset) = (s6a_pixel(S6A_CLEAR_BASE, is_rgbx), s6a_pixel(S6A_CLEAR_INSET, is_rgbx));
+        for y in 0..h {
+            for x in 0..w {
+                let inside = (sx..sx + sw).contains(&x) && (sy..sy + sh).contains(&y);
+                let got = u32::from_le_bytes(px[color.texel_offset(x, y) as usize..][..4].try_into().unwrap());
+                let want = if inside { inset } else { base };
+                ensure(got == want, || format!("the colour texel ({x}, {y}) is {got:#010x}, not {want:#010x}"))?;
+                let got = f32::from_le_bytes(z[depth.texel_offset(x, y) as usize..][..4].try_into().unwrap());
+                let want = if inside { 0.25 } else { 1.0 };
+                ensure(got == want, || format!("the depth texel ({x}, {y}) is {got}, not {want}"))?;
+            }
+            let pad = &px[(y * color.pitch + 4 * w) as usize..((y + 1) * color.pitch) as usize];
+            ensure(pad.iter().all(|&b| b == 0xEE), || format!("row {y}: the clear wrote into the pitch padding"))?;
+        }
+        let depth_written = z.chunks_exact(4).filter(|t| *t != [0xEE; 4]).count();
+        ensure(depth_written == (w * h) as usize, || format!("the depth clears wrote {depth_written} texels, not {}", w * h))?;
+
+        present_gate(color.ptr, color.pitch, at_x, at_y, w, h)?;
+        for (x, y, want) in [(0, 0, base), (w - 1, h - 1, base), (sx, sy, inset), (sx + sw - 1, sy + sh - 1, inset), (sx - 1, sy, base), (sx + sw, sy + sh - 1, base)] {
+            let got = fb_pixel(pal, at_x + x, at_y + y);
+            ensure(got == want, || format!("the screen's pixel of texel ({x}, {y}) is {got:#010x}, not {want:#010x}"))?;
+        }
+        Ok(format!(
+            "{w}x{h} {} (rows {} bytes apart) and ZF32 block-linear ({} bytes, blocks 4 GOBs high): a full clear and a {sw}x{sh} scissored clear at ({sx}, {sy}), all {} colour and depth texels exact, padding untouched, shown at ({at_x}, {at_y})",
+            if is_rgbx { "RGBA8" } else { "BGRA8" },
+            color.pitch,
+            depth.byte_len(),
+            w * h
+        ))
+    })();
+    with_bridge(|st| {
+        release_gate_target(st, color_at, Surface3d::color_bytes(w, h, format))?;
+        st.dev.free_vram(depth_at).map_err(e)
+    })?;
+    run
+}
+
+/// Checkpoint 3: a renderer on the drawing domain's channel clears a swap chain's back buffer
+/// to colours that change every frame, each frame in two submissions (top half, then bottom half), as fast
+/// as the chain lets it, until it drew `S6A_FRAMES` and the compositor showed `S6A_LIVE_FRONTS`;
+/// meanwhile the compositor shows the chain's front on the screen. Every frame it shows is one
+/// solid colour, and every frame drawn reached the front. Returns the detail and the half
+/// frames seen (0).
+fn s6a_swap(pal: &'static KernelPalTable, tx: &'static PalNvTransport) -> Result<(String, u32), String> {
+    let is_rgbx = PixelFormat::from_u32(pal.fb.format) == PixelFormat::Rgbx8888;
+    let ((w, h), (x, y)) = (S6A_SWAP, S6A_SWAP_AT);
+    ensure(fb_rect_ok(pal, x, y, w, h), || format!("no screen to show the swap chain on: {:?}", pal.fb))?;
+    let owner = S6A_DRAW_OWNER;
+    let swap = with_bridge(|st| st.swap_create(owner, w, h).map_err(errno("the swap chain")))?;
+    let shown = present_swap(swap, x, y)?;
+    ensure(!shown, || "a swap chain with no completed frame was shown".into())?;
+    let deadline = tx.monotonic_ns().saturating_add(S6A_SWAP_TIMEOUT_NS);
+    let stop = Arc::new(AtomicBool::new(false));
+    let live = Arc::new(AtomicU32::new(0));
+
+    let renderer = {
+        let (stop, live) = (stop.clone(), live.clone());
+        std::thread::Builder::new().name("s6a-render".to_string()).spawn(move || -> Result<(u32, u64), String> {
+            let (mut drawn, mut skipped) = (0u32, 0u64);
+            // A multiple of three, so the last frame is the third colour whatever the timing.
+            while (drawn < S6A_FRAMES || live.load(Ordering::Acquire) < S6A_LIVE_FRONTS || drawn % 3 != 0) && !stop.load(Ordering::Acquire) {
+                let colour = S6A_SWAP_COLOURS[(drawn % 3) as usize];
+                let back = with_bridge(|st| {
+                    let Some(back) = st.swap_acquire(owner, swap).map_err(errno("acquiring the back buffer"))? else { return Ok(None) };
+                    st.submit_3d(owner, &s6a_half(&back, colour, false)).map_err(errno("the top half"))?;
+                    Ok(Some(back))
+                })?;
+                let Some(back) = back else {
+                    // Its last frame is still rendering or being read: this one is skipped.
+                    skipped += 1;
+                    if tx.monotonic_ns() > deadline {
+                        return Err(format!("frame {drawn}: no back buffer within the time limit"));
+                    }
+                    std::thread::yield_now();
+                    continue;
+                };
+                // The bridge is free here and the frame is half drawn: a compositor that read
+                // this buffer now would show two colours.
+                std::thread::yield_now();
+                with_bridge(|st| {
+                    let f = st.submit_3d(owner, &s6a_half(&back, colour, true)).map_err(errno("the bottom half"))?;
+                    let taken = st.swap_commit(owner, swap, f).map_err(errno("the commit"))?;
+                    ensure(taken, || format!("frame {drawn}: its commit was refused with no frame pending"))
+                })?;
+                drawn += 1;
+            }
+            Ok((drawn, skipped))
+        })
+    }
+    .map_err(|err| format!("the render thread did not start: {err}"))?;
+
+    // The compositor: the front buffer to the screen, again and again.
+    let pixels = S6A_SWAP_COLOURS.map(|c| s6a_pixel(c, is_rgbx));
+    let (mut composed, mut seen, mut half) = (0u32, [0u32; 3], 0u32);
+    let mut first_bad = None;
+    let mut look = |composed: &mut u32, seen: &mut [u32; 3], half: &mut u32| {
+        *composed += 1;
+        match s6a_solid(pal, x, y, w, h) {
+            (c, None) if pixels.contains(&c) => seen[pixels.iter().position(|&p| p == c).unwrap_or(0)] += 1,
+            bad => {
+                *half += 1;
+                first_bad.get_or_insert(bad);
+            }
+        }
+    };
+    let composing = (|| -> Result<(), String> {
+        while !renderer.is_finished() {
+            if present_swap(swap, x, y)? {
+                look(&mut composed, &mut seen, &mut half);
+                live.store(composed, Ordering::Release);
+            }
+            ensure(tx.monotonic_ns() <= deadline, || format!("the renderer did not finish within the time limit ({composed} frames composed)"))?;
+        }
+        Ok(())
+    })();
+    stop.store(true, Ordering::Release);
+    let rendered = renderer.join().map_err(|p| format!("the render thread panicked: {}", crate::panic_text(&*p)));
+    composing?;
+    let (drawn, skipped) = rendered??;
+    let live_fronts = composed;
+    ensure(drawn >= S6A_FRAMES && drawn % 3 == 0 && live_fronts >= S6A_LIVE_FRONTS, || format!("the renderer drew {drawn} frames (of {S6A_FRAMES} at least) while {live_fronts} fronts were shown (of {S6A_LIVE_FRONTS})"))?;
+
+    // Its last frame (the third colour) completes and is shown.
+    let (ch, last_fence) = with_bridge(|st| {
+        let ch = st.domains.get(&owner).ok_or("the renderer lost its channel")?.ch;
+        Ok((ch, st.dev.domain_last_fence(ch).ok_or("the renderer lost its fence")?))
+    })?;
+    ScreenDevice::Published.wait(Some(ch), last_fence).map_err(e)?;
+    ensure(present_swap(swap, x, y)?, || "no front buffer after the last frame".into())?;
+    look(&mut composed, &mut seen, &mut half);
+    let last = s6a_solid(pal, x, y, w, h);
+    ensure(last == (pixels[2], None), || format!("the last frame on the screen is {last:x?}, not solid {:#010x}", pixels[2]))?;
+    let flips = with_bridge(|st| Ok(st.swaps.get(&swap).map_or(0, |s| s.chain.flips())))?;
+    ensure(flips == u64::from(drawn), || format!("{flips} of the {drawn} frames drawn reached the front"))?;
+
+    // The control, with the next frame (the first colour again, into the buffer that holds the
+    // second): the detector does see half a frame when one is shown, the chain's own present
+    // still shows the whole front, and a commit over a pending frame is refused.
+    let (ch, back, top) = with_bridge(|st| {
+        let ch = st.ensure_domain(owner).map_err(errno("the drawing domain"))?;
+        let back = st.swap_acquire(owner, swap).map_err(errno("acquiring the back buffer"))?.ok_or("no back buffer with no frame pending")?;
+        let front = st.swaps.get(&swap).and_then(|s| s.chain.front().copied()).ok_or("no front buffer")?;
+        ensure(front.ptr != back.ptr, || "the buffer to draw into is the one being shown".into())?;
+        let f = st.submit_3d(owner, &s6a_half(&back, S6A_SWAP_COLOURS[0], false)).map_err(errno("the control's top half"))?;
+        Ok((ch, back, f))
+    })?;
+    ScreenDevice::Published.wait(Some(ch), top).map_err(e)?;
+    present_gate(back.ptr, back.pitch, x, y, w, h)?;
+    let torn = s6a_solid(pal, x, y, w, h);
+    ensure(present_swap(swap, x, y)?, || "the front buffer went away".into())?;
+    let whole = s6a_solid(pal, x, y, w, h);
+    ensure(whole == (pixels[2], None), || format!("with a frame half drawn the chain showed {whole:x?}, not its front"))?;
+    let bottom = with_bridge(|st| {
+        let f = st.submit_3d(owner, &s6a_half(&back, S6A_SWAP_COLOURS[0], true)).map_err(errno("the control's bottom half"))?;
+        ensure(st.swap_commit(owner, swap, f).map_err(errno("the commit"))?, || "the control frame's commit was refused".into())?;
+        ensure(!st.swap_commit(owner, swap, f + 1).map_err(errno("the second commit"))?, || "a second commit was taken while a frame was pending".into())?;
+        Ok(f)
+    })?;
+    ScreenDevice::Published.wait(Some(ch), bottom).map_err(e)?;
+    ensure(present_swap(swap, x, y)?, || "the control frame was not shown".into())?;
+    ensure(torn.0 == pixels[0] && torn.1.is_some_and(|(_, row, c)| row == y + h / 2 && c == pixels[1]), || format!("a half-drawn buffer on the screen is {torn:x?}, not the new colour over the old from row {}", y + h / 2))?;
+    look(&mut composed, &mut seen, &mut half);
+    let last = s6a_solid(pal, x, y, w, h);
+    ensure(last == (pixels[0], None), || format!("the control frame on the screen is {last:x?}, not solid {:#010x}", pixels[0]))?;
+
+    ensure(half == 0, || format!("{half} of {composed} composited frames were not one solid colour; the first: {first_bad:x?}"))?;
+    ensure(seen.iter().filter(|&&n| n > 0).count() >= 2, || format!("the compositor saw only one colour in {composed} frames ({seen:?})"))?;
+    with_bridge(|st| st.swap_destroy(owner, swap).map_err(errno("freeing the swap chain")))?;
+    Ok((
+        format!(
+            "{w}x{h} swap chain at ({x}, {y}): {drawn} frames of clears in alternating colours, two submissions each, all of them reached the front ({skipped} acquires skipped, none waited); {composed} fronts composited, {live_fronts} of them while the renderer drew ({seen:?} by colour), each one solid colour; a half-drawn back buffer shows as two colours and is never the front; a commit over a pending frame is refused"
+        ),
+        half,
+    ))
+}
+
+/// Checkpoint 4: everything the gate made goes back, and the device shuts down clean (RM
+/// refuses a channel freed before its 3D object).
+fn s6a_teardown() -> Result<String, String> {
+    let (left, vram, channels, swaps) = with_bridge(|st| {
+        let left = st.reclaim(S6A_DRAW_OWNER);
+        Ok((left, st.dev.vram_live_allocs(), st.dev.domain_channel_count(), st.swaps.len()))
+    })?;
+    ensure(left == (0, 0) && vram == 0 && channels == 0 && swaps == 0, || format!("after the reclaim: {left:?} buffers and kernels held, {vram} VRAM blocks, {channels} domain channels, {swaps} swap chains"))?;
+    let st = bridge().take().ok_or("the GPU bridge is not up")?;
+    st.shutdown()?;
+    Ok("the drawing domain's channel and its 3D object freed child first, 0 VRAM blocks live, device down".into())
+}
+
+/// The Slice 6A gate, against `makepad-kvm --mock-nv`.
+pub fn s6a_main(pal: &'static KernelPalTable) -> bool {
+    let tx: &'static PalNvTransport = match TX.get() {
+        Some(tx) => tx,
+        None => match PalNvTransport::open(pal) {
+            Ok(tx) => TX.get_or_init(|| tx),
+            Err(err) => {
+                println!("[FAIL] s6a_threed_object_alloc_bind_ok: {err}");
+                return false;
+            }
+        },
+    };
+    let obj_ok = step(
+        "s6a_threed_object_alloc_bind_ok",
+        AssertUnwindSafe(|| {
+            let dev = NvDevice::probe_and_boot_with(tx, None, s3f_cfg()).map_err(e)?;
+            tx.watch_doorbell(&dev);
+            *bridge() = Some(GpuBridgeState::new(pal, dev));
+            with_bridge(|st| s6a_objects(tx, st))
+        }),
+    );
+    let clear_ok = obj_ok && step("s6a_clear_scissored_color_and_depth_ok", AssertUnwindSafe(s6a_clear));
+    let mut half_frames = None;
+    let swap_ok = clear_ok
+        && step(
+            "s6a_swapchain_front_only_alternating_clears_ok",
+            AssertUnwindSafe(|| {
+                let (detail, half) = s6a_swap(pal, tx)?;
+                half_frames = Some(half);
+                Ok(detail)
+            }),
+        );
+    let down_ok = swap_ok && step("s6a_teardown_zero_leak_ok", AssertUnwindSafe(s6a_teardown));
+    if let Some(st) = bridge().take() {
+        if let Err(why) = st.shutdown() {
+            println!("[nv] shutdown after a failed step: {why}");
+        }
+    }
+    let passed = obj_ok && clear_ok && swap_ok && down_ok && half_frames == Some(0);
+    if passed {
+        println!("MAKEPADOS_SLICE6A_PASS: threed_obj=ok clear=ok swap=ok half_frame=0");
+    }
+    passed
+}
+
+// --- Slice 6B: draw shaders from their containers, against the frames a CPU worked out ---
+
+/// The scenes on the gate's disk: `/s6b/<name>.gfx` is a draw shader's `MKPGFX1` container and
+/// `/s6b/<name>.scene` what to draw with it and the frame that must come out.
+const S6B_DIR: &str = "/s6b";
+const S6B_SCENES: [&str; 2] = ["quad", "tex"];
+/// No scene of the gate is larger than this on a side; a file that says more is refused.
+const S6B_MAX_SIDE: u32 = 1024;
+
+/// A scene file (the driver's draw tests write it, see `Scene::file` there):
+///
+/// ```text
+/// 0  "S6BSCENE"   8  u32 width, height, vertices, instances, first instance,
+///                    blend (0 none, 1 premultiplied over)
+/// 32 clear colour (4 f32)   48  u32 vertex bytes, instance bytes, uniforms, textures
+/// 64 vertices, instance records, uniforms (name u64, words u32, the words),
+///    textures (name u64, width u32, height u32, RGBA bytes), the frame (RGBA bytes)
+/// ```
+struct S6bScene {
+    w: u32,
+    h: u32,
+    vertices: u32,
+    instances: u32,
+    first_instance: u32,
+    blend: Option<Blend>,
+    clear: [f32; 4],
+    geom: Vec<u8>,
+    inst: Vec<u8>,
+    uniforms: Vec<(LiveId, Vec<u32>)>,
+    /// Name, width, height and tight RGBA bytes.
+    textures: Vec<(LiveId, u32, u32, Vec<u8>)>,
+    /// The frame the draw must give, tight RGBA rows.
+    frame: Vec<u8>,
+}
+
+/// The bytes of a scene file still to read.
+struct S6bReader<'a>(&'a [u8]);
+
+impl<'a> S6bReader<'a> {
+    fn take(&mut self, n: usize, what: &str) -> Result<&'a [u8], String> {
+        if n > self.0.len() {
+            return Err(format!("the scene file ends inside {what} ({n} bytes wanted, {} left)", self.0.len()));
+        }
+        let (head, rest) = self.0.split_at(n);
+        self.0 = rest;
+        Ok(head)
+    }
+
+    fn u32(&mut self, what: &str) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(self.take(4, what)?.try_into().unwrap()))
+    }
+
+    fn name(&mut self, what: &str) -> Result<LiveId, String> {
+        Ok(LiveId(u64::from_le_bytes(self.take(8, what)?.try_into().unwrap())))
+    }
+}
+
+fn s6b_parse(bytes: &[u8]) -> Result<S6bScene, String> {
+    let mut r = S6bReader(bytes);
+    ensure(r.take(8, "the magic")? == b"S6BSCENE", || "not a scene file".into())?;
+    let mut head = [0u32; 6];
+    for v in &mut head {
+        *v = r.u32("the header")?;
+    }
+    let [w, h, vertices, instances, first_instance, blend] = head;
+    let blend = match blend {
+        0 => None,
+        1 => Some(Blend::PREMUL_OVER),
+        other => return Err(format!("blend mode {other}")),
+    };
+    ensure((1..=S6B_MAX_SIDE).contains(&w) && (1..=S6B_MAX_SIDE).contains(&h), || format!("a {w} x {h} frame"))?;
+    let mut clear = [0f32; 4];
+    for v in &mut clear {
+        *v = f32::from_bits(r.u32("the clear colour")?);
+    }
+    let (geom_bytes, inst_bytes, uniform_n, texture_n) = (r.u32("the header")?, r.u32("the header")?, r.u32("the header")?, r.u32("the header")?);
+    let geom = r.take(geom_bytes as usize, "the vertices")?.to_vec();
+    let inst = r.take(inst_bytes as usize, "the instance records")?.to_vec();
+    let mut uniforms = Vec::new();
+    for _ in 0..uniform_n {
+        let (name, words) = (r.name("a uniform")?, r.u32("a uniform")?);
+        let data = r.take(4 * words as usize, "a uniform's words")?;
+        uniforms.push((name, data.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()));
+    }
+    let mut textures = Vec::new();
+    for _ in 0..texture_n {
+        let (name, tw, th) = (r.name("a texture")?, r.u32("a texture")?, r.u32("a texture")?);
+        ensure((1..=S6B_MAX_SIDE).contains(&tw) && (1..=S6B_MAX_SIDE).contains(&th), || format!("a {tw} x {th} texture"))?;
+        textures.push((name, tw, th, r.take((4 * tw * th) as usize, "a texture's texels")?.to_vec()));
+    }
+    let frame = r.take((4 * w * h) as usize, "the frame")?.to_vec();
+    ensure(r.0.is_empty(), || format!("{} bytes after the frame", r.0.len()))?;
+    Ok(S6bScene { w, h, vertices, instances, first_instance, blend, clear, geom, inst, uniforms, textures, frame })
+}
+
+fn s6b_load(name: &str) -> Result<(NvDrawBinary, S6bScene), String> {
+    let read = |ext: &str| {
+        let path = format!("{S6B_DIR}/{name}.{ext}");
+        std::fs::read(&path).map_err(|err| format!("{path}: {err}"))
+    };
+    let bin = NvDrawBinary::decode(&read("gfx")?).map_err(|err| format!("{name}.gfx: {err}"))?;
+    let scene = s6b_parse(&read("scene")?).map_err(|err| format!("{name}.scene: {err}"))?;
+    let (gs, is) = (bin.geometry_stride() as usize, bin.instance_stride() as usize);
+    ensure(gs != 0 && scene.geom.len() == gs * scene.vertices as usize, || format!("{name}: {} vertex bytes for {} vertices of {gs}", scene.geom.len(), scene.vertices))?;
+    let records = u64::from(scene.first_instance) + u64::from(scene.instances);
+    ensure(scene.inst.len() as u64 >= is as u64 * records, || format!("{name}: {} instance bytes for {records} records of {is}", scene.inst.len()))?;
+    Ok((bin, scene))
+}
+
+/// The pixels where two frames of tight RGBA rows differ, as (x, y).
+fn s6b_differ(got: &[u8], want: &[u8], w: u32) -> Vec<(u32, u32)> {
+    let texels = got.chunks_exact(4).zip(want.chunks_exact(4)).enumerate();
+    texels.filter(|(_, (g, t))| g != t).map(|(at, _)| (at as u32 % w, at as u32 / w)).collect()
+}
+
+/// Draws `scene` with the programs of `bin` through `Push3d` onto a cleared RGBA8 target and
+/// reads the target back as tight RGBA rows. With `poke`, that texel's red byte has its low
+/// bit flipped in VRAM after the draw. Everything it allocated is freed again.
+fn s6b_render(st: &mut GpuBridgeState, bin: &NvDrawBinary, scene: &S6bScene, poke: Option<(u32, u32)>) -> Result<Vec<u8>, String> {
+    let mut held = Vec::new();
+    let run = s6b_render_held(st, bin, scene, poke, &mut held);
+    for p in held {
+        st.dev.free_vram(p).map_err(e)?;
+    }
+    run
+}
+
+fn s6b_render_held(st: &mut GpuBridgeState, bin: &NvDrawBinary, s: &S6bScene, poke: Option<(u32, u32)>, held: &mut Vec<GpuPtr>) -> Result<Vec<u8>, String> {
+    let t = st.dev.config().rpc_timeout_ms;
+    let dev = &mut st.dev;
+    dev.ensure_3d().map_err(e)?;
+    let mut alloc = |dev: &mut NvDevice<'static, PalNvTransport>, bytes: u64| -> Result<GpuPtr, String> {
+        let p = dev.alloc_vram(bytes, 4096).map_err(e)?;
+        held.push(p);
+        Ok(p)
+    };
+    let mut put = |dev: &mut NvDevice<'static, PalNvTransport>, bytes: &[u8]| -> Result<GpuPtr, String> {
+        let p = alloc(dev, bytes.len() as u64)?;
+        dev.dma_h2d(p, bytes).map_err(e)?;
+        Ok(p)
+    };
+    let (vs, fs) = (put(dev, &bin.vertex.image())?, put(dev, &bin.fragment.image())?);
+    let mut streams = vec![VertexStream { ptr: put(dev, &s.geom)?, len: s.geom.len() as u64, stride: bin.geometry_stride(), per_instance: false }];
+    if bin.instance_words != 0 {
+        streams.push(VertexStream { ptr: put(dev, &s.inst)?, len: s.inst.len() as u64, stride: bin.instance_stride(), per_instance: true });
+    }
+    // Texture k takes entry k of both pools, with the sampler its shader asked for; rows are
+    // padded to the pitch with bytes no texel has.
+    let (mut tic_pool, mut tsc_pool, mut handles) = (Vec::new(), Vec::new(), Vec::new());
+    for (k, (name, tw, th, rgba)) in s.textures.iter().enumerate() {
+        let sampler = bin.texture(*name).ok_or_else(|| format!("the scene has a texture {:#x} the shader does not", name.0))?.tsc();
+        let (pitch, row) = ((4 * tw).next_multiple_of(64) as usize, 4 * *tw as usize);
+        let mut rows = vec![0xEEu8; pitch * *th as usize];
+        for y in 0..*th as usize {
+            rows[y * pitch..][..row].copy_from_slice(&rgba[y * row..][..row]);
+        }
+        tic_pool.extend_from_slice(&tic::entry_bytes(&Tic::rgba8(put(dev, &rows)?, pitch as u32, *tw, *th).encode().map_err(e)?));
+        tsc_pool.extend_from_slice(&tic::entry_bytes(&sampler.encode()));
+        handles.push((*name, tic::handle(k as u32, k as u32)));
+    }
+    let uniforms: Vec<(LiveId, &[u32])> = s.uniforms.iter().map(|(n, w)| (*n, w.as_slice())).collect();
+    let bank = bin.pack_cbuf0(&uniforms, &handles).map_err(e)?;
+    let bank_at = if bank.is_empty() { None } else { Some(put(dev, &bank)?) };
+    let pools = if tic_pool.is_empty() { None } else { Some((put(dev, &tic_pool)?, put(dev, &tsc_pool)?)) };
+
+    let color = Surface3d::color(alloc(dev, Surface3d::color_bytes(s.w, s.h, SurfaceFormat::Rgba8))?, s.w, s.h, SurfaceFormat::Rgba8).map_err(e)?;
+    let mut pb = PushBuf::new();
+    let mut p = Push3d::new(&mut pb);
+    p.init_state();
+    p.set_targets(&[&color], None);
+    p.set_raster(&RasterState { blend: s.blend, ..s6a_raster(&color, None) });
+    p.clear(Some((0, s.clear)), None);
+    p.set_streams(&streams, &bin.vertex_attrs());
+    if let Some(at) = bank_at {
+        p.set_cbuf0(Stage::Vertex, at, bank.len() as u32);
+        p.set_cbuf0(Stage::Fragment, at, bank.len() as u32);
+    }
+    if let Some((tic_at, tsc_at)) = pools {
+        p.set_pools(tic_at, s.textures.len() as u32, tsc_at, s.textures.len() as u32);
+    }
+    p.set_programs(&StageCode { addr: vs, reg_count: u32::from(bin.vertex.reg_count) }, &StageCode { addr: fs, reg_count: u32::from(bin.fragment.reg_count) });
+    p.draw(0, s.vertices, s.first_instance, s.instances);
+    let f = dev.submit_3d(&pb).map_err(e)?;
+    dev.wait_fence(f, t).map_err(e)?;
+
+    if let Some((x, y)) = poke {
+        ensure(x < s.w && y < s.h, || format!("no texel ({x}, {y}) in a {} x {} frame", s.w, s.h))?;
+        let at = GpuPtr(color.ptr.0 + color.texel_offset(x, y));
+        let mut texel = [0u8; 4];
+        dev.dma_d2h(&mut texel, at).map_err(e)?;
+        texel[0] ^= 1;
+        dev.dma_h2d(at, &texel).map_err(e)?;
+    }
+    let mut px = vec![0u8; color.byte_len() as usize];
+    dev.dma_d2h(&mut px, color.ptr).map_err(e)?;
+    Ok((0..s.h).flat_map(|y| px[(y * color.pitch) as usize..][..4 * s.w as usize].to_vec()).collect())
+}
+
+/// One scene drawn and compared with its frame, byte for byte.
+fn s6b_scene(st: &mut GpuBridgeState, name: &str) -> Result<String, String> {
+    let (bin, scene) = s6b_load(name)?;
+    let got = s6b_render(st, &bin, &scene, None)?;
+    let differ = s6b_differ(&got, &scene.frame, scene.w);
+    if let Some(&(x, y)) = differ.first() {
+        let at = 4 * (y * scene.w + x) as usize;
+        return Err(format!("{} pixels differ from the CPU's frame, the first at ({x}, {y}): {:?}, not {:?}", differ.len(), &got[at..at + 4], &scene.frame[at..at + 4]));
+    }
+    let colours = got.chunks_exact(4).collect::<BTreeSet<_>>().len();
+    Ok(format!(
+        "{name}.gfx (vertex {} and fragment {} instructions, {} bank-0 bytes, {} textures): {} vertices x {} instances from record {} onto {}x{} RGBA8, all {} texels the CPU's bytes, {colours} colours",
+        bin.vertex.code_bytes.len() / 16,
+        bin.fragment.code_bytes.len() / 16,
+        bin.cbuf0_bytes,
+        scene.textures.len(),
+        scene.vertices,
+        scene.instances,
+        scene.first_instance,
+        scene.w,
+        scene.h,
+        scene.w * scene.h
+    ))
+}
+
+/// The containers refuse what is not theirs: a flipped bit anywhere fails the checksum, and a
+/// cut file is no container.
+fn s6b_containers() -> Result<String, String> {
+    let mut sizes = Vec::new();
+    for name in S6B_SCENES {
+        let path = format!("{S6B_DIR}/{name}.gfx");
+        let bytes = std::fs::read(&path).map_err(|err| format!("{path}: {err}"))?;
+        let bin = NvDrawBinary::decode(&bytes).map_err(|err| format!("{name}.gfx: {err}"))?;
+        ensure(bin.encode().map_err(e)? == bytes, || format!("{name}.gfx does not encode back to its own bytes"))?;
+        // One bit of the version, of a program header and of the last instruction.
+        for at in [9, 64 + 3, bytes.len() - 9] {
+            let mut bad = bytes.clone();
+            bad[at] ^= 0x10;
+            ensure(NvDrawBinary::decode(&bad).is_err(), || format!("{name}.gfx with byte {at} changed was taken"))?;
+        }
+        ensure(NvDrawBinary::decode(&bytes[..bytes.len() - 16]).is_err(), || format!("{name}.gfx without its last instruction was taken"))?;
+        sizes.push(format!("{name}.gfx {} bytes", bytes.len()));
+    }
+    Ok(format!("{}: decoded and encoded back byte for byte; three one-bit changes and a cut file each refused", sizes.join(", ")))
+}
+
+/// The comparator's control: the quad scene drawn again with one bit of one texel changed in
+/// VRAM is exactly one differing pixel, the one that was changed.
+fn s6b_negative(st: &mut GpuBridgeState) -> Result<String, String> {
+    let (bin, scene) = s6b_load(S6B_SCENES[0])?;
+    let at = (scene.w / 2 + 1, scene.h / 3);
+    let got = s6b_render(st, &bin, &scene, Some(at))?;
+    let differ = s6b_differ(&got, &scene.frame, scene.w);
+    ensure(differ == [at], || format!("one bit of texel {at:?} changed, and the comparison found {} differing pixels (first {:?})", differ.len(), differ.first()))?;
+    Ok(format!("one bit of texel ({}, {}) changed after the draw: the comparison names that pixel and no other", at.0, at.1))
+}
+
+fn s6b_teardown() -> Result<String, String> {
+    let vram = with_bridge(|st| Ok(st.dev.vram_live_allocs()))?;
+    ensure(vram == 0, || format!("{vram} VRAM blocks still live after the draws"))?;
+    let st = bridge().take().ok_or("the GPU bridge is not up")?;
+    st.shutdown()?;
+    Ok("programs, streams, textures, pools, bank and targets freed, 0 VRAM blocks live, device down".into())
+}
+
+/// The Slice 6B gate, against `makepad-kvm --mock-nv`.
+pub fn s6b_main(pal: &'static KernelPalTable) -> bool {
+    let tx: &'static PalNvTransport = match TX.get() {
+        Some(tx) => tx,
+        None => match PalNvTransport::open(pal) {
+            Ok(tx) => TX.get_or_init(|| tx),
+            Err(err) => {
+                println!("[FAIL] s6b_containers_decode_fail_closed_ok: {err}");
+                return false;
+            }
+        },
+    };
+    let bin_ok = step("s6b_containers_decode_fail_closed_ok", s6b_containers);
+    let quad_ok = bin_ok
+        && step(
+            "s6b_quad_shader_matches_cpu_reference_ok",
+            AssertUnwindSafe(|| {
+                let dev = NvDevice::probe_and_boot_with(tx, None, s3f_cfg()).map_err(e)?;
+                tx.watch_doorbell(&dev);
+                *bridge() = Some(GpuBridgeState::new(pal, dev));
+                with_bridge(|st| s6b_scene(st, S6B_SCENES[0]))
+            }),
+        );
+    let tex_ok = quad_ok && step("s6b_textured_shader_matches_cpu_reference_ok", AssertUnwindSafe(|| with_bridge(|st| s6b_scene(st, S6B_SCENES[1]))));
+    let neg_ok = tex_ok && step("s6b_one_pixel_perturbation_caught_ok", AssertUnwindSafe(|| with_bridge(s6b_negative)));
+    let down_ok = neg_ok && step("s6b_teardown_zero_leak_ok", AssertUnwindSafe(s6b_teardown));
+    if let Some(st) = bridge().take() {
+        if let Err(why) = st.shutdown() {
+            println!("[nv] shutdown after a failed step: {why}");
+        }
+    }
+    let passed = bin_ok && quad_ok && tex_ok && neg_ok && down_ok;
+    if passed {
+        println!("MAKEPADOS_SLICE6B_PASS: container=ok quad=bit_exact tex=bit_exact perturbation=caught");
+    }
+    passed
+}
+
+// --- Slice 6C: the gate's own use of the bridge, beside the HAL's channel backend ---
+
+/// A domain of the gate's own, for the draw into a target it does not map.
+const S6C_STRAY_OWNER: u64 = 0x6C00_0000_FFFF_0001;
+const S6C_STRAY_TARGET: (u32, u32) = (64, 16);
+const S6C_FAULT_TIMEOUT_NS: u64 = 10_000_000_000;
+
+pub(crate) fn s6c_expired_header(owner: u64, handle: u32) -> Result<(), String> {
+    let mut write = HalTask::new(HalOp::Write { owner, handle: handle.into(), at: 0, bytes: vec![0; 32] });
+    let issued = {
+        let mut guard = bridge();
+        let st = guard.as_mut().ok_or("no bridge")?;
+        ensure(matches!(st.hal_step(&mut write), Ok(Step::Wait(Wait { chan: WaitChan::Kernel, .. }))) && write.progress.copy_fence != 0,
+            || "header write did not issue on channel zero".into())?;
+        write.progress.copy_fence
+    };
+    // Finish the physical transfer so this synthetic timeout does not leave
+    // real DMA in the teardown gate's leak baseline.
+    ScreenDevice::Published.wait(None, issued).map_err(e)?;
+    write.progress.waiting = Some(Wait { chan: WaitChan::Kernel, fence: u64::MAX, deadline_ms: 0 });
+    let mut guard = bridge();
+    let st = guard.as_mut().ok_or("no bridge")?;
+    ensure(st.hal_step(&mut write).is_err() && st.hal_budget(owner).is_none(),
+        || "expired header write reopened its consumer to GPU submissions".into())
+}
+
+/// Keep Free pending on a controlled fence while another session renders. The
+/// gate publishes the next raw fence in software first, then issues its benign
+/// one-word copy only after the HAL frame has been checked.
+pub(crate) fn s6c_raw_progress(draw: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    let owner = 0x6E02_0000_0000_0003;
+    let (ready, pending) = std::sync::mpsc::channel();
+    let raw = std::thread::spawn(move || -> Result<(), String> {
+        let old = domain::enter(owner);
+        let work = (|| {
+            let (mut h, mut va) = (0, 0);
+            let mut got = [255; 4];
+            let bytes = [1, 3, 5, 7];
+            ensure(mkp_gpu_alloc(8, 4096, &mut h, &mut va) == 0, || "raw allocation failed".into())?;
+            ensure(mkp_gpu_download(h, 4, got.as_mut_ptr(), 4) == 0 && got == [0; 4], || "raw allocation was not zeroed".into())?;
+            ensure(mkp_gpu_upload(h, 4, bytes.as_ptr(), 4) == 0, || "raw upload failed".into())?;
+            ensure(mkp_gpu_download(h, 4, got.as_mut_ptr(), 4) == 0 && got == bytes, || "raw readback differs".into())?;
+            let calls = {
+                let mut guard = bridge();
+                let st = guard.as_mut().ok_or("no raw bridge")?;
+                let ctx = st.domains.get_mut(&owner).ok_or("no raw channel")?;
+                ctx.last_fence = st.dev.domain_last_fence(ctx.ch).ok_or("no raw fence")? + 1;
+                st.raw_calls[&owner].clone()
+            };
+            ready.send((va, calls)).map_err(|_| "raw gate ended")?;
+            ensure(mkp_gpu_free(h) == 0 && mkp_gpu_domain_bytes() == 0, || "raw free failed or retained its charge".into())
+        })();
+        domain::enter(old);
+        work
+    });
+    let checked = (|| {
+        let (va, calls) = pending.recv().map_err(|_| "raw domain failed before Free")?;
+        let drawn = draw();
+        ensure(matches!(calls.try_lock(), Err(TryLockError::WouldBlock)), || "raw Free was not pending through the HAL frame".into())?;
+        let mut guard = bridge();
+        let st = guard.as_mut().ok_or("no raw bridge")?;
+        let ctx = &st.domains[&owner];
+        let f = st.dev.upload_rect_on(ctx.ch, va + 4, 4, va, 4, 4, 1).map_err(e)?;
+        ensure(f == Some(ctx.last_fence), || "raw copy did not release the reserved fence".into())?;
+        drawn
+    })();
+    let ended = raw.join().map_err(|_| "raw gate thread panicked")?;
+    reclaim_domain_gpu(owner);
+    ended.and(checked)
+}
+
+/// Boots the device against `makepad-kvm --mock-nv` and puts the bridge up. Returns what is
+/// live on it before any session (`GpuBridgeState::hal_live`).
+pub(crate) fn s6c_boot(pal: &'static KernelPalTable) -> Result<[usize; 5], String> {
+    let tx: &'static PalNvTransport = match TX.get() {
+        Some(tx) => tx,
+        None => {
+            let tx = PalNvTransport::open(pal).map_err(e)?;
+            TX.get_or_init(|| tx)
+        }
+    };
+    let dev = NvDevice::probe_and_boot_with(tx, None, s3f_cfg()).map_err(e)?;
+    tx.watch_doorbell(&dev);
+    *bridge() = Some(GpuBridgeState::new(pal, dev));
+    s6c_live()
+}
+
+pub(crate) fn s6c_live() -> Result<[usize; 5], String> {
+    with_bridge(|st| Ok(st.hal_live()))
+}
+
+/// The device down, whatever is still on it reclaimed first.
+pub(crate) fn s6c_shutdown() -> Result<(), String> {
+    let _lifecycle = SCREEN_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    let state = bridge().take();
+    match state {
+        Some(st) => st.shutdown(),
+        None => Ok(()),
+    }
+}
+
+/// The comparator's control: one bit of texel `(x, y)` of the newest completed frame of
+/// `owner`'s swap chain changed in VRAM (its green byte, the same byte in either byte order).
+pub(crate) fn s6c_poke_front(owner: u64, x: u32, y: u32) -> Result<(), String> {
+    with_bridge(|st| {
+        let front = st.swaps.values().find(|s| s.owner == owner).and_then(|s| s.chain.front().copied()).ok_or("the session has no completed frame to change")?;
+        ensure(x < front.w && y < front.h, || format!("no texel ({x}, {y}) in a {} x {} frame", front.w, front.h))?;
+        let at = GpuPtr(front.ptr.0 + front.texel_offset(x, y));
+        let offset = st.dev.bar1_offset(at).ok_or("the control texel is outside BAR1")?;
+        let tx = transport().ok_or("no GPU transport")?;
+        let mut texel = [0u8; 4];
+        tx.bar1_read(offset, &mut texel).map_err(e)?;
+        texel[1] ^= 1;
+        tx.bar1_write(offset, &texel).map_err(e)
+    })
+}
+
+/// A domain draws into VRAM that is not mapped in its address space: its channel stops on the
+/// GPU MMU fault at that address, and nothing else does. The domain is reclaimed afterwards
+/// and the target, which it never wrote, is freed.
+pub(crate) fn s6c_unmapped_target() -> Result<String, String> {
+    let tx = TX.get().ok_or("the transport is not open")?;
+    let (w, h) = S6C_STRAY_TARGET;
+    let bytes = Surface3d::color_bytes(w, h, SurfaceFormat::Rgba8);
+    let (chid, target) = with_bridge(|st| {
+        let ch = st.ensure_domain(S6C_STRAY_OWNER).map_err(errno("the stray domain's channel"))?;
+        st.dev.ensure_domain_3d(ch).map_err(e)?;
+        let chid = st.dev.domain_chid(ch).ok_or("the stray domain's channel has no id")?;
+        let ptr = st.dev.alloc_vram(bytes, 4096).map_err(e)?;
+        let drawn = (|| {
+            let target = Surface3d::color(ptr, w, h, SurfaceFormat::Rgba8).map_err(e)?;
+            let mut pb = PushBuf::new();
+            let mut p = Push3d::new(&mut pb);
+            p.init_state();
+            p.set_targets(&[&target], None);
+            p.set_raster(&s6a_raster(&target, None));
+            p.clear(Some((0, [1.0, 0.0, 0.0, 1.0])), None);
+            let sent = st.hal_submit(S6C_STRAY_OWNER, &pb).map_err(errno("the draw into the unmapped target"))?;
+            ensure(sent.is_some(), || "the stray domain's first submission found no room".to_string())
+        })();
+        if let Err(why) = drawn {
+            st.reclaim(S6C_STRAY_OWNER);
+            let _ = st.dev.free_vram(ptr);
+            return Err(why);
+        }
+        Ok((chid, ptr))
+    })?;
+    // The fault is the GPU's to report; nothing holds the bridge while it does.
+    let started = tx.monotonic_ns();
+    let fault = loop {
+        match with_bridge(|st| Ok(st.domain_fault(S6C_STRAY_OWNER)))? {
+            Some(va) => break Ok(va),
+            None if tx.monotonic_ns() - started > S6C_FAULT_TIMEOUT_NS => break Err("the draw into an unmapped target did not stop its channel".to_string()),
+            None => tx.delay_us(1000),
+        }
+    };
+    let (seen, quarantined) = with_bridge(|st| {
+        let mut seen = vec![0u8; 16];
+        let read = st.dev.dma_d2h(&mut seen, target).map_err(e);
+        st.reclaim(S6C_STRAY_OWNER);
+        let freed = st.dev.free_vram(target).map_err(e);
+        read.and(freed)?;
+        Ok((seen, st.quarantined_vram.len()))
+    })?;
+    let fault = fault?;
+    ensure((target.0..target.0 + bytes).contains(&fault), || format!("the channel stopped at {fault:#x}, outside the target at {:#x}", target.0))?;
+    ensure(quarantined == 0, || format!("{quarantined} VRAM blocks in quarantine after the stray domain's reclaim"))?;
+    Ok(format!("chid {chid} stopped at {fault:#x} inside its unmapped {w}x{h} target, whose first texels still read {:02x?}; its channel is gone", &seen[..4]))
+}
+
+// Direct-display gate. Only setup, teardown and diagnostic reads use the blocking bridge
+// accessor. A frame retries a busy bridge, GPU ring or display on a later iteration.
+pub(crate) mod display_gate {
+    use super::*;
+    use makepad_os_nv::disp::{disp_header, picture_hash};
+    use makepad_os_nv::regs::*;
+    use std::time::{Duration, Instant};
+
+    fn reg(offset: u32) -> u32 {
+        TX.get().unwrap().bar0_read32(MOCK_DISP_DIAG_OFFSET + offset)
+    }
+
+    fn until<R>(name: &str, mut attempt: impl FnMut() -> Result<Option<R>, String>) -> Result<R, String> {
+        let start = Instant::now();
+        loop {
+            if let Some(result) = attempt()? { return Ok(result) }
+            ensure(start.elapsed() < Duration::from_secs(10), || format!("timed out waiting for {name}"))?;
+            std::thread::yield_now();
+        }
+    }
+
+    fn colour(n: u8) -> (u8, u8, u8) {
+        (n, n.wrapping_mul(3), n ^ 0xA5)
+    }
+
+    fn reference(pal: &KernelPalTable, frame: u8) -> Vec<u8> {
+        let (r, g, b) = colour(frame);
+        [b, g, r, 255].repeat(pal.fb.width as usize * pal.fb.height as usize)
+    }
+
+    fn draw(frame: u8) -> Result<(), String> {
+        let (back, top) = until("an idle screen back buffer", || try_screen_frame(|s, dev| {
+            let Some(back) = s.acquired.or_else(|| s.acquire()) else { return Ok(None) };
+            Ok(s.try_draw(dev, &s6a_half(&back, colour(frame), false))?.map(|f| (back, f)))
+        }).map_err(e))?;
+        if frame == 1 {
+            until("first half render", || try_screen_frame(|s, dev| Ok((dev.domain_completed_fence(s.channel)? >= top).then_some(()))).map_err(e))?;
+            let before = reg(MOCK_DISP_DIAG_VBLANKS);
+            until("vblank during half a render", || Ok((reg(MOCK_DISP_DIAG_VBLANKS) != before).then_some(())))?;
+        }
+        until("the rest of the render", || try_screen_frame(|s, dev| {
+            let Some(f) = s.try_draw(dev, &s6a_half(&back, colour(frame), true))? else { return Ok(None) };
+            s.commit(back, f)?;
+            Ok(Some(()))
+        }).map_err(e))?;
+        until("the completed frame to reach the screen", || try_screen_frame(|s, _| {
+            let displayed = s.state != ScanoutState::Live || s.reader_done >= s.front_sent;
+            Ok((s.pending.is_none() && s.copy_fence == 0 && displayed).then_some(()))
+        }).map_err(e))
+    }
+
+    fn linear(pal: &KernelPalTable) -> Vec<u8> {
+        let mut out = Vec::with_capacity((pal.fb.width * pal.fb.height * 4) as usize);
+        for y in 0..pal.fb.height {
+            for x in 0..pal.fb.width {
+                out.extend_from_slice(&(fb_pixel(pal, x, y) | 0xFF00_0000).to_le_bytes());
+            }
+        }
+        out
+    }
+
+    fn scan(index: u32) -> (bool, u64) {
+        TX.get().unwrap().bar0_write32(MOCK_DISP_DIAG_OFFSET + MOCK_DISP_DIAG_SCAN_INDEX, index);
+        let hash = u64::from(reg(MOCK_DISP_DIAG_SCAN_HASH_HI)) << 32 | u64::from(reg(MOCK_DISP_DIAG_SCAN_HASH_LO));
+        (reg(MOCK_DISP_DIAG_SCAN_FROM_VRAM) != 0, hash)
+    }
+
+    fn latest(expected: (bool, u64)) -> Result<(), String> {
+        until("the host's scanned frame hash", || {
+            let count = reg(MOCK_DISP_DIAG_SCAN_COUNT);
+            Ok((count > 0 && scan(count - 1) == expected).then_some(()))
+        })
+    }
+
+    pub(crate) fn check_window_scan(mut pixels: makepad_hal::Pixels) -> Result<u64, String> {
+        for p in pixels.rgba.chunks_exact_mut(4) {
+            p.swap(0, 2);
+            p[3] = 255;
+        }
+        let hash = picture_hash(&pixels.rgba);
+        latest((true, hash))?;
+        Ok(hash)
+    }
+
+    pub(crate) fn check_compositor_handback(pal: &KernelPalTable) -> Result<(), String> {
+        until("the selected guest to hand back the display", || try_screen_frame(|s, _|
+            Ok((s.window.is_none() && s.handback.is_none() && s.state == ScanoutState::Live).then_some(()))
+        ).map_err(e))?;
+        draw(43)?;
+        latest((true, picture_hash(&reference(pal, 43))))
+    }
+
+    pub(crate) fn stop_window_channel() -> Result<(), String> {
+        with_bridge(|st| st.dev.scanout_push_raw(&[disp_header(1, 0x0F00), 0]).map_err(e))
+    }
+
+    pub(crate) fn check_window_stalled() -> Result<(), String> {
+        until("degraded display holding both guest swap targets", || try_screen_frame(|s, dev| {
+            let both = s.window.as_ref().is_some_and(|w| w.frames.len() == 2 &&
+                w.frames.iter().all(|f| f.sequence.is_some()) && w.frames[0].surface.ptr != w.frames[1].surface.ptr);
+            Ok((s.state == ScanoutState::Degraded && dev.scanout_state() == s.state && both).then_some(()))
+        }).map_err(e))
+    }
+
+    fn screen_stats() -> Result<(ScanoutState, u64, u64), String> {
+        with_bridge(|st| {
+            let s = st.screen.as_ref().ok_or("no presenter")?;
+            Ok((s.state, s.copied_bytes, st.dev.fence_waits()))
+        })
+    }
+
+    fn resources() -> Result<([usize; 5], u64, u32), String> {
+        Ok((s6c_live()?, TX.get().unwrap().dma_pages.load(Ordering::Relaxed), reg(MOCK_DISP_DIAG_OBJECTS)))
+    }
+
+    fn boot_picture(pal: &KernelPalTable) -> Result<String, String> {
+        ensure(reg(0) == MOCK_DISP_DIAG_MAGIC && reg(MOCK_DISP_DIAG_FLIPS_SUBMITTED) == 0, || "no firmware scanout at boot".into())?;
+        let pitch = u64::from(pal.fb.stride_pixels) * 4;
+        for y in 0..pal.fb.height {
+            for x in 0..pal.fb.width {
+                let rgb = 0xFF00_0000 | (x & 255) << 16 | (y & 255) << 8 | ((x ^ y) & 255);
+                unsafe { ((pal.fb_va + u64::from(y) * pitch + u64::from(x) * 4) as *mut u32).write_volatile(rgb) };
+            }
+        }
+        fence(Ordering::SeqCst);
+        latest((false, picture_hash(&linear(pal))))?;
+        Ok("every firmware pixel in the host scan matches the linear framebuffer".into())
+    }
+
+    fn check_plain_gop(pal: &KernelPalTable, presenter: FirmwarePresenter) -> Result<(), String> {
+        for frame in [61, 62] {
+            let pixels = reference(pal, frame);
+            presenter.present(|at, row| {
+                row.copy_from_slice(&pixels[at..at + row.len()]);
+                Ok(())
+            }).map_err(e)?;
+            latest((false, picture_hash(&pixels)))?;
+        }
+        Ok(())
+    }
+
+    fn exhausted_or_faulted_render_uses_gop(pal: &KernelPalTable) -> Result<(), String> {
+        // Leave room for only one target. Opening must unwind the partial chain and
+        // supply a presenter that can put real pixels on the firmware surface.
+        let (before, held) = with_bridge(|st| {
+            let size = Surface3d::color_bytes(pal.fb.width, pal.fb.height, st.screen_format()).next_multiple_of(4096);
+            let mut held = Vec::new();
+            while let Ok(ptr) = st.dev.alloc_vram(size, 4096) { held.push(ptr); }
+            st.dev.free_vram(held.pop().ok_or("no room for one screen target")?).map_err(e)?;
+            Ok((st.dev.free_vram_bytes(), held))
+        })?;
+        let open = open_screen();
+        with_bridge(|st| {
+            let after = st.dev.free_vram_bytes();
+            for ptr in held { st.dev.free_vram(ptr).map_err(e)?; }
+            ensure(before == after, || format!("failed screen open leaked {} bytes", before.saturating_sub(after)))
+        })?;
+        let presenter = open?.ok_or("expected CPU GOP after the second target failed")?;
+        check_plain_gop(pal, presenter)?;
+
+        ensure(open_screen()?.is_none(), || "expected an initialized GPU screen presenter".into())?;
+        until("the render that faults", || try_screen_frame(|s, dev| {
+            let back = s.acquire().ok_or(NvError::InvalidArg("no back for the faulty render"))?;
+            // Its render channel has no mapping at this target. The last completed
+            // picture remains intact and its unfinished frame must never be shown.
+            dev.unmap_domain_vram(s.channel, back.ptr, back.byte_len().next_multiple_of(4096))?;
+            let f = s.try_draw(dev, &s6a_half(&back, colour(9), false))?.ok_or(NvError::InvalidArg("empty render channel was busy"))?;
+            s.commit(back, f)?;
+            Ok(Some(()))
+        }).map_err(e))?;
+        until("the presenter's render fault", || match try_screen_frame(|_, _| Ok(None::<()>)) {
+            Err(NvError::Mmu(_)) => Ok(Some(())),
+            Ok(_) => Ok(None),
+            Err(err) => Err(e(err)),
+        })?;
+        let presenter = open_screen()?.ok_or("faulted render channel did not return GOP")?;
+        check_plain_gop(pal, presenter)
+    }
+
+    fn live(pal: &KernelPalTable) -> Result<(), String> {
+        let baseline = resources()?;
+        ensure(open_screen()?.is_none(), || "expected an initialized GPU screen presenter".into())?;
+        let check = |holds, text: &str| if holds { Ok(text.to_string()) } else { Err(text.to_string()) };
+        let probe = picture_hash(&linear(pal));
+        latest((true, probe))?;
+        if !step("s6d_takeover_first_flip_latches_ok", || check(reg(MOCK_DISP_DIAG_FLIPS_LATCHED) == 1 && reg(MOCK_DISP_DIAG_SCANOUT_FROM_VRAM) == 1 && reg(MOCK_DISP_DIAG_CORE_ALLOCS) == 0, "the firmware picture latched from VRAM on the window alone")) { return Err("takeover".into()) }
+        let (_, bytes, waits) = screen_stats()?;
+        let (latched, ce, rpcs) = (reg(MOCK_DISP_DIAG_FLIPS_LATCHED), reg(MOCK_DISP_DIAG_CE_LAUNCHES), reg(MOCK_DISP_DIAG_RPCS));
+        let start_scan = reg(MOCK_DISP_DIAG_SCAN_COUNT);
+        let mut hashes = Vec::new();
+        let started = Instant::now();
+        for n in 1..=60 {
+            draw(n)?;
+            hashes.push(picture_hash(&reference(pal, n)));
+        }
+        let (state, end_bytes, end_waits) = screen_stats()?;
+        if !step("s6d_zero_copy_flip_ok", || check(state == ScanoutState::Live && reg(MOCK_DISP_DIAG_FLIPS_LATCHED) - latched == 60 &&
+            end_bytes == bytes && reg(MOCK_DISP_DIAG_CE_LAUNCHES) == ce && reg(MOCK_DISP_DIAG_RPCS) == rpcs, &format!("60 latches in {} ms, zero present-copy bytes, CE launches and RPCs", started.elapsed().as_millis()))) { return Err("live counters".into()) }
+        if !step("s6d_vblank_cadence_ok", || check(reg(MOCK_DISP_DIAG_MAX_LATCHES_PER_VBLANK) == 1 && reg(MOCK_DISP_DIAG_FLIPS_LATCHED) <= reg(MOCK_DISP_DIAG_VBLANKS), "one latch at most per vblank")) { return Err("cadence".into()) }
+        let scanned: Vec<_> = (start_scan..reg(MOCK_DISP_DIAG_SCAN_COUNT)).map(scan).collect();
+        if !step("s6d_no_half_frame_scanned_ok", || check(scanned.iter().copied().eq(hashes.into_iter().map(|hash| (true, hash))), "all 60 distinct host scans in order match the completed CPU references")) { return Err("scan history".into()) }
+        if !step("s6d_no_wait_under_bridge_lock_ok", || check(waits == end_waits, "the device's fence-wait count stayed constant through all presents")) { return Err("fence waits".into()) }
+        if !step("s6d_teardown_zero_leak_ok", AssertUnwindSafe(|| {
+            for cycle in 0..3 {
+                if cycle > 0 {
+                    ensure(open_screen()?.is_none(), || "expected an initialized GPU screen presenter".into())?;
+                    draw(60 + cycle)?;
+                }
+                close_screen()?;
+                latest((false, picture_hash(&reference(pal, 60 + cycle))))?;
+                ensure(resources()? == baseline, || format!("cycle {cycle}: resource baseline {baseline:?} was not restored"))?;
+            }
+            exhausted_or_faulted_render_uses_gop(pal)?;
+            ensure(resources()? == baseline, || "plain GOP fallbacks left resources behind".into())?;
+            Ok("three clean cycles; two CPU GOP frames after both partial allocation failure and a pending render fault".into())
+        })) { return Err("teardown".into()) }
+        Ok(())
+    }
+
+    fn fallback(pal: &KernelPalTable, case: &str) -> Result<String, String> {
+        ensure(open_screen()?.is_none(), || "expected an initialized GPU screen presenter".into())?;
+        let state = screen_stats()?.0;
+        match case {
+            "no-class" => ensure(state == ScanoutState::Unavailable(makepad_os_nv::ScanoutRefusal::NoDisplayClass), || format!("{state:?}"))?,
+            "refuse-window" => ensure(state == ScanoutState::Unavailable(makepad_os_nv::ScanoutRefusal::RmRefused(NV_ERR_INVALID_STATE)), || format!("{state:?}"))?,
+            "no-latch" => ensure(state == ScanoutState::Unknown, || format!("{state:?}"))?,
+            "exception" => {
+                draw(1)?;
+                with_bridge(|st| st.dev.scanout_push_raw(&[disp_header(1, 0x0F00), 0]).map_err(e))?;
+            }
+            other => return Err(format!("unknown display case {other}")),
+        }
+        for frame in [7, 8] {
+            draw(frame)?;
+            let expected = reference(pal, frame);
+            latest((case == "exception", picture_hash(&expected)))?;
+            if case != "exception" {
+                ensure(linear(pal) == expected, || format!("frame {frame}: linear framebuffer differs"))?;
+            }
+            if case == "no-latch" {
+                with_bridge(|st| {
+                    let s = st.screen.as_ref().unwrap().chain.buffers()[0];
+                    let at = st.dev.bar1_offset(s.ptr).ok_or("probe outside BAR1")?;
+                    let mut row = vec![0; s.w as usize * 4];
+                    for (y, wanted) in expected.chunks_exact(row.len()).enumerate() {
+                        TX.get().unwrap().bar1_read(at + y as u64 * u64::from(s.pitch), &mut row).map_err(e)?;
+                        ensure(row == wanted, || format!("frame {frame}: probe row {y} differs"))?;
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        if case == "exception" {
+            ensure(screen_stats()?.0 == ScanoutState::Degraded && reg(MOCK_DISP_DIAG_WIN_EXCEPTIONS) == 1, || "the isolated window exception did not degrade the presenter".into())?;
+        } else if case != "no-latch" {
+            ensure(reg(MOCK_DISP_DIAG_OBJECTS) == 0, || "display object left after fallback".into())?;
+        }
+        Ok(format!("{case}: both completed reference frames reached the display"))
+    }
+
+    pub(super) fn run(pal: &'static KernelPalTable, case: &str) -> Result<(), String> {
+        s6c_boot(pal)?;
+        if !step("s6d_firmware_scanout_before_takeover_ok", AssertUnwindSafe(|| boot_picture(pal))) { return Err("firmware scanout".into()) }
+        match case {
+            "firmware" => Ok(()),
+            "normal" => live(pal),
+            _ => {
+                let name = match case {
+                    "no-class" => "s6d_no_display_class_falls_back_ok",
+                    "refuse-window" => "s6d_rm_refusal_falls_back_ok",
+                    "no-latch" => "s6d_first_flip_never_latches_dual_present_ok",
+                    "exception" => "s6d_window_exception_degrades_ok",
+                    _ => return Err(format!("unknown gate scenario {case}")),
+                };
+                if step(name, AssertUnwindSafe(|| fallback(pal, case))) { Ok(()) } else { Err(name.into()) }
+            }
+        }
+    }
+}
+
+pub fn s6d_main(pal: &'static KernelPalTable) -> bool {
+    let run = std::fs::read_to_string("/s6d/verify").map_err(|why| why.to_string()).and_then(|case| display_gate::run(pal, case.trim()));
+    let down = s6c_shutdown();
+    match run.and(down) {
+        Ok(()) => { println!("MAKEPADOS_SLICE6D_PASS"); true }
+        Err(why) => { println!("[FAIL] s6d: {why}"); false }
+    }
+}

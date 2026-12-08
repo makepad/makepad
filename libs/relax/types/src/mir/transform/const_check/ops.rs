@@ -51,7 +51,7 @@ pub(super) fn fn_call_non_const(cx: &ConstCx<'_>, callee: DefId, span: Span, cal
     } else if matches!(call_source, CallSource::OverloadedOperator | CallSource::MatchCmp) {
         format!("cannot call non-const operator in {}", kind(cx))
     } else {
-        let descr = if tcx.fn_sig(prog, callee).is_some_and(|s| s.self_kind != 0) {
+        let descr = if tcx.fn_sig(prog, callee).is_some_and(|s| s.self_kind() != 0) {
             "method"
         } else if def.kind == DefKind::AssocFn {
             "associated function"

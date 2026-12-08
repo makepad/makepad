@@ -1,0 +1,20 @@
+[package]
+name = "makepad-os-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS micro-HAL core: boot ABI, HAL traits, allocators, paging, ELF and OTA, host-testable"
+publish = false
+
+[lib]
+name = "makepad_os_core"
+
+# Zero dependencies, by rule: this crate is shared by the UEFI loader, the kernel and the KVM VMM.
+[dependencies]
+
+[features]
+# `driver`: source-driver manifests and their trust gate, which allocate (the resident JIT image).
+alloc = []
+# `phys-mmio`: single audited volatile MMIO implementation (`drv::PhysMmio`) for kernels only.
+# Hardware driver crates must never enable this feature.
+phys-mmio = []

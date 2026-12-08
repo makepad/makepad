@@ -8,6 +8,24 @@
 //! Frames are told apart by `Cx::drawing_id`. The report resolves each uid to its widget path and
 //! type once, at the end.
 
+#[cfg(target_arch = "wasm32")]
+pub(crate) struct DrawTimeScope(());
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+pub(crate) fn enter(_cx: &crate::makepad_draw::Cx, _uid: crate::widget::WidgetUid) -> Option<DrawTimeScope> {
+    None
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+pub(crate) fn exit(_scope: DrawTimeScope) {}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn register() {}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod imp {
 use crate::makepad_draw::*;
 use crate::widget::WidgetUid;
 use std::cell::RefCell;
@@ -272,3 +290,7 @@ mod tests {
         assert!(query(&mut cx, &words("draws"), &[])[0].contains("no recording"));
     }
 }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use imp::{enter, exit, register};

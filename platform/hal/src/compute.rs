@@ -116,6 +116,7 @@ impl KernelLayout {
         }
         Ok(())
     }
+    #[cfg_attr(makepad_os, allow(dead_code))]
     pub(crate) fn validate_dispatch(&self, s: &crate::session::Session, d: &Dispatch, arena: &[u8]) -> Result<(), String> {
         if bytes(arena, d.params).is_none_or(|b| b.len() != self.desc.push_size as usize) { return Err("invalid compute parameters".into()); }
         let buffers = ids(arena, d.buffers).ok_or("invalid buffer list")?;
@@ -141,11 +142,13 @@ impl KernelLayout {
         validate_indirect(s, d.indirect_buffer, d.indirect_offset, 12)
     }
 }
+#[cfg_attr(makepad_os, allow(dead_code))]
 pub(crate) fn validate_indirect(s: &crate::session::Session, id: Id, offset: u64, len: u64) -> Result<(), String> {
     if id.is_none() { return Ok(()); }
     if !s.buffers.get(s.id, id).is_ok_and(|b| b.val.kind & buffer_kind::INDIRECT != 0 && offset % 4 == 0 && offset.checked_add(len).is_some_and(|n| n <= b.val.size)) { return Err("invalid indirect buffer/range".into()); }
     Ok(())
 }
+#[cfg_attr(makepad_os, allow(dead_code))]
 pub(crate) fn validate_draw(s: &crate::session::Session, d: &Draw, arena: &[u8], storage: &[StorageBinding]) -> Result<(), String> {
     if d.storage_buffers.len as usize != storage.len() { return Err("draw storage count mismatch".into()); }
     for i in 0..storage.len() {

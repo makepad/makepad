@@ -1,12 +1,11 @@
 //! MIR type check on hand-built analysis MIR, with N01's operations supplied by a
 //! recording fake. These establish the consumer side (relations, locations,
 //! categories, provenance), not normalization/WF/opaque producer correctness.
-use super::constraints::{AnnotationSource, ConstraintCategory as Cat, OutlivesConstraint, ReturnConstraint};
+use super::constraints::{AnnotationSource, ConstraintCategory as Cat, OutlivesConstraint, OutlivesConstraintSet, OutlivesEdge, ReturnConstraint};
 use super::region_infer::NllRegionVariableOrigin as Origin;
 use super::type_check::*;
 use super::mir_nll::LocationMap;
 use super::universal_regions::{RegionClassification, UniversalRegions};
-use crate::mir::move_paths::MoveData;
 use crate::lang_items::LangItem;
 use crate::consts::GenericArg;
 use crate::mir::*;
@@ -82,7 +81,7 @@ impl super::region_infer::opaque_types::OpaqueOps for Fake<'_> {
     fn equate_hidden_types(&mut self, _: &mut MirTypeckRegionConstraints, actual: TyId, expected: TyId, _: (u32, u32)) -> Result<(), ()> { self.equated.push((actual, expected)); Ok(()) }
 }
 impl super::mir_nll::RegionDriverOps for Fake<'_> {
-    fn region_var_info(&self, vid: usize) -> (Origin, UniverseIndex) { self.regions[vid] }
+    fn region_var_info(&self, vid: crate::borrowck::constraints::RegionVid) -> (Origin, UniverseIndex) { self.regions[vid as usize] }
     fn renumber(&mut self, body: &mut Body) {
         struct R<'a, 'b>(&'a mut Fake<'b>);
         impl crate::mir::visit::MutVisitor for R<'_, '_> {
@@ -114,8 +113,8 @@ impl BorrowckTypeOps for Fake<'_> {
         self.regions.push((origin, universe));
         self.tcx.tys.intern_region(RegionKind::ReVar(self.regions.len() as u32 - 1))
     }
-    fn to_region_vid(&self, r: RegionId) -> usize {
-        match self.tcx.tys.region_kind(r) { RegionKind::ReVar(v) => v as usize, RegionKind::ReStatic => 0, k => panic!("not renumbered: {k:?}") }
+    fn to_region_vid(&self, r: RegionId) -> crate::borrowck::constraints::RegionVid {
+        match self.tcx.tys.region_kind(r) { RegionKind::ReVar(v) => v, RegionKind::ReStatic => 0, k => panic!("not renumbered: {k:?}") }
     }
     fn encountered_re_error(&self) -> bool { false }
     fn shallow_resolve(&mut self, ty: TyId) -> TyId { ty }
@@ -172,7 +171,7 @@ fn body(tys: &[TyId], blocks: Vec<BasicBlockData>) -> Body {
             local_info: if i == 0 { LocalInfo::Boring } else { LocalInfo::user_var(BindingMode(ByRef::No, Mutability::Mut), None, Span::default()) },
             kind: match i { 0 => LocalKind::Return, 1 => LocalKind::Arg, _ => LocalKind::UserVar } }).collect(),
         source_scopes: vec![SourceScopeData { span: Span::default(), parent_scope: None }], user_type_annotations: vec![], span: Span::default(), upvars: Vec::new(), allocs: AllocMap::default(),
-        var_debug_info: vec![], arg_count: 1, spread_arg: None, promoted: vec![], coroutine: None }
+        var_debug_info: vec![], arg_count: 1, spread_arg: None, promoted: vec![], coroutine: None, projs: crate::mir::place_table::fixture::projs() }
 }
 fn re(tcx: &Tcx, v: u32) -> RegionId { tcx.tys.intern_region(RegionKind::ReVar(v)) }
 fn bound(tcx: &Tcx, v: u32) -> RegionId { tcx.tys.intern_region(RegionKind::ReBound(0, BoundVar(v))) }
@@ -187,20 +186,23 @@ fn check<'t>(tcx: &'t Tcx, fake: &mut Fake<'t>, b: &Body) -> MirTypeckResults {
 /// Bodies over collected declarations relate them through the declaration queries
 /// (variances_of), which read the program that declared them.
 fn check_in<'t>(tcx: &'t Tcx, prog: &Program, fake: &mut Fake<'t>, b: &Body) -> MirTypeckResults {
-    let io: Vec<TyId> = (1..=b.arg_count as usize).chain([0]).map(|l| b.local_decls[l].ty).collect();
+    let io: Vec<TyId> = (1..=b.arg_count as usize).chain([0]).map(|l| b.local_decls.ty_at(l)).collect();
     run(tcx, prog, fake, b, &io, None)
 }
 /// `type_check` with the trivial universal regions (only 'static) and the body's move data.
 fn run<'t>(tcx: &'t Tcx, prog: &Program, fake: &mut Fake<'t>, b: &Body, io: &[TyId], yield_resume: Option<(TyId, TyId)>) -> MirTypeckResults {
     let universals = UniversalRegions::new(0, None, vec![(0, RegionClassification::Global)]);
-    let moves = MoveData::gather_moves(b, prog, tcx, crate::tcx::TypingEnv::fully_monomorphized(prog), &|_| true);
+    // gathering interns the body's move paths: check a copy
+    let mut b = b.clone();
+    let moves = crate::mir::place_table::fixture::gather_moves(&mut b, prog, tcx, crate::tcx::TypingEnv::fully_monomorphized(prog), &|_| true);
+    let b = &b;
     type_check(tcx, prog, fake, b, TypeckInputs { normalized_inputs_and_output: io, universal_yield_resume: yield_resume,
         universals: &universals, moves: &moves, has_loans: false, constraints: MirTypeckRegionConstraints::new(LocationMap::new(b).num_points()) })
 }
 /// (sup, sub, point, category) of the constraints, without the I/O equalities
 /// (Locations::All with BoringNoLocation).
-fn edges(r: &MirTypeckResults) -> Vec<(usize, usize, Option<usize>, Cat)> {
-    r.constraints.outlives_constraints.outlives.iter().filter(|c| c.category != Cat::BoringNoLocation)
+fn edges(r: &MirTypeckResults) -> Vec<(crate::borrowck::constraints::RegionVid, crate::borrowck::constraints::RegionVid, Option<usize>, Cat)> {
+    r.constraints.outlives_constraints.iter().filter(|c| c.category != Cat::BoringNoLocation)
         .map(|c| (c.sup, c.sub, c.location, c.category)).collect()
 }
 fn clean(r: &MirTypeckResults) { assert!(r.mir_bugs.is_empty(), "{:?}", r.mir_bugs); assert!(r.errors.is_empty(), "{:?}", r.errors); }
@@ -213,13 +215,13 @@ fn assignment_of_shorter_reference_emits_outlives_at_location() {
     let mut fake = Fake::new(&tcx, 3);
     let r = check(&tcx, &mut fake, &b); clean(&r);
     assert_eq!(edges(&r), [(1, 2, Some(1), Cat::Assignment)]);
-    let c: &OutlivesConstraint = r.constraints.outlives_constraints.outlives.iter().find(|c| c.category == Cat::Assignment).unwrap();
+    let c: OutlivesConstraint = r.constraints.outlives_constraints.iter().find(|c| c.category == Cat::Assignment).unwrap();
     assert_eq!(c.span, span(2)); assert!(!c.from_closure);
     // `Copy` operands prove `T: Copy`; assignments prove the place type Sized.
     assert!(fake.ops.contains(&Op::Prove(LangItem::Copy, vec![GenericArg::Type(r1)], Locations::Single(at(0, 1)), Cat::CopyBound)));
     assert!(fake.ops.contains(&Op::Prove(LangItem::Sized, vec![GenericArg::Type(r2)], Locations::Single(at(0, 1)), Cat::SizedBound)));
     // The signature is equated everywhere.
-    let io: Vec<_> = r.constraints.outlives_constraints.outlives.iter().filter(|c| c.category == Cat::BoringNoLocation).collect();
+    let io: Vec<_> = r.constraints.outlives_constraints.iter().filter(|c| c.category == Cat::BoringNoLocation).collect();
     assert!(io.iter().all(|c| c.location.is_none() && c.sup == c.sub || c.location.is_none()));
 }
 
@@ -231,9 +233,9 @@ fn assignment_categories_follow_destination_kind() {
         vec![block(vec![assign(0, copy(1)), assign(2, copy(1))], TerminatorKind::Return)]);
     let cats = |b: &Body| { let mut f = Fake::new(&tcx, 3); edges(&check(&tcx, &mut f, b)).into_iter().map(|e| e.3).collect::<Vec<_>>() };
     assert_eq!(cats(&b), [Cat::Return(ReturnConstraint::Normal), Cat::Assignment]);
-    b.local_decls[2].kind = LocalKind::Temp; b.local_decls[2].local_info = LocalInfo::Boring;
+    b.local_decls.set_kind(Local(2), LocalKind::Temp); b.local_decls.set_local_info(Local(2), LocalInfo::Boring);
     assert_eq!(cats(&b)[1], Cat::Boring);
-    b.local_decls[2].local_info = LocalInfo::AggregateTemp;
+    b.local_decls.set_local_info(Local(2), LocalInfo::AggregateTemp);
     assert_eq!(cats(&b)[1], Cat::Usage);
     b.source.kind = BodyKind::Static;
     assert_eq!(cats(&b)[0], Cat::UseAsStatic);
@@ -302,7 +304,7 @@ fn return_and_yield_categories() {
     let r = run(&tcx, &test_prog(), &mut fake, &b, &io, Some((rf(&tcx, re(&tcx, 5), t, false), rf(&tcx, re(&tcx, 6), t, false)))); clean(&r);
     assert_eq!(edges(&r), [(1, 0, Some(0), Cat::Return(ReturnConstraint::Normal)), (1, 3, Some(1), Cat::Yield), (4, 2, Some(1), Cat::Yield)]);
     // Universal yield/resume types are equated with the body's everywhere.
-    let all: Vec<_> = r.constraints.outlives_constraints.outlives.iter().filter(|c| c.category == Cat::BoringNoLocation).map(|c| (c.sup, c.sub, c.location)).collect();
+    let all: Vec<_> = r.constraints.outlives_constraints.iter().filter(|c| c.category == Cat::BoringNoLocation).map(|c| (c.sup, c.sub, c.location)).collect();
     for e in [(5, 3, None), (3, 5, None), (6, 4, None), (4, 6, None)] { assert!(all.contains(&e), "{all:?}"); }
 }
 
@@ -461,12 +463,12 @@ fn reborrow_constraints_follow_derefs_of_references() {
     let tcx = Tcx::new(); let t = tcx.tys.i32_;
     // _2 = &'2 (*_1) with _1: &'1 mut i32: '1: '2; through `&'3 &'1 mut i32` also '3: '2.
     let inner = rf(&tcx, re(&tcx, 1), t, true);
-    let deref = |l| Place { local: Local(l), projection: vec![PlaceElem::Deref] };
+    let deref = |l| crate::mir::place_table::fixture::place(Local(l), &[PlaceElem::Deref]);
     let b = body(&[tcx.tys.unit, inner, rf(&tcx, re(&tcx, 2), t, false)], vec![block(vec![assign(2, Rvalue::Ref(Region(2), BorrowKind::Shared, deref(1)))], TerminatorKind::Return)]);
     let r = check(&tcx, &mut Fake::new(&tcx, 3), &b); clean(&r);
     assert!(edges(&r).contains(&(1, 2, Some(0), Cat::Boring)));
     let outer = rf(&tcx, re(&tcx, 3), inner, false);
-    let place = Place { local: Local(1), projection: vec![PlaceElem::Deref, PlaceElem::Deref] };
+    let place = crate::mir::place_table::fixture::place(Local(1), &[PlaceElem::Deref, PlaceElem::Deref]);
     let b = body(&[tcx.tys.unit, outer, rf(&tcx, re(&tcx, 2), t, false)], vec![block(vec![assign(2, Rvalue::Ref(Region(2), BorrowKind::Shared, place))], TerminatorKind::Return)]);
     let r = check(&tcx, &mut Fake::new(&tcx, 4), &b); clean(&r);
     let e: Vec<_> = edges(&r).into_iter().filter(|e| e.3 == Cat::Boring).map(|e| (e.0, e.1)).collect();
@@ -474,7 +476,7 @@ fn reborrow_constraints_follow_derefs_of_references() {
     // Through a shared outer reference the walk stops at the first shared deref.
     let shared_inner = rf(&tcx, re(&tcx, 1), t, false);
     let b = body(&[tcx.tys.unit, rf(&tcx, re(&tcx, 3), shared_inner, false), rf(&tcx, re(&tcx, 2), t, false)],
-        vec![block(vec![assign(2, Rvalue::Ref(Region(2), BorrowKind::Shared, Place { local: Local(1), projection: vec![PlaceElem::Deref, PlaceElem::Deref] }))], TerminatorKind::Return)]);
+        vec![block(vec![assign(2, Rvalue::Ref(Region(2), BorrowKind::Shared, crate::mir::place_table::fixture::place(Local(1), &[PlaceElem::Deref, PlaceElem::Deref])))], TerminatorKind::Return)]);
     let r = check(&tcx, &mut Fake::new(&tcx, 4), &b);
     let e: Vec<_> = edges(&r).into_iter().filter(|e| e.3 == Cat::Boring).map(|e| (e.0, e.1)).collect();
     assert_eq!(e, [(1, 2)]);
@@ -488,12 +490,12 @@ fn user_annotations_hold_everywhere() {
         StatementKind::AscribeUserType(p(2), UserTypeProjection { base: UserTypeAnnotationIndex(0), projection: vec![] }, Variance::Covariant),
     ], TerminatorKind::Return)]);
     b.user_type_annotations = vec![CanonicalUserTypeAnnotation::for_test(annotated, span(40))];
-    b.local_decls[2].user_ty = vec![UserTypeProjection { base: UserTypeAnnotationIndex(0), projection: vec![] }];
+    b.local_decls.set_user_tys(Local(2), vec![UserTypeProjection { base: UserTypeAnnotationIndex(0), projection: vec![] }]);
     let mut fake = Fake::new(&tcx, 3);
     let r = check(&tcx, &mut fake, &b); clean(&r);
     // The canonical annotation is ascribed first, then the declaration (invariant) and the statement (covariant).
     assert_eq!(fake.ops[0], Op::Ascribe(annotated, annotation_value(annotated), span(40)));
-    let all: Vec<_> = r.constraints.outlives_constraints.outlives.iter().filter(|c| c.category != Cat::BoringNoLocation)
+    let all: Vec<_> = r.constraints.outlives_constraints.iter().filter(|c| c.category != Cat::BoringNoLocation)
         .map(|c| (c.sup, c.sub, c.location, c.category, c.span)).collect();
     let decl = Cat::TypeAnnotation(AnnotationSource::Declaration);
     let asc = Cat::TypeAnnotation(AnnotationSource::Ascription);
@@ -513,7 +515,7 @@ fn promoted_constraints_move_to_the_use_location() {
     b.promoted = vec![promoted];
     let mut fake = Fake::new(&tcx, 7);
     let r = check(&tcx, &mut fake, &b); clean(&r);
-    let all: Vec<_> = r.constraints.outlives_constraints.outlives.iter().map(|c| (c.sup, c.sub, c.location, c.category, c.span)).collect();
+    let all: Vec<_> = r.constraints.outlives_constraints.iter().map(|c| (c.sup, c.sub, c.location, c.category, c.span)).collect();
     // The promoted's return keeps its own span but moves to point 2 as Boring; the promoted
     // type is equated with the constant's type there; then the assignment.
     assert!(all.contains(&(6, 5, Some(2), Cat::Boring, span(2))), "{all:?}");
@@ -626,7 +628,7 @@ fn query_constraints() -> crate::next_solver::type_op::QueryRegionConstraints {
     crate::next_solver::type_op::QueryRegionConstraints { constraints: vec![QueryRegionConstraint {
         constraint: RegionConstraint::Eq(RegionId::ERASED, RegionId::ERASED), category: Cat::Boring, visible_for_leak_check: false }] }
 }
-fn live_points(r: &MirTypeckResults, vid: usize) -> Vec<usize> {
+fn live_points(r: &MirTypeckResults, vid: crate::borrowck::constraints::RegionVid) -> Vec<usize> {
     r.constraints.liveness_constraints.point_liveness(vid).map_or(vec![], |b| b.iter().collect())
 }
 /// `_1: &'1 i32` is the argument; `_2: &'3 i32` is dropped at the terminator of bb0 (point 1).
@@ -735,10 +737,10 @@ fn deferred_locals_wait_for_loans_and_register_constraints_eagerly() {
     // `_2: &'3 i32` outlives the universal 'static (3: 0): NLL-boring, but Polonius-relevant
     // (its region is not universal). With loans it is deferred; its drop components are kept.
     let tcx = Tcx::new(); let t = tcx.tys.i32_;
-    let (b, dropped) = drop_fixture(&tcx);
+    let (mut b, dropped) = drop_fixture(&tcx);
     let universals = UniversalRegions::new(0, None, vec![(0, RegionClassification::Global)]);
+    let moves = crate::mir::place_table::fixture::gather_moves(&mut b, &test_prog(), &tcx, crate::tcx::TypingEnv::fully_monomorphized(&test_prog()), &|_| true);
     let run_with = |fake: &mut Fake<'_>, loans: bool| {
-        let moves = MoveData::gather_moves(&b, &test_prog(), &tcx, crate::tcx::TypingEnv::fully_monomorphized(&test_prog()), &|_| true);
         let mut c = MirTypeckRegionConstraints::new(LocationMap::new(&b).num_points());
         c.outlives_constraints.push(OutlivesConstraint { sup: 3, sub: 0, location: None, span: Span::default(), category: Cat::Boring, from_closure: false });
         let mut polonius = Default::default(); let mut overflows = vec![];
@@ -801,7 +803,7 @@ fn dead_annotations_are_still_ascribed_and_projections_follow_fields() {
     assert_eq!(fake.ops[..2], [Op::Ascribe(dead, annotation_value(dead), span(40)), Op::Ascribe(live, annotation_value(live), span(41))]);
     // `_2 <: field 0` of the live annotation: '2: '4 at the statement span, everywhere.
     let asc = Cat::TypeAnnotation(AnnotationSource::Ascription);
-    let all: Vec<_> = r.constraints.outlives_constraints.outlives.iter().filter(|c| c.category != Cat::BoringNoLocation).map(|c| (c.sup, c.sub, c.location, c.category)).collect();
+    let all: Vec<_> = r.constraints.outlives_constraints.iter().filter(|c| c.category != Cat::BoringNoLocation).map(|c| (c.sup, c.sub, c.location, c.category)).collect();
     assert_eq!(all, [(2, 4, None, asc)]);
 }
 
@@ -818,8 +820,8 @@ fn promoted_uses_at_two_parent_locations_get_their_own_points() {
     b.promoted = vec![promoted];
     let mut fake = Fake::new(&tcx, 7);
     let r = check(&tcx, &mut fake, &b); clean(&r);
-    let at_point = |c: &OutlivesConstraint| (c.sup, c.sub, c.location);
-    let cs: Vec<_> = r.constraints.outlives_constraints.outlives.iter().filter(|c| c.span == span(7)).map(at_point).collect();
+    let at_point = |c: OutlivesConstraint| (c.sup, c.sub, c.location);
+    let cs: Vec<_> = r.constraints.outlives_constraints.iter().filter(|c| c.span == span(7)).map(at_point).collect();
     // The promoted body is checked once per use, its constraints moved to that use's point.
     assert_eq!(cs.iter().map(|c| c.2).collect::<Vec<_>>(), [Some(0), Some(1)], "{cs:?}");
     // And the region the promoted's type mentions is live at both uses.
@@ -851,7 +853,7 @@ mod driver {
         let mut b = body(&tys, vec![block(stmts, TerminatorKind::Return)]);
         b.arg_count = arg_count as u32;
         b.source.owner = f;
-        let moves = MoveData::gather_moves(&b, &prog, &tcx, crate::tcx::TypingEnv::fully_monomorphized(&prog), &|_| true);
+        let moves = crate::mir::place_table::fixture::gather_moves(&mut b, &prog, &tcx, crate::tcx::TypingEnv::fully_monomorphized(&prog), &|_| true);
         let mut fake = Fake::new(&tcx, 0);
         // The declaration's implied bounds, from the real query.
         let raw: Vec<TyId> = sig.inputs.iter().copied().chain([sig.output]).collect();
@@ -933,7 +935,7 @@ mod driver {
         // Vids follow that order: universals first, then everything the type checker allocates.
         let universals = UniversalRegions::from_signature(&tcx, &u, { let mut next = 0; move || { next += 1; next - 1 } });
         assert_eq!(universals.num_global_and_external_regions(), parent_regions - 1 + 1);
-        assert_eq!(universals.fr_fn_body, Some(u.regions.len() - 1));
+        assert_eq!(universals.fr_fn_body, Some(u.regions.len() as crate::borrowck::constraints::RegionVid - 1));
     }
 
     #[test]
@@ -941,6 +943,11 @@ mod driver {
         let (r, _) = solve("fn f<'a, 'b: 'a>(x: &'a i32, y: &'b i32) -> &'a i32 { y }", 2, &[]);
         assert!(r.accepted(), "{r:?}");
     }
+}
+
+/// The hot edges of `raw` (binder scope reachability reads only these).
+fn edges_of(raw: &[OutlivesConstraint]) -> Vec<OutlivesEdge> {
+    raw.iter().map(|c| OutlivesEdge { sup: c.sup, sub: c.sub, loc: OutlivesEdge::pack_loc(c.location) }).collect()
 }
 
 fn test_prog() -> crate::program::Program { crate::program::Program::new(&std::sync::Arc::new(crate::Session::default())) }
@@ -953,7 +960,7 @@ fn annotation_value(ty: TyId) -> UserType { UserType::new(UserTypeKind::Ty(ty)) 
 #[test]
 fn a_held_alias_obligation_is_discharged_only_by_the_same_alias() {
     use crate::types::{AliasTy, AliasTyKind};
-    use super::constraints::RegionVid;
+    use crate::borrowck::constraints::RegionVid;
     let tcx = Tcx::new(); let tys = &tcx.tys;
     let opaque = |v| tys.intern(TyKind::Alias(crate::consts::IsRigid::No,
         AliasTy { kind: AliasTyKind::Opaque { def_id: DefId(7) }, args: tys.mk_list(&[]), regions: tys.intern_region_args(&[re(&tcx, v)]) }));
@@ -964,7 +971,10 @@ fn a_held_alias_obligation_is_discharged_only_by_the_same_alias() {
     let vid = |r: RegionId| match tys.region_kind(r) { RegionKind::ReVar(v) => Some(v as RegionVid), _ => None };
     let own: [RegionVid; 2] = [3, 4];
     let is_e = |v: RegionVid| v == 5;
-    let owed = |h: HeldAlias, raw: &[OutlivesConstraint], types: &[(TyId, RegionVid)]| held_targets(tys, &[h], &vid, &own, &is_e, raw, raw, &[], types, 99);
+    let owed = |h: HeldAlias, raw: &[OutlivesConstraint], types: &[(TyId, RegionVid)]| {
+        let raw = edges_of(raw);
+        held_targets(tys, &[h], &vid, &own, &is_e, &raw, &raw, &[], types, 99)
+    };
     let base = [c(5, 3)];
     assert!(owed(held(2, 5), &[c(5, 3), c(1, 2), c(2, 1)], &[(opaque(1), 3)]).is_empty(), "arguments related both ways: discharged");
     assert_eq!(owed(held(2, 5), &base, &[(opaque(1), 3)]), [(0, Some(3))], "unrelated arguments: 'y: '!r stays");
@@ -987,21 +997,24 @@ fn a_held_alias_obligation_is_discharged_only_by_the_same_alias() {
 /// regions, opens it, and a closed component without a later placeholder stays the scope's own.
 #[test]
 fn a_closed_nested_component_is_set_aside_verbatim() {
-    use super::constraints::RegionVid;
+    use crate::borrowck::constraints::RegionVid;
     // Regions: 1 outside, 10 the scope's own placeholder, 11 its existential; 19 a later placeholder, 20 a variable.
     let c = |sup, sub, location| OutlivesConstraint { sup, sub, location, span: Span::default(), category: Cat::Boring, from_closure: false };
     let free = |v: RegionVid| (11..30).contains(&v);
     let later: [RegionVid; 1] = [19];
     let scope = [c(1, 11, Some(0)), c(11, 10, Some(1)), c(10, 11, Some(1)), c(20, 19, Some(2)), c(19, 20, Some(3))];
-    let (mask, n) = set_aside(&scope, &free, &later, &[]);
+    let (mask, n) = set_aside(&edges_of(&scope), &free, &later, &[]);
     assert_eq!((mask.as_slice(), n), (&[false, false, false, true, true][..], 1), "(i) the closed component is set aside");
-    let (rest, aside) = split_aside(scope.to_vec(), &mask);
-    assert_eq!(format!("{aside:?}"), format!("{:?}", [scope[3], scope[4]]), "(iv) set aside verbatim");
-    assert_eq!(format!("{rest:?}"), format!("{:?}", &scope[..3]), "(iv) the rest in its order");
-    let none = |raw: &[OutlivesConstraint], tied: &[RegionVid]| set_aside(raw, &free, &later, tied) == (vec![false; raw.len()], 0);
+    let mut tail = OutlivesConstraintSet::default();
+    for &c in &scope { tail.push(c); }
+    let (rest, aside) = split_aside(tail, &mask);
+    assert_eq!((rest.edges.len(), aside.edges.len()), (rest.blame.len(), aside.blame.len()), "edges and blame in lockstep");
+    assert_eq!(format!("{:?}", aside.iter().collect::<Vec<_>>()), format!("{:?}", [scope[3], scope[4]]), "(iv) set aside verbatim");
+    assert_eq!(format!("{:?}", rest.iter().collect::<Vec<_>>()), format!("{:?}", &scope[..3]), "(iv) the rest in its order");
+    let none = |raw: &[OutlivesConstraint], tied: &[RegionVid]| set_aside(&edges_of(raw), &free, &later, tied) == (vec![false; raw.len()], 0);
     assert!(none(&[scope.as_slice(), &[c(1, 20, Some(4))]].concat(), &[]), "(ii) 'n: '?20 opens it");
     assert!(none(&[scope.as_slice(), &[c(19, 10, Some(4))]].concat(), &[]), "a tie to the own placeholder opens it");
     assert!(none(&scope, &[20]), "(iii) a type test or held obligation naming '?20 opens it");
     let two = [scope.as_slice(), &[c(21, 22, Some(5)), c(22, 21, Some(5))]].concat();
-    assert_eq!(set_aside(&two, &free, &later, &[]), (vec![false, false, false, true, true, false, false], 1), "a closed component without a later placeholder stays");
+    assert_eq!(set_aside(&edges_of(&two), &free, &later, &[]), (vec![false, false, false, true, true, false, false], 1), "a closed component without a later placeholder stays");
 }

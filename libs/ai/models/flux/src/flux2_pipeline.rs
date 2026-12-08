@@ -236,7 +236,7 @@ impl Flux2KleinPipeline {
     pub fn load_with(paths: Flux2KleinPaths, arithmetic: Flux2KleinArithmetic) -> Result<Self> {
         if !gpu_device_available() {
             return Err(DiffusionError::workflow(
-                "flux2-klein-4b requires CUDA (MAKEPAD_GGML_REQUIRE_CUDA=1)",
+                "flux2-klein-4b requires CUDA",
             ));
         }
         let vae = Flux2VaeWeights::load_with(&paths.vae, arithmetic.vae_convs)?;
@@ -605,7 +605,7 @@ impl Flux2DevPipeline {
     pub fn load(paths: Flux2DevPaths) -> Result<Self> {
         if !gpu_device_available() {
             return Err(DiffusionError::workflow(
-                "flux2-dev requires CUDA (MAKEPAD_GGML_REQUIRE_CUDA=1)",
+                "flux2-dev requires CUDA",
             ));
         }
         let tokenizer = Flux2Tokenizer::load(&paths.tokenizer)?;

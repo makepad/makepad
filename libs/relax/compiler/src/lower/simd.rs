@@ -535,7 +535,7 @@ impl<'a> Lcx<'a> {
                 }
                 Some(match out {
                     Some(o) => Val::M(o, 0),
-                    None => Val::L(vec![]),
+                    None => Val::L(SmallVRegs::default()),
                 })
             }
             "simd_arith_offset" => {
@@ -569,7 +569,7 @@ impl<'a> Lcx<'a> {
                 let a = self.simd_lane_addr(ops[0], l, i);
                 let d = self.f.vreg(Self::lane_cls(l));
                 self.emit(Inst::Load(Self::lane_mem(l), d, a, 0));
-                Some(Val::L(vec![d]))
+                Some(Val::L(SmallVRegs::single(d)))
             }
             "simd_insert" | "simd_insert_dyn" => {
                 let out = self.new_slot_for(t);
@@ -678,7 +678,7 @@ impl<'a> Lcx<'a> {
                     }
                     let z = self.iconst(0);
                     let r = self.icmp(Cond::Ne, false, acc, z);
-                    return Some(Val::L(vec![r]));
+                    return Some(Val::L(SmallVRegs::single(r)));
                 }
                 for k in from..n {
                     let x = self.lane_get(ops[0].0, ops[0].1, l, k);
@@ -716,7 +716,7 @@ impl<'a> Lcx<'a> {
                         _ => return Some(self.simd_err(name, "unsupported element type of", shape_ty)),
                     };
                 }
-                Some(Val::L(vec![acc]))
+                Some(Val::L(SmallVRegs::single(acc)))
             }
         }
     }

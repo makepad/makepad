@@ -170,25 +170,48 @@ impl Types {
         Some(self.collected_writer()?.finish())
     }
 
-    /// The settle rebuild (relax-compiler settle_rebuild.rs): `self` was restored from an image of
-    /// `live` encoded while compiles ran, so it holds the rows, regions and lists up to that
-    /// encode's counts (append-only arenas: `live` holds the same ones below them). With every type
-    /// check held off (a front write), what `live` interned since is copied past those counts at
-    /// the same ids and positions, and claimed in the intern tables in id and position order, as
-    /// interning claims them; the constants are copied whole (small). The restored interner then
-    /// equals the live one. Nothing of `live`'s heap is shared (it is dropped after the rebuild).
-    /// None: the pointer widths differ or `self` holds rows `live` does not.
-    pub fn top_up_from(&mut self, live: &Types) -> Option<()> {
-        if self.ptr_bytes != live.ptr_bytes { return None; }
+    /// True iff `self` (a restored, private interner) is an exact ID-for-ID prefix of `live` across
+    /// pointer width, pre-interned IDs, type rows `0..n0`, region kinds `0..r0`, region args `0..a0`,
+    /// list words & slots `0..e0`, and constants `0..c0`.
+    /// Safe to call while other threads concurrently intern into `live` (under a `front_read`).
+    pub fn is_prefix_of(&self, live: &Types) -> bool {
+        if self.ptr_bytes != live.ptr_bytes
+            || self.prim_ids() != live.prim_ids()
+            || *self.pre != *live.pre
+        {
+            return false;
+        }
         let (n0, n1) = (self.len(), live.len());
-        if n0 > n1 { return None; }
-        // `self` is as restore_collected made it: the settle thread's alone from the restore to
-        // here, and nothing interns into it (the restore maps the image, the cache open only reads
-        // the program), so its arenas end at the image's counts and every entry of `live` past
-        // them is new. (The rows' copy from `n0` has always rested on this.)
-        debug_assert!(self.image.as_ref().map_or(0, |i| i.len()) == n0 && self.lists.end() == self.lists.mapped.len()
-            && self.regions.unindexed.load(Ordering::Acquire), "the restored interner was used before its top-up");
+        if n0 > n1 {
+            return false;
+        }
+        if !(0..n0).all(|i| self.entry(TyId(i as u32)) == live.entry(TyId(i as u32))) {
+            return false;
+        }
+        self.regions.is_prefix_of(&live.regions)
+            && self.lists.is_prefix_of(&live.lists)
+            && self.consts.is_prefix_of(&live.consts)
+    }
+
+    /// With both interners quiescent, copy everything interned since the restored image was taken
+    /// at its original ID. A foreign prefix is rejected before changing the restored interner.
+    pub fn top_up_from(&mut self, live: &Types) -> Option<()> {
+        if !self.is_prefix_of(live) {
+            return None;
+        }
+        let (n0, n1) = (self.len(), live.len());
+        debug_assert!(
+            self.image.as_ref().map_or(0, |i| i.len()) == n0
+                && self.lists.end() == self.lists.mapped.len()
+                && self.regions.unindexed.load(Ordering::Acquire),
+            "the restored interner was used before its top-up"
+        );
+        let new_lists = self.lists.collect_top_up(&live.lists)?;
         let layout = std::alloc::Layout::array::<Entry>(CHUNK).ok()?;
+        let mut w = Vec::new();
+        live.consts.put(&mut w);
+        let consts = Codec::get(&mut Decode::new(&w))?;
+        // Infallible commit phase: nothing below can return None.
         for i in n0..n1 {
             let row = *live.entry(TyId(i as u32));
             let c = self.chunks[i >> CHUNK_BITS].get_mut();
@@ -203,19 +226,18 @@ impl Types {
             let mut g = self.index.lock();
             for i in n0..n1 {
                 let h = self.entry(TyId(i as u32)).hash;
-                self.index.claim(&mut g, h, Self::slot(h, i), || (0..=i).map(|j| {
-                    let h = self.entry(TyId(j as u32)).hash;
-                    (h, Self::slot(h, j))
-                }));
+                self.index.claim(&mut g, h, Self::slot(h, i), || {
+                    (0..=i).map(|j| {
+                        let h = self.entry(TyId(j as u32)).hash;
+                        (h, Self::slot(h, j))
+                    })
+                });
             }
         }
         self.regions.top_up_from(&live.regions);
-        // (through the codec: a constant's value tree is a fresh allocation)
-        let mut w = Vec::new();
-        live.consts.put(&mut w);
-        self.consts = Codec::get(&mut Decode::new(&w))?;
+        self.consts = consts;
         *self.free_regions.get_mut() = live.free_regions.load(Ordering::Relaxed);
-        self.lists.top_up_from(&live.lists);
+        self.lists.apply_top_up(&live.lists, new_lists);
         Some(())
     }
 
@@ -232,7 +254,6 @@ impl Types {
     pub fn collected_writer_with(&self, stop: &dyn Fn() -> bool) -> Option<crate::image::Writer<'_>> {
         let (n, table) = self.index.pin(|| self.len());
         let mut meta = Vec::new();
-        self.ptr_bytes.put(&mut meta);
         // the region lists before the regions: a list names regions interned before it, so the
         // regions taken after hold every one it names (taken the other way, a list another thread
         // interned in between named a region past the image's, and the restore refused it)
@@ -241,9 +262,8 @@ impl Types {
         kinds.put(&mut meta); args.put(&mut meta);
         self.consts.put(&mut meta);
         self.free_regions.load(Ordering::Relaxed).put(&mut meta);
-        for t in [self.unit, self.bool_, self.char_, self.str_, self.never, self.error,
-            self.i32_, self.i64_, self.u8_, self.u32_, self.u64_, self.usize_, self.isize_,
-            self.f32_, self.f64_, self.str_ref] { t.put(&mut meta); }
+        for t in self.prim_ids() { t.put(&mut meta); }
+        self.pre.put_words(&mut meta);
         if stop() { return None; }
         let mapped_rows = self.image.as_ref().map_or(&[][..], |image| image.rows);
         // the rows past the mapped ones, as the arena chunks hold them (no copy): a row below
@@ -263,13 +283,25 @@ impl Types {
             if stop() { return None; }
             i = end;
         }
-        let slots = table.snapshot(|s| (s & ID_MASK) as usize <= n, stop)?;
+        // (a mapped base's entries with the ones interned since: a merge puts each at the home of
+        // its row's hash)
+        let slots = self.index.snapshot(&table, |s| (s & ID_MASK) as usize <= n, |s| self.entry(TyId((s & ID_MASK) - 1)).hash, stop)?;
+        drop(table);
         // the list table after the rows taken above: every list they name is below its end
         let (list_end, list_slots) = self.lists.image_slots(stop)?;
         let mapped_words = self.lists.mapped;
         let words = self.lists.tail_word_bytes(mapped_words.len(), list_end, stop)?;
+        // the head: the format, the pointer width and both tables' entry counts (a restore maps
+        // the tables as they are: Index::restored_mapped)
+        let count = |n: usize| u32::try_from(n).ok();
+        let mut head = Vec::with_capacity(16 + meta.len());
+        TYPES_IMAGE_VERSION.put(&mut head);
+        self.ptr_bytes.put(&mut head);
+        count(slots.iter().filter(|&&s| s != 0).count())?.put(&mut head);
+        count(list_slots.iter().filter(|&&s| s != 0).count())?.put(&mut head);
+        head.extend_from_slice(&meta);
         let mut image = crate::image::Writer::default();
-        image.add_bytes(0, meta); image.add_parts(1, mapped_rows, runs);
+        image.add_bytes(0, head); image.add_parts(1, mapped_rows, runs);
         image.add_mapped_prefix(2, mapped_words, words);
         image.add_owned(3, &slots);
         image.add_owned(4, &list_slots);
@@ -285,14 +317,12 @@ impl Types {
         if self.image.is_some() { return Adopt::Mapped; }
         let Some(image) = crate::image::Reader::new(bytes) else { return Adopt::Mismatch };
         let Some(meta) = image.bytes(0, 0) else { return Adopt::Mismatch };
-        if u32::get(&mut Decode::new(meta)) != Some(self.ptr_bytes) { return Adopt::Mismatch; }
+        let mut r = Decode::new(meta);
+        if u32::get(&mut r) != Some(TYPES_IMAGE_VERSION) || u32::get(&mut r) != Some(self.ptr_bytes) { return Adopt::Mismatch; }
         let Some(rows) = image.slice::<Entry>(1, 1) else { return Adopt::Mismatch };
         let n = rows.len();
-        let same = |i: usize| {
-            let (a, b) = (self.entry(TyId(i as u32)), &rows[i]);
-            a.kind == b.kind && a.hash == b.hash && a.erased == b.erased && a.meta == b.meta
-        };
-        if n == 0 || n > self.len() || !same(0) || !same(n - 1) || !same(n / 2) { return Adopt::Mismatch; }
+        let same = |i: usize| self.entry(TyId(i as u32)) == &rows[i];
+        if n == 0 || n > self.len() || !(0..n).all(same) { return Adopt::Mismatch; }
         let whole = n >> CHUNK_BITS;
         for c in 0..whole {
             let p = std::mem::replace(self.chunks[c].get_mut(), std::ptr::null_mut());
@@ -305,52 +335,92 @@ impl Types {
     }
 
 
+    /// The interner of a collected image (`collected_writer`), its rows and both intern tables
+    /// read where they are mapped: no row is decoded, no table copied or scanned, and nothing of
+    /// `new` is made to be thrown away (its pre-interned ids are the image's: same build). The
+    /// checksummed, same-build image was made of valid interner entries; demand decoding still
+    /// uses bounds-checked slices.
     pub fn restore_collected(bytes: &'static [u8]) -> Option<Self> {
-        let image = crate::image::Reader::new(bytes)?;
+        Self::from_mapped_parts(crate::image::Reader::new(bytes)?)
+    }
+
+    fn from_mapped_parts(image: crate::image::Reader) -> Option<Self> {
         let rows: &'static [Entry] = image.slice(1, 1)?;
         let words: &'static [u32] = image.slice(2, 2)?;
         let slots: &'static [u32] = image.slice(3, 3)?;
         let list_slots: &'static [u64] = image.slice(4, 4)?;
         let n = rows.len();
-        // The checksummed, same-build snapshot is constructed from valid interner entries.
-        // Row relationships were certified at publication; demand decoding still uses
-        // bounds-checked slices, without a pass over every type on each warm boot.
-        if n > MAX_CHUNKS * CHUNK { return None; }
+        if n > MAX_CHUNKS * CHUNK || n >= ID_MASK as usize { return None; }
         let mut r = Decode::new(image.bytes(0, 0)?);
+        if u32::get(&mut r)? != TYPES_IMAGE_VERSION { return None; }
         let ptr_bytes = u32::get(&mut r)?;
         if !matches!(ptr_bytes, 4 | 8) { return None; }
+        let type_count = u32::get(&mut r)? as usize;
+        let list_count = u32::get(&mut r)? as usize;
+        // (a slot per row at most)
+        if type_count > n { return None; }
         let region_kinds: Vec<RegionKind> = Codec::get(&mut r)?;
         let args: Vec<u32> = Codec::get(&mut r)?;
-        let lists = list::Lists::restored(words, list_slots)?;
+        let lists = list::Lists::restored(words, list_slots, list_count)?;
         // Zero is the implicit erased/empty value, not an element of either arena.
         if region_kinds.contains(&RegionKind::ReErased)
             || args.iter().any(|&a| !lists.mapped_holds(a) || lists.regions(List::from_raw(a)).iter().any(|id| id.0 as usize > region_kinds.len())) { return None; }
         let args = args.into_iter().map(List::from_raw).collect();
-        let mut t = Types::new();
-        t.ptr_bytes = ptr_bytes;
-        if n < t.len() { return None; }
-        t.regions = Regions::restored(region_kinds, args);
-        t.consts = Codec::get(&mut r)?;
-        *t.free_regions.get_mut() = bool::get(&mut r)?;
-        for dst in [&mut t.unit, &mut t.bool_, &mut t.char_, &mut t.str_, &mut t.never,
-            &mut t.error, &mut t.i32_, &mut t.i64_, &mut t.u8_, &mut t.u32_, &mut t.u64_,
-            &mut t.usize_, &mut t.isize_, &mut t.f32_, &mut t.f64_, &mut t.str_ref] {
-            *dst = Codec::get(&mut r)?;
-            if dst.0 as usize >= n { return None; }
+        let regions = Regions::restored(region_kinds, args);
+        let consts: crate::consts::ConstInterner = Codec::get(&mut r)?;
+        // A constant's alias arguments are a list of this image's arena, of whole `GenericArg`s.
+        if consts.alias_arg_lists().any(|a| !a.is_empty()
+            && !(lists.mapped_holds(a.raw()) && lists.words(a.raw()).len() % <crate::consts::GenericArg as list::ListElem>::WORDS == 0)) { return None; }
+        let free_regions = bool::get(&mut r)?;
+        let mut prim = [TyId(0); 16];
+        for p in prim.iter_mut() {
+            *p = Codec::get(&mut r)?;
+            if p.0 as usize >= n { return None; }
         }
+        let pre = Preinterned::get_words(&mut r)?;
         if !r.bytes.is_empty() { return None; }
-        t.index = index::Index::restored(slots, |s| s & ID_MASK != 0 && (s & ID_MASK) as usize <= n)?;
-        t.lists = lists;
-        // Retire new()'s primitive arena. Mapped IDs need no Entry allocations;
-        // subsequent interning starts after the image and retains the same append-only IDs.
-        let first = *t.chunks[0].get_mut();
-        unsafe { std::alloc::dealloc(first.cast(), std::alloc::Layout::array::<Entry>(CHUNK).ok()?); }
-        *t.chunks[0].get_mut() = std::ptr::null_mut();
-        t.image = Some(MappedTypes { rows });
-        *t.len.get_mut() = n as u32;
+        let index = index::Index::restored_mapped(slots, type_count)?;
+        let [unit, bool_, char_, str_, never, error, i32_, i64_, u8_, u32_, u64_, usize_, isize_, f32_, f64_, str_ref] = prim;
+        // Mapped ids need no Entry allocations; interning starts after the image and keeps the
+        // same append-only ids.
+        let t = Types {
+            instance_id: scratch::next_types_id(),
+            image: Some(MappedTypes { rows }),
+            lists,
+            consts,
+            regions,
+            free_regions: std::sync::atomic::AtomicBool::new(free_regions),
+            chunks: (0..MAX_CHUNKS).map(|_| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut())).collect(),
+            len: std::sync::atomic::AtomicU32::new(n as u32),
+            index,
+            unit, bool_, char_, str_, never, error, i32_, i64_, u8_, u32_, u64_, usize_, isize_, f32_, f64_, str_ref,
+            pre,
+            ptr_bytes,
+        };
         // `new`'s pre-interned variables are the image's first rows and regions (same build)
         if !t.preinterned_hold() { return None; }
         Some(t)
+    }
+}
+
+/// The interner image's format (its meta section's first word): 2 maps the intern tables as they
+/// are (their entry counts in the head), and carries the pre-interned ids. Version 3 extends the region-variable ids to 4096.
+/// Version 4 stores a constant's alias arguments as an interned `List<GenericArg>` id.
+const TYPES_IMAGE_VERSION: u32 = 0x7479_0004;
+
+impl Preinterned {
+    /// The ids as words, in field order (an interner image's meta).
+    fn put_words(&self, w: &mut Vec<u8>) {
+        let tys = self.ty_vars.iter().chain(self.anon_bound_tys.iter().flatten()).map(|t| t.0);
+        let res = self.re_vars.iter().chain(self.anon_re_bounds.iter().flatten()).map(|r| r.0);
+        for x in tys.chain(res) { x.put(w); }
+    }
+
+    fn get_words(r: &mut Decode<'_>) -> Option<Box<Self>> {
+        let mut p = Box::new(Preinterned::EMPTY);
+        for t in p.ty_vars.iter_mut().chain(p.anon_bound_tys.iter_mut().flatten()) { *t = TyId(u32::get(r)?); }
+        for x in p.re_vars.iter_mut().chain(p.anon_re_bounds.iter_mut().flatten()) { *x = RegionId(u32::get(r)?); }
+        Some(p)
     }
 }
 
@@ -358,6 +428,102 @@ impl Types {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn image_of(tys: &Types) -> &'static [u8] {
+        Box::leak(tys.collected_image().unwrap().into_boxed_slice())
+    }
+
+    #[test]
+    fn top_up_from_rejects_foreign_prefix_mismatch_and_leaves_self_unchanged() {
+        fn rejected(live: &Types, foreign: &Types, arena: &str) {
+            let mut restored = Types::restore_collected(image_of(foreign)).unwrap();
+            let before = restored.collected_image().unwrap();
+            assert!(!restored.is_prefix_of(live), "{arena} prefix matched");
+            assert_eq!(restored.top_up_from(live), None, "{arena} top-up succeeded");
+            assert_eq!(restored.len(), foreign.len());
+            assert_eq!(restored.region_counts(), foreign.region_counts());
+            assert_eq!(restored.list_const_counts(), foreign.list_const_counts());
+            assert!(restored.collected_image().unwrap() == before, "{arena} rejection changed the image");
+        }
+
+        let (live, foreign) = (Types::new(), Types::new());
+        for t in [live.u8_, live.u32_] { live.intern(TyKind::Slice(t)); }
+        for t in [foreign.u32_, foreign.u8_] { foreign.intern(TyKind::Slice(t)); }
+        for n in 0..500 { live.mk_array(live.u8_, live.const_usize(n)); }
+        rejected(&live, &foreign, "type rows");
+
+        let (live, foreign) = (Types::new(), Types::new());
+        for n in [1, 2] { live.intern_region(RegionKind::ReEarlyParam(n)); }
+        for n in [2, 1] { foreign.intern_region(RegionKind::ReEarlyParam(n)); }
+        rejected(&live, &foreign, "region kinds");
+
+        let (live, foreign) = (Types::new(), Types::new());
+        for (tys, swap) in [(&live, false), (&foreign, true)] {
+            let r1 = tys.intern_region(RegionKind::ReEarlyParam(1));
+            let r2 = tys.intern_region(RegionKind::ReEarlyParam(2));
+            // Equal list IDs in both arenas, so only the RegionArgsId order differs.
+            let (a, b) = ([r1, r2], [r2, r1]);
+            tys.mk_list(&a);
+            tys.mk_list(&b);
+            for args in if swap { [b, a] } else { [a, b] } {
+                tys.intern_region_args(&args);
+            }
+        }
+        rejected(&live, &foreign, "region args");
+
+        let (live, foreign) = (Types::new(), Types::new());
+        live.mk_list(&[live.u8_, live.u32_]);
+        foreign.mk_list(&[foreign.u8_]);
+        foreign.mk_list(&[foreign.u32_]);
+        assert_eq!(live.list_const_counts(), foreign.list_const_counts());
+        rejected(&live, &foreign, "list boundaries");
+
+        let (live, foreign) = (Types::new(), Types::new());
+        for n in [1, 2] { live.const_usize(n); }
+        for n in [2, 1] { foreign.const_usize(n); }
+        rejected(&live, &foreign, "constants");
+    }
+
+    #[test]
+    fn top_up_from_handles_zero_word_list_chunk_and_mapped_live_base() {
+        let live = Types::new();
+        // Leave one word in the chunk, accounting for the padding list's length word.
+        let padding = list::LIST_CHUNK - live.lists.end() - 2;
+        live.mk_list(&vec![live.u8_; padding]);
+        assert_eq!(live.lists.end(), list::LIST_CHUNK - 1);
+        let mut restored = Types::restore_collected(image_of(&live)).unwrap();
+        assert_eq!(live.unit, TyId(0));
+        let zero = live.mk_list(&[live.unit, live.unit]);
+        assert_eq!(live.lists.end(), list::LIST_CHUNK + 2);
+        restored.top_up_from(&live).unwrap();
+        assert_eq!(restored.list(zero), &[restored.unit, restored.unit]);
+        assert_eq!(restored.mk_list(&[restored.unit, restored.unit]), zero);
+
+        let live = Types::new();
+        live.mk_list(&[live.u8_]);
+        let mut restored = Types::restore_collected(image_of(&live)).unwrap();
+        let l2 = live.mk_list(&[live.u32_]);
+        let live_mapped = Types::restore_collected(image_of(&live)).unwrap();
+        let l3 = live_mapped.mk_list(&[live_mapped.i64_]);
+        restored.top_up_from(&live_mapped).unwrap();
+        assert_eq!(restored.mk_list(&[restored.u32_]), l2, "mapped base slot");
+        assert_eq!(restored.mk_list(&[restored.i64_]), l3, "delta slot");
+        assert_eq!(restored.list_const_counts(), live_mapped.list_const_counts());
+    }
+
+    #[test]
+    fn adopt_collected_rejects_interior_row_mismatch() {
+        let (mut mine, theirs) = (Types::new(), Types::new());
+        let n_pre = mine.len();
+        for (tys, second) in [(&mine, mine.u8_), (&theirs, theirs.u32_)] {
+            for t in [tys.bool_, second, tys.char_, tys.i64_, tys.f32_] {
+                tys.intern(TyKind::Slice(t));
+            }
+        }
+        assert_eq!(mine.len(), n_pre + 5);
+        assert_eq!(mine.len(), theirs.len());
+        assert_eq!(mine.adopt_collected(image_of(&theirs)), crate::collected::Adopt::Mismatch);
+    }
 
     #[test]
     fn restored_types_preserves_ptr_bytes_and_const_usize_width() {
@@ -558,5 +724,45 @@ mod tests {
         tys.index.free_retired();
         assert!(tys.index.bytes() < before);
         assert_eq!(tys.intern(*tys.kind(TyId(0))), TyId(0));
+    }
+
+    #[test]
+    fn collected_image_roundtrips_interned_alias_const_and_rejects_old_version() {
+        use crate::consts::{AliasConst, AliasConstKind, Const, ConstKind, GenericArg, IsRigid};
+        let alias_const = |tys: &Types, def: u32, n: u64| -> (Const, [GenericArg; 3]) {
+            let args = [GenericArg::Lifetime(tys.intern_region(RegionKind::ReStatic)), GenericArg::Type(tys.u8_), GenericArg::Const(tys.const_usize(n))];
+            (tys.intern_const(ConstKind::Alias(IsRigid::No, AliasConst::new(tys, AliasConstKind::Anon { def_id: crate::program::DefId(def) }, &args))), args)
+        };
+        let args_of = |tys: &Types, ct: Const| match tys.const_kind(ct) {
+            ConstKind::Alias(IsRigid::No, a) => tys.list(a.args).to_vec(),
+            k => panic!("not an alias constant: {k:?}"),
+        };
+        let live = Types::new();
+        let (ct, args) = alias_const(&live, 5, 4);
+        let image = image_of(&live);
+        let mut restored = Types::restore_collected(image).unwrap();
+        assert_eq!(args_of(&restored, ct), args, "alias arguments after restore");
+        let fresh = Types::new();
+        let (fresh_ct, _) = alias_const(&fresh, 5, 4);
+        assert_eq!(restored.with_semantic_ids(|| crate::crate_image::encode(&restored.const_kind(ct))),
+            fresh.with_semantic_ids(|| crate::crate_image::encode(&fresh.const_kind(fresh_ct))), "semantic encoding");
+        // a late alias constant tops up
+        let (late, late_args) = alias_const(&live, 6, 8);
+        restored.top_up_from(&live).unwrap();
+        assert_eq!(args_of(&restored, late), late_args, "topped-up alias arguments");
+        // an image of the previous format is refused
+        let copy = |bytes: &[u8]| -> &'static mut [u8] {
+            let buf: &'static mut [u64] = Box::leak(vec![0u64; bytes.len().div_ceil(8)].into_boxed_slice());
+            let out = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, bytes.len()) };
+            out.copy_from_slice(bytes);
+            out
+        };
+        let meta = crate::image::Reader::new(image).unwrap().bytes(0, 0).unwrap();
+        let at = meta.as_ptr() as usize - image.as_ptr() as usize;
+        assert_eq!(&image[at..at + 4], &TYPES_IMAGE_VERSION.to_le_bytes());
+        assert!(Types::restore_collected(copy(image)).is_some(), "an unpatched copy restores");
+        let old = copy(image);
+        old[at..at + 4].copy_from_slice(&0x7479_0003u32.to_le_bytes());
+        assert!(Types::restore_collected(old).is_none(), "a version 3 image restored");
     }
 }

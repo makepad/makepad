@@ -243,7 +243,16 @@ fn same_token(a: &ScriptToken, b: &ScriptToken) -> bool {
         U40 => a.as_u40() == b.as_u40(),
         Color => a.as_color() == b.as_color(),
         RustValue => a.as_rust_value() == b.as_rust_value(),
-        _ => false,
+        U8 => a.as_u8() == b.as_u8(),
+        I8 => a.as_i8() == b.as_i8(),
+        U16 => a.as_u16() == b.as_u16(),
+        I16 => a.as_i16() == b.as_i16(),
+        U64 => a.as_u64() == b.as_u64(),
+        I64 => a.as_i64() == b.as_i64(),
+        AbstractU64 => a.as_abstract_u64() == b.as_abstract_u64(),
+        NegMinInt => a.as_neg_min_int() == b.as_neg_min_int(),
+        InvalidNumber => a.as_invalid_number() == b.as_invalid_number(),
+        End | StreamEnd => true,
     }
 }
 
@@ -617,8 +626,11 @@ mod tests {
 
     mod fixture {
         use crate::makepad_draw::*;
+        // Typed wide literals: lenient locate compares their tokens too.
         script_mod! {
             let seed = #(123.0)
+            let mask = 0xffff_ffff_ffff_ffffu64
+            let low = 0xffu8
             mod.widgets.Label{text: "Save"}
         }
     }
@@ -718,6 +730,7 @@ mod tests {
     #[test]
     fn lenient_locate_keeps_the_literal_across_a_changed_string() {
         let (mut cx, widget, span, disk, _) = changed_string();
+        // The fixture's `u64` and `u8` literals must compare equal to themselves.
         let located = locate_widget(&mut cx, &widget, Some(&disk), LocateMode::Lenient).unwrap();
         assert_eq!(located.node.range(), span.node.range());
     }

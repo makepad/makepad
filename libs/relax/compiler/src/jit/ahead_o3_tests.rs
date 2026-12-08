@@ -6,11 +6,13 @@ fn run_ahead_o3_waits_while_the_program_computes() {
     const MS: u64 = 1_000_000;
     let mut load = AheadLoad::new(0, 0, 0);
     assert!(load.sample(10 * MS, 0, 0), "nothing known yet");
-    assert!(!load.sample(20 * MS, MS, 0), "an idle process");
+    assert!(load.sample(20 * MS, MS, 0), "one idle span does not say idle yet");
+    assert!(!load.sample(40 * MS, 2 * MS, 0), "an idle process: two idle spans in a row");
     assert!(!load.sample(120 * MS, 121 * MS, 100 * MS), "only this thread computed, and its owner requests");
     assert!(load.sample(220 * MS, 321 * MS, 200 * MS), "a core beside it");
     assert!(load.sample(230 * MS, 321 * MS, 200 * MS), "until a whole span says otherwise");
-    assert!(!load.sample(240 * MS, 322 * MS, 200 * MS), "and idle again");
+    assert!(load.sample(240 * MS, 322 * MS, 200 * MS), "one idle span after a busy one: still giving way");
+    assert!(!load.sample(260 * MS, 323 * MS, 200 * MS), "and idle again");
 }
 
 #[test]
@@ -20,6 +22,7 @@ fn run_ahead_o3_threads_share_one_view_of_the_load() {
     const MS: u64 = 1_000_000;
     // four threads at work: their time together is theirs, whatever one of them used
     let mut load = AheadLoad::new(0, 0, 0);
+    assert!(load.sample(50 * MS, 205 * MS, 200 * MS), "the first idle span alone does not say idle");
     assert!(!load.sample(100 * MS, 410 * MS, 400 * MS), "all of it these threads' and the owner's");
     assert!(!load.sample(200 * MS, 870 * MS, 800 * MS), "0.6 of a core beside four builds");
     assert!(load.sample(300 * MS, 1331 * MS, 1200 * MS), "more than that: all give way");
@@ -84,7 +87,7 @@ fn synthetic_prep_entry(slot: u32, inst_count: usize) -> (std::sync::Arc<PrepSha
     let bytes = prep_shared_entry_bytes(&bodies, &prepared, &singles, &nounwind, Some(&prep));
     let touched = AtomicU64::new(crate::run::PREP_SHARED_EPOCH.fetch_add(1, Ordering::Relaxed) + 1);
     let entry = std::sync::Arc::new(PrepShared {
-        env: (0, 0, 0),
+        env: (0, 0, 0, 0),
         bodies,
         prepared,
         singles,
@@ -153,17 +156,58 @@ fn prep_shared_byte_cap_evicts_oldest_entries() {
     prep_shared_insert(4, e4.clone(), cap);
     let tracked = crate::run::PREP_SHARED_BYTES.load(Ordering::Relaxed);
     assert!(tracked <= cap, "tracked bytes {tracked} should stay within cap {cap}");
-    {
-        let g = PREP_SHARED.lock().unwrap();
-        assert!(g.contains_key(&1), "recently touched slot 1 must survive LRU eviction");
-        assert!(g.contains_key(&4), "newly inserted slot 4 must survive LRU eviction");
-        assert!(!g.contains_key(&2), "oldest untouched slot 2 must be evicted");
-        assert!(!g.contains_key(&3), "second oldest untouched slot 3 must be evicted");
-    }
+    assert!(PREP_SHARED.contains_slot(1), "recently touched slot 1 must survive LRU eviction");
+    assert!(PREP_SHARED.contains_slot(4), "newly inserted slot 4 must survive LRU eviction");
+    assert!(!PREP_SHARED.contains_slot(2), "oldest untouched slot 2 must be evicted");
+    assert!(!PREP_SHARED.contains_slot(3), "second oldest untouched slot 3 must be evicted");
     // Eviction must be safe for in-flight O3 builds still holding an Arc<Prepared>.
     assert_eq!(p2_inflight.deps, vec![102]);
     // Dead Weak in BODY_STAMPS must have been pruned on eviction.
     assert!(!BODY_STAMPS.lock().unwrap().contains_key(&999), "dead BODY_STAMPS Weak should be pruned on eviction");
+}
+
+#[test]
+fn prep_shared_64_shards_concurrent_read_write_no_race() {
+    isolated_test!(prep_shared_64_shards_concurrent_read_write_no_race);
+    let start = std::sync::Barrier::new(16);
+    std::thread::scope(|scope| {
+        for worker in 0..16u32 {
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                for n in 0..64 {
+                    let slot = (n + worker) % 64;
+                    let (entry, _) = synthetic_prep_entry(slot, 2);
+                    let snapshot = PREP_SHARED.get_bucket(slot);
+                    // Re-enter the same shard with a reader snapshot still in hand.
+                    let cap = entry.bytes * 12;
+                    PREP_SHARED.insert(slot + 64, entry.clone(), cap);
+                    PREP_SHARED.insert(slot, entry, cap);
+                    if let Some(bucket) = snapshot {
+                        assert!((1..=PREP_SHARED_PER_SLOT).contains(&bucket.len()));
+                        for e in bucket.iter() {
+                            assert_eq!(e.bodies[0].0, slot);
+                            e.touched.store(crate::run::PREP_SHARED_EPOCH.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+                        }
+                    }
+                    if worker == 0 && n % 16 == 0 { PREP_SHARED.clear(); }
+                }
+            });
+        }
+    });
+    let mut resident = 0;
+    PREP_SHARED.for_each_bucket(|b| resident += b.iter().map(|e| e.bytes).sum::<u64>());
+    assert_eq!(crate::run::PREP_SHARED_BYTES.load(Ordering::Relaxed), resident);
+    assert_eq!(PREP_SHARED.clear(), resident);
+    assert_eq!(crate::run::PREP_SHARED_BYTES.load(Ordering::Relaxed), 0);
+
+    let (entry, _) = synthetic_prep_entry(17, 1);
+    PREP_SHARED.insert(17, entry, u64::MAX);
+    assert_eq!(PREP_SHARED.len(), 1);
+    // This isolated test owns the state and every worker has joined, as at run end.
+    unsafe { super::reset_statics(); crate::run::reset_statics(); }
+    assert_eq!(PREP_SHARED.len(), 0);
+    assert_eq!(crate::run::PREP_SHARED_BYTES.load(Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -359,6 +403,7 @@ fn ahead_load_ignores_compiler_background_threads_and_yields_for_foreground() {
         (404, "gandalf-0", 260 * MS),
         (405, "run-solver-free", 95 * MS),
     ];
+    assert!(load.sample_thread_list(50 * MS, &t0, owner_tid, &ahead_tids), "one idle span does not say idle yet");
     assert!(!load.sample_thread_list(100 * MS, &t1, owner_tid, &ahead_tids), "busy compiler/runtime background threads must NOT cause false-positive yields");
 
     // 100 ms later: foreground UI/render thread computes for 70 ms (> 60 ms = 3/5 of 100 ms): must yield!
@@ -379,7 +424,15 @@ fn ahead_load_ignores_compiler_background_threads_and_yields_for_foreground() {
         (400, "run-jit-0", 380 * MS),
         (404, "gandalf-0", 360 * MS),
     ];
-    assert!(!load.sample_thread_list(300 * MS, &t3, owner_tid, &ahead_tids), "once foreground idles, background compiler threads must not block resume");
+    assert!(load.sample_thread_list(300 * MS, &t3, owner_tid, &ahead_tids), "one idle span after a busy one: still giving way");
+    let t4 = [
+        (100, "main", 126 * MS),
+        (101, "metal-render", 23 * MS),
+        (owner_tid, "run-owner", 280 * MS),
+        (400, "run-jit-0", 480 * MS),
+        (404, "gandalf-0", 460 * MS),
+    ];
+    assert!(!load.sample_thread_list(400 * MS, &t4, owner_tid, &ahead_tids), "once foreground idles, background compiler threads must not block resume");
 }
 
 #[test]
@@ -771,4 +824,446 @@ pub fn other_fn(x: i64) -> i64 { x + 1 }
         let _ = std::fs::remove_dir_all(&cdir);
     });
     drop(u);
+}
+
+// ---- batched publishes (Track F1c): one publish steps a batch of candidates and links the cached
+// ones; finished stand-ins are kept several to a publish.
+
+/// `n` fns `late<k>` only `root(_, k)` calls: `go_into(io)` runs `root(io[0], io[2])`.
+fn batch_src(n: usize) -> String {
+    let mut s = String::new();
+    for k in 0..n {
+        s += &format!("#[inline(never)] pub fn late{k}(n: u64) -> u64 {{ let mut t = {k}u64; let mut i = 0; while i < n {{ t = t.wrapping_mul(31).wrapping_add(i ^ {k}); i += 1; }} t }}\n");
+    }
+    s += "#[inline(never)] pub fn root(n: u64, k: u64) -> u64 { match k {\n";
+    for k in 0..n {
+        s += &format!("    {k} => late{k}(n),\n");
+    }
+    s += "    _ => 1,\n} }\npub fn go_into(io: *mut [u64; 3]) { unsafe { (*io)[1] = root((*io)[0], (*io)[2]) } }\n";
+    s
+}
+
+fn batch_want(n: u64, k: u64) -> u64 {
+    (0..n).fold(k, |t, i| t.wrapping_mul(31).wrapping_add(i ^ k))
+}
+
+/// The fixture of `batch_src(n)` with `root` run and no `late<k>` called: their slots.
+fn batch_fixture(dir: &std::path::Path, n: usize) -> (StandinCacheFixture, Vec<u32>) {
+    let mut x = StandinCacheFixture::open(dir, &batch_src(n));
+    assert_eq!(x.call("go_into", [0, 0, u64::MAX])[1], 1);
+    let ids = (0..n).map(|k| x.slot(&format!("late{k}"))).collect();
+    (x, ids)
+}
+
+/// Queues `ids` as run-ahead O3's scan would, most urgent queue.
+fn queue_ahead(up: *mut Unit, ids: &[u32]) {
+    AHEAD_O3_STATS[AO_QUEUED].fetch_add(ids.len() as u64, Ordering::Relaxed);
+    with_ahead_o3(up, |a| a.queues[0].extend(ids.iter().copied()));
+}
+
+/// Every `late<k>` computes what it should when called now.
+fn batch_calls_right(x: &mut StandinCacheFixture, n: usize) {
+    for k in 0..n as u64 {
+        assert_eq!(x.call("go_into", [40, 0, k])[1], batch_want(40, k), "late{k}");
+    }
+}
+
+/// Run-ahead O3 on this thread as its threads run it, a batch at a time, until it finds nothing
+/// more to do. Returns the publishes that stepped its batches.
+unsafe fn drain_batched(up: *mut Unit) -> usize {
+    let mut publishes = 0;
+    let mut idle_scans = 0;
+    while idle_scans < 2 {
+        match ahead_o3_pop_batch(up, AHEAD_STEP_BATCH) {
+            Some((batch, pin)) => {
+                publishes += 1;
+                ahead_o3_run_batch(up, &batch, pin, &|| false);
+                idle_scans = 0;
+            }
+            None => {
+                ahead_o3_flush_standins(up);
+                let before = ahead_o3_stats()[AO_QUEUED];
+                while crate::owner::publish(|| with_ahead_o3(up, |a| (&*up).ahead_o3_scan(a))) {}
+                idle_scans = if ahead_o3_stats()[AO_QUEUED] == before { idle_scans + 1 } else { 0 };
+                if idle_scans == 1 {
+                    ahead_o3_retry(up);
+                }
+            }
+        }
+    }
+    publishes
+}
+
+/// The first code and a finished stand-in of each of `ids`, the stand-ins not kept yet.
+unsafe fn held_standins(up: *mut Unit, ids: &[u32]) -> Vec<PendingStandin> {
+    AHEAD_O3_STATS[AO_QUEUED].fetch_add(ids.len() as u64, Ordering::Relaxed);
+    with_ahead_o3(up, |a| a.hold_installs = true);
+    for &id in ids {
+        assert_eq!(crate::owner::publish(|| ahead_o3_step(up, id, 0)), AheadStep::Compile);
+        assert!(ahead_o3_work(up, id, &AheadStep::Compile), "first code built here asks for its stand-in");
+        assert_eq!(crate::owner::publish(|| ahead_o3_step(up, id, 0)), AheadStep::Build);
+        ahead_o3_work(up, id, &AheadStep::Build);
+    }
+    let held = with_ahead_o3(up, |a| {
+        a.hold_installs = false;
+        std::mem::take(&mut a.pending_installs)
+    });
+    assert_eq!(held.iter().map(|p| p.id).collect::<Vec<_>>(), ids, "every build queued its stand-in, none kept yet");
+    assert_eq!(ahead_o3_stats()[AO_COMPILED], 0, "a queued stand-in is not counted as kept");
+    held
+}
+
+#[test]
+fn ahead_batch_step_and_link_cuts_publishes_by_10x() {
+    let Some((phase, dir)) = run_standin_cache_phases(
+        "jit::ahead_o3_tests::ahead_batch_step_and_link_cuts_publishes_by_10x",
+        "RELAX_AHEAD_BATCH_LINK_PHASE",
+        "RELAX_AHEAD_BATCH_LINK_DIR",
+        &["cold", "warm"],
+    ) else { return };
+    const N: usize = 65;
+    let (mut x, ids) = batch_fixture(&dir, N);
+    let up = x.up();
+    if phase == "cold" {
+        // every fn runs: the cache has its code
+        batch_calls_right(&mut x, N);
+        assert!(crate::owner::call(crate::owner::Class::Program, || unsafe { test_write_cache(up) }) >= N);
+    } else {
+        let stored = crate::owner::call(crate::owner::Class::Program, || unsafe { ids.iter().filter(|&&id| (*up).has_stored_entry(id)).count() });
+        assert_eq!(stored, N, "the cold run stored every fn");
+        queue_ahead(up, &ids);
+        // the link budget: once a link is made and the budget has passed, the rest comes back
+        let (batch, pin) = ahead_o3_pop_batch(up, 2).unwrap();
+        let clock = AtomicU64::new(0);
+        let Ok(res) = crate::owner::publish_or_bail(|| unsafe {
+            ahead_o3_step_and_link_batch_with(up, &batch, AHEAD_LINK_BUDGET_NS, || clock.fetch_add(AHEAD_LINK_BUDGET_NS, Ordering::Relaxed), || false)
+        }) else { panic!("the batch's publish bailed") };
+        assert_eq!((res.linked_cached, &res.unprocessed[..], res.work.len()), (1, &batch[1..], 0), "one link, then the budget: the second slot comes back");
+        with_ahead_o3(up, |a| a.queues[0].push_front(res.unprocessed[0].0));
+        drop(pin);
+        // 64 cached slots: two publishes, where each slot took three
+        let served = crate::owner::SERVED.load(Ordering::Relaxed);
+        let (mut publishes, mut linked) = (0, 0);
+        while let Some((batch, _pin)) = ahead_o3_pop_batch(up, AHEAD_STEP_BATCH) {
+            let Ok(res) = crate::owner::publish_or_bail(|| unsafe { ahead_o3_step_and_link_batch_with(up, &batch, u64::MAX, || 0, || false) }) else { panic!("the batch's publish bailed") };
+            assert!(res.work.is_empty() && res.later.is_empty() && res.unprocessed.is_empty(), "a cached slot is linked in the publish: nothing is left to do");
+            publishes += 1;
+            linked += res.linked_cached;
+        }
+        let served = crate::owner::SERVED.load(Ordering::Relaxed) - served;
+        assert_eq!((publishes, linked), (2, 64), "64 cached slots are linked in two publishes");
+        assert!(served <= 4, "the owner served {served} requests for 64 cached slots (192 before)");
+        assert_eq!(ahead_o3_stats()[AO_CACHED], N as u64, "every slot counted as linked from the cache");
+        assert!(with_ahead_o3(up, |a| a.working.is_empty()), "no slot stays pinned");
+        for &id in &ids {
+            let f = &x.u.fns[id as usize];
+            assert!(!f.compiled && f.spec.as_ref().is_some_and(|s| s.deferred.is_some()), "linked and left for its first call");
+        }
+        batch_calls_right(&mut x, N);
+    }
+    std::mem::forget(x.u);
+}
+
+#[test]
+fn ahead_batch_yields_immediately_on_program_waiting() {
+    let Some((_, dir)) = run_standin_cache_phases(
+        "jit::ahead_o3_tests::ahead_batch_yields_immediately_on_program_waiting",
+        "RELAX_AHEAD_BATCH_YIELD_PHASE",
+        "RELAX_AHEAD_BATCH_YIELD_DIR",
+        &["run"],
+    ) else { return };
+    const N: usize = 6;
+    let (mut x, ids) = batch_fixture(&dir, N);
+    let up = x.up();
+    let queued = |up: *mut Unit| with_ahead_o3(up, |a| (a.queues[0].iter().copied().collect::<Vec<_>>(), a.working.len()));
+    queue_ahead(up, &ids);
+
+    // a thread that has to give way after its batch's publish: every slot it has not started is
+    // queued again in its order, and none stays pinned
+    let (batch, pin) = ahead_o3_pop_batch(up, AHEAD_STEP_BATCH).unwrap();
+    assert_eq!(queued(up), (Vec::new(), N));
+    unsafe { ahead_o3_run_batch(up, &batch, pin, &|| true) };
+    assert_eq!(queued(up), (ids.clone(), 0), "giving way loses no slot and leaves no pin");
+
+    // the batch's publish: a program request that waits after two slots ends it there
+    let (batch, pin) = ahead_o3_pop_batch(up, AHEAD_STEP_BATCH).unwrap();
+    let asked = AtomicU64::new(0);
+    let Ok(res) = crate::owner::publish_or_bail(|| unsafe {
+        ahead_o3_step_and_link_batch_with(up, &batch, u64::MAX, || 0, || asked.fetch_add(1, Ordering::Relaxed) >= 1)
+    }) else { panic!("the batch's publish bailed") };
+    assert_eq!(res.work, [(ids[0], 0, AheadStep::Compile), (ids[1], 0, AheadStep::Compile)], "two slots stepped");
+    assert_eq!(res.unprocessed, batch[2..], "the rest comes back, in order");
+    assert_eq!(asked.load(Ordering::Relaxed), 2, "asked before the second and the third slot, not before the first");
+    drop(pin);
+    // the next round, nothing waiting: the rest
+    let Ok(rest) = crate::owner::publish_or_bail(|| unsafe { ahead_o3_step_and_link_batch_with(up, &res.unprocessed, u64::MAX, || 0, || false) }) else { panic!("the batch's publish bailed") };
+    assert_eq!(rest.work.iter().map(|w| w.0).collect::<Vec<_>>(), ids[2..], "and is stepped whole");
+    assert!(rest.unprocessed.is_empty());
+
+    // keeping stand-ins: a program request that waits after three ends the publish there
+    let held = unsafe { held_standins(up, &ids) };
+    let asked = AtomicU64::new(0);
+    let (kept, rest) = crate::owner::publish(|| unsafe { ahead_o3_keep_batch_with(up, held, || asked.fetch_add(1, Ordering::Relaxed) >= 2) });
+    assert_eq!((kept, rest.iter().map(|p| p.id).collect::<Vec<_>>()), (3, ids[3..].to_vec()), "three kept, the rest comes back in order");
+    assert_eq!(ahead_o3_stats()[AO_COMPILED], 3);
+    for (k, &id) in ids.iter().enumerate() {
+        assert_eq!(unsafe { ahead_o3_standin(up, id) }.is_some(), k < 3, "late{k}");
+    }
+    let (kept, rest) = crate::owner::publish(|| unsafe { ahead_o3_keep_batch_with(up, rest, || false) });
+    assert_eq!((kept, rest.len(), ahead_o3_stats()[AO_COMPILED]), (3, 0, N as u64), "the next round keeps the rest");
+    batch_calls_right(&mut x, N);
+    assert_eq!(ahead_o3_stats()[AO_USED], N as u64, "every first call ran its stand-in");
+    std::mem::forget(x.u);
+}
+
+#[test]
+fn ahead_keep_batch_commits_standins_and_drops_stale_epoch() {
+    let Some((_, dir)) = run_standin_cache_phases(
+        "jit::ahead_o3_tests::ahead_keep_batch_commits_standins_and_drops_stale_epoch",
+        "RELAX_AHEAD_KEEP_BATCH_PHASE",
+        "RELAX_AHEAD_KEEP_BATCH_DIR",
+        &["run"],
+    ) else { return };
+    const N: usize = 8;
+    const STALE: [usize; 2] = [1, 6];
+    let (mut x, ids) = batch_fixture(&dir, N);
+    let up = x.up();
+    let mut held = unsafe { held_standins(up, &ids) };
+    // (built before a patch that came since)
+    for k in STALE {
+        held[k].epoch = held[k].epoch.wrapping_sub(1);
+    }
+    // A regular tier-up holds even a full batch. It is due as soon as the tier-up leaves,
+    // regardless of the oldest item's age.
+    let regular = Counted::on(&x.u.tier_regular_active);
+    for mut item in held {
+        item.enqueued_ns = u64::MAX;
+        assert_eq!(unsafe { ahead_o3_enqueue_standin(up, item, false) }, 0, "queued during a regular tier-up");
+    }
+    drop(regular);
+    assert!(ahead_o3_installs_due(up), "a full batch is due before its age threshold");
+    let held = with_ahead_o3(up, |a| std::mem::take(&mut a.pending_installs));
+    let locks = x.u.ahead_code_write_locks.load(Ordering::Relaxed);
+    let code_bytes = x.u.stats.code_bytes;
+    let (kept, rest) = crate::owner::publish(|| unsafe { ahead_o3_keep_batch_with(up, held, || false) });
+    assert_eq!((kept, rest.len()), (N - STALE.len(), 0), "the six of this epoch are kept, the two stale ones dropped");
+    assert_eq!(x.u.ahead_code_write_locks.load(Ordering::Relaxed) - locks, 1, "one write lock of the code tables for the batch");
+    assert_eq!(ahead_o3_stats()[AO_COMPILED], (N - STALE.len()) as u64, "a dropped stand-in is not counted");
+    assert!(x.u.stats.code_bytes > code_bytes);
+    for (k, &id) in ids.iter().enumerate() {
+        let at = unsafe { ahead_o3_standin(up, id) };
+        assert_eq!(at.is_some(), !STALE.contains(&k), "late{k}");
+        if let Some(at) = at {
+            assert_eq!(x.u.find_fn(at), Some(id), "late{k}'s stand-in is indexed as its slot's code");
+            assert!(!x.u.fns[id as usize].compiled, "and the slot is left as it was");
+        }
+    }
+    batch_calls_right(&mut x, N);
+    assert_eq!(ahead_o3_stats()[AO_USED], (N - STALE.len()) as u64, "the first calls of the six ran their stand-ins");
+    std::mem::forget(x.u);
+}
+
+#[test]
+fn ahead_o3_duplicate_promotions_preserve_pins_and_install_once() {
+    let Some((_, dir)) = run_standin_cache_phases(
+        "jit::ahead_o3_tests::ahead_o3_duplicate_promotions_preserve_pins_and_install_once",
+        "RELAX_AHEAD_DUPLICATE_PHASE",
+        "RELAX_AHEAD_DUPLICATE_DIR",
+        &["run"],
+    ) else { return };
+    let (mut x, ids) = batch_fixture(&dir, 2);
+    let (pinned, other) = (ids[0], ids[1]);
+    let up = x.up();
+    crate::owner::publish(|| with_ahead_o3(up, |a| x.u.ahead_o3_offer(a, pinned, 0, true)));
+    let (first, first_pin) = ahead_o3_pop_batch(up, AHEAD_STEP_BATCH).unwrap();
+    assert_eq!(first, [(pinned, 0)]);
+    crate::owner::publish(|| with_ahead_o3(up, |a| {
+        x.u.ahead_o3_offer(a, other, 1, true);
+        x.u.ahead_o3_offer(a, other, 0, false);
+        x.u.ahead_o3_offer(a, pinned, 2, false);
+        a.later_state = Some((0, 0, 0, 0));
+    }));
+    let (second, second_pin) = ahead_o3_pop_batch(up, AHEAD_STEP_BATCH).unwrap();
+    assert_eq!(second, [(other, 0)], "the same-batch promotion is taken once at its highest priority");
+    assert_eq!(second_pin.ids, [other]);
+    drop(second_pin);
+    with_ahead_o3(up, |a| {
+        assert_eq!(a.later, [(pinned, 2)], "only the other worker's promotion must be retried");
+        assert_eq!(a.later_state, None, "the promotion is eligible for retry");
+        assert_eq!(a.working.iter().copied().collect::<Vec<_>>(), [pinned], "the first worker still owns its pin");
+        a.hold_installs = true;
+    });
+    unsafe { ahead_o3_run_batch(up, &first, first_pin, &|| false) };
+    ahead_o3_retry(up);
+    let (build, pin) = ahead_o3_pop_batch(up, AHEAD_STEP_BATCH).unwrap();
+    assert_eq!(build, [(pinned, 0)], "the first-code follow-up and retried promotion share a pin");
+    unsafe { ahead_o3_run_batch(up, &build, pin, &|| false) };
+    with_ahead_o3(up, |a| {
+        assert!(a.working.is_empty());
+        assert_eq!(a.pending_installs.len(), 1);
+        assert_eq!(a.pending_installs[0].id, pinned);
+    });
+    let step = crate::owner::publish(|| unsafe { ahead_o3_step_and_link_batch_with(up, &build, u64::MAX, || 0, || false) });
+    assert!(step.work.is_empty(), "a pending install skips another build");
+
+    // Two more builds finishing before the first publish: one in the same publish, one later.
+    for _ in 0..2 {
+        unsafe { ahead_o3_work(up, pinned, &AheadStep::Build) };
+    }
+    let mut items = with_ahead_o3(up, |a| std::mem::take(&mut a.pending_installs));
+    assert_eq!(items.len(), 3);
+    let later = items.split_off(2);
+    let (kept, rest) = crate::owner::publish(|| unsafe { ahead_o3_keep_batch_with(up, items, || false) });
+    assert_eq!((kept, rest.len()), (1, 0), "only one duplicate is placed in a publish");
+    let (kept, rest) = crate::owner::publish(|| unsafe { ahead_o3_keep_batch_with(up, later, || false) });
+    assert_eq!((kept, rest.len()), (0, 0), "a later publish keeps the existing stand-in");
+    assert_eq!(ahead_o3_stats()[AO_COMPILED], 1, "the slot counts once");
+    batch_calls_right(&mut x, 2);
+    assert_eq!(ahead_o3_stats()[AO_USED], 1, "the first call used the installed stand-in");
+    std::mem::forget(x.u);
+}
+
+#[test]
+fn ahead_working_batch_unpins_on_panic() {
+    isolated_test!(ahead_working_batch_unpins_on_panic);
+    let up = 0x1234usize as *mut Unit;
+    with_ahead_o3(up, |a| {
+        a.queues[0].extend(1..=5u32);
+        a.queues[1].extend(6..=10u32);
+    });
+    let popped = std::cell::RefCell::new((Vec::new(), 0));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (batch, _pin) = ahead_o3_pop_batch(up, 8).unwrap();
+        *popped.borrow_mut() = (batch, with_ahead_o3(up, |a| a.working.len()));
+        std::panic::resume_unwind(Box::new("a build panicked"));
+    }));
+    assert!(r.is_err());
+    let (batch, pinned) = popped.into_inner();
+    assert_eq!(batch, [(1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (6, 1), (7, 1), (8, 1)], "most urgent queue first, each with its queue");
+    assert_eq!(pinned, 8, "all pinned under the pop's lock");
+    assert!(with_ahead_o3(up, |a| a.working.is_empty()), "the unwind unpins the batch");
+    // a pin narrowed to what its thread still holds takes away nothing else: a slot queued again
+    // and popped by another thread stays pinned by that thread
+    let (_, mut mine) = ahead_o3_pop_batch(up, 2).unwrap();
+    assert_eq!(mine.ids, [9, 10]);
+    with_ahead_o3(up, |a| {
+        a.working.remove(&10);
+        a.queues[1].push_front(10);
+        mine.ids.truncate(1);
+    });
+    let (again, theirs) = ahead_o3_pop_batch(up, 2).unwrap();
+    assert_eq!(again, [(10, 1)]);
+    drop(mine);
+    assert_eq!(with_ahead_o3(up, |a| a.working.iter().copied().collect::<Vec<_>>()), [10], "the other thread's pin survives this one's drop");
+    drop(theirs);
+    assert!(with_ahead_o3(up, |a| a.working.is_empty()));
+    assert!(ahead_o3_pop_batch(up, 8).is_none(), "nothing queued: no batch");
+}
+
+#[test]
+fn ahead_load_hysteresis_and_late_worker_classification() {
+    isolated_test!(ahead_load_hysteresis_and_late_worker_classification);
+    const MS: u64 = 1_000_000;
+    let mut load = AheadLoad::new(0, 0, 0);
+    assert!(load.sample(20 * MS, 0, 0) && !load.sample(40 * MS, 0, 0), "idle after two idle spans");
+    assert!(load.sample(60 * MS, 20 * MS, 0), "one busy span says busy at once");
+    assert!(load.sample(80 * MS, 20 * MS, 0), "one idle span after it: still busy");
+    assert!(!load.sample(100 * MS, 20 * MS, 0), "the second idle span in a row: idle");
+    assert!(load.sample(120 * MS, 40 * MS, 0) && load.sample(140 * MS, 40 * MS, 0), "busy, one idle span");
+    assert!(load.sample(160 * MS, 60 * MS, 0) && load.sample(180 * MS, 60 * MS, 0), "a busy span between starts the count again");
+    assert!(!load.sample(200 * MS, 60 * MS, 0));
+
+    // a thread seen (twice: its classification is settled) before it registered as one of
+    // run-ahead O3's: its processor time is the program's until it registers, then never again
+    let mut load = AheadLoad::new(0, 0, 0);
+    let at = |worker: u64, main: u64| [(100u64, "main", main * MS), (300, "worker", worker * MS)];
+    assert!(load.sample_thread_list(0, &at(0, 0), 200, &[]), "the seed");
+    assert!(load.sample_thread_list(20 * MS, &at(0, 0), 200, &[]));
+    assert!(!load.sample_thread_list(40 * MS, &at(0, 0), 200, &[]), "idle");
+    assert!(load.sample_thread_list(60 * MS, &at(20, 0), 200, &[]), "not registered: its time is foreground time");
+    assert!(load.sample_thread_list(80 * MS, &at(40, 0), 200, &[300]), "registered now: an idle span, one so far");
+    assert!(!load.sample_thread_list(100 * MS, &at(60, 0), 200, &[300]), "its time no longer counts: idle");
+    assert!(!load.sample_thread_list(120 * MS, &at(80, 0), 200, &[300]), "and stays idle while it builds");
+    assert!(load.sample_thread_list(140 * MS, &at(100, 20), 200, &[300]), "the program's own thread still says busy");
+}
+
+#[test]
+fn ahead_o3_busy_now_lockfree_ignores_sibling_ahead_workers() {
+    isolated_test!(ahead_o3_busy_now_lockfree_ignores_sibling_ahead_workers);
+    let path = std::env::temp_dir().join(format!("relax-ahead-busy-now-{}.rs", std::process::id()));
+    std::fs::write(&path, "pub fn f(x: i64) -> i64 { x + 1 }\n").unwrap();
+    let mut session = crate::Session::default();
+    session.options.ctfe = crate::options::Ctfe::Off;
+    let session = std::sync::Arc::new(session);
+    let mut prog = crate::program::Program::new(&session);
+    prog.load_crate("ahead_busy_now", path.to_str().unwrap(), 2021, crate::cfg::CfgSet::host(&session, &[]), vec![]).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let mut tcx = crate::tcx::Tcx::new();
+    tcx.collect(&prog);
+    let mut u = Unit::new(prog, tcx, 0);
+    let up = &mut *u as *mut Unit;
+    // (what else says busy is quiet once the last lazy compile is AHEAD_O3_IDLE_NS past: the
+    // process's start counts as one)
+    while ahead_o3_busy(usize::MAX) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // another thread of run-ahead O3 builds a stand-in: in TIER_ACTIVE, as every build is
+    let _sibling = Counted::on(&AHEAD_O3_ACTIVE);
+    TIER_ACTIVE.lock().unwrap().push(77);
+    let _standin = TierActive(77);
+    assert!(!unsafe { ahead_o3_busy_now(up) }, "a sibling's stand-in build is not foreground work");
+    {
+        let _regular = Counted::on(&u.tier_regular_active);
+        assert!(unsafe { ahead_o3_busy_now(up) }, "a tier-up that is not run-ahead O3's: give way");
+    }
+    assert!(!unsafe { ahead_o3_busy_now(up) }, "until it ends");
+    drop(u);
+}
+
+#[test]
+fn ahead_o3_warm_drain_and_standin_persistence_end_to_end() {
+    let Some((phase, dir)) = run_standin_cache_phases(
+        "jit::ahead_o3_tests::ahead_o3_warm_drain_and_standin_persistence_end_to_end",
+        "RELAX_AHEAD_WARM_DRAIN_PHASE",
+        "RELAX_AHEAD_WARM_DRAIN_DIR",
+        &["cold", "warm"],
+    ) else { return };
+    const N: usize = 40;
+    let (mut x, ids) = batch_fixture(&dir, N);
+    let up = x.up();
+    if phase == "cold" {
+        // a cold run builds every uncalled fn's stand-in, keeps them a batch to a publish and
+        // records each in the cache
+        unsafe { drain_batched(up) };
+        let stats = ahead_o3_stats();
+        assert!(stats[AO_COMPILED] >= N as u64 && stats[AO_CACHED] == 0, "cold builds the stand-ins: {stats:?}");
+        for (k, &id) in ids.iter().enumerate() {
+            assert!(unsafe { ahead_o3_standin(up, id) }.is_some(), "late{k}'s stand-in was built and kept: none lost");
+            assert!(!x.u.fns[id as usize].compiled);
+        }
+        assert!(with_ahead_o3(up, |a| a.working.is_empty() && a.pending_installs.is_empty()), "nothing pinned, nothing waiting");
+        crate::owner::call(crate::owner::Class::Program, || unsafe {
+            if let Some(c) = (*up).cache.as_mut() {
+                c.record_ahead_persisted(crate::layout::root_crate());
+            }
+        });
+        assert!(crate::owner::call(crate::owner::Class::Program, || unsafe { test_write_cache(up) }) >= N, "every stand-in is written");
+    } else {
+        // the warm run links them all: a publish per batch where each slot took three, and no build
+        let publishes = unsafe { drain_batched(up) };
+        let stats = ahead_o3_stats();
+        assert!(stats[AO_CACHED] >= N as u64 && stats[AO_COMPILED] == 0, "warm links, builds nothing: {stats:?}");
+        assert!(publishes as u64 * 10 <= stats[AO_CACHED] * 3, "{publishes} publishes stepped and linked {} cached slots (three each before)", stats[AO_CACHED]);
+        let as_standins = crate::owner::call(crate::owner::Class::Program, || unsafe {
+            (*up).cache.as_ref().map_or(0, |c| ids.iter().filter(|&id| c.standin_o3_linked.contains(id)).count())
+        });
+        assert_eq!(as_standins, N, "each linked as the stand-in the cold run stored");
+        for (k, &id) in ids.iter().enumerate() {
+            let f = &x.u.fns[id as usize];
+            assert!(!f.compiled && f.spec.as_ref().is_some_and(|s| s.deferred.is_some()), "late{k} waits for its first call");
+        }
+        assert!(with_ahead_o3(up, |a| a.working.is_empty() && a.pending_installs.is_empty()));
+        batch_calls_right(&mut x, N);
+    }
+    std::mem::forget(x.u);
 }

@@ -55,6 +55,9 @@ impl Cx {
 
 /// Default directory for trace artifacts that are too large for the log.
 pub fn trace_log_dir(topic: &str) -> std::path::PathBuf {
+    #[cfg(target_arch = "wasm32")]
+    let base = std::path::PathBuf::from("/tmp");
+    #[cfg(not(target_arch = "wasm32"))]
     #[allow(deprecated)]
     let base = std::env::home_dir().unwrap_or_else(std::env::temp_dir);
     base.join(".makepad").join("logs").join(topic)

@@ -1300,6 +1300,13 @@ impl CxFingers {
         self.is_touching && !self.captures.is_empty()
     }
 
+    /// Whether any non-mouse (touch) digit currently holds a capture, including during the
+    /// `TouchState::Stop` dispatch before `process_touch_update_end` releases it.
+    pub(crate) fn has_touch_capture(&self) -> bool {
+        let mouse: DigitId = live_id!(mouse).into();
+        self.captures.iter().any(|c| c.digit_id != mouse)
+    }
+
     /// Whether two scrollers took `digit_id`'s drag, one along each axis.
     pub fn is_scroll_drag_shared(&self, digit_id: DigitId) -> bool {
         let owners = [Vec2Index::X, Vec2Index::Y].map(|axis| self.scroll_drag_owner(digit_id, axis));

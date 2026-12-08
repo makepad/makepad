@@ -312,7 +312,8 @@ impl core::fmt::Debug for Rasterizer {
     }
 }
 
-#[cfg(all(feature = "std", any(target_arch = "x86", target_arch = "x86_64")))]
+// MakepadOS's kernel saves the FXSAVE state only: its image holds no AVX code.
+#[cfg(all(feature = "std", not(makepad_os), any(target_arch = "x86", target_arch = "x86_64")))]
 #[target_feature(enable = "avx2")]
 unsafe fn draw_line_avx2(rast: &mut Rasterizer, p0: Point, p1: Point) {
     rast.draw_line_scalar(p0, p1)
@@ -338,9 +339,12 @@ fn optimal_draw_line_fn() -> DrawLineFn {
             static INIT: std::sync::Once = std::sync::Once::new();
             INIT.call_once(|| {
                 // runtime detect optimal simd impls
+                #[cfg(not(makepad_os))]
                 if is_x86_feature_detected!("avx2") {
-                    DRAW_LINE_FN = draw_line_avx2
-                } else if is_x86_feature_detected!("sse4.2") {
+                    DRAW_LINE_FN = draw_line_avx2;
+                    return;
+                }
+                if is_x86_feature_detected!("sse4.2") {
                     DRAW_LINE_FN = draw_line_sse4_2
                 }
             });

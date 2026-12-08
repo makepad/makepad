@@ -1174,6 +1174,7 @@ fn validate_conversion(
 mod tests {
     use super::*;
 
+    #[cfg(all(test, feature = "server"))]
     #[test]
     fn registry_ci_vision_pairs_have_pinned_roles_and_admit_metal() {
         let registry = Registry::embedded().unwrap();
@@ -2215,6 +2216,7 @@ mod tests {
         assert!(message.contains("unknown license restriction"), "{message}");
     }
 
+    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
     #[test]
     fn multiview_pair_is_pinned_enabled_apache_first_and_nc_behind_its_licence() {
         use crate::catalogue::{licence_gate, LicenceGate};

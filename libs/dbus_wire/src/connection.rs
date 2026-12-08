@@ -4,7 +4,7 @@ use std::{
     ffi::OsString,
     io::{self, Read, Write},
     os::{
-        fd::{AsRawFd, RawFd},
+        fd::{AsRawFd, OwnedFd, RawFd},
         unix::{ffi::OsStringExt, net::UnixStream},
     },
     path::PathBuf,
@@ -111,24 +111,24 @@ fn external_identity() -> String {
         .collect()
 }
 
-fn authenticate(stream: &mut UnixStream, deadline: Instant) -> Result<()> {
+fn auth_line(stream: &mut UnixStream, deadline: Instant) -> Result<Vec<u8>> {
+    let mut line = Vec::new();
+    while !line.ends_with(b"\r\n") {
+        stream.set_read_timeout(Some(remaining(deadline)?))?;
+        let mut byte = [0];
+        stream.read_exact(&mut byte)?;
+        line.push(byte[0]);
+    }
+    Ok(line)
+}
+
+fn authenticate(stream: &mut UnixStream, deadline: Instant, request_fds: bool) -> Result<bool> {
     let identity = external_identity();
     stream.set_write_timeout(Some(remaining(deadline)?))?;
     stream.write_all(format!("\0AUTH EXTERNAL {identity}\r\n").as_bytes())?;
     loop {
-        let mut line = Vec::new();
-        while !line.ends_with(b"\r\n") {
-            stream.set_read_timeout(Some(remaining(deadline)?))?;
-            let mut byte = [0];
-            stream.read_exact(&mut byte)?;
-            line.push(byte[0]);
-        }
-        match parse_auth_line(&line)? {
-            AuthReply::Ok(_) => {
-                stream.set_write_timeout(Some(remaining(deadline)?))?;
-                stream.write_all(b"BEGIN\r\n")?;
-                return Ok(());
-            }
+        match parse_auth_line(&auth_line(stream, deadline)?)? {
+            AuthReply::Ok(_) => break,
             AuthReply::Data(challenge) if challenge.is_empty() => {
                 stream.set_write_timeout(Some(remaining(deadline)?))?;
                 stream.write_all(format!("DATA {identity}\r\n").as_bytes())?;
@@ -140,6 +140,20 @@ fn authenticate(stream: &mut UnixStream, deadline: Instant) -> Result<()> {
             }
         }
     }
+    let mut negotiated = false;
+    if request_fds && cfg!(target_os = "linux") {
+        stream.set_write_timeout(Some(remaining(deadline)?))?;
+        stream.write_all(b"NEGOTIATE_UNIX_FD\r\n")?;
+        let line = auth_line(stream, deadline)?;
+        if line == b"AGREE_UNIX_FD\r\n" {
+            negotiated = true;
+        } else if !matches!(parse_auth_line(&line)?, AuthReply::Error(_)) {
+            return Err(Error::invalid("unexpected fd negotiation reply"));
+        }
+    }
+    stream.set_write_timeout(Some(remaining(deadline)?))?;
+    stream.write_all(b"BEGIN\r\n")?;
+    Ok(negotiated)
 }
 
 struct Outgoing {
@@ -155,6 +169,8 @@ pub struct Connection {
     serial: u32,
     pending: HashSet<u32>,
     input: Vec<u8>,
+    unix_fds: bool,
+    frame_fds: Vec<OwnedFd>,
     output: VecDeque<Outgoing>,
     messages: VecDeque<Message>,
     closed: bool,
@@ -163,9 +179,17 @@ pub struct Connection {
 
 impl Connection {
     pub fn session(timeout: Duration) -> Result<Self> {
+        Self::session_with_options(timeout, false)
+    }
+    /// Ask the Linux session bus to deliver Unix descriptors. A bus that rejects
+    /// negotiation remains usable for ordinary calls (see `supports_unix_fds`).
+    pub fn connect_session_with_unix_fds(timeout: Duration) -> Result<Self> {
+        Self::session_with_options(timeout, true)
+    }
+    fn session_with_options(timeout: Duration, request_fds: bool) -> Result<Self> {
         if let Ok(address) = std::env::var("DBUS_SESSION_BUS_ADDRESS") {
             if !address.is_empty() {
-                return Self::connect(&address, timeout);
+                return Self::connect_address(&address, timeout, request_fds);
             }
         }
         let dir = std::env::var_os("XDG_RUNTIME_DIR")
@@ -174,10 +198,14 @@ impl Connection {
         Self::connect_stream(
             UnixStream::connect(PathBuf::from(dir).join("bus"))?,
             deadline,
+            request_fds,
         )
     }
     /// Authenticate and Hello on a bus (including an accessibility bus address).
     pub fn connect(address: &str, timeout: Duration) -> Result<Self> {
+        Self::connect_address(address, timeout, false)
+    }
+    fn connect_address(address: &str, timeout: Duration, request_fds: bool) -> Result<Self> {
         let deadline = deadline(timeout)?;
         let mut last = Error::invalid("no usable bus address");
         for entry in address.split(';') {
@@ -199,7 +227,7 @@ impl Connection {
                         }
                     }
                 };
-                Self::connect_stream(stream, deadline)
+                Self::connect_stream(stream, deadline, request_fds)
             })();
             match result {
                 Ok(connection) => return Ok(connection),
@@ -208,11 +236,24 @@ impl Connection {
         }
         Err(last)
     }
-    fn connect_stream(mut stream: UnixStream, deadline: Instant) -> Result<Self> {
-        authenticate(&mut stream, deadline)?;
-        let mut connection = Self::from_authenticated_stream(stream)?;
+    fn connect_stream(stream: UnixStream, deadline: Instant, request_fds: bool) -> Result<Self> {
+        let mut connection = Self::authenticate_stream(stream, remaining(deadline)?, request_fds)?;
         connection.hello(remaining(deadline)?)?;
         Ok(connection)
+    }
+    /// Authenticate a peer stream without sending the bus-specific Hello.
+    pub fn authenticate_stream(
+        mut stream: UnixStream,
+        timeout: Duration,
+        request_fds: bool,
+    ) -> Result<Self> {
+        let negotiated = authenticate(&mut stream, deadline(timeout)?, request_fds)?;
+        let mut connection = Self::from_authenticated_stream(stream)?;
+        connection.unix_fds = negotiated;
+        Ok(connection)
+    }
+    pub fn supports_unix_fds(&self) -> bool {
+        self.unix_fds
     }
     /// Adopt a stream after the caller has completed authentication/BEGIN.
     /// Does not send Hello; useful for peer connections and custom transports.
@@ -225,6 +266,8 @@ impl Connection {
             serial: 0,
             pending: HashSet::new(),
             input: Vec::new(),
+            unix_fds: false,
+            frame_fds: Vec::new(),
             output: VecDeque::new(),
             messages: VecDeque::new(),
             closed: false,
@@ -250,7 +293,7 @@ impl Connection {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "bus closed").into());
         }
         if message.header.unix_fds != 0 {
-            return Err(Error::invalid("descriptor passing is not negotiated"));
+            return Err(Error::invalid("sending descriptors is unsupported"));
         }
         loop {
             self.serial = self.serial.wrapping_add(1).max(1);
@@ -316,6 +359,7 @@ impl Connection {
         let result = self.read_available(deadline);
         if result.as_ref().is_err_and(|e| !matches!(e, Error::Timeout)) {
             self.closed = true;
+            self.frame_fds.clear();
         }
         result
     }
@@ -336,7 +380,19 @@ impl Connection {
                     Err(io::Error::new(io::ErrorKind::UnexpectedEof, "bus closed").into())
                 };
             }
-            match self.stream.read(&mut chunk) {
+            // recvmsg on a byte stream can span adjacent D-Bus messages. Restrict
+            // each negotiated read to this frame, including its fixed header.
+            #[cfg(target_os = "linux")]
+            let read = if self.unix_fds {
+                let frame_len = Message::frame_len(&self.input)?.unwrap_or(16);
+                let n = chunk.len().min(frame_len - self.input.len());
+                ancillary::receive(self.fd(), &mut chunk[..n], &mut self.frame_fds)
+            } else {
+                self.stream.read(&mut chunk)
+            };
+            #[cfg(not(target_os = "linux"))]
+            let read = self.stream.read(&mut chunk);
+            match read {
                 Ok(0) => {
                     self.closed = true;
                     if !self.input.is_empty() {
@@ -353,13 +409,12 @@ impl Connection {
                         // Future message types are ignored as required by the
                         // wire protocol; type zero remains invalid.
                         if self.input[consumed + 1] > 4 {
+                            self.frame_fds.clear();
                             consumed += len;
                             continue;
                         }
-                        let message = Message::decode(&self.input[consumed..consumed + len])?;
-                        if message.header.unix_fds != 0 {
-                            return Err(Error::invalid("received unnegotiated descriptors"));
-                        }
+                        let mut message = Message::decode(&self.input[consumed..consumed + len])?;
+                        message.attach_fds(std::mem::take(&mut self.frame_fds))?;
                         self.messages.push_back(message);
                         consumed += len;
                         count += 1;
@@ -559,8 +614,88 @@ mod tests {
         let mut a = Connection::from_authenticated_stream(a).unwrap();
         let mut b = Connection::from_authenticated_stream(b).unwrap();
         let call = Message::method_call("", "/object", "org.example.Test", "Echo", Body::default());
-        assert!(matches!(a.call_until(call, Instant::now()), Err(Error::Timeout)));
+        assert!(matches!(
+            a.call_until(call, Instant::now()),
+            Err(Error::Timeout)
+        ));
         b.read_ready().unwrap();
         assert!(b.pop_message().is_some(), "the request was never written");
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod ancillary {
+    use std::{
+        ffi::c_void,
+        io, mem,
+        os::fd::{FromRawFd, OwnedFd, RawFd},
+        ptr,
+    };
+
+    #[repr(C)]
+    struct Msg<'a> {
+        name: *mut c_void,
+        name_len: u32,
+        iov: *mut io::IoSliceMut<'a>,
+        iov_len: usize,
+        control: *mut c_void,
+        control_len: usize,
+        flags: i32,
+    }
+    #[repr(C)]
+    struct Header {
+        len: usize,
+        level: i32,
+        kind: i32,
+    }
+    extern "C" {
+        fn recvmsg(fd: RawFd, msg: *mut Msg<'_>, flags: i32) -> isize;
+    }
+
+    pub(super) fn receive(
+        fd: RawFd,
+        bytes: &mut [u8],
+        fds: &mut Vec<OwnedFd>,
+    ) -> io::Result<usize> {
+        // Linux SCM_MAX_FD is 253. Use aligned storage for CMSG_SPACE.
+        const WORD: usize = mem::size_of::<usize>();
+        const HEADER: usize = mem::size_of::<Header>();
+        let mut control = [0usize; (HEADER + 253 * 4).div_ceil(WORD)];
+        let mut iov = io::IoSliceMut::new(bytes);
+        let mut msg = Msg {
+            name: ptr::null_mut(),
+            name_len: 0,
+            iov: &mut iov,
+            iov_len: 1,
+            control: control.as_mut_ptr().cast(),
+            control_len: mem::size_of_val(&control),
+            flags: 0,
+        };
+        let n = unsafe {
+            recvmsg(fd, &mut msg, 0x40000000 /* MSG_CMSG_CLOEXEC */)
+        };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut pos = 0;
+        while pos + HEADER <= msg.control_len {
+            let ptr = unsafe { msg.control.cast::<u8>().add(pos) };
+            let header = unsafe { &*ptr.cast::<Header>() };
+            if header.len < HEADER || header.len > msg.control_len - pos {
+                return Err(io::Error::other("invalid ancillary data length"));
+            }
+            if (header.level, header.kind) == (1, 1) {
+                for index in 0..(header.len - HEADER) / mem::size_of::<RawFd>() {
+                    let raw = unsafe { ptr.add(HEADER).cast::<RawFd>().add(index).read() };
+                    fds.push(unsafe { OwnedFd::from_raw_fd(raw) });
+                }
+            }
+            pos += header.len.next_multiple_of(WORD);
+        }
+        // Take ownership before reporting truncation so the caller closes every fd.
+        if msg.flags & 8 != 0 {
+            return Err(io::Error::other("truncated Unix descriptors"));
+        }
+        Ok(n as usize)
     }
 }

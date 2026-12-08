@@ -1,8 +1,10 @@
 //! Opt-in work counts at first present; no wall-clock comparisons on shared hosts.
+use crate::CachePadded;
 use std::sync::{OnceLock, atomic::{AtomicU64, Ordering}};
 
 static ENABLED: OnceLock<bool> = OnceLock::new();
-static COUNTS: [AtomicU64; 30] = [const { AtomicU64::new(0) }; 30];
+const ZERO: CachePadded<AtomicU64> = CachePadded::new(AtomicU64::new(0));
+static COUNTS: [CachePadded<AtomicU64>; 30] = [ZERO; 30];
 pub const NORMALIZE: usize = 0;
 pub const NORMALIZE_SKIPPED: usize = 1;
 pub const IMPL_GOALS: usize = 2;
@@ -67,5 +69,5 @@ pub fn enabled() -> bool { *ENABLED.get_or_init(|| std::env::var_os("RELAX_SOLVE
 /// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
 pub(crate) unsafe fn reset_statics() {
     use relax_session::reset_static as reset;
-    reset(&COUNTS, [const { AtomicU64::new(0) }; 30]);
+    reset(&COUNTS, [ZERO; 30]);
 }

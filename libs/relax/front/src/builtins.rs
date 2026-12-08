@@ -3310,7 +3310,7 @@ mod pre_derive_tests {
         assert_eq!(file.failures().len(), 0, "prescan published a failure before parsing");
         let scope = crate::macros::MacroScope::new(Arc::new(crate::macros::MacroTable::default()));
         let ctx = std::rc::Rc::new(FileCtx::new("test", file.0, "test", &cfg));
-        crate::parser::parse_owned_ctx(&sess, src.as_bytes().to_vec(), Some(toks), 2021, Some(scope), "test", Some(ctx), false).unwrap();
+        crate::parser::parse_owned_ctx(&sess, src.as_bytes().to_vec(), Some(crate::lexer::LexToks::from_aos(&toks)), 2021, Some(scope), "test", Some(ctx), false).unwrap();
         assert_eq!(file.failures(), [format!("{}: derive(Widget) failed: boom", file.0)]);
         let disabled = src.find("#[derive(Widget)] pub struct Disabled").unwrap() as u32;
         assert_eq!(file.cached_starts(), [disabled], "only Live should have consumed its entry");

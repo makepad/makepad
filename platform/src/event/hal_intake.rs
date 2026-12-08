@@ -206,9 +206,9 @@ impl Cx {
                 Ok(rec) => self.hal.gpu_prof = Some(rec),
                 Err(error) => crate::error!("hal gpu profile: {error}"),
             },
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(makepad_os)))]
             HalEvent::HostedNativeOut { bytes } => self.hal_hosted_native_out(bytes),
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(any(not(target_os = "linux"), makepad_os))]
             HalEvent::HostedNativeOut { .. } => {}
             // ---- pointer
             HalEvent::MouseDown { window, x, y, button, mods } => {
@@ -744,7 +744,7 @@ impl Cx {
                     self.hal.frames.w.drag_reply(window, input::reply::QUERY, answer, fullscreen);
                 }
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(makepad_os)))]
             HalEvent::AppMessage { message, .. } if message == makepad_hal::wm_socket::HOST_ATTACHED.as_bytes() => {
                 self.call_event_handler(&Event::HostAttached);
             }
@@ -837,6 +837,8 @@ impl Cx {
                     self.set_physical_keyboard_state(true);
                 }
                 self.call_event_handler(&Event::Startup);
+                // (their pipelines compile while the windows open and the first frame is drawn)
+                self.hal_startup_shaders();
                 self.redraw_all();
                 if crate::app_open::shown_for_person() {
                     self.open_for_shown_launch();
@@ -1087,7 +1089,7 @@ impl Cx {
                         use std::sync::atomic::{AtomicBool, Ordering};
                         static APP_DRAWN: AtomicBool = AtomicBool::new(false);
                         if window_frame { self.hal_window_presented(present_ns, frame); }
-                        #[cfg(target_os = "linux")]
+                        #[cfg(all(target_os = "linux", not(makepad_os)))]
                         self.hal.frames.w.hosted_presented(window, frame);
                         Self::send_studio_message(crate::studio::AppToStudio::DrawCompleteAndFlip(draw));
                         if !APP_DRAWN.swap(true, Ordering::Relaxed) {
@@ -1095,7 +1097,7 @@ impl Cx {
                         }
                     }
                     // a hosted frame the GPU dropped: nothing to publish, paint it again
-                    #[cfg(target_os = "linux")]
+                    #[cfg(all(target_os = "linux", not(makepad_os)))]
                     Some(crate::os::hal::HostedDone::Dropped) => self.hal_repaint_all(RepaintAll::FrameDropped),
                     // the HAL presented the window's frame itself (other targets' frames are passes)
                     Some(crate::os::hal::HostedDone::Unknown) | None => if window_frame { self.hal_window_presented(present_ns, frame) },
@@ -1486,7 +1488,7 @@ impl Cx {
         let hook_signal = SignalToUI::check_and_clear_hook_signal();
         let mut did = false;
         if internal_signal || ui_signal {
-            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "macos", target_os = "windows"))]
             self.handle_termination_signal();
             self.handle_script_signals();
             did = true;

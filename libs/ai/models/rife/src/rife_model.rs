@@ -7,7 +7,7 @@
 //! Only the ops that had no counterpart in the shared CUDA store are new
 //! (`gpu_rife_warp`, `gpu_rife_conv_transpose2d`, `gpu_rife_res_conv`,
 //! `gpu_rife_scale`, `gpu_rife_fill`, `gpu_rife_merge_rgb8`, all in
-//! `libs/ai/cuda/kernels/rife.cu`); convolution, bilinear resize, pixel
+//! `libs/ai/cuda/kernels/splash/model_ops.splash`); convolution, bilinear resize, pixel
 //! shuffle, row slicing and concatenation are the existing shared kernels.
 //!
 //! Every weight lands in the device weight cache under its model owner's namespace,

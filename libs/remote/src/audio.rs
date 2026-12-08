@@ -8,7 +8,7 @@
 
 pub const SERVICE: &str = "audio";
 /// One DATA message's ceiling, for the client's `open_bounded`.
-pub const MAX_MESSAGE: usize = 64 << 10;
+pub const MAX_MESSAGE: usize = crate::endpoint::AUDIO_MAX_MESSAGE;
 /// Frames in one record at most (85 ms at 48 kHz). Longer runs are split.
 pub const MAX_RECORD_FRAMES: usize = 4096;
 

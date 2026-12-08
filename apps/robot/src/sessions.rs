@@ -13,7 +13,7 @@ use makepad_widgets::{
 };
 use std::{sync::Arc, time::Instant};
 
-pub const SESSION_PAGE: usize = 2;
+pub const SESSION_PAGE: usize = 3;
 
 #[derive(Default)]
 struct Analysis {

@@ -1,0 +1,18 @@
+[package]
+name = "makepad-web-runtime"
+version = "0.1.0"
+edition = "2021"
+description = "Headless static HTML+CSS page runtime, async fetch worker, DOM/CSS/Layout/Paint glue, history, and interaction for the MakepadOS Web Browser"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+makepad-web-types = { path = "../types" }
+makepad-web-net = { path = "../net" }
+makepad-web-dom = { path = "../dom" }
+makepad-web-css = { path = "../css" }
+makepad-web-layout = { path = "../layout" }
+makepad-web-paint = { path = "../paint" }
+makepad-image-decode = { path = "../../image_decode" }
+makepad-svg = { path = "../../svg" }
+makepad-js = { path = "../js" }
+makepad-base64 = { path = "../../base64" }

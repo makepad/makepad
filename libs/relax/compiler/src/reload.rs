@@ -29,7 +29,7 @@ use crate::types::TyId;
 use std::time::Instant;
 use std::sync::atomic::Ordering;
 #[path = "reload_watch.rs"]
-mod watch_events;
+pub(crate) mod watch_events;
 
 // The transaction and the live driver, by concern (src/reload/).
 mod tracing;
@@ -232,6 +232,12 @@ pub struct Undo {
     traits: Vec<(usize, Vec<DefId>)>,
     /// the fns the edit declared again (a type their signature names moved)
     redeclared: Vec<DefId>,
+    /// SPCS: (alias, the exemplar whose code it ran) of the aliases the patch built their own
+    /// code: a rollback makes them aliases again while that exemplar's code may still run
+    pub detached_aliases: Vec<(u32, u32)>,
+    /// SPCS: the slots the patch made that became aliases (of code it may have built): a
+    /// rollback detaches them
+    pub attached_aliases: Vec<u32>,
 }
 
 fn ms(t0: Instant) -> f64 {
@@ -249,7 +255,7 @@ fn ms(t0: Instant) -> f64 {
 mod inputs;
 #[path = "reload_git.rs"]
 mod git;
-pub use inputs::Inputs;
+pub use inputs::{Inputs, PendingInputs};
 #[path = "reload_host.rs"]
 pub mod host;
 pub use host::{set_loader_package, snapshot_loader};

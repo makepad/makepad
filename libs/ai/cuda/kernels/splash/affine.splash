@@ -1,0 +1,700 @@
+// Affine-quantized GEMV for the CUDA backend: 4- or 8-bit weights packed in
+// u32 words, groups of 64 inputs with one bf16 scale and bias each. Every
+// variant sums a group's x and x*q in element order with rounded f32
+// operations and reduces with the CUDA block tree, as the CUDA C++ kernels
+// did, so results agree bit for bit; only load widths and tiling differ.
+let Affine = {
+    workgroup_size: 32
+    precise_math: true
+    bits: 4
+    partial: shader.workgroup(f32, 4)
+    partial4: shader.workgroup(vec4f, 4)
+    lo: fn(v: u32) -> f32 { return asfloat(v << 16u) }
+    hi: fn(v: u32) -> f32 { return asfloat(v & 4294901760u) }
+    bf: fn(h: u32) -> f32 { return asfloat(h << 16u) }
+    // bf16 truncation of an f32.
+    round: fn(v: f32) -> f32 { return asfloat(asuint(v) & 4294901760u) }
+    mask: fn() -> u32 { return (1u << u32(self.bits)) - 1u }
+    // log2 of the quants per word, and the words per group.
+    pack_shift: fn() -> u32 {
+        if self.bits == 4 { return 3u }
+        return 2u
+    }
+    group_words: fn() -> u32 {
+        if self.bits == 4 { return 8u }
+        return 16u
+    }
+    warp_sum: fn(v: f32) -> f32 {
+        var s = v + subgroup_shuffle_down(v, 16)
+        s = s + subgroup_shuffle_down(s, 8)
+        s = s + subgroup_shuffle_down(s, 4)
+        s = s + subgroup_shuffle_down(s, 2)
+        return s + subgroup_shuffle_down(s, 1)
+    }
+    warp_sum4: fn(v: vec4f) -> vec4f {
+        return vec4f(self.warp_sum(v.x), self.warp_sum(v.y), self.warp_sum(v.z), self.warp_sum(v.w))
+    }
+    // The block sum lands in thread 0: warp sums, then warp 0 sums the
+    // per-warp partials with zeros past the last warp.
+    // One warp needs no shared memory: the second pass adds only zeros.
+    block_sum: fn(v: f32) -> f32 {
+        if self.workgroup_size == 32 { return self.warp_sum(v) + 0.0 }
+        let lane = local_id().x & 31u
+        let s = self.warp_sum(v)
+        if lane == 0u { self.partial[local_id().x >> 5] = s }
+        workgroup_barrier()
+        var t = 0.0
+        if local_id().x * 32u < u32(self.workgroup_size) { t = self.partial[lane] }
+        if local_id().x < 32u { t = self.warp_sum(t) }
+        return t
+    }
+    block_sum4: fn(v: vec4f) -> vec4f {
+        if self.workgroup_size == 32 { return self.warp_sum4(v) + vec4f(0.0, 0.0, 0.0, 0.0) }
+        let lane = local_id().x & 31u
+        let s = self.warp_sum4(v)
+        if lane == 0u { self.partial4[local_id().x >> 5] = s }
+        workgroup_barrier()
+        var t = vec4f(0.0, 0.0, 0.0, 0.0)
+        if local_id().x * 32u < u32(self.workgroup_size) { t = self.partial4[lane] }
+        if local_id().x < 32u { t = self.warp_sum4(t) }
+        workgroup_barrier()
+        return t
+    }
+    // Eight bf16 inputs (one vec4u) against their quants: inputs 0-3 take
+    // `wl` from bit 0, inputs 4-7 take `wh` from bit 16 (4-bit, the same
+    // word) or bit 0 (8-bit, the next word). Returns (sum x, sum x*q).
+    acc1: fn(a: vec2f, x: vec4u, wl: u32, wh: u32) -> vec2f {
+        let b = u32(self.bits)
+        let hb = 32u - 4u * b
+        let m = self.mask()
+        let x0 = self.lo(x.x)
+        let x1 = self.hi(x.x)
+        let x2 = self.lo(x.y)
+        let x3 = self.hi(x.y)
+        let x4 = self.lo(x.z)
+        let x5 = self.hi(x.z)
+        let x6 = self.lo(x.w)
+        let x7 = self.hi(x.w)
+        var s = a.x + x0
+        s = s + x1
+        s = s + x2
+        s = s + x3
+        s = s + x4
+        s = s + x5
+        s = s + x6
+        s = s + x7
+        var c = a.y + x0 * float(wl & m)
+        c = c + x1 * float((wl >> b) & m)
+        c = c + x2 * float((wl >> (2u * b)) & m)
+        c = c + x3 * float((wl >> (3u * b)) & m)
+        c = c + x4 * float((wh >> hb) & m)
+        c = c + x5 * float((wh >> (hb + b)) & m)
+        c = c + x6 * float((wh >> (hb + 2u * b)) & m)
+        c = c + x7 * float((wh >> (hb + 3u * b)) & m)
+        return vec2f(s, c)
+    }
+    // The quants at bit `sh` of four words.
+    q4: fn(p: vec4u, sh: u32) -> vec4f {
+        let m = self.mask()
+        return vec4f(float((p.x >> sh) & m), float((p.y >> sh) & m), float((p.z >> sh) & m), float((p.w >> sh) & m))
+    }
+    // acc1's x*q sums for four slots at once; slot k reads inputs `xk` and
+    // the quants in lane k of `pl` / `ph`.
+    acc4: fn(a: vec4f, x0: vec4u, x1: vec4u, x2: vec4u, x3: vec4u, pl: vec4u, ph: vec4u) -> vec4f {
+        let b = u32(self.bits)
+        let hb = 32u - 4u * b
+        var c = a + vec4f(self.lo(x0.x), self.lo(x1.x), self.lo(x2.x), self.lo(x3.x)) * self.q4(pl, 0u)
+        c = c + vec4f(self.hi(x0.x), self.hi(x1.x), self.hi(x2.x), self.hi(x3.x)) * self.q4(pl, b)
+        c = c + vec4f(self.lo(x0.y), self.lo(x1.y), self.lo(x2.y), self.lo(x3.y)) * self.q4(pl, 2u * b)
+        c = c + vec4f(self.hi(x0.y), self.hi(x1.y), self.hi(x2.y), self.hi(x3.y)) * self.q4(pl, 3u * b)
+        c = c + vec4f(self.lo(x0.z), self.lo(x1.z), self.lo(x2.z), self.lo(x3.z)) * self.q4(ph, hb)
+        c = c + vec4f(self.hi(x0.z), self.hi(x1.z), self.hi(x2.z), self.hi(x3.z)) * self.q4(ph, hb + b)
+        c = c + vec4f(self.lo(x0.w), self.lo(x1.w), self.lo(x2.w), self.lo(x3.w)) * self.q4(ph, hb + 2u * b)
+        return c + vec4f(self.hi(x0.w), self.hi(x1.w), self.hi(x2.w), self.hi(x3.w)) * self.q4(ph, hb + 3u * b)
+    }
+    sum1: fn(s: f32, x: vec4u) -> f32 {
+        var t = s + self.lo(x.x)
+        t = t + self.hi(x.x)
+        t = t + self.lo(x.y)
+        t = t + self.hi(x.y)
+        t = t + self.lo(x.z)
+        t = t + self.hi(x.z)
+        t = t + self.lo(x.w)
+        return t + self.hi(x.w)
+    }
+    sum4: fn(s: vec4f, x0: vec4u, x1: vec4u, x2: vec4u, x3: vec4u) -> vec4f {
+        var t = s + vec4f(self.lo(x0.x), self.lo(x1.x), self.lo(x2.x), self.lo(x3.x))
+        t = t + vec4f(self.hi(x0.x), self.hi(x1.x), self.hi(x2.x), self.hi(x3.x))
+        t = t + vec4f(self.lo(x0.y), self.lo(x1.y), self.lo(x2.y), self.lo(x3.y))
+        t = t + vec4f(self.hi(x0.y), self.hi(x1.y), self.hi(x2.y), self.hi(x3.y))
+        t = t + vec4f(self.lo(x0.z), self.lo(x1.z), self.lo(x2.z), self.lo(x3.z))
+        t = t + vec4f(self.hi(x0.z), self.hi(x1.z), self.hi(x2.z), self.hi(x3.z))
+        t = t + vec4f(self.lo(x0.w), self.lo(x1.w), self.lo(x2.w), self.lo(x3.w))
+        return t + vec4f(self.hi(x0.w), self.hi(x1.w), self.hi(x2.w), self.hi(x3.w))
+    }
+    // Four weight words from word `wb` + 4k; `aligned16` promises 16-byte
+    // aligned weights and word offsets that are multiples of four.
+    wvec: fn(wb: u64, k: u32) -> vec4u {
+        if self.aligned16 != 0u { return self.weights4[(wb >> 2) + u64(k)] }
+        let at = wb + u64(4u * k)
+        return vec4u(self.weights[at], self.weights[at + u64(1)], self.weights[at + u64(2)], self.weights[at + u64(3)])
+    }
+    // (sum x, sum x*q) of the group starting at input `xi` of the row at
+    // element `xrow`, with weights from word `wb`. Full groups of aligned
+    // rows load 16 bytes at a time; the order of the sums never changes.
+    group1: fn(xrow: u64, xi: u32, wb: u64) -> vec2f {
+        var a = vec2f(0.0, 0.0)
+        if self.aligned16 != 0u && xi + 64u <= self.n_in {
+            let xv = (xrow + u64(xi)) >> 3
+            if self.bits == 4 {
+                var k = 0u
+                while k < 2u {
+                    let w = self.wvec(wb, k)
+                    let x = xv + u64(4u * k)
+                    a = self.acc1(a, self.input4[x], w.x, w.x)
+                    a = self.acc1(a, self.input4[x + u64(1)], w.y, w.y)
+                    a = self.acc1(a, self.input4[x + u64(2)], w.z, w.z)
+                    a = self.acc1(a, self.input4[x + u64(3)], w.w, w.w)
+                    k += 1u
+                }
+            } else {
+                var k = 0u
+                while k < 4u {
+                    let w = self.wvec(wb, k)
+                    let x = xv + u64(2u * k)
+                    a = self.acc1(a, self.input4[x], w.x, w.y)
+                    a = self.acc1(a, self.input4[x + u64(1)], w.z, w.w)
+                    k += 1u
+                }
+            }
+        } else {
+            let sh = self.pack_shift()
+            let per = (1u << sh) - 1u
+            let m = self.mask()
+            var w = 0u
+            var i = 0u
+            while i < 64u && xi + i < self.n_in {
+                if (i & per) == 0u { w = self.weights[wb + u64(i >> sh)] }
+                let x = self.bf(u32(self.input[xrow + u64(xi + i)]))
+                a = vec2f(a.x + x, a.y + x * float((w >> ((i & per) * u32(self.bits))) & m))
+                i += 1u
+            }
+        }
+        return a
+    }
+}
+
+// The single-row kernels: one CTA per output row.
+let AffineRow = Affine{
+    input: shader.buffer(u16)
+    input4: shader.buffer(vec4u)
+    weights: shader.buffer(u32)
+    weights4: shader.buffer(vec4u)
+    scales: shader.buffer(u16)
+    biases: shader.buffer(u16)
+    out: shader.buffer_rw(f32)
+    n_in: shader.uniform(u32)
+    weight_words_per_row: shader.uniform(u32)
+    qparams_per_row: shader.uniform(u32)
+    aligned16: shader.uniform(u32)
+    // sum over the row's groups of scale*sum(x*q) + bias*sum(x), with the
+    // two products bf16-truncated when `round_terms` is 1.
+    row_total: fn(xrow: u64, w_row: u64, q_row: u64, round_terms: u32) -> f32 {
+        var total = 0.0
+        var g = local_id().x
+        while g < self.qparams_per_row {
+            let a = self.group1(xrow, g * 64u, w_row + u64(g * self.group_words()))
+            let scale = self.bf(u32(self.scales[q_row + u64(g)]))
+            let bias = self.bf(u32(self.biases[q_row + u64(g)]))
+            if round_terms == 1u {
+                total = total + (self.round(scale * a.y) + self.round(bias * a.x))
+            } else {
+                total = total + (scale * a.y + bias * a.x)
+            }
+            g += u32(self.workgroup_size)
+        }
+        return self.block_sum(total)
+    }
+}
+
+{
+    // mode 0: bf16 output of the bf16-truncated sum; mode 1: the same as
+    // f32; mode 2: the exact f32 sum ("precise").
+    affine_qmv: AffineRow{
+        mode: 2
+        out16: shader.buffer_rw(u16)
+        main: fn() {
+            let row = group_id().x
+            var round_terms = 0u
+            if self.mode != 2 { round_terms = 1u }
+            let total = self.row_total(u64(0), u64(row) * u64(self.weight_words_per_row),
+                u64(row) * u64(self.qparams_per_row), round_terms)
+            if local_id().x == 0u {
+                if self.mode == 0 {
+                    self.out16[row] = u16(asuint(total) >> 16)
+                } else if self.mode == 1 {
+                    self.out[row] = self.round(total)
+                } else {
+                    self.out[row] = total
+                }
+            }
+        }
+    }
+
+    // One plane of a stacked expert tensor, picked on device. With `rows`,
+    // grid y walks input rows, each with its own plane index row.
+    affine_select_plane: AffineRow{
+        rows: 0
+        planes: shader.buffer(u32)
+        out_rows: shader.uniform(u32)
+        weight_words_per_plane: shader.uniform(u32)
+        qparams_words_per_plane: shader.uniform(u32)
+        plane_count: shader.uniform(u32)
+        plane_slot: shader.uniform(u32)
+        plane_stride: shader.uniform(u32)
+        main: fn() {
+            let row = group_id().x
+            var batch = 0u
+            var at = u64(self.plane_slot)
+            if self.rows == 1 {
+                batch = group_id().y
+                at = u64(batch) * u64(self.plane_stride) + u64(self.plane_slot)
+            }
+            let plane = self.planes[at]
+            let out_at = u64(batch) * u64(self.out_rows) + u64(row)
+            if plane >= self.plane_count {
+                if local_id().x == 0u { self.out[out_at] = 0.0 }
+            } else {
+                let total = self.row_total(u64(batch) * u64(self.n_in),
+                    u64(plane) * u64(self.weight_words_per_plane) + u64(row) * u64(self.weight_words_per_row),
+                    u64(plane) * u64(self.qparams_words_per_plane) + u64(row) * u64(self.qparams_per_row), 0u)
+                if local_id().x == 0u { self.out[out_at] = total }
+            }
+        }
+    }
+
+    // Exact f32 GEMV for up to eight input rows per CTA (grid y = row
+    // tiles), sharing every weight word between them.
+    affine_qmv_rows: Affine{
+        input: shader.buffer(u16)
+        input4: shader.buffer(vec4u)
+        weights: shader.buffer(u32)
+        scales: shader.buffer(u16)
+        biases: shader.buffer(u16)
+        out: shader.buffer_rw(f32)
+        n_in: shader.uniform(u32)
+        weight_words_per_row: shader.uniform(u32)
+        qparams_per_row: shader.uniform(u32)
+        out_rows: shader.uniform(u32)
+        input_rows: shader.uniform(u32)
+        aligned16: shader.uniform(u32)
+        main: fn() {
+            let row = group_id().x
+            let base = group_id().y * 8u
+            // Slots past the last input row re-read it; they are never stored.
+            let last = self.input_rows - 1u
+            let n = u64(self.n_in)
+            let r0 = u64(min(base, last)) * n
+            let r1 = u64(min(base + 1u, last)) * n
+            let r2 = u64(min(base + 2u, last)) * n
+            let r3 = u64(min(base + 3u, last)) * n
+            let r4 = u64(min(base + 4u, last)) * n
+            let r5 = u64(min(base + 5u, last)) * n
+            let r6 = u64(min(base + 6u, last)) * n
+            let r7 = u64(min(base + 7u, last)) * n
+            let w_row = u64(row) * u64(self.weight_words_per_row)
+            let q_row = u64(row) * u64(self.qparams_per_row)
+            let sh = self.pack_shift()
+            let per = (1u << sh) - 1u
+            let zero = vec4f(0.0, 0.0, 0.0, 0.0)
+            var ta = zero
+            var tb = zero
+            var g = local_id().x
+            while g < self.qparams_per_row {
+                let xi = g * 64u
+                let wb = w_row + u64(g * self.group_words())
+                var sa = zero
+                var sb = zero
+                var aa = zero
+                var ab = zero
+                if self.aligned16 != 0u && xi + 64u <= self.n_in {
+                    let xo = u64(xi >> 3)
+                    var c = 0u
+                    while c < 8u {
+                        let at = xo + u64(c)
+                        let x0 = self.input4[(r0 >> 3) + at]
+                        let x1 = self.input4[(r1 >> 3) + at]
+                        let x2 = self.input4[(r2 >> 3) + at]
+                        let x3 = self.input4[(r3 >> 3) + at]
+                        let x4 = self.input4[(r4 >> 3) + at]
+                        let x5 = self.input4[(r5 >> 3) + at]
+                        let x6 = self.input4[(r6 >> 3) + at]
+                        let x7 = self.input4[(r7 >> 3) + at]
+                        var wl = 0u
+                        var wh = 0u
+                        if self.bits == 4 {
+                            wl = self.weights[wb + u64(c)]
+                            wh = wl
+                        } else {
+                            wl = self.weights[wb + u64(2u * c)]
+                            wh = self.weights[wb + u64(2u * c + 1u)]
+                        }
+                        let pl = vec4u(wl, wl, wl, wl)
+                        let ph = vec4u(wh, wh, wh, wh)
+                        sa = self.sum4(sa, x0, x1, x2, x3)
+                        sb = self.sum4(sb, x4, x5, x6, x7)
+                        aa = self.acc4(aa, x0, x1, x2, x3, pl, ph)
+                        ab = self.acc4(ab, x4, x5, x6, x7, pl, ph)
+                        c += 1u
+                    }
+                } else {
+                    let m = self.mask()
+                    var w = 0u
+                    var i = 0u
+                    while i < 64u && xi + i < self.n_in {
+                        if (i & per) == 0u { w = self.weights[wb + u64(i >> sh)] }
+                        let q = float((w >> ((i & per) * u32(self.bits))) & m)
+                        let at = u64(xi + i)
+                        let xa = vec4f(self.bf(u32(self.input[r0 + at])), self.bf(u32(self.input[r1 + at])),
+                            self.bf(u32(self.input[r2 + at])), self.bf(u32(self.input[r3 + at])))
+                        let xb = vec4f(self.bf(u32(self.input[r4 + at])), self.bf(u32(self.input[r5 + at])),
+                            self.bf(u32(self.input[r6 + at])), self.bf(u32(self.input[r7 + at])))
+                        let qv = vec4f(q, q, q, q)
+                        sa = sa + xa
+                        sb = sb + xb
+                        aa = aa + xa * qv
+                        ab = ab + xb * qv
+                        i += 1u
+                    }
+                }
+                let s = self.bf(u32(self.scales[q_row + u64(g)]))
+                let b = self.bf(u32(self.biases[q_row + u64(g)]))
+                let sv = vec4f(s, s, s, s)
+                let bv = vec4f(b, b, b, b)
+                ta = ta + (sv * aa + bv * sa)
+                tb = tb + (sv * ab + bv * sb)
+                g += u32(self.workgroup_size)
+            }
+            ta = self.block_sum4(ta)
+            tb = self.block_sum4(tb)
+            if local_id().x == 0u {
+                let o = u64(row)
+                let stride = u64(self.out_rows)
+                if base < self.input_rows { self.out[u64(base) * stride + o] = ta.x }
+                if base + 1u < self.input_rows { self.out[u64(base + 1u) * stride + o] = ta.y }
+                if base + 2u < self.input_rows { self.out[u64(base + 2u) * stride + o] = ta.z }
+                if base + 3u < self.input_rows { self.out[u64(base + 3u) * stride + o] = ta.w }
+                if base + 4u < self.input_rows { self.out[u64(base + 4u) * stride + o] = tb.x }
+                if base + 5u < self.input_rows { self.out[u64(base + 5u) * stride + o] = tb.y }
+                if base + 6u < self.input_rows { self.out[u64(base + 6u) * stride + o] = tb.z }
+                if base + 7u < self.input_rows { self.out[u64(base + 7u) * stride + o] = tb.w }
+            }
+        }
+    }
+
+    // Up to `slots` (4 or 8) planes against one input (or, with `offsets`,
+    // slot k against input row k). `fixed` is the eight-plane form whose
+    // plane indices are known to be in range.
+    affine_select_planes: Affine{
+        slots: 8
+        fixed: 0
+        offsets: 0
+        input: shader.buffer(u16)
+        input4: shader.buffer(vec4u)
+        weights: shader.buffer(u32)
+        scales: shader.buffer(u16)
+        biases: shader.buffer(u16)
+        planes: shader.buffer(u32)
+        out: shader.buffer_rw(f32)
+        n_in: shader.uniform(u32)
+        weight_words_per_row: shader.uniform(u32)
+        qparams_per_row: shader.uniform(u32)
+        out_rows: shader.uniform(u32)
+        weight_words_per_plane: shader.uniform(u32)
+        qparams_words_per_plane: shader.uniform(u32)
+        plane_count: shader.uniform(u32)
+        selected_count: shader.uniform(u32)
+        input_words_per_slot: shader.uniform(u32)
+        aligned16: shader.uniform(u32)
+        count: fn() -> u32 {
+            if self.fixed == 1 { return 8u }
+            return self.selected_count
+        }
+        plane_at: fn(k: u32) -> u32 {
+            if k < self.count() { return self.planes[k] }
+            return 0u
+        }
+        active: fn(k: u32, plane: u32) -> u32 {
+            if k >= self.count() { return 0u }
+            if self.fixed == 1 || plane < self.plane_count { return 1u }
+            return 0u
+        }
+        // Input row offset (elements) of slot k; inactive slots read row 0.
+        x_row: fn(k: u32, act: u32) -> u64 {
+            if self.offsets == 1 && act != 0u { return u64(k) * u64(self.input_words_per_slot) }
+            return u64(0)
+        }
+        word: fn(plane: u32, act: u32, at: u64) -> u32 {
+            if act == 0u { return 0u }
+            return self.weights[u64(plane) * u64(self.weight_words_per_plane) + at]
+        }
+        words: fn(p: vec4u, act: vec4u, at: u64) -> vec4u {
+            return vec4u(self.word(p.x, act.x, at), self.word(p.y, act.y, at), self.word(p.z, act.z, at), self.word(p.w, act.w, at))
+        }
+        qparam: fn(plane: u32, act: u32, at: u64, bias: u32) -> f32 {
+            if act == 0u { return 0.0 }
+            let o = u64(plane) * u64(self.qparams_words_per_plane) + at
+            if bias == 1u { return self.bf(u32(self.biases[o])) }
+            return self.bf(u32(self.scales[o]))
+        }
+        qparams: fn(p: vec4u, act: vec4u, at: u64, bias: u32) -> vec4f {
+            return vec4f(self.qparam(p.x, act.x, at, bias), self.qparam(p.y, act.y, at, bias),
+                self.qparam(p.z, act.z, at, bias), self.qparam(p.w, act.w, at, bias))
+        }
+        xs: fn(r: u64, at: u64) -> f32 { return self.bf(u32(self.input[r + at])) }
+        // An inactive slot stores exactly zero.
+        pick: fn(v: f32, act: u32) -> f32 {
+            if act != 0u { return v }
+            return 0.0
+        }
+        main: fn() {
+            let row = group_id().x
+            let pa = vec4u(self.plane_at(0u), self.plane_at(1u), self.plane_at(2u), self.plane_at(3u))
+            let pb = vec4u(self.plane_at(4u), self.plane_at(5u), self.plane_at(6u), self.plane_at(7u))
+            let ka = vec4u(self.active(0u, pa.x), self.active(1u, pa.y), self.active(2u, pa.z), self.active(3u, pa.w))
+            var kb = vec4u(0u, 0u, 0u, 0u)
+            if self.slots == 8 {
+                kb = vec4u(self.active(4u, pb.x), self.active(5u, pb.y), self.active(6u, pb.z), self.active(7u, pb.w))
+            }
+            let r0 = self.x_row(0u, ka.x)
+            let r1 = self.x_row(1u, ka.y)
+            let r2 = self.x_row(2u, ka.z)
+            let r3 = self.x_row(3u, ka.w)
+            let r4 = self.x_row(4u, kb.x)
+            let r5 = self.x_row(5u, kb.y)
+            let r6 = self.x_row(6u, kb.z)
+            let r7 = self.x_row(7u, kb.w)
+            let w_row = u64(row) * u64(self.weight_words_per_row)
+            let q_row = u64(row) * u64(self.qparams_per_row)
+            let sh = self.pack_shift()
+            let per = (1u << sh) - 1u
+            let zero = vec4f(0.0, 0.0, 0.0, 0.0)
+            var ta = zero
+            var tb = zero
+            var g = local_id().x
+            while g < self.qparams_per_row {
+                let xi = g * 64u
+                let wb = w_row + u64(g * self.group_words())
+                // Slot sums of x: all equal without `offsets`.
+                var sa = zero
+                var sb = zero
+                var aa = zero
+                var ab = zero
+                if self.aligned16 != 0u && xi + 64u <= self.n_in {
+                    let xo = u64(xi >> 3)
+                    var c = 0u
+                    while c < 8u {
+                        let at = xo + u64(c)
+                        let x0 = self.input4[(r0 >> 3) + at]
+                        var x1 = x0
+                        var x2 = x0
+                        var x3 = x0
+                        if self.offsets == 1 {
+                            x1 = self.input4[(r1 >> 3) + at]
+                            x2 = self.input4[(r2 >> 3) + at]
+                            x3 = self.input4[(r3 >> 3) + at]
+                        }
+                        var lo = u64(0)
+                        var hi = u64(0)
+                        if self.bits == 4 {
+                            lo = wb + u64(c)
+                            hi = lo
+                        } else {
+                            lo = wb + u64(2u * c)
+                            hi = lo + u64(1)
+                        }
+                        let la = self.words(pa, ka, lo)
+                        var ha = la
+                        if self.bits == 8 { ha = self.words(pa, ka, hi) }
+                        sa = self.sum4(sa, x0, x1, x2, x3)
+                        aa = self.acc4(aa, x0, x1, x2, x3, la, ha)
+                        if self.slots == 8 {
+                            var x4 = x0
+                            var x5 = x0
+                            var x6 = x0
+                            var x7 = x0
+                            if self.offsets == 1 {
+                                x4 = self.input4[(r4 >> 3) + at]
+                                x5 = self.input4[(r5 >> 3) + at]
+                                x6 = self.input4[(r6 >> 3) + at]
+                                x7 = self.input4[(r7 >> 3) + at]
+                            }
+                            let lb = self.words(pb, kb, lo)
+                            var hb = lb
+                            if self.bits == 8 { hb = self.words(pb, kb, hi) }
+                            if self.offsets == 1 { sb = self.sum4(sb, x4, x5, x6, x7) }
+                            ab = self.acc4(ab, x4, x5, x6, x7, lb, hb)
+                        }
+                        c += 1u
+                    }
+                } else {
+                    var wa = vec4u(0u, 0u, 0u, 0u)
+                    var wbv = vec4u(0u, 0u, 0u, 0u)
+                    var i = 0u
+                    while i < 64u && xi + i < self.n_in {
+                        let at = u64(xi + i)
+                        if (i & per) == 0u {
+                            let w_at = wb + u64(i >> sh)
+                            wa = self.words(pa, ka, w_at)
+                            if self.slots == 8 { wbv = self.words(pb, kb, w_at) }
+                        }
+                        let shift = (i & per) * u32(self.bits)
+                        let x0 = self.xs(r0, at)
+                        var xa = vec4f(x0, x0, x0, x0)
+                        if self.offsets == 1 { xa = vec4f(x0, self.xs(r1, at), self.xs(r2, at), self.xs(r3, at)) }
+                        sa = sa + xa
+                        aa = aa + xa * self.q4(wa, shift)
+                        if self.slots == 8 {
+                            var xb = xa
+                            if self.offsets == 1 {
+                                xb = vec4f(self.xs(r4, at), self.xs(r5, at), self.xs(r6, at), self.xs(r7, at))
+                                sb = sb + xb
+                            }
+                            ab = ab + xb * self.q4(wbv, shift)
+                        }
+                        i += 1u
+                    }
+                }
+                if self.offsets == 0 { sb = sa }
+                let at = q_row + u64(g)
+                ta = ta + (self.qparams(pa, ka, at, 0u) * aa + self.qparams(pa, ka, at, 1u) * sa)
+                if self.slots == 8 {
+                    tb = tb + (self.qparams(pb, kb, at, 0u) * ab + self.qparams(pb, kb, at, 1u) * sb)
+                }
+                g += u32(self.workgroup_size)
+            }
+            ta = self.block_sum4(ta)
+            if self.slots == 8 { tb = self.block_sum4(tb) }
+            if local_id().x == 0u {
+                let n = self.count()
+                let o = u64(row)
+                let stride = u64(self.out_rows)
+                if n > 0u { self.out[o] = self.pick(ta.x, ka.x) }
+                if n > 1u { self.out[stride + o] = self.pick(ta.y, ka.y) }
+                if n > 2u { self.out[u64(2) * stride + o] = self.pick(ta.z, ka.z) }
+                if n > 3u { self.out[u64(3) * stride + o] = self.pick(ta.w, ka.w) }
+                if self.slots == 8 {
+                    if n > 4u { self.out[u64(4) * stride + o] = self.pick(tb.x, kb.x) }
+                    if n > 5u { self.out[u64(5) * stride + o] = self.pick(tb.y, kb.y) }
+                    if n > 6u { self.out[u64(6) * stride + o] = self.pick(tb.z, kb.z) }
+                    if n > 7u { self.out[u64(7) * stride + o] = self.pick(tb.w, kb.w) }
+                }
+            }
+        }
+    }
+
+    // Exact f32 GEMV against a Q8_1-quantized input: integer dot products
+    // per 32-input block, the bf16 input only for the group sums.
+    affine_q8_1_qmv: AffineRow{
+        input_q8: shader.buffer(u32)
+        main: fn() {
+            let row = group_id().x
+            let w_row = u64(row) * u64(self.weight_words_per_row)
+            let q_row = u64(row) * u64(self.qparams_per_row)
+            var zero_point = 8.0
+            if self.bits == 8 { zero_point = 128.0 }
+            var total = 0.0
+            var g = local_id().x
+            while g < self.qparams_per_row {
+                var s = 0.0
+                if self.aligned16 != 0u {
+                    let xv = u64(g) * u64(8)
+                    var c = 0u
+                    while c < 8u {
+                        s = self.sum1(s, self.input4[xv + u64(c)])
+                        c += 1u
+                    }
+                } else {
+                    let x0 = u64(g) * u64(64)
+                    var i = 0u
+                    while i < 64u {
+                        s = s + self.bf(u32(self.input[x0 + u64(i)]))
+                        i += 1u
+                    }
+                }
+                let wb = w_row + u64(g * self.group_words())
+                var acc = 0.0
+                var j = 0u
+                while j < 2u {
+                    let blk = (u64(g) * u64(2) + u64(j)) * u64(9)
+                    let d = unpack_half2(self.input_q8[blk]).x
+                    var dot = 0
+                    if self.bits == 8 {
+                        let w0 = self.wvec(wb, 2u * j)
+                        let w1 = self.wvec(wb, 2u * j + 1u)
+                        dot += dot4_i8(w0.x ^ 2155905152u, self.input_q8[blk + u64(1)])
+                        dot += dot4_i8(w0.y ^ 2155905152u, self.input_q8[blk + u64(2)])
+                        dot += dot4_i8(w0.z ^ 2155905152u, self.input_q8[blk + u64(3)])
+                        dot += dot4_i8(w0.w ^ 2155905152u, self.input_q8[blk + u64(4)])
+                        dot += dot4_i8(w1.x ^ 2155905152u, self.input_q8[blk + u64(5)])
+                        dot += dot4_i8(w1.y ^ 2155905152u, self.input_q8[blk + u64(6)])
+                        dot += dot4_i8(w1.z ^ 2155905152u, self.input_q8[blk + u64(7)])
+                        dot += dot4_i8(w1.w ^ 2155905152u, self.input_q8[blk + u64(8)])
+                    } else {
+                        let w = self.wvec(wb, j)
+                        dot += dot4_i8(self.center4(w.x), self.input_q8[blk + u64(1)])
+                        dot += dot4_i8(self.center4(w.x >> 4), self.input_q8[blk + u64(2)])
+                        dot += dot4_i8(self.center4(w.y), self.input_q8[blk + u64(3)])
+                        dot += dot4_i8(self.center4(w.y >> 4), self.input_q8[blk + u64(4)])
+                        dot += dot4_i8(self.center4(w.z), self.input_q8[blk + u64(5)])
+                        dot += dot4_i8(self.center4(w.z >> 4), self.input_q8[blk + u64(6)])
+                        dot += dot4_i8(self.center4(w.w), self.input_q8[blk + u64(7)])
+                        dot += dot4_i8(self.center4(w.w >> 4), self.input_q8[blk + u64(8)])
+                    }
+                    acc = acc + d * float(dot)
+                    j += 1u
+                }
+                let scale = self.bf(u32(self.scales[q_row + u64(g)]))
+                let bias = self.bf(u32(self.biases[q_row + u64(g)]))
+                total = total + (scale * acc + (bias + zero_point * scale) * s)
+                g += u32(self.workgroup_size)
+            }
+            total = self.block_sum(total)
+            if local_id().x == 0u { self.out[row] = total }
+        }
+        // Four nibbles (bits 0-3 of each byte) as signed bytes minus 8.
+        center4: fn(v: u32) -> u32 { return ((v & 252645135u) + 2021161080u) ^ 2155905152u }
+    }
+
+    // One dequantized row, bf16-truncated f32; the row index is a uniform
+    // or (with `device_index`) the first word of `row_device`.
+    affine_get_row: Affine{
+        workgroup_size: 256
+        device_index: 0
+        weights: shader.buffer(u32)
+        scales: shader.buffer(u16)
+        biases: shader.buffer(u16)
+        row_device: shader.buffer(u32)
+        out: shader.buffer_rw(f32)
+        weight_words_per_row: shader.uniform(u32)
+        qparams_per_row: shader.uniform(u32)
+        row_index: shader.uniform(u32)
+        out_cols: shader.uniform(u32)
+        main: fn() {
+            let idx = group_id().x * 256u + local_id().x
+            if idx < self.out_cols {
+                var r = self.row_index
+                if self.device_index == 1 { r = self.row_device[0] }
+                let g = idx >> 6
+                let o = idx & 63u
+                let sh = self.pack_shift()
+                let w = self.weights[u64(r) * u64(self.weight_words_per_row) + u64(g * self.group_words() + (o >> sh))]
+                let q = float((w >> ((o & ((1u << sh) - 1u)) * u32(self.bits))) & self.mask())
+                let qa = u64(r) * u64(self.qparams_per_row) + u64(g)
+                let scale = self.bf(u32(self.scales[qa]))
+                let bias = self.bf(u32(self.biases[qa]))
+                self.out[idx] = self.round(scale * q + bias)
+            }
+        }
+    }
+}

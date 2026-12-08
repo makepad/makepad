@@ -51,7 +51,7 @@ impl<'a> Lcx<'a> {
         self.goto(head);
         self.switch(head);
         let self_t = self.u.tcx.tys.intern(TyKind::Ref(true, iter_t, crate::types::RegionId::ERASED));
-        let r = self.emit_instance(instance, vec![(Val::L(vec![iter_addr]), self_t)], opt_t);
+        let r = self.emit_instance(instance, vec![(Val::L(SmallVRegs::single(iter_addr)), self_t)], opt_t);
         let rpl = self.val_to_place(r);
         let ra = self.place_addr(&rpl, opt_t);
         let opl = Place::Mem(ra, 0);
@@ -68,12 +68,12 @@ impl<'a> Lcx<'a> {
         let v = self.read_place(&fp, ft);
         if !matches!(self.ast().pat(p), Pat::Ident { by_ref: false, sub, .. } if sub.is_none()) && self.needs_drop_glue(ft) {
             // `for _ in ..` / `for (a, _) in ..`: the item lives to the end of the iteration
-            let top = self.scopes.len() - 1;
+            let top = self.scope_marks.len() - 1;
             self.bind_pat_owned(p, v, ft, top);
         } else {
             self.bind_pat(p, v, ft);
         }
-        self.loops.push(LoopCx { label: l, brk: exit, cont: head, result: None, scope_depth: self.scopes.len() - 1, temps_depth: self.stmt_temps.len() });
+        self.loops.push(LoopCx { label: l, brk: exit, cont: head, result: None, scope_depth: self.scope_marks.len() - 1, temps_depth: self.stmt_temps.len() });
         self.lower_block_tscope(b);
         self.loops.pop();
         self.pop_scope();
@@ -139,7 +139,7 @@ impl<'a> Lcx<'a> {
     pub(super) fn lower_try_block(&mut self, e: ExprId, b: BlockId, t: TyId) -> Val {
         let brk = self.f.block();
         let res = self.result_place(t);
-        self.loops.push(LoopCx { label: Some((TRY_SCOPE, 0)), brk, cont: brk, result: Some((res.clone(), t)), scope_depth: self.scopes.len(), temps_depth: self.stmt_temps.len() });
+        self.loops.push(LoopCx { label: Some((TRY_SCOPE, 0)), brk, cont: brk, result: Some((res.clone(), t)), scope_depth: self.scope_marks.len(), temps_depth: self.stmt_temps.len() });
         let v = self.lower_block(b);
         self.loops.pop();
         if self.dead_blk != Some(self.cur) && !self.cur_unreachable() {
@@ -167,7 +167,7 @@ impl<'a> Lcx<'a> {
 
     /// The enum value at `place: t`'s tag decoded as variant tests compare it (`variant_key`; one
     /// vreg, two for a 128-bit tag).
-    pub(super) fn read_tag(&mut self, place: &Place, t: TyId) -> Option<Vec<VReg>> {
+    pub(super) fn read_tag(&mut self, place: &Place, t: TyId) -> Option<SmallVRegs> {
         let l = self.layout(t);
         match place {
             Place::Mem(b, o) => self.load_disc(*b, *o, t, false),
@@ -177,7 +177,7 @@ impl<'a> Lcx<'a> {
                 let raw = match (l.tag, &l.leaves) {
                     (Some((toff, Mem::Int(bytes, _))), Some(lv)) => {
                         let first = lv.iter().position(|x| x.off == toff).unwrap();
-                        r[first..first + if bytes == 16 { 2 } else { 1 }].to_vec()
+                        r[first..first + if bytes == 16 { 2 } else { 1 }].iter().copied().collect()
                     }
                     _ => r.first().copied().into_iter().collect(),
                 };
@@ -189,7 +189,7 @@ impl<'a> Lcx<'a> {
                     Some(adt) => {
                         let pos = ((self.b.file as u64) << 32) | self.pos as u64;
                         let cur = self.cur;
-                        emit_decode_tag(self.u, &mut self.f, cur, pos, raw, &l, &adt, false)
+                        glue::emit_decode_tag_regs(self.u, &mut self.f, cur, pos, raw, &l, &adt, false)
                     }
                     None => Some(raw),
                 }
@@ -358,7 +358,7 @@ impl<'a> Lcx<'a> {
     /// Branches on a boolean condition expression (handles `let` chains with `&&`).
     pub(super) fn lower_cond(&mut self, c: ExprId, t: u32, f: u32) {
         let ast = self.ast();
-        match &ast.expr(c).kind {
+        match &ast.expr(c).kind() {
             ExprKind::Let(p, x) => {
                 self.want_mut = self.pat_binds_mut_ref(*p);
                 let m0 = self.stmt_temps.len();
@@ -378,7 +378,7 @@ impl<'a> Lcx<'a> {
                 }
                 // edition 2024: they belong to the `if let`'s scope, declared before this let's
                 // bindings (dropped after them, before the earlier lets' bindings)
-                let bind_pos = rescope.map(|d| self.scopes.get(d).map_or(0, |s| s.len()));
+                let bind_pos = rescope.map(|d| self.scope_local_range(d).len());
                 if let Some(d) = rescope {
                     let ts = self.stmt_temps.split_off(m0.min(self.stmt_temps.len()));
                     for x in ts {
@@ -419,9 +419,9 @@ impl<'a> Lcx<'a> {
                 self.switch(mid);
                 self.lower_cond(*b, t, f);
             }
-            ExprKind::Paren(x) if !matches!(ast.expr(*x).kind, ExprKind::Let(..)) => self.lower_cond(*x, t, f),
+            ExprKind::Paren(x) if !matches!(ast.expr(*x).kind(), ExprKind::Let(..)) => self.lower_cond(*x, t, f),
             // `!c` of a bool (not an overloaded `Not`): the branch of `c`, its targets swapped
-            ExprKind::Unary(UnOp::Not, x) if !self.b.binops.contains_key(&c.0) && matches!(self.kind(self.body_ty(*x)), TyKind::Bool) && !matches!(ast.expr(*x).kind, ExprKind::Let(..)) => self.lower_cond(*x, f, t),
+            ExprKind::Unary(UnOp::Not, x) if !self.b.binops.contains_key(&c.0) && matches!(self.kind(self.body_ty(*x)), TyKind::Bool) && !matches!(ast.expr(*x).kind(), ExprKind::Let(..)) => self.lower_cond(*x, f, t),
             _ => {
                 // a condition is a terminating scope: its temporaries (`c.borrow().len() == 0`)
                 // are dropped before either branch runs
@@ -459,7 +459,7 @@ impl<'a> Lcx<'a> {
                 self.pats.push(p);
             }
             fn expr(&mut self, e: ExprId) {
-                if !matches!(self.ast.expr(e).kind, ExprKind::Closure(_) | ExprKind::Async(..) | ExprKind::ConstBlock(_)) {
+                if !matches!(self.ast.expr(e).kind(), ExprKind::Closure(_) | ExprKind::Async(..) | ExprKind::ConstBlock(_)) {
                     walk_expr(self, e);
                 }
             }
@@ -473,7 +473,7 @@ impl<'a> Lcx<'a> {
 
     /// Does an `if` condition bind (`let` alone or in a `&&` chain)?
     pub(super) fn cond_has_let(&self, c: ExprId) -> bool {
-        match &self.ast().expr(c).kind {
+        match &self.ast().expr(c).kind() {
             ExprKind::Let(..) => true,
             ExprKind::Binary(BinOp::And | BinOp::Or, a, b) => self.cond_has_let(*a) || self.cond_has_let(*b),
             ExprKind::Paren(x) => self.cond_has_let(*x),
@@ -484,7 +484,7 @@ impl<'a> Lcx<'a> {
     /// The value of `e` is owned by the expression (an rvalue, or a field of one: `make().1`
     /// moves the field out of the temporary), not by a local / static / pointee place.
     pub(super) fn rvalue_rooted(&mut self, e: ExprId) -> bool {
-        match &self.ast().expr(e).kind {
+        match &self.ast().expr(e).kind() {
             ExprKind::Field(x, _) | ExprKind::TupleField(x, _) => {
                 // a field reached through an autoderef of a reference, raw pointer or overloaded
                 // Deref (`get().desc`, `src(0)?.desc`) lies in the pointee: a place the
@@ -515,7 +515,7 @@ impl<'a> Lcx<'a> {
     /// it becomes one temporary (as_temp, with its temporary scope) and the projection is a
     /// place inside it -- moves out of it are move paths of that temporary.
     pub(super) fn rvalue_proj(&mut self, e: ExprId) -> Option<(ExprId, Vec<(u32, u32)>)> {
-        match &self.ast().expr(e).kind {
+        match &self.ast().expr(e).kind() {
             ExprKind::Paren(x) => self.rvalue_proj(*x),
             ExprKind::Field(x, _) | ExprKind::TupleField(x, _) => {
                 let x = *x;
@@ -579,7 +579,7 @@ impl<'a> Lcx<'a> {
     /// fields are copied out (typeck requires them Copy: moving out of a borrow is E0507) and nothing
     /// of it is dropped; only a value expression's temporary owns what the update leaves behind.
     pub(super) fn base_is_borrowed_place(&self, e: ExprId) -> bool {
-        match &self.ast().expr(e).kind {
+        match &self.ast().expr(e).kind() {
             ExprKind::Paren(x) => self.base_is_borrowed_place(*x),
             ExprKind::Path(_) => self.is_place_expr(e),
             ExprKind::Field(x, _) | ExprKind::TupleField(x, _) => {
@@ -596,7 +596,7 @@ impl<'a> Lcx<'a> {
     }
 
     pub(super) fn is_place_expr(&self, e: ExprId) -> bool {
-        match &self.ast().expr(e).kind {
+        match &self.ast().expr(e).kind() {
             // statics are places: borrowed in place (`STATIC.method()`), never copied or dropped
             ExprKind::Path(_) => match self.b.res.get(&e.0) {
                 Some(Res::Local(_)) => true,
@@ -673,7 +673,7 @@ impl<'a> Lcx<'a> {
         // destructors.md: the bindings of an if-let condition are dropped after the block;
         // `if let Some(g) = cell.try_borrow().ok() { .. }` releases g there)
         let let_scope = self.cond_has_let(c);
-        let depth = self.scopes.len();
+        let depth = self.scope_marks.len();
         if let_scope {
             self.push_scope();
         }
@@ -716,12 +716,7 @@ impl<'a> Lcx<'a> {
             // (`if let z = make() && false`) drops its bindings before the else block (rustc:
             // the condition's scope ends there); unbound ones have their flags clear
             self.drop_scopes_from(depth);
-            self.scopes.truncate(depth);
-            self.scope_temps.truncate(depth);
-            self.scope_temp_pos.truncate(depth);
-            self.scope_marks.truncate(depth);
-            self.tail_marks.truncate(depth);
-            self.sd_scope_marks.truncate(depth);
+            self.truncate_scopes(depth);
         }
         if known == Some(true) {
             self.term(Term::Unreachable);
@@ -779,7 +774,7 @@ impl<'a> Lcx<'a> {
         let xt = self.body_ty(x);
         // `*tmp_box` of a temporary Box is the owned contents (temp_box_deref), not a place:
         // what the arms move out of it is tracked like any rvalue scrutinee
-        let owned_deref = matches!(self.ast().expr(x).kind, ExprKind::Unary(UnOp::Deref, b) if self.temp_box_deref(b));
+        let owned_deref = matches!(self.ast().expr(x).kind(), ExprKind::Unary(UnOp::Deref, b) if self.temp_box_deref(b));
         if self.is_place_expr(x) && !owned_deref {
             // a field of a value expression (`mk().0`, `three().1.0`): the place lies in one
             // temporary of the scrutinee's temporary scope (rustc expr_as_place: as_temp of the
@@ -830,7 +825,7 @@ impl<'a> Lcx<'a> {
             // failing guard tries the next alternative, then the next arm, with the
             // scrutinee untouched
             let body = self.f.block();
-            let arm_depth = self.scopes.len();
+            let arm_depth = self.scope_marks.len();
             self.push_scope();
             let mut lis = Vec::new();
             self.pat_binding_locals(pat, &mut lis);
@@ -839,7 +834,7 @@ impl<'a> Lcx<'a> {
                 // the pattern's bindings belong to the arm scope (registered before the
                 // guard's scope is pushed)
                 let lt = self.monomorphize(self.b.locals[*li as usize].ty);
-                if self.needs_drop_glue(lt) && !self.foreign[*li as usize] {
+                if self.needs_drop_glue(lt) && !self.scratch.foreign[*li as usize] {
                     self.flag_of(*li);
                 }
             }
@@ -874,7 +869,7 @@ impl<'a> Lcx<'a> {
                 let gfail = self.f.block();
                 // a guard is a temporary scope: its `let` scrutinee temporaries drop with its
                 // bindings, in creation order
-                let saved_rescope = self.cond_rescope.replace(self.scopes.len() - 1);
+                let saved_rescope = self.cond_rescope.replace(self.scope_marks.len() - 1);
                 self.lower_cond(g, gok, gfail);
                 self.cond_rescope = saved_rescope;
                 // (an if-let guard's temporaries: dropped when it fails, else at the
@@ -883,7 +878,7 @@ impl<'a> Lcx<'a> {
                 // own `let` bindings drop here
                 self.switch(gfail);
                 for li in &lis {
-                    if let Some(f) = self.drop_flags[*li as usize] {
+                    if let Some(f) = self.scratch.drop_flags[*li as usize] {
                         self.emit(Inst::Iconst(f, 0));
                     }
                 }
@@ -905,7 +900,7 @@ impl<'a> Lcx<'a> {
             if test {
                 self.test_pat(pat, place, pt, next);
             }
-            let arm_depth = self.scopes.len();
+            let arm_depth = self.scope_marks.len();
             self.push_scope();
             let saved = (self.match_root, self.pat_path.take(), self.match_scrut.replace(x));
             self.match_root = root;
@@ -922,14 +917,14 @@ impl<'a> Lcx<'a> {
             if let Some(g) = guard {
                 let body = self.f.block();
                 let gfail = self.f.block();
-                let saved_rescope = self.cond_rescope.replace(self.scopes.len() - 1);
+                let saved_rescope = self.cond_rescope.replace(self.scope_marks.len() - 1);
                 self.lower_cond(g, body, gfail);
                 self.cond_rescope = saved_rescope;
                 self.switch(gfail);
                 let mut lis = Vec::new();
                 self.pat_binding_locals(pat, &mut lis);
                 for li in &lis {
-                    if let Some(f) = self.drop_flags[*li as usize] {
+                    if let Some(f) = self.scratch.drop_flags[*li as usize] {
                         self.emit(Inst::Iconst(f, 0));
                     }
                 }
@@ -1108,9 +1103,9 @@ impl<'a> Lcx<'a> {
     /// call's block is no dead code: what this decides is only whose steps the call's are.)
     pub(super) fn promoted_call(&mut self, x: ExprId) -> bool {
         let ast = self.ast();
-        let ExprKind::Call(f, args) = ast.expr(strip_paren(ast, x)).kind.clone() else { return false };
+        let ExprKind::Call(f, args) = ast.expr(strip_paren(ast, x)).kind() else { return false };
         let TyKind::FnDef(d, ..) = self.kind(self.body_ty(f)) else { return false };
-        self.u.tcx.fn_sig(&self.u.prog, d).is_some_and(|s| s.is_const) && ast.list(args).iter().all(|a| self.promotable(*a))
+        self.u.tcx.fn_sig(&self.u.prog, d).is_some_and(|s| s.is_const()) && ast.list(args).iter().all(|a| self.promotable(*a))
     }
 
     /// The begin or end of a promoted's steps in a constant-evaluation twin (`promoted_call`).

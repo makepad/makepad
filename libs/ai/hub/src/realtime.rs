@@ -369,7 +369,7 @@ impl RealtimeSession {
     pub fn handle_binary(&self, bytes: &[u8]) -> Result<(), AssetAiError> {
         let (header, payload) = realtime_wire::decode_frame(bytes)?;
         match header.kind {
-            FrameKind::Raw | FrameKind::Png => {
+            FrameKind::Raw | FrameKind::Gray8 | FrameKind::Png => {
                 let image = decode_frame_payload(header, payload)?;
                 self.push_input_frame(image);
             }
@@ -462,7 +462,7 @@ impl RealtimeSession {
         let output_encoding = self.state.lock().unwrap().output_encoding;
         match output_encoding {
             OutputEncoding::None => Vec::new(),
-            OutputEncoding::Raw | OutputEncoding::Png => {
+            OutputEncoding::Raw | OutputEncoding::Gray8 | OutputEncoding::Png => {
                 vec![encode_output_frame(image, output_encoding, frame_index)]
             }
             OutputEncoding::H264 => self.encode_output_h264(image, frame_index),
@@ -484,7 +484,7 @@ impl RealtimeSession {
                 fps: 30,
                 bitrate_kbps: 4_000,
                 keyint: 60,
-                low_latency: true, full_chroma: false,
+                low_latency: true, full_chroma: false, constrained_baseline: false,
             };
             match h264::VideoStreamEncoder::new(options) {
                 Ok(encoder) => *encoder_slot = Some(encoder),
@@ -575,7 +575,7 @@ pub fn apply_control_to_config(config: &mut LiveConfig, update: &realtime_wire::
     );
 }
 
-/// Decodes a raw or PNG input frame. `handle_binary` routes `H264` frames
+/// Decodes an RGB8, Gray8 or PNG input frame. `handle_binary` routes `H264` frames
 /// to `handle_binary_h264` instead (a streaming decoder needs to persist
 /// across calls; this function is stateless).
 fn decode_frame_payload(header: FrameHeader, payload: &[u8]) -> Result<RgbImage, AssetAiError> {
@@ -584,6 +584,11 @@ fn decode_frame_payload(header: FrameHeader, payload: &[u8]) -> Result<RgbImage,
             width: header.width as u32,
             height: header.height as u32,
             data: payload.to_vec(),
+        }),
+        FrameKind::Gray8 => Ok(RgbImage {
+            width: header.width as u32,
+            height: header.height as u32,
+            data: payload.iter().flat_map(|&gray| [gray; 3]).collect(),
         }),
         FrameKind::Png => {
             let (data, width, height) = crate::testpattern::decode_png_rgb8(payload)?;
@@ -595,14 +600,15 @@ fn decode_frame_payload(header: FrameHeader, payload: &[u8]) -> Result<RgbImage,
     }
 }
 
-/// Encodes one output frame as raw RGB8 or PNG. NOT used for `H264` — see
-/// `RealtimeSession::encode_output`, which dispatches to this for `Raw`/
-/// `Png` and to the per-session `VideoStreamEncoder` otherwise; a
-/// (should-be-unreachable) `H264` call here falls back to raw defensively
-/// rather than panicking the worker thread.
+/// Encodes one stateless RGB8, Gray8 or PNG frame. H.264 uses the
+/// per-session encoder in `RealtimeSession::encode_output`.
 fn encode_output_frame(image: &RgbImage, encoding: OutputEncoding, frame_index: u32) -> Vec<u8> {
     let (kind, payload) = match encoding {
         OutputEncoding::Raw => (FrameKind::Raw, image.data.clone()),
+        OutputEncoding::Gray8 => (
+            FrameKind::Gray8,
+            image.data.chunks_exact(3).map(|rgb| rgb[0]).collect(),
+        ),
         OutputEncoding::Png => {
             match crate::testpattern::encode_png_rgb8(&image.data, image.width as usize, image.height as usize) {
                 Ok(bytes) => (FrameKind::Png, bytes),
@@ -2168,6 +2174,51 @@ mod tests {
         }
         worker.join().unwrap().unwrap();
         assert!(started.elapsed() >= Duration::from_millis(900), "ended before the idle timeout");
+    }
+
+    #[test]
+    fn realtime_session_gray8_output_packs_single_channel() {
+        let params = LiveParams::from_request(&crate::protocol::RealtimeRequestJson {
+            model: "testpattern".into(),
+            width: Some(32),
+            height: Some(16),
+            strength: Some(0.0),
+            loop_mode: Some("feed".into()),
+            output_encoding: Some("gray8".into()),
+            ..Default::default()
+        }).unwrap();
+        let session = RealtimeSession::new("gray8".into(), &params);
+        assert_eq!(session.codec_stats().output, "gray8");
+        let (sender, socket) = mpsc::channel();
+        session.add_socket(1, sender);
+        // At zero strength the test backend passes through these distinct RGB channels.
+        let source = gradient_image(32, 16);
+        let expected: Vec<u8> = source.data.chunks_exact(3).map(|p| p[0]).collect();
+        session.push_input_frame(source);
+        let bytes = std::thread::scope(|threads| {
+            let worker = threads.spawn(|| {
+                let mut backend = crate::testpattern::TestPatternBackend::new("testpattern");
+                run_live(&session, &mut backend, &CancelToken::new(), |_, _, _, _| {})
+            });
+            let mut frame = None;
+            while let Ok(WebSocketOut::Binary(bytes)) = socket.recv_timeout(Duration::from_secs(3)) {
+                if realtime_wire::is_frame_message(&bytes) {
+                    frame = Some(bytes);
+                    break;
+                }
+            }
+            session.request_stop();
+            worker.join().unwrap().unwrap();
+            frame.expect("expected a binary Gray8 frame")
+        });
+        let (header, payload) = realtime_wire::decode_frame(&bytes).unwrap();
+        assert_eq!(header, FrameHeader { kind: FrameKind::Gray8, width: 32, height: 16, frame_index: 0 });
+        assert_eq!(payload.len(), 32 * 16);
+        assert_eq!(payload, expected.as_slice());
+
+        session.handle_binary(&bytes).unwrap();
+        let echoed = session.take_mailbox_frame().unwrap();
+        assert_eq!(echoed.data, expected.into_iter().flat_map(|gray| [gray; 3]).collect::<Vec<_>>());
     }
 
     #[test]

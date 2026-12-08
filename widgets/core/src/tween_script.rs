@@ -1745,6 +1745,22 @@ fn err(vm: &mut ScriptVm, msg: String) -> ScriptValue {
     script_err_invalid_args!(vm.trap(), "tween: {}", msg)
 }
 
+struct ParsedTween {
+    verb: Verb,
+    uids: Vec<WidgetUid>,
+    spec: TweenSpec,
+    starts: Vec<Option<TweenValue>>,
+    timeline: Option<TweenId>,
+    position: Position,
+}
+
+struct TweenSources {
+    widgets: Vec<WidgetRef>,
+    // Both tables are indexed by target index * property count + property index.
+    known: Vec<Option<ValueKind>>,
+    seeds: Vec<Option<TweenValue>>,
+}
+
 /// Builds one tween (root level when `into` is `None`, else a child of the
 /// timeline `into` at `position`). Returns the new animation.
 fn build_tween(
@@ -1759,8 +1775,24 @@ fn build_tween(
     if !driver_in_place(vm.cx_mut()) {
         return Err(REENTERED.into());
     }
+    let parsed = parse_tween(vm, verb, targets, vars, from_vars, into)?;
+    let sources = collect_tween_sources(vm, vm_id, &parsed)?;
+    with_vm_tweens(vm.cx_mut(), vm_id, |cx, vt| {
+        commit_tween(cx, vt, parsed, &sources)
+    })
+    .ok_or_else(|| REENTERED.into())
+}
+
+fn parse_tween(
+    vm: &mut ScriptVm,
+    verb: Verb,
+    targets: ScriptValue,
+    vars: ScriptValue,
+    from_vars: ScriptValue,
+    into: Option<(TweenId, ScriptValue)>,
+) -> Parse<ParsedTween> {
     let uids = parse_targets(vm, targets)?;
-    let mut spec = parse_tween_vars(vm, vars)?;
+    let spec = parse_tween_vars(vm, vars)?;
     if spec.path.is_some() && verb != Verb::To {
         return Err("motion_path works with to()".into());
     }
@@ -1806,31 +1838,50 @@ fn build_tween(
         }
         starts.push(start);
     }
+    Ok(ParsedTween {
+        verb,
+        uids,
+        spec,
+        starts,
+        timeline: into.map(|(id, _)| id),
+        position,
+    })
+}
+
+impl ParsedTween {
     // Which props need the widget's current value: to, from (its end is the
     // current value) and a relative set. An absolute set carries its value
     // as an explicit start too (it renders when its time comes, and never
     // counts as unseeded), a from_to its own start.
     // A motion path reads the widget's x / y (/ z) only to align its start
     // on them (align @start); its rotation never.
-    let path_align = spec
-        .path
-        .as_ref()
-        .is_some_and(|p| p.align == PathAlign::Start);
-    let needs_current = |p: &PProp| match p.role {
-        PRole::Value => match verb {
-            Verb::To | Verb::From => true,
-            Verb::Set => matches!(p.val, PVal::Rel(_)),
-            Verb::FromTo => false,
-        },
-        PRole::PathX | PRole::PathY | PRole::PathZ => path_align,
-        PRole::PathRot => false,
-    };
+    fn needs_current(&self, prop: &PProp) -> bool {
+        match prop.role {
+            PRole::Value => match self.verb {
+                Verb::To | Verb::From => true,
+                Verb::Set => matches!(prop.val, PVal::Rel(_)),
+                Verb::FromTo => false,
+            },
+            PRole::PathX | PRole::PathY | PRole::PathZ => self.spec.path.as_ref()
+                .is_some_and(|p| p.align == PathAlign::Start),
+            PRole::PathRot => false,
+        }
+    }
+}
+
+fn collect_tween_sources(
+    vm: &mut ScriptVm,
+    vm_id: SplashVmId,
+    parsed: &ParsedTween,
+) -> Parse<TweenSources> {
+    let uids = &parsed.uids;
+    let spec = &parsed.spec;
     // The widgets, each built by this VM: a source in another heap (a
     // Splash isolate's widget seen from its host, the host-built Splash seen
     // from its isolate) is not this script's to animate, nor to read.
     let own_heap = vm.heap_key();
     let mut widgets = Vec::with_capacity(uids.len());
-    for uid in &uids {
+    for uid in uids {
         let w = vm.cx().widget_tree().widget(*uid);
         let key = w.script_source_heap_key();
         if key != 0 && key != own_heap {
@@ -1862,20 +1913,33 @@ fn build_tween(
     let mut seeds: Vec<Option<TweenValue>> = vec![None; uids.len() * n];
     for (ti, w) in widgets.iter().enumerate() {
         for (pi, p) in spec.props.iter().enumerate() {
-            if known[ti * n + pi].is_none() && needs_current(p) {
+            if known[ti * n + pi].is_none() && parsed.needs_current(p) {
                 seeds[ti * n + pi] = source_value(vm, w, p.path());
             }
         }
     }
-    if into.is_none() {
+    Ok(TweenSources { widgets, known, seeds })
+}
+
+fn commit_tween(
+    cx: &mut Cx,
+    vt: &mut VmTweens,
+    mut parsed: ParsedTween,
+    sources: &TweenSources,
+) -> TweenId {
+    let TweenSources { widgets, known, seeds } = sources;
+    let uids = &parsed.uids;
+    let verb = parsed.verb;
+    let n = parsed.spec.props.len();
+    if parsed.timeline.is_none() {
         // GSAP keeps an animation while script holds it: `h.restart()` after
         // it completed works. The orphan finaliser frees it once the handle
         // is collected.
-        spec.opts.keep = spec.opts.keep.or(Some(true));
+        parsed.spec.opts.keep = parsed.spec.opts.keep.or(Some(true));
     }
     // The motion path: its geometry goes to the engine inside the build, its
     // y key and options ride on the PathX prop.
-    let path = spec.path.as_mut().map(|ps| {
+    let path = parsed.spec.path.as_mut().map(|ps| {
         let mut o = PathOpts::new()
             .span(ps.start, ps.end)
             .offset3(ps.offset[0], ps.offset[1], ps.offset[2])
@@ -1893,154 +1957,150 @@ fn build_tween(
         }
         (std::mem::take(&mut ps.geom), prop_path(ps.y.ids()), o)
     });
-    let cx = vm.cx_mut();
-    let built = with_vm_tweens(cx, vm_id, |cx, vt| {
-        // Held by this call until the build is done: the tweens that follow
-        // it keep it alive after that, and free it with them.
-        let path = path.map(|(geom, y, o)| (vt.host.engine.add_path(geom), y, o));
-        let mut tix = Vec::with_capacity(uids.len());
-        let mut tids = Vec::with_capacity(uids.len());
-        for (ti, uid) in uids.iter().enumerate() {
-            let ix = vt.target(*uid, &widgets[ti]);
-            tix.push(ix);
-            tids.push(vt.targets[ix].tid);
-        }
-        let mut props = Vec::with_capacity(n);
-        for (pi, p) in spec.props.iter().enumerate() {
-            let key = p.key();
-            // One kind per property: a known slot's, unless the value has
-            // more lanes (a colour over a slot that held a number would be
-            // cut to grey), else the value's own.
-            let own = match (p.val, starts[pi]) {
-                (_, Some(a)) => a.kind(),
-                (PVal::Abs(v), None) => v.kind(),
-                (PVal::Rel(_), None) => ValueKind::F64,
-            };
-            let kind = match (0..uids.len()).find_map(|ti| known[ti * n + pi]) {
-                // A path writes plain numbers: a slot of another kind is
-                // converted below.
-                _ if p.role != PRole::Value => ValueKind::F64,
-                Some(k) if lanes(k) >= lanes(own) => k,
-                _ => own,
-            };
-            for (ti, tid) in tids.iter().enumerate() {
-                let t = &mut vt.targets[tix[ti]];
-                if !t.keys.iter().any(|k| k.key == key) {
-                    t.keys.push(KeyPath {
-                        key,
-                        path: p.path,
-                        len: p.len,
-                    });
-                    if p.len > 1 {
-                        vt.host.bind_path(*tid, key, p.path());
-                    }
-                }
-                match known[ti * n + pi] {
-                    Some(k) if k != kind => {
-                        // A slot of another kind (a colour animated as a vec4
-                        // elsewhere): convert it in place.
-                        if let Some(cur) = vt.host.get(*tid, key) {
-                            vt.host.seed(*tid, key, coerce(cur, kind));
-                        }
-                    }
-                    Some(_) => {}
-                    None => {
-                        if let Some(s) = seeds[ti * n + pi] {
-                            vt.host.seed(*tid, key, coerce(s, kind));
-                        } else if needs_current(p) {
-                            let uid = uids[ti];
-                            if cfg!(debug_assertions) && !vt.warned.contains(&(uid, key)) {
-                                vt.warned.push((uid, key));
-                                let hint = if p.role == PRole::Value {
-                                    "use from_to"
-                                } else {
-                                    "motion_path align @start cannot align on it"
-                                };
-                                log!(
-                                    "tween: {} of widget {:?} has nothing to start from (its DSL source does not set it); {}",
-                                    path_text(p.path()),
-                                    uid,
-                                    hint
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            match (p.role, path) {
-                (PRole::Value, _) => {}
-                // One PropTo::path carries every key of the path.
-                (PRole::PathX, Some((pid, y, o))) => {
-                    props.push(PropTo::path(key, y, pid, o));
-                    continue;
-                }
-                _ => continue,
-            }
-            props.push(match (verb, p.val) {
-                (Verb::FromTo, PVal::Abs(v)) => {
-                    PropTo::from_to(key, coerce(starts[pi].unwrap(), kind), coerce(v, kind))
-                }
-                (Verb::FromTo, PVal::Rel(dv)) => PropTo {
-                    key,
-                    from: Some(coerce(starts[pi].unwrap(), kind)),
-                    to: End::By(coerce(TweenValue::F64(dv), kind)),
-                    snap: 0.0,
-                },
-                (Verb::From, PVal::Abs(v)) => PropTo::from(key, coerce(v, kind)),
-                (Verb::Set, PVal::Abs(v)) => PropTo::from_to(key, coerce(v, kind), coerce(v, kind)),
-                (_, PVal::Abs(v)) => PropTo::to(key, coerce(v, kind)),
-                (_, PVal::Rel(dv)) => PropTo::by(key, coerce(TweenValue::F64(dv), kind)),
-            });
-        }
-        let t = Targets::List(&tids);
-        let o = spec.opts;
-        let id = match into {
-            None => match verb {
-                Verb::To => vt.host.to(cx, t, &props, o),
-                Verb::From => vt.host.from(cx, t, &props, o),
-                Verb::FromTo => vt.host.from_to(cx, t, &props, o),
-                // GSAP set: a zero-duration tween, applied at once unless it
-                // has a delay.
-                Verb::Set => {
-                    let at_once = o.delay.unwrap_or(0.0) <= 0.0;
-                    let o = TweenOpts {
-                        immediate_render: o.immediate_render.or(Some(at_once)),
-                        ..o
-                    };
-                    vt.host.tween(cx, t, &props, o.duration(0.0).repeat(0))
-                }
-            },
-            Some((tl, _)) => {
-                {
-                    let mut b = vt.host.tl(tl);
-                    match verb {
-                        Verb::To => b.to(t, &props, o, position),
-                        Verb::From => b.from(t, &props, o, position),
-                        Verb::FromTo => b.from_to(t, &props, o, position),
-                        Verb::Set => b.set(t, &props, o, position),
-                    };
-                }
-                let child = vt.host.tl(tl).last();
-                // Arms the host's frame: the timeline may be playing.
-                let _ = vt.host.control(cx, tl);
-                child
-            }
+    // Held by this call until the build is done: the tweens that follow
+    // it keep it alive after that, and free it with them.
+    let path = path.map(|(geom, y, o)| (vt.host.engine.add_path(geom), y, o));
+    let mut tix = Vec::with_capacity(uids.len());
+    let mut tids = Vec::with_capacity(uids.len());
+    for (ti, uid) in uids.iter().enumerate() {
+        let ix = vt.target(*uid, &widgets[ti]);
+        tix.push(ix);
+        tids.push(vt.targets[ix].tid);
+    }
+    let mut props = Vec::with_capacity(n);
+    for (pi, p) in parsed.spec.props.iter().enumerate() {
+        let key = p.key();
+        // One kind per property: a known slot's, unless the value has
+        // more lanes (a colour over a slot that held a number would be
+        // cut to grey), else the value's own.
+        let own = match (p.val, parsed.starts[pi]) {
+            (_, Some(a)) => a.kind(),
+            (PVal::Abs(v), None) => v.kind(),
+            (PVal::Rel(_), None) => ValueKind::F64,
         };
-        if let Some((pid, _, _)) = path {
-            vt.host.engine.release_path(pid);
-        }
-        // The root animation these targets belong to (a timeline's for a
-        // child), so it can go with its widgets.
-        vt.add_root_targets(into.map_or(id, |(tl, _)| tl), &tids);
-        // A stale timeline builds nothing: no closure is kept for it.
-        if vt.reachable(id) {
-            for (kind, f) in spec.cbs {
-                vt.callbacks.push(Callback { id, kind, f });
+        let kind = match (0..uids.len()).find_map(|ti| known[ti * n + pi]) {
+            // A path writes plain numbers: a slot of another kind is
+            // converted below.
+            _ if p.role != PRole::Value => ValueKind::F64,
+            Some(k) if lanes(k) >= lanes(own) => k,
+            _ => own,
+        };
+        for (ti, tid) in tids.iter().enumerate() {
+            let t = &mut vt.targets[tix[ti]];
+            if !t.keys.iter().any(|k| k.key == key) {
+                t.keys.push(KeyPath {
+                    key,
+                    path: p.path,
+                    len: p.len,
+                });
+                if p.len > 1 {
+                    vt.host.bind_path(*tid, key, p.path());
+                }
+            }
+            match known[ti * n + pi] {
+                Some(k) if k != kind => {
+                    // A slot of another kind (a colour animated as a vec4
+                    // elsewhere): convert it in place.
+                    if let Some(cur) = vt.host.get(*tid, key) {
+                        vt.host.seed(*tid, key, coerce(cur, kind));
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    if let Some(s) = seeds[ti * n + pi] {
+                        vt.host.seed(*tid, key, coerce(s, kind));
+                    } else if parsed.needs_current(p) {
+                        let uid = uids[ti];
+                        if cfg!(debug_assertions) && !vt.warned.contains(&(uid, key)) {
+                            vt.warned.push((uid, key));
+                            let hint = if p.role == PRole::Value {
+                                "use from_to"
+                            } else {
+                                "motion_path align @start cannot align on it"
+                            };
+                            log!(
+                                "tween: {} of widget {:?} has nothing to start from (its DSL source does not set it); {}",
+                                path_text(p.path()),
+                                uid,
+                                hint
+                            );
+                        }
+                    }
+                }
             }
         }
-        id
-    });
-    built.ok_or_else(|| REENTERED.into())
+        match (p.role, path) {
+            (PRole::Value, _) => {}
+            // One PropTo::path carries every key of the path.
+            (PRole::PathX, Some((pid, y, o))) => {
+                props.push(PropTo::path(key, y, pid, o));
+                continue;
+            }
+            _ => continue,
+        }
+        props.push(match (verb, p.val) {
+            (Verb::FromTo, PVal::Abs(v)) => {
+                PropTo::from_to(key, coerce(parsed.starts[pi].unwrap(), kind), coerce(v, kind))
+            }
+            (Verb::FromTo, PVal::Rel(dv)) => PropTo {
+                key,
+                from: Some(coerce(parsed.starts[pi].unwrap(), kind)),
+                to: End::By(coerce(TweenValue::F64(dv), kind)),
+                snap: 0.0,
+            },
+            (Verb::From, PVal::Abs(v)) => PropTo::from(key, coerce(v, kind)),
+            (Verb::Set, PVal::Abs(v)) => PropTo::from_to(key, coerce(v, kind), coerce(v, kind)),
+            (_, PVal::Abs(v)) => PropTo::to(key, coerce(v, kind)),
+            (_, PVal::Rel(dv)) => PropTo::by(key, coerce(TweenValue::F64(dv), kind)),
+        });
+    }
+    let t = Targets::List(&tids);
+    let o = parsed.spec.opts;
+    let id = match parsed.timeline {
+        None => match verb {
+            Verb::To => vt.host.to(cx, t, &props, o),
+            Verb::From => vt.host.from(cx, t, &props, o),
+            Verb::FromTo => vt.host.from_to(cx, t, &props, o),
+            // GSAP set: a zero-duration tween, applied at once unless it
+            // has a delay.
+            Verb::Set => {
+                let at_once = o.delay.unwrap_or(0.0) <= 0.0;
+                let o = TweenOpts {
+                    immediate_render: o.immediate_render.or(Some(at_once)),
+                    ..o
+                };
+                vt.host.tween(cx, t, &props, o.duration(0.0).repeat(0))
+            }
+        },
+        Some(tl) => {
+            {
+                let mut b = vt.host.tl(tl);
+                match verb {
+                    Verb::To => b.to(t, &props, o, parsed.position),
+                    Verb::From => b.from(t, &props, o, parsed.position),
+                    Verb::FromTo => b.from_to(t, &props, o, parsed.position),
+                    Verb::Set => b.set(t, &props, o, parsed.position),
+                };
+            }
+            let child = vt.host.tl(tl).last();
+            // Arms the host's frame: the timeline may be playing.
+            let _ = vt.host.control(cx, tl);
+            child
+        }
+    };
+    if let Some((pid, _, _)) = path {
+        vt.host.engine.release_path(pid);
+    }
+    // The root animation these targets belong to (a timeline's for a
+    // child), so it can go with its widgets.
+    vt.add_root_targets(parsed.timeline.unwrap_or(id), &tids);
+    // A stale timeline builds nothing: no closure is kept for it.
+    if vt.reachable(id) {
+        for (kind, f) in parsed.spec.cbs {
+            vt.callbacks.push(Callback { id, kind, f });
+        }
+    }
+    id
 }
 
 /// The error of a native reached while the driver is out of the global
@@ -2092,220 +2152,228 @@ pub fn script_mod(vm: &mut ScriptVm) {
         return;
     }
     let tween = vm.new_module(id!(tween));
-    for (name, verb) in [
-        (id_lut!(to), Verb::To),
-        (id_lut!(from), Verb::From),
-        (id_lut!(set), Verb::Set),
-    ] {
-        vm.add_method(
-            tween,
-            name,
-            script_args_def!(targets = NIL, vars = NIL),
-            move |vm, args| root_build(vm, args, verb),
-        );
-    }
-    vm.add_method(
+    let build_args = script_args_def!(targets = NIL, vars = NIL);
+    vm.add_method_fn(tween, id_lut!(to), build_args, method_to);
+    vm.add_method_fn(tween, id_lut!(from), build_args, method_from);
+    vm.add_method_fn(tween, id_lut!(set), build_args, method_set);
+    vm.add_method_fn(
         tween,
         id_lut!(from_to),
         script_args_def!(targets = NIL, from_vars = NIL, vars = NIL),
-        |vm, args| root_build(vm, args, Verb::FromTo),
+        method_from_to,
     );
-    vm.add_method(
-        tween,
-        id_lut!(timeline),
-        script_args_def!(vars = NIL),
-        |vm, args| {
-            let vars = script_value!(vm, args.vars);
-            let (opts, cbs) = match parse_timeline_vars(vm, vars) {
-                Ok(v) => v,
-                Err(e) => return err(vm, e),
-            };
-            let vm_id = current_splash_vm_id(vm.cx_mut());
-            let id = with_vm_tweens(vm.cx_mut(), vm_id, |cx, vt| {
-                let id = vt.host.timeline(opts);
-                // GSAP timelines play at once unless paused: arm the frame.
-                let _ = vt.host.control(cx, id);
-                vt.add_root_targets(id, &[]);
-                for (kind, f) in cbs {
-                    vt.callbacks.push(Callback { id, kind, f });
-                }
-                id
-            });
-            match id {
-                Some(id) => mint(vm, id, true),
-                None => err(vm, REENTERED.into()),
-            }
-        },
-    );
-    vm.add_method(
+    vm.add_method_fn(tween, id_lut!(timeline), script_args_def!(vars = NIL), method_timeline);
+    vm.add_method_fn(
         tween,
         id_lut!(kill_tweens_of),
         script_args_def!(targets = NIL, props = NIL),
-        |vm, args| {
-            let targets = script_value!(vm, args.targets);
-            let props = script_value!(vm, args.props);
-            let (uids, keys) = match parse_targets(vm, targets)
-                .and_then(|u| parse_keys(vm, props).map(|k| (u, k)))
-            {
-                Ok(v) => v,
-                Err(e) => return err(vm, e),
-            };
-            let vm_id = current_splash_vm_id(vm.cx_mut());
-            let done = with_vm_tweens(vm.cx_mut(), vm_id, |cx, vt| {
-                let tids: Vec<TargetId> = uids
-                    .iter()
-                    .filter_map(|uid| vt.target_ix(*uid).map(|i| vt.targets[i].tid))
-                    .collect();
-                if !tids.is_empty() {
-                    vt.host.kill_of(cx, Targets::List(&tids), keys.as_deref());
-                    vt.release(cx);
-                }
-            });
-            match done {
-                Some(()) => NIL,
-                None => err(vm, REENTERED.into()),
-            }
-        },
+        method_kill_tweens_of,
     );
-    vm.add_method(
+    vm.add_method_fn(
         tween,
         id_lut!(clear_props),
         script_args_def!(targets = NIL, props = NIL),
-        |vm, args| {
-            let targets = script_value!(vm, args.targets);
-            let props = script_value!(vm, args.props);
-            // nil, true or "all": every key the tween layer holds.
-            let all = props.is_nil()
-                || props.as_bool() == Some(true)
-                || string_of(vm, props).is_some_and(|s| s.trim() == "all");
-            let (uids, keys) = match parse_targets(vm, targets).and_then(|u| {
-                if all {
-                    Ok((u, None))
-                } else {
-                    parse_keys(vm, props).map(|k| (u, k))
-                }
-            }) {
-                Ok(v) => v,
-                Err(e) => return err(vm, e),
-            };
-            let vm_id = current_splash_vm_id(vm.cx_mut());
-            let done = with_vm_tweens(vm.cx_mut(), vm_id, |cx, vt| {
-                for uid in &uids {
-                    let Some(ix) = vt.target_ix(*uid) else {
-                        continue;
-                    };
-                    let t = &mut vt.targets[ix];
-                    let cleared: Vec<KeyPath> = t
-                        .keys
-                        .iter()
-                        .filter(|k| keys.as_ref().map_or(true, |ks| ks.contains(&k.key)))
-                        .copied()
-                        .collect();
-                    if cleared.is_empty() {
-                        continue;
-                    }
-                    t.keys.retain(|k| !cleared.iter().any(|c| c.key == k.key));
-                    let (tid, weak) = (t.tid, t.weak.clone());
-                    let ks: Vec<PropKey> = cleared.iter().map(|k| k.key).collect();
-                    vt.host.forget_props(cx, tid, &ks);
-                    vt.warned.retain(|(u, k)| !(u == uid && ks.contains(k)));
-                    vt.restores.push(Restore {
-                        uid: *uid,
-                        weak,
-                        paths: cleared,
-                    });
-                }
-                vt.release(cx);
-            });
-            match done {
-                Some(()) => NIL,
-                None => err(vm, REENTERED.into()),
-            }
-        },
+        method_clear_props,
     );
-    vm.add_method(
+    vm.add_method_fn(
         tween,
         id_lut!(is_tweening),
         script_args_def!(target = NIL),
-        |vm, args| {
-            let target = script_value!(vm, args.target);
-            let Some(uid) = ui_handle_uid(vm, target) else {
-                return err(vm, "is_tweening takes a ui handle".into());
-            };
-            let vm_id = current_splash_vm_id(vm.cx_mut());
-            let d = vm.cx_mut().global::<ScriptTweenDriver>();
-            let Some(vt) = d.vms.iter().find(|v| v.vm_id == vm_id) else {
-                return false.into();
-            };
-            vt.target_ix(uid)
-                .is_some_and(|i| vt.host.engine.is_tweening(vt.targets[i].tid))
-                .into()
-        },
+        method_is_tweening,
     );
-    vm.add_method(
-        tween,
-        id_lut!(ticker),
-        script_args_def!(vars = NIL),
-        |vm, args| {
-            let vars = script_value!(vm, args.vars);
-            if let Some(obj) = vars.as_object() {
-                let entries = own_entries(vm, obj);
-                if !entries.is_empty() {
-                    // The ticker is app-wide: a mini-app must not pause, slow
-                    // or reduce the motion of its host.
-                    if current_splash_vm_id(vm.cx_mut()) != MAIN_SPLASH_VM_ID {
-                        return err(
-                            vm,
-                            "the ticker is app-wide: a Splash isolate may read tween.ticker(), not change it"
-                                .into(),
-                        );
-                    }
-                    let (mut scale, mut paused, mut reduced, mut lag) = (None, None, None, None);
-                    for (key, v) in entries {
-                        let r = match key {
-                            live_id!(time_scale) => number(v, key).map(|n| scale = Some(n)),
-                            live_id!(paused) => boolean(v, key).map(|b| paused = Some(b)),
-                            live_id!(reduced_motion) => {
-                                boolean(v, key).map(|b| reduced = Some(b))
-                            }
-                            live_id!(lag_smoothing) => parse_lag(vm, v).map(|l| lag = Some(l)),
-                            _ => Err(format!(
-                                "ticker takes time_scale, paused, reduced_motion, lag_smoothing; {key} is not one"
-                            )),
-                        };
-                        if let Err(e) = r {
-                            return err(vm, e);
-                        }
-                    }
-                    set_tween_ticker(vm.cx_mut(), |t| {
-                        if let Some(s) = scale {
-                            t.time_scale = s.max(0.0);
-                        }
-                        if let Some(p) = paused {
-                            t.paused = p;
-                        }
-                        if let Some(r) = reduced {
-                            t.reduced_motion = r;
-                        }
-                        if let Some(l) = lag {
-                            t.lag = l;
-                        }
-                    });
-                }
-            } else if !vars.is_nil() {
+    vm.add_method_fn(tween, id_lut!(ticker), script_args_def!(vars = NIL), method_ticker);
+}
+
+fn method_to(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    root_build(vm, args, Verb::To)
+}
+
+fn method_from(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    root_build(vm, args, Verb::From)
+}
+
+fn method_set(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    root_build(vm, args, Verb::Set)
+}
+
+fn method_from_to(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    root_build(vm, args, Verb::FromTo)
+}
+
+fn method_timeline(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    let vars = script_value!(vm, args.vars);
+    let (opts, cbs) = match parse_timeline_vars(vm, vars) {
+        Ok(v) => v,
+        Err(e) => return err(vm, e),
+    };
+    let vm_id = current_splash_vm_id(vm.cx_mut());
+    let id = with_vm_tweens(vm.cx_mut(), vm_id, |cx, vt| {
+        let id = vt.host.timeline(opts);
+        // GSAP timelines play at once unless paused: arm the frame.
+        let _ = vt.host.control(cx, id);
+        vt.add_root_targets(id, &[]);
+        for (kind, f) in cbs {
+            vt.callbacks.push(Callback { id, kind, f });
+        }
+        id
+    });
+    match id {
+        Some(id) => mint(vm, id, true),
+        None => err(vm, REENTERED.into()),
+    }
+}
+
+fn method_kill_tweens_of(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    let targets = script_value!(vm, args.targets);
+    let props = script_value!(vm, args.props);
+    let (uids, keys) = match parse_targets(vm, targets)
+        .and_then(|u| parse_keys(vm, props).map(|k| (u, k)))
+    {
+        Ok(v) => v,
+        Err(e) => return err(vm, e),
+    };
+    let vm_id = current_splash_vm_id(vm.cx_mut());
+    let done = with_vm_tweens(vm.cx_mut(), vm_id, |cx, vt| {
+        let tids: Vec<TargetId> = uids
+            .iter()
+            .filter_map(|uid| vt.target_ix(*uid).map(|i| vt.targets[i].tid))
+            .collect();
+        if !tids.is_empty() {
+            vt.host.kill_of(cx, Targets::List(&tids), keys.as_deref());
+            vt.release(cx);
+        }
+    });
+    match done {
+        Some(()) => NIL,
+        None => err(vm, REENTERED.into()),
+    }
+}
+
+fn method_clear_props(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    let targets = script_value!(vm, args.targets);
+    let props = script_value!(vm, args.props);
+    // nil, true or "all": every key the tween layer holds.
+    let all = props.is_nil()
+        || props.as_bool() == Some(true)
+        || string_of(vm, props).is_some_and(|s| s.trim() == "all");
+    let (uids, keys) = match parse_targets(vm, targets).and_then(|u| {
+        if all {
+            Ok((u, None))
+        } else {
+            parse_keys(vm, props).map(|k| (u, k))
+        }
+    }) {
+        Ok(v) => v,
+        Err(e) => return err(vm, e),
+    };
+    let vm_id = current_splash_vm_id(vm.cx_mut());
+    let done = with_vm_tweens(vm.cx_mut(), vm_id, |cx, vt| {
+        for uid in &uids {
+            let Some(ix) = vt.target_ix(*uid) else {
+                continue;
+            };
+            let t = &mut vt.targets[ix];
+            let cleared: Vec<KeyPath> = t
+                .keys
+                .iter()
+                .filter(|k| keys.as_ref().map_or(true, |ks| ks.contains(&k.key)))
+                .copied()
+                .collect();
+            if cleared.is_empty() {
+                continue;
+            }
+            t.keys.retain(|k| !cleared.iter().any(|c| c.key == k.key));
+            let (tid, weak) = (t.tid, t.weak.clone());
+            let ks: Vec<PropKey> = cleared.iter().map(|k| k.key).collect();
+            vt.host.forget_props(cx, tid, &ks);
+            vt.warned.retain(|(u, k)| !(u == uid && ks.contains(k)));
+            vt.restores.push(Restore {
+                uid: *uid,
+                weak,
+                paths: cleared,
+            });
+        }
+        vt.release(cx);
+    });
+    match done {
+        Some(()) => NIL,
+        None => err(vm, REENTERED.into()),
+    }
+}
+
+fn method_is_tweening(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    let target = script_value!(vm, args.target);
+    let Some(uid) = ui_handle_uid(vm, target) else {
+        return err(vm, "is_tweening takes a ui handle".into());
+    };
+    let vm_id = current_splash_vm_id(vm.cx_mut());
+    let d = vm.cx_mut().global::<ScriptTweenDriver>();
+    let Some(vt) = d.vms.iter().find(|v| v.vm_id == vm_id) else {
+        return false.into();
+    };
+    vt.target_ix(uid)
+        .is_some_and(|i| vt.host.engine.is_tweening(vt.targets[i].tid))
+        .into()
+}
+
+fn method_ticker(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    let vars = script_value!(vm, args.vars);
+    if let Some(obj) = vars.as_object() {
+        let entries = own_entries(vm, obj);
+        if !entries.is_empty() {
+            // The ticker is app-wide: a mini-app must not pause, slow
+            // or reduce the motion of its host.
+            if current_splash_vm_id(vm.cx_mut()) != MAIN_SPLASH_VM_ID {
                 return err(
                     vm,
-                    "ticker takes {time_scale, paused, reduced_motion, lag_smoothing}".into(),
+                    "the ticker is app-wide: a Splash isolate may read tween.ticker(), not change it"
+                        .into(),
                 );
             }
-            let t = tween_ticker(vm.cx_mut());
-            let obj = vm.new_object();
-            vm.set_value_def(obj, id!(time_scale), t.time_scale);
-            vm.set_value_def(obj, id!(paused), t.paused);
-            vm.set_value_def(obj, id!(reduced_motion), t.reduced_motion);
-            obj.into()
-        },
-    );
+            let (mut scale, mut paused, mut reduced, mut lag) = (None, None, None, None);
+            for (key, v) in entries {
+                let r = match key {
+                    live_id!(time_scale) => number(v, key).map(|n| scale = Some(n)),
+                    live_id!(paused) => boolean(v, key).map(|b| paused = Some(b)),
+                    live_id!(reduced_motion) => {
+                        boolean(v, key).map(|b| reduced = Some(b))
+                    }
+                    live_id!(lag_smoothing) => parse_lag(vm, v).map(|l| lag = Some(l)),
+                    _ => Err(format!(
+                        "ticker takes time_scale, paused, reduced_motion, lag_smoothing; {key} is not one"
+                    )),
+                };
+                if let Err(e) = r {
+                    return err(vm, e);
+                }
+            }
+            set_tween_ticker(vm.cx_mut(), |t| {
+                if let Some(s) = scale {
+                    t.time_scale = s.max(0.0);
+                }
+                if let Some(p) = paused {
+                    t.paused = p;
+                }
+                if let Some(r) = reduced {
+                    t.reduced_motion = r;
+                }
+                if let Some(l) = lag {
+                    t.lag = l;
+                }
+            });
+        }
+    } else if !vars.is_nil() {
+        return err(
+            vm,
+            "ticker takes {time_scale, paused, reduced_motion, lag_smoothing}".into(),
+        );
+    }
+    let t = tween_ticker(vm.cx_mut());
+    let obj = vm.new_object();
+    vm.set_value_def(obj, id!(time_scale), t.time_scale);
+    vm.set_value_def(obj, id!(paused), t.paused);
+    vm.set_value_def(obj, id!(reduced_motion), t.reduced_motion);
+    obj.into()
 }
 
 /// `lag_smoothing`, in seconds (GSAP takes milliseconds): a number caps
@@ -2514,57 +2582,45 @@ fn set_callback(vm: &mut ScriptVm, args: ScriptObject, kind: CbKind) -> ScriptVa
 
 /// A number getter/setter pair (`tl.time()`, `tl.time(1.5)`), with the
 /// `suppress_events` default GSAP gives that method.
-type NumGet = fn(&AnimRef) -> f64;
-type NumSet = fn(&mut AnimMut, f64, Emit);
-
-fn add_number_prop(
+fn number_prop(
     vm: &mut ScriptVm,
-    ty: ScriptHandleType,
+    args: ScriptObject,
     name: LiveId,
-    get: NumGet,
-    set: NumSet,
+    get: fn(&AnimRef) -> f64,
+    set: fn(&mut AnimMut, f64, Emit),
     suppress_by_default: bool,
-) {
-    vm.add_handle_method(
-        ty,
-        name,
-        script_args_def!(value = NIL, suppress_events = NIL),
-        move |vm, args| {
-            let v = script_value!(vm, args.value);
-            if v.is_nil() {
-                return getter(vm, args, |h, id| get(&h.engine.anim_ref(id)).into());
-            }
-            let x = match number(v, name) {
-                Ok(x) => x,
-                Err(e) => return err(vm, e),
-            };
-            let ev = emit(script_value!(vm, args.suppress_events), suppress_by_default);
-            control(vm, args, |cx, host, id| {
-                set(&mut host.control(cx, id), x, ev)
-            })
-        },
-    );
+) -> ScriptValue {
+    let v = script_value!(vm, args.value);
+    if v.is_nil() {
+        return getter(vm, args, |h, id| get(&h.engine.anim_ref(id)).into());
+    }
+    let x = match number(v, name) {
+        Ok(x) => x,
+        Err(e) => return err(vm, e),
+    };
+    let ev = emit(script_value!(vm, args.suppress_events), suppress_by_default);
+    control(vm, args, |cx, host, id| {
+        set(&mut host.control(cx, id), x, ev)
+    })
 }
 
 /// A flag getter/setter pair (`tl.paused()`, `tl.paused(true)`).
-fn add_flag_prop(
+fn flag_prop(
     vm: &mut ScriptVm,
-    ty: ScriptHandleType,
+    args: ScriptObject,
     name: LiveId,
     get: fn(&AnimRef) -> bool,
     set: fn(&mut AnimMut, bool),
-) {
-    vm.add_handle_method(ty, name, script_args_def!(value = NIL), move |vm, args| {
-        let v = script_value!(vm, args.value);
-        if v.is_nil() {
-            return getter(vm, args, |h, id| get(&h.engine.anim_ref(id)).into());
-        }
-        let b = match boolean(v, name) {
-            Ok(b) => b,
-            Err(e) => return err(vm, e),
-        };
-        control(vm, args, |cx, host, id| set(&mut host.control(cx, id), b))
-    });
+) -> ScriptValue {
+    let v = script_value!(vm, args.value);
+    if v.is_nil() {
+        return getter(vm, args, |h, id| get(&h.engine.anim_ref(id)).into());
+    }
+    let b = match boolean(v, name) {
+        Ok(b) => b,
+        Err(e) => return err(vm, e),
+    };
+    control(vm, args, |cx, host, id| set(&mut host.control(cx, id), b))
 }
 
 /// An optional seek argument (`play(from)`, `pause(at)`, `reverse(from)`).
@@ -2580,297 +2636,344 @@ fn register_handle_type(vm: &mut ScriptVm) -> ScriptHandleType {
 
     // Building (timelines): to / from / set take (targets, vars, position),
     // from_to (targets, from_vars, vars, position).
-    for (name, verb) in [
-        (id_lut!(to), Verb::To),
-        (id_lut!(from), Verb::From),
-        (id_lut!(set), Verb::Set),
-    ] {
-        vm.add_handle_method(
-            ty,
-            name,
-            script_args_def!(targets = NIL, vars = NIL, position = NIL),
-            move |vm, args| tl_build(vm, args, verb),
-        );
-    }
-    vm.add_handle_method(
+    let build_args = script_args_def!(targets = NIL, vars = NIL, position = NIL);
+    vm.add_handle_method_fn(ty, id_lut!(to), build_args, handle_to);
+    vm.add_handle_method_fn(ty, id_lut!(from), build_args, handle_from);
+    vm.add_handle_method_fn(ty, id_lut!(set), build_args, handle_set);
+    vm.add_handle_method_fn(
         ty,
         id_lut!(from_to),
         script_args_def!(targets = NIL, from_vars = NIL, vars = NIL, position = NIL),
-        |vm, args| tl_build(vm, args, Verb::FromTo),
+        handle_from_to,
     );
-    vm.add_handle_method(
+    vm.add_handle_method_fn(
         ty,
         id_lut!(add_label),
         script_args_def!(label = NIL, position = NIL),
-        |vm, args| {
-            let r = match timeline_recv(vm, args) {
-                Ok(r) => r,
-                Err(e) => return e,
-            };
-            let label = script_value!(vm, args.label);
-            let position = script_value!(vm, args.position);
-            let (tag, pos) = match parse_tag(vm, label)
-                .and_then(|t| parse_position(vm, position).map(|p| (t, p)))
-            {
-                Ok(v) => v,
-                Err(e) => return err(vm, e),
-            };
-            match with_vm_tweens(vm.cx_mut(), r.vm_id, |_, vt| {
-                vt.host.tl(r.id).add_label(tag, pos);
-            }) {
-                Some(()) => this(vm, args),
-                None => err(vm, REENTERED.into()),
-            }
-        },
+        handle_add_label,
     );
     // call(fn, position) and add_pause(position, fn?): the closure is found
     // by a minted tag when the playhead crosses the marker.
-    vm.add_handle_method(
+    vm.add_handle_method_fn(
         ty,
         id_lut!(call),
         script_args_def!(callback = NIL, position = NIL),
-        |vm, args| {
-            let callback = script_value!(vm, args.callback);
-            let position = script_value!(vm, args.position);
-            add_marker(vm, args, callback, position, false)
-        },
+        handle_call,
     );
-    vm.add_handle_method(
+    vm.add_handle_method_fn(
         ty,
         id_lut!(add_pause),
         script_args_def!(position = NIL, callback = NIL),
-        |vm, args| {
-            let callback = script_value!(vm, args.callback);
-            let position = script_value!(vm, args.position);
-            add_marker(vm, args, callback, position, true)
-        },
+        handle_add_pause,
     );
 
     // Playback
-    vm.add_handle_method(
-        ty,
-        id_lut!(play),
-        script_args_def!(from = NIL),
-        |vm, args| {
-            let from = script_value!(vm, args.from);
-            let at = match opt_seek(vm, from) {
-                Ok(at) => at,
-                Err(e) => return e,
-            };
-            control(vm, args, |cx, host, id| match at {
-                Some(s) => {
-                    host.control(cx, id).play_from(s, Emit::Suppress);
-                }
-                None => host.play(cx, id),
-            })
-        },
-    );
-    vm.add_handle_method(
-        ty,
-        id_lut!(pause),
-        script_args_def!(at = NIL),
-        |vm, args| {
-            let at = script_value!(vm, args.at);
-            let at = match opt_seek(vm, at) {
-                Ok(at) => at,
-                Err(e) => return e,
-            };
-            control(vm, args, |cx, host, id| {
-                let mut c = host.control(cx, id);
-                match at {
-                    Some(s) => c.pause_at(s, Emit::Suppress),
-                    None => c.pause(),
-                };
-            })
-        },
-    );
-    vm.add_handle_method(ty, id_lut!(resume), script_args_def!(), |vm, args| {
-        control(vm, args, |cx, host, id| {
-            host.control(cx, id).resume();
-        })
-    });
-    vm.add_handle_method(
-        ty,
-        id_lut!(reverse),
-        script_args_def!(from = NIL),
-        |vm, args| {
-            let from = script_value!(vm, args.from);
-            let at = match opt_seek(vm, from) {
-                Ok(at) => at,
-                Err(e) => return e,
-            };
-            control(vm, args, |cx, host, id| {
-                let mut c = host.control(cx, id);
-                match at {
-                    Some(s) => c.reverse_from(Some(s), Emit::Suppress),
-                    None => c.reverse(),
-                };
-            })
-        },
-    );
-    vm.add_handle_method(
+    vm.add_handle_method_fn(ty, id_lut!(play), script_args_def!(from = NIL), handle_play);
+    vm.add_handle_method_fn(ty, id_lut!(pause), script_args_def!(at = NIL), handle_pause);
+    vm.add_handle_method_fn(ty, id_lut!(resume), script_args_def!(), handle_resume);
+    vm.add_handle_method_fn(ty, id_lut!(reverse), script_args_def!(from = NIL), handle_reverse);
+    vm.add_handle_method_fn(
         ty,
         id_lut!(restart),
         script_args_def!(include_delay = NIL, suppress_events = NIL),
-        |vm, args| {
-            let include_delay = script_value!(vm, args.include_delay)
-                .as_bool()
-                .unwrap_or(false);
-            let ev = emit(script_value!(vm, args.suppress_events), true);
-            control(vm, args, |cx, host, id| {
-                host.control(cx, id).restart(include_delay, ev);
-            })
-        },
+        handle_restart,
     );
-    vm.add_handle_method(
+    vm.add_handle_method_fn(
         ty,
         id_lut!(seek),
         script_args_def!(position = NIL, suppress_events = NIL),
-        |vm, args| {
-            let position = script_value!(vm, args.position);
-            let s = match parse_seek(vm, position) {
-                Ok(s) => s,
-                Err(e) => return err(vm, e),
-            };
-            let ev = emit(script_value!(vm, args.suppress_events), true);
-            control(vm, args, |cx, host, id| {
-                host.control(cx, id).seek(s, ev);
-            })
-        },
+        handle_seek,
     );
-    vm.add_handle_method(ty, id_lut!(kill), script_args_def!(), |vm, args| {
-        let Some(r) = recv(vm, args) else {
-            return bad_handle(vm);
-        };
-        // Kill, then release what the animation roots at once (an
-        // Interrupt it queued keeps its closure until it is drained).
-        match with_vm_tweens(vm.cx_mut(), r.vm_id, |cx, vt| {
-            vt.host.kill(cx, r.id);
-            vt.release(cx);
-        }) {
-            Some(()) => this(vm, args),
-            None => err(vm, REENTERED.into()),
-        }
-    });
-    vm.add_handle_method(ty, id_lut!(is_alive), script_args_def!(), |vm, args| {
-        let Some(r) = recv(vm, args) else {
-            return bad_handle(vm);
-        };
-        // After forgetting the widgets that are gone: an animation whose
-        // widgets all went is gone too.
-        with_vm_tweens(vm.cx_mut(), r.vm_id, |_, vt| {
-            vt.host.engine.anim_ref(r.id).is_alive()
-        })
-        .unwrap_or(false)
-        .into()
-    });
+    vm.add_handle_method_fn(ty, id_lut!(kill), script_args_def!(), handle_kill);
+    vm.add_handle_method_fn(ty, id_lut!(is_alive), script_args_def!(), handle_is_alive);
 
     // Getters and setters (GSAP: no argument reads, one argument writes).
     // time / total_time / progress / total_progress fire the crossed
     // callbacks unless told otherwise, as in GSAP.
-    let numbers: [(LiveId, NumGet, NumSet); 4] = [
-        (
-            id_lut!(time),
-            |a| a.time(),
-            |c, x, ev| {
-                c.set_time(x, ev);
-            },
-        ),
-        (
-            id_lut!(total_time),
-            |a| a.total_time(),
-            |c, x, ev| {
-                c.set_total_time(x, ev);
-            },
-        ),
-        (
-            id_lut!(progress),
-            |a| a.progress(),
-            |c, x, ev| {
-                c.set_progress(x, ev);
-            },
-        ),
-        (
-            id_lut!(total_progress),
-            |a| a.total_progress(),
-            |c, x, ev| {
-                c.set_total_progress(x, ev);
-            },
-        ),
-    ];
-    for (name, get, set) in numbers {
-        add_number_prop(vm, ty, name, get, set, false);
-    }
-    add_number_prop(
-        vm,
-        ty,
-        id_lut!(time_scale),
-        |a| a.time_scale(),
-        |c, s, _| {
-            c.set_time_scale(s);
-        },
-        true,
-    );
-    add_number_prop(
-        vm,
-        ty,
-        id_lut!(duration),
-        |a| a.duration(),
-        |c, d, _| {
-            c.set_duration(d.max(0.0));
-        },
-        true,
-    );
-    add_flag_prop(
-        vm,
-        ty,
-        id_lut!(paused),
-        |a| a.paused(),
-        |c, p| {
-            c.set_paused(p);
-        },
-    );
-    add_flag_prop(
-        vm,
-        ty,
-        id_lut!(reversed),
-        |a| a.reversed(),
-        |c, r| {
-            c.set_reversed(r);
-        },
-    );
-    let reads: [(LiveId, fn(&AnimRef) -> ScriptValue); 4] = [
-        (id_lut!(total_duration), |a| a.total_duration().into()),
-        (id_lut!(iteration), |a| (a.iteration() as f64).into()),
-        (id_lut!(is_active), |a| a.is_active().into()),
-        (id_lut!(current_label), |a| match a.current_label() {
-            Some(t) => LiveId(t.0).escape(),
-            None => NIL,
-        }),
-    ];
-    for (name, read) in reads {
-        vm.add_handle_method(ty, name, script_args_def!(), move |vm, args| {
-            getter(vm, args, |h, id| read(&h.engine.anim_ref(id)))
-        });
-    }
+    let number_args = script_args_def!(value = NIL, suppress_events = NIL);
+    vm.add_handle_method_fn(ty, id_lut!(time), number_args, handle_time);
+    vm.add_handle_method_fn(ty, id_lut!(total_time), number_args, handle_total_time);
+    vm.add_handle_method_fn(ty, id_lut!(progress), number_args, handle_progress);
+    vm.add_handle_method_fn(ty, id_lut!(total_progress), number_args, handle_total_progress);
+    vm.add_handle_method_fn(ty, id_lut!(time_scale), number_args, handle_time_scale);
+    vm.add_handle_method_fn(ty, id_lut!(duration), number_args, handle_duration);
+    let flag_args = script_args_def!(value = NIL);
+    vm.add_handle_method_fn(ty, id_lut!(paused), flag_args, handle_paused);
+    vm.add_handle_method_fn(ty, id_lut!(reversed), flag_args, handle_reversed);
+    vm.add_handle_method_fn(ty, id_lut!(total_duration), script_args_def!(), handle_total_duration);
+    vm.add_handle_method_fn(ty, id_lut!(iteration), script_args_def!(), handle_iteration);
+    vm.add_handle_method_fn(ty, id_lut!(is_active), script_args_def!(), handle_is_active);
+    vm.add_handle_method_fn(ty, id_lut!(current_label), script_args_def!(), handle_current_label);
 
     // Callbacks: on_*(fn) sets one, on_*(nil) removes it.
-    for (name, kind) in [
-        (id_lut!(on_start), CbKind::Start),
-        (id_lut!(on_update), CbKind::Update),
-        (id_lut!(on_repeat), CbKind::Repeat),
-        (id_lut!(on_complete), CbKind::Complete),
-        (id_lut!(on_reverse_complete), CbKind::ReverseComplete),
-        (id_lut!(on_interrupt), CbKind::Interrupt),
-    ] {
-        vm.add_handle_method(
-            ty,
-            name,
-            script_args_def!(callback = NIL),
-            move |vm, args| set_callback(vm, args, kind),
-        );
-    }
+    let callback_args = script_args_def!(callback = NIL);
+    vm.add_handle_method_fn(ty, id_lut!(on_start), callback_args, handle_on_start);
+    vm.add_handle_method_fn(ty, id_lut!(on_update), callback_args, handle_on_update);
+    vm.add_handle_method_fn(ty, id_lut!(on_repeat), callback_args, handle_on_repeat);
+    vm.add_handle_method_fn(ty, id_lut!(on_complete), callback_args, handle_on_complete);
+    vm.add_handle_method_fn(
+        ty,
+        id_lut!(on_reverse_complete),
+        callback_args,
+        handle_on_reverse_complete,
+    );
+    vm.add_handle_method_fn(ty, id_lut!(on_interrupt), callback_args, handle_on_interrupt);
     ty
+}
+
+fn handle_to(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    tl_build(vm, args, Verb::To)
+}
+
+fn handle_from(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    tl_build(vm, args, Verb::From)
+}
+
+fn handle_set(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    tl_build(vm, args, Verb::Set)
+}
+
+fn handle_from_to(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    tl_build(vm, args, Verb::FromTo)
+}
+
+fn handle_add_label(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    let r = match timeline_recv(vm, args) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    let label = script_value!(vm, args.label);
+    let position = script_value!(vm, args.position);
+    let (tag, pos) = match parse_tag(vm, label)
+        .and_then(|t| parse_position(vm, position).map(|p| (t, p)))
+    {
+        Ok(v) => v,
+        Err(e) => return err(vm, e),
+    };
+    match with_vm_tweens(vm.cx_mut(), r.vm_id, |_, vt| {
+        vt.host.tl(r.id).add_label(tag, pos);
+    }) {
+        Some(()) => this(vm, args),
+        None => err(vm, REENTERED.into()),
+    }
+}
+
+fn handle_call(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    let callback = script_value!(vm, args.callback);
+    let position = script_value!(vm, args.position);
+    add_marker(vm, args, callback, position, false)
+}
+
+fn handle_add_pause(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    let callback = script_value!(vm, args.callback);
+    let position = script_value!(vm, args.position);
+    add_marker(vm, args, callback, position, true)
+}
+
+fn handle_play(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    let from = script_value!(vm, args.from);
+    let at = match opt_seek(vm, from) {
+        Ok(at) => at,
+        Err(e) => return e,
+    };
+    control(vm, args, |cx, host, id| match at {
+        Some(s) => {
+            host.control(cx, id).play_from(s, Emit::Suppress);
+        }
+        None => host.play(cx, id),
+    })
+}
+
+fn handle_pause(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    let at = script_value!(vm, args.at);
+    let at = match opt_seek(vm, at) {
+        Ok(at) => at,
+        Err(e) => return e,
+    };
+    control(vm, args, |cx, host, id| {
+        let mut c = host.control(cx, id);
+        match at {
+            Some(s) => c.pause_at(s, Emit::Suppress),
+            None => c.pause(),
+        };
+    })
+}
+
+fn handle_resume(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    control(vm, args, |cx, host, id| {
+        host.control(cx, id).resume();
+    })
+}
+
+fn handle_reverse(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    let from = script_value!(vm, args.from);
+    let at = match opt_seek(vm, from) {
+        Ok(at) => at,
+        Err(e) => return e,
+    };
+    control(vm, args, |cx, host, id| {
+        let mut c = host.control(cx, id);
+        match at {
+            Some(s) => c.reverse_from(Some(s), Emit::Suppress),
+            None => c.reverse(),
+        };
+    })
+}
+
+fn handle_restart(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    let include_delay = script_value!(vm, args.include_delay)
+        .as_bool()
+        .unwrap_or(false);
+    let ev = emit(script_value!(vm, args.suppress_events), true);
+    control(vm, args, |cx, host, id| {
+        host.control(cx, id).restart(include_delay, ev);
+    })
+}
+
+fn handle_seek(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    let position = script_value!(vm, args.position);
+    let s = match parse_seek(vm, position) {
+        Ok(s) => s,
+        Err(e) => return err(vm, e),
+    };
+    let ev = emit(script_value!(vm, args.suppress_events), true);
+    control(vm, args, |cx, host, id| {
+        host.control(cx, id).seek(s, ev);
+    })
+}
+
+fn handle_kill(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    let Some(r) = recv(vm, args) else {
+        return bad_handle(vm);
+    };
+    // Kill, then release what the animation roots at once (an
+    // Interrupt it queued keeps its closure until it is drained).
+    match with_vm_tweens(vm.cx_mut(), r.vm_id, |cx, vt| {
+        vt.host.kill(cx, r.id);
+        vt.release(cx);
+    }) {
+        Some(()) => this(vm, args),
+        None => err(vm, REENTERED.into()),
+    }
+}
+
+fn handle_is_alive(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    let Some(r) = recv(vm, args) else {
+        return bad_handle(vm);
+    };
+    // After forgetting the widgets that are gone: an animation whose
+    // widgets all went is gone too.
+    with_vm_tweens(vm.cx_mut(), r.vm_id, |_, vt| {
+        vt.host.engine.anim_ref(r.id).is_alive()
+    })
+    .unwrap_or(false)
+    .into()
+}
+
+fn handle_time(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    number_prop(vm, args, live_id!(time), |a| a.time(), |c, x, ev| {
+        c.set_time(x, ev);
+    }, false)
+}
+
+fn handle_total_time(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    number_prop(vm, args, live_id!(total_time), |a| a.total_time(), |c, x, ev| {
+        c.set_total_time(x, ev);
+    }, false)
+}
+
+fn handle_progress(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    number_prop(vm, args, live_id!(progress), |a| a.progress(), |c, x, ev| {
+        c.set_progress(x, ev);
+    }, false)
+}
+
+fn handle_total_progress(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    number_prop(vm, args, live_id!(total_progress), |a| a.total_progress(), |c, x, ev| {
+        c.set_total_progress(x, ev);
+    }, false)
+}
+
+fn handle_time_scale(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    number_prop(vm, args, live_id!(time_scale), |a| a.time_scale(), |c, x, _| {
+        c.set_time_scale(x);
+    }, true)
+}
+
+fn handle_duration(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    number_prop(vm, args, live_id!(duration), |a| a.duration(), |c, x, _| {
+        c.set_duration(x.max(0.0));
+    }, true)
+}
+
+fn handle_paused(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    flag_prop(vm, args, live_id!(paused), |a| a.paused(), |c, value| {
+        c.set_paused(value);
+    })
+}
+
+fn handle_reversed(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    flag_prop(vm, args, live_id!(reversed), |a| a.reversed(), |c, value| {
+        c.set_reversed(value);
+    })
+}
+
+fn handle_total_duration(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    getter(vm, args, |h, id| h.engine.anim_ref(id).total_duration().into())
+}
+
+fn handle_iteration(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    getter(vm, args, |h, id| (h.engine.anim_ref(id).iteration() as f64).into())
+}
+
+fn handle_is_active(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    getter(vm, args, |h, id| h.engine.anim_ref(id).is_active().into())
+}
+
+fn handle_current_label(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    getter(vm, args, |h, id| match h.engine.anim_ref(id).current_label() {
+        Some(t) => LiveId(t.0).escape(),
+        None => NIL,
+    })
+}
+
+fn handle_on_start(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    set_callback(vm, args, CbKind::Start)
+}
+
+fn handle_on_update(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    set_callback(vm, args, CbKind::Update)
+}
+
+fn handle_on_repeat(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    set_callback(vm, args, CbKind::Repeat)
+}
+
+fn handle_on_complete(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    set_callback(vm, args, CbKind::Complete)
+}
+
+fn handle_on_reverse_complete(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    set_callback(vm, args, CbKind::ReverseComplete)
+}
+
+fn handle_on_interrupt(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    set_callback(vm, args, CbKind::Interrupt)
+}
+
+#[test]
+fn a_script_timeline_handle_reports_when_it_is_killed() {
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    cx.with_vm(|vm| {
+        script_mod(vm);
+        let value = vm.eval(crate::makepad_script::script! {
+            let tl = mod.tween.timeline({paused: true})
+            let alive = tl.is_alive()
+            tl.kill()
+            alive && !tl.is_alive()
+        });
+        assert_eq!(value.as_bool(), Some(true), "timeline and handle method dispatch");
+    });
 }
 
 /// `tl.call(fn, position)` (a function is required) and

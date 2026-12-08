@@ -70,6 +70,32 @@ impl Font {
         self.has_color_bitmaps
     }
 
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(super) fn web_glyph_style(&self, prefer_emoji: bool) -> super::web_fallback::WebGlyphStyle {
+        let (weight, italic) = self.with_ttf_parser_face(|face| (face.weight().to_number(), face.is_italic() || face.is_oblique()));
+        let mut style = super::web_fallback::WebGlyphStyle { weight, italic, prefer_emoji };
+        for (tag, value) in self.variation_coords() {
+            match &tag.to_be_bytes() {
+                b"wght" => style.weight = value.round().clamp(100.0, 900.0) as u16,
+                b"ital" | b"slnt" => style.italic |= value != 0.0,
+                _ => {}
+            }
+        }
+        style
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn rasterize_web_fallback(&self, id: super::web_fallback::WebFallbackGlyphId, dpxs_per_em: f32) -> Option<RasterizedGlyph> {
+        let mut rasterizer = self.rasterizer.borrow_mut();
+        let image = rasterizer.rasterize_web_fallback(id, dpxs_per_em);
+        // Empty ink is intentional. When Canvas readback or allocation fails,
+        // draw the primary .notdef for now; a later preparation can retry.
+        if image.is_none() && !rasterizer.web_fallback_is_empty(id, dpxs_per_em) {
+            return rasterizer.rasterize_glyph(self, 0, dpxs_per_em);
+        }
+        image
+    }
+
     pub fn rasterize_glyph(&self, glyph_id: GlyphId, dpxs_per_em: f32) -> Option<RasterizedGlyph> {
         self.rasterizer
             .borrow_mut()

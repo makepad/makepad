@@ -196,6 +196,11 @@ impl FrontShared {
     /// ahead and the lowerings it holds go by value, so a thread still holding the Arc (a queued
     /// borrow check) keeps only the shell.
     pub(crate) fn retire_memos(&self) {
+        {
+            let mut leaves = self.leaf_lowerings.lock().unwrap_or_else(|e| e.into_inner());
+            *leaves = Default::default();
+            self.leaf_lowering_bytes.store(0, Ordering::Relaxed);
+        }
         self.ahead.clear();
         let lowered = std::mem::take(&mut *self.lowered.lock().unwrap_or_else(|e| e.into_inner()));
         lowered_end();
@@ -275,6 +280,7 @@ pub(super) fn run_ahead(f: std::sync::Arc<FrontShared>, work: AheadWork) {
     if !f.alive.load(Ordering::Acquire) || !ahead_phase() { return; }
     // A linked start checks missing bodies on demand, without speculative helpers.
     if f.linked_start.load(Ordering::Relaxed) && crate::reload::edited_crates().is_empty() { return; }
+    let direct_only = matches!(work, AheadWork::Look(..) | AheadWork::Body(_, false));
     let (d, args, slot, normal, look) = match work {
         AheadWork::Slot(id) => match f.slot_keys.get(&id) {
             Some(FnKey::Inst(d, args)) => (d, args, Some(id), false, LOOK_LEVELS),
@@ -289,13 +295,13 @@ pub(super) fn run_ahead(f: std::sync::Arc<FrontShared>, work: AheadWork) {
     let _census_context = relax_codegen::exec_census::Context::new(f.census_id, false);
     let _cost = slot.map(|id| relax_codegen::fncost::Record::new(id, 0, "ahead"));
     let t0 = cpu_ns();
-    let bodies = typeck_ahead(&f, d, args.clone(), 1, true, normal);
+    let bodies = typeck_ahead(&f, d, args.clone(), u32::from(!direct_only), true, normal);
     AHEAD_STATS[4].fetch_add(cpu_ns() - t0, Ordering::Relaxed);
     queue::ahead_found(&f, bodies);
     if let Some(id) = slot {
         lower_ahead(&f, id, false);
     }
-    look_ahead(&f, d, &args, look);
+    look_ahead(&f, d, &args, if queue::counts()[0] >= ahead_cap() { 0 } else { look });
 }
 
 pub(super) enum LoweredState {
@@ -476,7 +482,7 @@ pub(super) fn lower_ahead(f: &FrontShared, id: u32, own: bool) -> u8 {
         // (makepad run's lazy compiles only: startup, and a program thread's own builds after it; not
         // a check's walk, whose order follows slot creation, nor a tier-up worker's speculative front)
         let small: Vec<FnKey> = match &r {
-            Ok(l) if pipelined() && (startup_phase() || ahead_foreground()) => l.callees.iter().filter(|k| matches!(k, FnKey::Inst(cd, _) if base_inline_source(u, *cd) && u.fn_map.get(*k).is_none())).cloned().collect(),
+            Ok(l) if pipelined() && (startup_phase() || ahead_foreground()) && !baseline_skip_inline(&f.session.options) => l.callees.iter().filter(|k| matches!(k, FnKey::Inst(cd, _) if base_inline_source(u, *cd, &f.session.options) && u.fn_map.get(*k).is_none())).cloned().collect(),
             _ => Vec::new(),
         };
         {
@@ -501,11 +507,10 @@ pub(super) fn lower_ahead(f: &FrontShared, id: u32, own: bool) -> u8 {
     }
 }
 
-/// Whether `d`'s body is one a baseline build inlines by its source (base_inline_wanted's rule for
-/// instances): a fn of Relax core within BASE_INLINE_SRC_TOKS.
-pub(super) fn base_inline_source(u: &Unit, d: DefId) -> bool {
+/// Apply the active baseline source-size policy to core function instances before slot creation.
+pub(super) fn base_inline_source(u: &Unit, d: DefId, options: &crate::options::Options) -> bool {
     let def = u.prog.def(d);
-    def.krate == u.core_crate && matches!(def.kind, DefKind::Fn | DefKind::AssocFn) && def_src_size(u, d) <= BASE_INLINE_SRC_TOKS
+    def.krate == u.core_crate && matches!(def.kind, DefKind::Fn | DefKind::AssocFn) && def_src_size(u, d) <= if baseline_leaf_only(options) { BASE_LEAF_SRC_TOKS } else { BASE_INLINE_SRC_TOKS }
 }
 
 /// A lowering ahead that failed only for what the owner makes between two requests (a constant, a
@@ -651,7 +656,8 @@ pub(super) fn lower_ahead_as(u: &Unit, into: u32, base: u32, d: DefId, args: &[T
         let Some(body) = crate::typeck::try_codegen_body(&u.prog, &u.tcx, d, args) else { return Err("body does not normalize".to_string()) };
         if plain.is_some() && !lowers_ahead(u, d, &body) { return Err("not lowered ahead".to_string()) }
         LOWER_AHEAD_IDS.with(|a| a.borrow_mut().body = Some(body.clone()));
-        let (func, closures) = lower_checked_body(u, base, &fn_key, &body)?;
+        let (mut func, closures) = lower_checked_body(u, base, &fn_key, &body)?;
+        if !crate::coverage::on() { func.digest = Some(crate::gate::take(&func)); }
         crate::lower::rt_check_notes(u, into, &func);
         let (callees, consts, tls) = LOWER_AHEAD_IDS.with(|a| { let mut a = a.borrow_mut(); (std::mem::take(&mut a.keys), std::mem::take(&mut a.consts), std::mem::take(&mut a.tls)) });
         // a twin's closures are its base's (their bodies come with the base's own lowering)
@@ -884,6 +890,19 @@ pub(super) fn take_lowered_ahead_in(u: &mut Unit, id: u32) -> Option<relax_backe
         for (callee, _) in &mut lowered.func.nounwind_inputs {
             *callee = resolved(*callee, &ids);
         }
+        if let Some(digest) = &mut lowered.func.digest {
+            // The raw hash uses first-seen ordinals. Renaming preserves those ordinals
+            // unless two distinct names resolve to the same slot.
+            let digest = crate::zone_alloc::kept_with(|| std::sync::Arc::make_mut(digest));
+            let mut seen = crate::fxhash::HashSet::default();
+            for slot in &mut digest.slots {
+                *slot = resolved(*slot, &ids);
+                if !seen.insert(*slot) {
+                    lowered.func.digest = None;
+                    break;
+                }
+            }
+        }
     }
     if ahead_trace() {
         eprintln!("ahead-lower taken: {}", u.fns[id as usize].name);
@@ -906,22 +925,24 @@ pub(super) enum AheadWork {
     Look(AheadKey, u8),
 }
 
-/// The startup's look-ahead (look_ahead): calls deep below a slot's body, the callees one body
-/// adds at most, and the bodies the look-ahead adds in all (LOOK_QUEUED), its hard budget: a body
-/// looked at and never built is a check wasted (the first-present line counts them).
+/// Cold startup speculation is bounded both per caller and across the whole run.
 pub(super) const LOOK_LEVELS: u8 = 2;
+pub(super) const LOOK_FANOUT: usize = 16;
+pub(super) const LOOK_BUDGET: u64 = 24_000;
+pub(super) const MAX_LOOK_QUEUE: usize = 256;
 
-pub(super) const LOOK_FANOUT: usize = 24;
-
-/// (a large app's cold look-ahead ends by itself at ~82k bodies; budgets of 20k, 40k and 80k bought
-/// 0.55, 0.97 and 1.5 s of its first frame)
-pub(super) const LOOK_BUDGET: u64 = 80_000;
+fn ahead_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| std::env::var("RELAX_AHEAD_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_LOOK_QUEUE))
+}
 
 /// A checked body's callees -- the slots its lowering will make -- go to the queue behind the
 /// slots already made (startup only, within LOOK_BUDGET): the main thread finds them checked when
 /// it gets there instead of waiting on a check in flight or checking them itself.
 pub(super) fn look_ahead(f: &std::sync::Arc<FrontShared>, d: DefId, args: &[TyId], levels: u8) {
-    if levels == 0 || !startup_phase() || LOOK_QUEUED.load(Ordering::Relaxed) >= LOOK_BUDGET {
+    if levels == 0 || !startup_phase() || (f.linked_start.load(Ordering::Relaxed) && crate::reload::edited_crates().is_empty())
+        || LOOK_QUEUED.load(Ordering::Relaxed) >= LOOK_BUDGET || queue::counts()[0] >= ahead_cap()
+    {
         return;
     }
     let fr = front_read("look_ahead");
@@ -931,7 +952,7 @@ pub(super) fn look_ahead(f: &std::sync::Arc<FrontShared>, d: DefId, args: &[TyId
     let (prog, tcx) = fr.of(f);
     // the body typeck_ahead checked a moment ago (a query hit): a writer preempting it, an error
     // or a panic leave its callees to the slots lowering makes
-    let next = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let mut next = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _p = crate::preempt::Preemptible::on();
         let b = tcx.typeck(prog, d);
         if !b.errors.is_empty() || !b.deferred_misses.is_empty() {
@@ -954,7 +975,11 @@ pub(super) fn look_ahead(f: &std::sync::Arc<FrontShared>, d: DefId, args: &[TyId
     if next.is_empty() {
         return;
     }
-    LOOK_QUEUED.fetch_add(next.len() as u64, Ordering::Relaxed);
+    let booked = LOOK_QUEUED.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        (n < LOOK_BUDGET).then(|| (n + next.len() as u64).min(LOOK_BUDGET))
+    });
+    let Ok(previous) = booked else { return };
+    next.truncate((LOOK_BUDGET - previous) as usize);
     queue::ahead_found(f, next);
 }
 
@@ -1033,23 +1058,22 @@ pub unsafe fn typeck_ahead_slot(up: *mut Unit, id: u32) {
         return;
     }
     let f: std::sync::Arc<FrontShared> = (*std::ptr::addr_of!((*up).front)).clone();
-    // A start that links cached code (warm or edited) must not speculatively type-check the cached
-    // callees of what it builds (an edited app's start once checked 80k bodies ahead, 13 s of CPU,
-    // for the 31 its builds took). The body built now is no speculation: it is checked and lowered
-    // either way, here, on the thread that builds it, and not in the owner's front, which every
-    // thread's lazy compile queues for (a warm start entering a large new part of an app: 50k first
-    // compiles, 18 s of fronts on the owner, the UI thread behind them). After a live edit the
-    // edited code is not cached: the callees are checked again.
     let linked = f.linked_start.load(Ordering::Relaxed) && crate::reload::edited_crates().is_empty();
     // an unverified-mode twin (SPEC-V) is built from its base slot's body: that body is checked
-    let key = match f.slot_keys.get(&id) {
-        Some(FnKey::Plain(base)) => f.slot_keys.get(&base),
-        k => k,
-    };
+    let mut key = f.slot_keys.get(&id);
+    let mut closure = false;
+    for _ in 0..32 {
+        let parent = match key {
+            Some(FnKey::Plain(base)) => base,
+            Some(FnKey::Closure(_, _, parent)) => { closure = true; parent }
+            _ => break,
+        };
+        key = f.slot_keys.get(&parent);
+    }
     if let Some(FnKey::Inst(d, args)) = key {
         let t0 = cpu_ns();
         let key = (d, args.clone());
-        typeck_ahead(&f, d, args, if linked { 0 } else { 3 }, false, false);
+        typeck_ahead(&f, d, args, if linked || closure { 0 } else { 2 }, false, false);
         // a helper is checking this very body: wait for its result rather than check it again
         // under the unit lock (not while holding that lock: a constant evaluation's call). Not
         // while helpers may run at the idle policy (queue::waits_on_helpers): the front checks it
@@ -1081,7 +1105,7 @@ pub unsafe fn typeck_ahead_slot(up: *mut Unit, id: u32) {
         AHEAD_STATS[if w { 4 } else { 3 }].fetch_add(t1 - t0, Ordering::Relaxed);
         // the thread about to build the slot lowers it (off the owner: the owner's front then only
         // takes the RIR), also during the startup, when the helpers have not got to it yet
-        if !owner::is_owner() && pipelined() {
+        if !closure && !owner::is_owner() && pipelined() {
             let _want = WantConsts::on();
             let why = lower_ahead(&f, id, true);
             if ahead_trace() && !FIRST_PRESENT.load(Ordering::Relaxed) {
@@ -1102,6 +1126,7 @@ pub unsafe fn typeck_ahead_slot(up: *mut Unit, id: u32) {
         }
     }
 }
+
 
 pub(super) struct AheadWait(pub(super) u64, pub(super) usize);
 
@@ -1236,18 +1261,17 @@ pub(super) fn typeck_ahead(f: &FrontShared, d: DefId, args: Vec<TyId>, depth: u3
             let toks = &prog.files[cd.file as usize].toks;
             let src = (toks.partition_point(|t| t.lo < it.hi) - toks.partition_point(|t| t.lo < it.lo)) as u32;
             let baseline = !normal && (startup_phase() || ahead_foreground()) && f.session.options.t0_baseline != crate::options::Tier0Baseline::Off;
-            let want = if baseline { src <= BASE_INLINE_SRC_TOKS } else {
+            let leaf_only = baseline && baseline_leaf_only(&f.session.options);
+            let want = if leaf_only { src <= BASE_LEAF_SRC_TOKS } else if baseline { src <= BASE_INLINE_SRC_TOKS && !baseline_skip_inline(&f.session.options) } else {
                 attr & relax_codegen::opt::ATTR_ALWAYS != 0 || src <= src_toks || (attr & relax_codegen::opt::ATTR_HINT != 0 && src <= INLINE_HINT_SRC_TOKS)
             };
             if want {
                 // fn_id keys codegen instances with erased regions too.
                 cargs.iter_mut().for_each(|t| *t = tcx.tys.erase_regions(*t));
                 if queued {
-                    // Baseline inlines a candidate's normal O1 body, whose own
-                    // inline candidates use the normal source-size rule too.
-                    next.push(AheadWork::Body((c, cargs), true));
+                    next.push(AheadWork::Body((c, cargs), !leaf_only));
                 } else {
-                    todo.push((c, cargs, depth - 1, true));
+                    todo.push((c, cargs, if leaf_only { 0 } else { depth - 1 }, !leaf_only));
                 }
             }
         }
@@ -1269,8 +1293,8 @@ pub(crate) fn body_callees(prog: &Program, tcx: &Tcx, b: &Body, inst: &[TyId], w
         (0..b.expr_ty.len())
             .filter(|&i| b.expr_ty[i] == tcx.tys.never)
             .filter_map(|i| {
-                let e = ast.expr(b.expr_at(i));
-                matches!(e.kind, ExprKind::Call(..) | ExprKind::MethodCall { .. } | ExprKind::Mac(..)).then_some((e.lo, e.hi))
+                let id = b.expr_at(i);
+                matches!(ast.expr(id).kind(), ExprKind::Call(..) | ExprKind::MethodCall { .. } | ExprKind::Mac(..)).then(|| ast.expr_span(id))
             })
             .collect()
     } else {
@@ -1278,8 +1302,8 @@ pub(crate) fn body_callees(prog: &Program, tcx: &Tcx, b: &Body, inst: &[TyId], w
     };
     let in_cold = |k: u32| {
         !cold.is_empty() && b.has_expr(crate::ast::ExprId(k)) && {
-            let e = ast.expr(crate::ast::ExprId(k));
-            cold.iter().any(|&(lo, hi)| lo <= e.lo && e.hi <= hi)
+            let (e_lo, e_hi) = ast.expr_span(crate::ast::ExprId(k));
+            cold.iter().any(|&(lo, hi)| lo <= e_lo && e_hi <= hi)
         }
     };
     // the instance's full args (its lifetimes erased), when they are exactly its generics
@@ -1356,8 +1380,14 @@ impl crate::borrowck::lazy::FrontSource for BorrowckFront {
         trace_stored_verdict(prog, def, "owner", found.1.as_ref());
         found
     }
+    /// Gandalf's hot ranks wait for the end of startup (first present, release_base) in a GUI
+    /// app; a headless program (CLI, bench, test) has no first present, so they run from main()
+    /// on, as startup_holds_tier1 and past_startup read it: a hot closure is verified before the
+    /// O3 build of its caller snapshots it (a bench's 250 ms PGO window).
     fn started(&self) -> bool {
-        STARTUP_PHASE.load(Ordering::Acquire) == 0 || SPEC_STOP.load(Ordering::SeqCst)
+        STARTUP_PHASE.load(Ordering::Acquire) == 0
+            || HEADLESS.load(Ordering::Acquire)
+            || SPEC_STOP.load(Ordering::SeqCst)
     }
     fn identity(&self) -> usize {
         self.0.checker_id
@@ -1394,17 +1424,6 @@ impl crate::borrowck::lazy::FrontSource for BorrowckFront {
 /// synchronously, Tcx::check_coherence).
 pub fn start_background_coherence(u: &Unit) {
     if std::env::var("RELAX_COHERENCE").is_ok_and(|v| v == "0") { return; }
-    // A validated warm start whose cache holds this program's clean verdict (the same crate texts,
-    // cfg, Relax build and impl files) does not check again: the check type-checks and collects
-    // the signatures of the whole impl set, 300+ ms and tens of MB for nothing it can find.
-    // Without errors and warnings this run, the verdict is stored for the next one.
-    let key = u.cache.as_ref().and_then(|c| c.coherence_key(&u.prog));
-    if let (Some(k), Some(c)) = (key, u.cache.as_ref()) {
-        if u.front.linked_start.load(Ordering::Relaxed) && matches!(c.borrowck_stored(k), Some(crate::borrowck::lazy::StoredVerdict::Clean)) {
-            if u.prog.session.options.verbose { eprintln!("relax coherence: clean verdict from the cache"); }
-            return;
-        }
-    }
     let front = u.front.clone();
     let up = u.self_ptr.0 as usize;
     { let _k = crate::zone_alloc::kept();
@@ -1414,6 +1433,32 @@ pub fn start_background_coherence(u: &Unit) {
         while (STARTUP_PHASE.load(Ordering::Acquire) != 0 || !(past_startup() || FIRST_TEST_PASS.load(Ordering::Acquire)))
             && !SPEC_STOP.load(Ordering::SeqCst) {
             if !crate::run_threads::sleep(std::time::Duration::from_millis(20)) { return; }
+        }
+        if SPEC_STOP.load(Ordering::SeqCst) || crate::preempt::is_stopped() || crate::run_threads::ending() || !front.alive.load(Ordering::SeqCst) {
+            return;
+        }
+        // A validated warm start whose cache holds this program's clean verdict (the same crate
+        // texts, cfg, Relax build and impl files) does not check again: the check type-checks and
+        // collects the signatures of the whole impl set, 300+ ms and tens of MB for nothing it can
+        // find. Without errors and warnings this run, the verdict is stored for the next one. The
+        // key (10+ ms over every impl's file) is taken here, after the first present, on the owner:
+        // a live edit since the start names other texts, so its run checks and stores nothing.
+        let (key, clean) = crate::owner::call(crate::owner::Class::Publish, || {
+            if !front.alive.load(Ordering::SeqCst) || crate::reload::program_edits() != 0 {
+                return (None, false);
+            }
+            let u = unsafe { &*(up as *const Unit) };
+            let key = u.cache.as_ref().and_then(|c| c.coherence_key(&u.prog));
+            let clean = key.zip(u.cache.as_ref()).is_some_and(|(k, c)| {
+                u.front.linked_start.load(Ordering::Relaxed)
+                    && matches!(c.borrowck_stored(k), Some(crate::borrowck::lazy::StoredVerdict::Clean))
+            });
+            (key, clean)
+        });
+        if !front.alive.load(Ordering::SeqCst) { return; }
+        if clean {
+            if front.session.options.verbose { eprintln!("relax coherence: clean verdict from the cache"); }
+            return;
         }
         let mut orphan_done = false;
         let emitted = crate::infer::diagnostics::DiagCtxt::thread_emitted();
@@ -1469,5 +1514,89 @@ pub fn start_background_coherence(u: &Unit) {
             }
         }
     });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jit::tests::unit_of;
+
+    #[test]
+    fn typeck_ahead_slot_checks_closure_parent_off_owner() {
+        isolated_test!(typeck_ahead_slot_checks_closure_parent_off_owner);
+        crate::borrowck::lazy::disable_gandalf();
+        let (mut u, ids) = unit_of("closure_ahead", "#![no_std] pub fn body() { let _ = || || 7; }", &["body"], false);
+        let FnKey::Inst(def, _) = u.fns[ids[0] as usize].key else { unreachable!() };
+        let file = u.prog.def(def).file;
+        let exprs = crate::program::closure_exprs(&u.prog, def);
+        let closure = u.fn_id(FnKey::Closure(file, exprs[0], ids[0]));
+        let nested = u.fn_id(FnKey::Closure(file, exprs[1], closure));
+        let twin = u.fn_id(FnKey::Plain(nested));
+        u.front.linked_start.store(true, Ordering::Relaxed);
+        assert!(!owner::is_owner());
+        for id in [closure, nested, twin] {
+            u.front.unbuild(&(def, Vec::new()));
+            u.front.ahead.remove(&(def, Vec::new()));
+            unsafe { typeck_ahead_slot(&mut *u, id); }
+            assert!(take_ahead(&u.prog, &u.front, &u.tcx, def, &[]).is_ok(), "parent body missing for slot {id}");
+        }
+    }
+
+    #[test]
+    fn look_ahead_respects_queue_cap_and_allows_slots() {
+        isolated_test!(look_ahead_respects_queue_cap_and_allows_slots);
+        crate::borrowck::lazy::disable_gandalf();
+        std::env::set_var("RELAX_AHEAD_CAP", "1");
+        let (u, ids) = unit_of("look_queue", "#![no_std] pub fn caller() { child() } pub fn child() {} pub fn other() {}", &["caller", "child", "other"], false);
+        let f = &u.front;
+        let key = |id| match f.slot_keys.get(&id).unwrap() {
+            FnKey::Inst(d, args) => (d, args),
+            _ => panic!("expected function instance"),
+        };
+        let (caller, args) = key(ids[0]);
+        // Keep the real queue stationary in this isolated process while we exercise its boundary.
+        queue::stop_workers(std::time::Duration::from_secs(1));
+        STARTUP_PHASE.store(1, Ordering::Release);
+        CODE_CACHE_EMPTY.store(false, Ordering::Relaxed);
+        LOOK_QUEUED.store(0, Ordering::Relaxed);
+        f.linked_start.store(true, Ordering::Relaxed);
+        look_ahead(f, caller, &args, LOOK_LEVELS);
+        assert_eq!(LOOK_QUEUED.load(Ordering::Relaxed), 0, "linked startup skips look-ahead");
+        f.linked_start.store(false, Ordering::Relaxed);
+        LOOK_QUEUED.store(LOOK_BUDGET, Ordering::Relaxed);
+        look_ahead(f, caller, &args, LOOK_LEVELS);
+        queue::retain(|_| true); // flush the ahead inbox into the queue
+        assert_eq!(queue::counts()[0], 0, "exhausted budget enqueued work");
+        LOOK_QUEUED.store(0, Ordering::Relaxed);
+        look_ahead(f, caller, &args, LOOK_LEVELS);
+        queue::retain(|_| true);
+        assert_eq!(queue::counts()[0], ahead_cap(), "cache-off startup enqueued the direct child");
+        look_ahead(f, caller, &args, LOOK_LEVELS);
+        assert_eq!(LOOK_QUEUED.load(Ordering::Relaxed), 1, "full queue admitted more look-ahead");
+
+        for id in ids {
+            let (d, args) = key(id);
+            run_ahead(f.clone(), AheadWork::Slot(id));
+            assert!(f.ahead.contains_key(&(d, args)), "slot at capacity was starved");
+        }
+        assert!(f.ahead.len() > ahead_cap());
+    }
+
+    #[test]
+    fn borrowck_front_started_releases_when_headless() {
+        isolated_test!(borrowck_front_started_releases_when_headless);
+        use crate::borrowck::lazy::FrontSource;
+        crate::borrowck::lazy::disable_gandalf();
+        let (u, _) = unit_of("started_headless", "#![no_std] pub fn f() {}", &["f"], false);
+        let front = BorrowckFront(u.front.clone());
+        let (phase, headless) = (STARTUP_PHASE.load(Ordering::Acquire), HEADLESS.load(Ordering::Acquire));
+        STARTUP_PHASE.store(1, Ordering::Release);
+        HEADLESS.store(false, Ordering::Release);
+        assert!(!BorrowckFront::started(&front), "a GUI app's startup holds Gandalf's hot ranks");
+        HEADLESS.store(true, Ordering::Release);
+        assert!(BorrowckFront::started(&front), "a headless program releases them at main(), startup phase still 1");
+        STARTUP_PHASE.store(phase, Ordering::Release);
+        HEADLESS.store(headless, Ordering::Release);
     }
 }

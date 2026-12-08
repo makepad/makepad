@@ -5,7 +5,7 @@ pub mod reverse_sccs;
 pub mod opaque_types;
 mod scc;
 pub use region_context::*;
-pub use scc::ConstraintSccs;
+pub use scc::{ConstraintSccs, ReverseSccs};
 use super::constraints::RegionVid;
 use crate::types::{RegionId, UniverseIndex, TyId};
 

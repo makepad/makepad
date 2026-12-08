@@ -56,6 +56,36 @@ pub(crate) fn remember_boot(pre: &[crate::preload::PreCrate]) {
     *BOOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::zone_alloc::kept_with(|| pre.to_vec()));
 }
 
+/// Minimum fresh builds or live compiler arena growth since first present before an already-restored warm
+/// launch (`COLLECTED_RESTORED`) runs a full `settle_rebuild` (beyond `try_settle`'s query/memo
+/// retire and trim).
+pub(crate) const WARM_REBUILD_MIN_BUILDS: u64 = 1_000;
+pub(crate) const WARM_REBUILD_MIN_COMPILER_GROWTH: u64 = 32 * 1024 * 1024;
+
+/// Pure decision for `warm_worthwhile_stats` (unit-tested directly).
+pub(crate) fn warm_worthwhile_counts(added_crates: bool, fresh_builds: u64, compiler_bytes: u64, boot_compiler_bytes: u64) -> bool {
+    added_crates
+        || fresh_builds >= WARM_REBUILD_MIN_BUILDS
+        || (boot_compiler_bytes != 0 && compiler_bytes.saturating_sub(boot_compiler_bytes) >= WARM_REBUILD_MIN_COMPILER_GROWTH)
+}
+
+/// Whether a launch that booted from the collected image (`COLLECTED_RESTORED`) has accumulated
+/// enough live compile state to benefit from replacing `Program`/`Tcx`/`Cache` via `settle_rebuild`.
+/// Returns `(worthwhile, added_crates, fresh_builds, live_compiler_bytes)`.
+pub(crate) fn warm_worthwhile_stats(up: *mut Unit, boot_compiler_bytes: u64) -> (bool, bool, u64, u64) {
+    let added_crates = BOOT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|boot| {
+        let n = boot.len();
+        owner::publish(|| unsafe { (*up).prog.crates.len() > n })
+    });
+    let fresh_builds = crate::jit::COMPILED_FNS.load(Ordering::Relaxed)
+        + crate::jit::o2_installed_count()
+        + crate::cache::warm_count::get(crate::cache::warm_count::O1V_BUILT)
+        + crate::jit::TIER1_INSTALLS.load(Ordering::Relaxed);
+    let compiler_bytes = crate::zone_alloc::compiler_stats().1 as u64;
+    let worthy = warm_worthwhile_counts(added_crates, fresh_builds, compiler_bytes, boot_compiler_bytes);
+    (worthy, added_crates, fresh_builds, compiler_bytes)
+}
+
 /// The counts of the collected image the store holds for this run's program: the one a warm start
 /// restored whole, then each rebuild's. A rebuild whose program differs from it only in the
 /// interners restores that image as it is (no encode): the replace tops the interners up.
@@ -202,7 +232,7 @@ impl Counts {
 }
 
 /// Counts equal, and rows sampled across the tables: a restore that renumbered anything shows here.
-fn compare(old: (&Program, &Tcx), new: (&Program, &Tcx)) -> Result<(), String> {
+fn compare(old: (&Program, &Tcx), new: (&Program, &Tcx), restored_tys: usize) -> Result<(), String> {
     let (a, b) = (Counts::of(old.0, old.1), Counts::of(new.0, new.1));
     if a != b {
         return Err(format!("counts differ: running {a:?}, restored {b:?}"));
@@ -223,10 +253,24 @@ fn compare(old: (&Program, &Tcx), new: (&Program, &Tcx)) -> Result<(), String> {
             return Err(format!("symbol {i} differs"));
         }
     }
-    for i in (0..a.tys).step_by(step(a.tys)) {
+    let prefix = (0..restored_tys).step_by(step(restored_tys));
+    let tail = (restored_tys..a.tys).step_by(step(a.tys - restored_tys));
+    for i in prefix.chain(tail) {
         let t = TyId(i as u32);
         if old.1.tys.kind(t) != new.1.tys.kind(t) {
             return Err(format!("type {i} differs"));
+        }
+    }
+    for i in (0..a.regions.0).step_by(step(a.regions.0)) {
+        let r = crate::types::RegionId(i as u32 + 1);
+        if old.1.tys.region_kind(r) != new.1.tys.region_kind(r) {
+            return Err(format!("region {} differs", r.0));
+        }
+    }
+    for i in (0..a.regions.1).step_by(step(a.regions.1)) {
+        let r = crate::types::RegionArgsId(i as u32 + 1);
+        if old.1.tys.region_args(r) != new.1.tys.region_args(r) {
+            return Err(format!("region args {} differ", r.0));
         }
     }
     Ok(())
@@ -290,6 +334,16 @@ fn with_added(prog: &Program, boot: &[crate::preload::PreCrate]) -> Vec<crate::p
     pre
 }
 
+/// The verdict keys queued so far (borrowck::lazy::VERDICT_KEYS: the background type check's,
+/// Gandalf's) go to the cache with the records flushed beside this: their spill is written before
+/// the new cache opens the stores, so none waits on the old cache's next write.
+fn flush_verdict_keys(u: &mut Unit) {
+    let Some(c) = u.cache.as_mut() else { return };
+    for (k, v) in crate::borrowck::lazy::take_verdict_keys() {
+        c.record_borrowck(k, v);
+    }
+}
+
 fn trace(what: &str) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *ON.get_or_init(|| std::env::var_os("RELAX_SETTLE_TRACE").is_some()) {
@@ -350,6 +404,9 @@ struct Old {
     _ctfe_fn_bodies: relax_session::sync::Mutex<crate::fxhash::HashMap<(DefId, Vec<TyId>), (u64, std::sync::Arc<Body>)>>,
     _query_errors: relax_types::infer::diagnostics::DiagCtxt,
     _rir: Vec<std::sync::Arc<relax_backend::rir::Func>>,
+    /// SPCS: summaries and shape keys name the old type context's types (aliases made stay)
+    _param_summaries: crate::conc::MemoMap<DefId, std::sync::Arc<crate::lower::shape::MonoParamSummary>>,
+    _shape_pool: crate::lower::shape::ShapePool,
 }
 // SAFETY: every value in `Old` was moved out of the Unit under a front write on the owner; no
 // thread holds a reference into it (off-owner readers go through a front read, the owner's own
@@ -403,7 +460,7 @@ pub(crate) fn run(up: *mut Unit, patient: bool) -> Outcome {
     let Some(mode) = crate::cache::mode_from_env(&sess.options) else { return Outcome::Refused("the cache mode is off".into()) };
 
     // a slot being built would defer the replace: ask before paying for the encode and restore
-    if let Some(i) = owner::publish(|| unsafe { (*up).fns.iter().position(|f| f.building || f.inflight) }) {
+    if let Some(i) = owner::publish(|| unsafe { (*up).fns.iter().position(|f| f.building || f.inflight.load(Ordering::Acquire)) }) {
         return Outcome::Retry(format!("slot {i} is being built"));
     }
     // the recorded entries go to the stores now, off the owner: the new cache opens the stores
@@ -411,6 +468,7 @@ pub(crate) fn run(up: *mut Unit, patient: bool) -> Outcome {
     // such entries hold compiled again: a large app's settled state grew back to 18k RIR bodies)
     let spill = steps.time("records flushed and taken first (a publish)", || owner::publish(|| unsafe {
         (*up).flush_cache_records();
+        flush_verdict_keys(&mut *up);
         (*up).cache.as_mut().and_then(|c| c.spill_take())
     }));
     if let Some(s) = spill {
@@ -509,16 +567,29 @@ pub(crate) fn run(up: *mut Unit, patient: bool) -> Outcome {
     // restored 69438", the same restore and front write each second for 100 s): the next try
     // encodes this one's
     let restored = Counts::of(&fresh.prog, &fresh.tcx);
-    let now = {
+    let (now, prefix_ok) = {
         let r = front_read("settle rebuild counts");
         let (prog, tcx) = r.unit(up);
-        Counts::of(prog, tcx)
+        let now = Counts::of(prog, tcx);
+        let prefix_ok = restored.same_program(&now) && fresh.tcx.tys.is_prefix_of(&tcx.tys);
+        (now, prefix_ok)
     };
     if !before.same_program(&now) {
         return busy("the program changed after the encode");
     }
-    if !restored.same_program(&now) {
-        return misfit(format!("the store's image is not this program's: running {now:?}, restored {restored:?}{}", if encoded { " (stored over this one's)" } else { "" }));
+    if !prefix_ok {
+        // Round::wait distinguishes a reused image from an overwrite racing our own encode.
+        let head = if encoded {
+            "the store's image was overwritten after the encode"
+        } else {
+            "the store's image is not this program's"
+        };
+        let detail = if !restored.same_program(&now) {
+            format!("running {now:?}, restored {restored:?}")
+        } else {
+            format!("interned prefix differs (running {now:?}, restored {restored:?})")
+        };
+        return misfit(format!("{head}: {detail}"));
     }
     let restore_ms = ms(t);
     trace(&format!("restored in {restore_ms:.1} ms"));
@@ -537,6 +608,7 @@ pub(crate) fn run(up: *mut Unit, patient: bool) -> Outcome {
     let (spill, settings) = steps.owner("the rest flushed and taken on the owner", || unsafe {
         let u = &mut *up;
         u.flush_cache_records();
+        flush_verdict_keys(u);
         // (the shared code stores as the run's cache uses them: its stale ones stay stale)
         let shared = u.cache.as_ref().and_then(|c| c.shared_for_rebuild());
         (u.cache.as_mut().and_then(|c| c.spill_take()), (u.opt.clone(), u.tier1.is_some(), u.provided.iter().map(|(k, pc)| (*k, pc.binding)).collect::<Vec<_>>(), shared))
@@ -567,6 +639,7 @@ pub(crate) fn run(up: *mut Unit, patient: bool) -> Outcome {
     let spill = steps.owner("the rest flushed and taken again", || unsafe {
         let u = &mut *up;
         u.flush_cache_records();
+        flush_verdict_keys(u);
         u.cache.as_mut().and_then(|c| c.spill_take())
     });
     if let Some(s) = spill {
@@ -651,13 +724,15 @@ unsafe fn replace(up: *mut Unit, sess: &std::sync::Arc<crate::Session>, mode: cr
         return Err(busy("the program changed after the encode"));
     }
     for (i, f) in u.fns.iter().enumerate() {
-        if f.building || f.inflight {
+        if f.building || f.inflight.load(Ordering::Acquire) {
             return Err(busy(format!("slot {i} is being built")));
         }
     }
     let Fresh { mut prog, mut tcx, collected: _, cache: fresh_cache, added } = fresh;
     // the types interned since the encode, copied from the live interner: ids stay identical
-    tcx.tys.top_up_from(&u.tcx.tys).ok_or_else(|| misfit("the image holds more types than the program"))?;
+    let restored_tys = tcx.tys.len();
+    tcx.tys.top_up_from(&u.tcx.tys)
+        .ok_or_else(|| misfit("the restored image's interner is not a prefix of the running program's"))?;
     // ... and which of those closure types are coroutines. The image holds declarations only, and
     // the slots that stay (their keys name these types) are the only users left: without the mark
     // an async block's type is a plain closure with no `Future` impl, and the next instance built
@@ -665,7 +740,7 @@ unsafe fn replace(up: *mut Unit, sess: &std::sync::Arc<crate::Session>, mode: cr
     tcx.inherit_coroutines(&u.tcx);
     lap("top up", &mut laps);
     if yielded() { return Err(busy(gave_way("top up", t_r))); }
-    compare((&u.prog, &u.tcx), (&prog, &tcx)).map_err(misfit)?;
+    compare((&u.prog, &u.tcx), (&prog, &tcx), restored_tys).map_err(misfit)?;
     // the crates the unit bound (Unit::new, bind_added_provided) keep rustc's layout: the restored
     // program has their marks, as the new layouts below have the opaque types
     for (c, now) in prog.crates.iter_mut().zip(&u.prog.crates) {
@@ -682,6 +757,7 @@ unsafe fn replace(up: *mut Unit, sess: &std::sync::Arc<crate::Session>, mode: cr
     // what was recorded since the spill just before this request (a few entries) is written
     // before the new cache takes over: a rebuild never waits for spills
     u.flush_cache_records();
+    flush_verdict_keys(u);
     lap("flush", &mut laps);
     if let Some(s) = u.cache.as_mut().and_then(|c| c.spill_take()) {
         s.write().map_err(|e| failed(format!("the cache spill failed: {e}")))?;
@@ -742,6 +818,8 @@ unsafe fn replace(up: *mut Unit, sess: &std::sync::Arc<crate::Session>, mode: cr
         _ctfe_fn_bodies: std::mem::replace(&mut u.ctfe_fn_bodies, Default::default()),
         _query_errors: std::mem::replace(&mut u.query_errors, query_errors),
         _rir: rir,
+        _param_summaries: std::mem::replace(&mut u.param_summaries, crate::conc::MemoMap::with_bits(10)),
+        _shape_pool: std::mem::take(&mut u.shape_pool),
     };
     // (a new type interner: the closure types are looked at again in it)
     u.closure_owners.interner_replaced();

@@ -2,10 +2,10 @@
 
 [app.linux]
 capture = ""
-date = "2026-11-30"
-digest = "26a779d57b58a7b7b2d6e12658199955d715a4404af69d5a2c54b64e4cfb3749"
-main = "8743c465f1981eb09de9460f1bf575c0a7a07f83"
-work = "6f7a7f9ee7a34afbd792634971dcaf4def2aee49"
+date = "2026-12-06"
+digest = "df8149a08c0839db9ee054fb28fb972c4f2988eaf55c5528072bb2ee4df1079c"
+main = "1110084411edf174716aa5dc095892eb6b739d77"
+work = "1d81118b6a3044f4ab20a6020a3dcf2f91feb3e5"
 
 [app.macos]
 capture = ""

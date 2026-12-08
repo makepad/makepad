@@ -1,0 +1,568 @@
+// Deterministic plane-based multi-view PatchMatch for the CUDA backend, PTX
+// only. The map holds five
+// floats per reference pixel: [depth, nx, ny, nz, cost]. Cameras are 20 u32
+// words each (the host's #[repr(C)] GeometryCamera): k[4] at 0, rotation[9]
+// at 4, translation[3] at 13, width and height at 16 and 17, the u64 image
+// offset at 18 (low) and 19 (high). No texture filtering; no local arrays:
+// the homography is nine scalars and the source costs a sorted register list.
+//
+// A pixel's reference-patch moments do not depend on the hypothesis, so they
+// are computed once per pixel (ref_stats) and shared by every candidate and
+// source view. Reference taps sit on whole pixels (the pixel is in the
+// region), so they are direct loads. The bilateral weight is
+// exp2(-(wx^2 + wy^2 + wc^2)) with sqrt(0.5 log2(e)) folded into the inverse
+// sigmas: its argument is never positive, so no range reduction is needed.
+
+let Geometry = {
+    workgroup_size: 128
+    images: shader.buffer(f32)
+    cameras: shader.buffer(u32)
+    map: shader.buffer_rw(f32)
+    seed: shader.uniform(u64)
+    radius: shader.uniform(u32)
+    step: shader.uniform(u32)
+    top_k: shader.uniform(u32)
+    sources: shader.uniform(u32)
+    sigma_spatial: shader.uniform(f32)
+    sigma_color: shader.uniform(f32)
+    depth_min: shader.uniform(f32)
+    depth_max: shader.uniform(f32)
+    // Work items (pixels, or checkerboard pixels of one colour) and the
+    // grid-stride step in threads.
+    count: shader.uniform(u64)
+    threads: shader.uniform(u64)
+
+    // (sin x, cos x) with a three-part Cody-Waite reduction by pi/2.
+    sincosf: fn(x: f32) -> vec2f {
+        let j = round(x * 0.636619747)
+        var r = fma(j, -1.57079601, x)
+        r = fma(j, -3.13916473e-7, r)
+        r = fma(j, -5.39030253e-15, r)
+        let s = r * r
+        var p = fma(2.86567956e-6, s, -1.98559923e-4)
+        p = fma(p, s, 8.33338592e-3)
+        p = fma(p, s, -1.66666672e-1)
+        var sn = fma(p, r * s, r)
+        var q = fma(2.44677067e-5, s, -1.38877297e-3)
+        q = fma(q, s, 4.16666567e-2)
+        q = fma(q, s, -0.5)
+        var cs = fma(q, s, 1.0)
+        let k = u32(i32(j)) & 3u
+        if (k & 1u) != 0u {
+            let t = sn
+            sn = cs
+            cs = t
+        }
+        if (k & 2u) != 0u { sn = -sn }
+        if ((k + 1u) & 2u) != 0u { cs = -cs }
+        return vec2f(sn, cs)
+    }
+
+    // ---- cameras ----
+    cam_f: fn(c: u32, w: u32) -> f32 {
+        return asfloat(self.cameras[c * 20u + w])
+    }
+    cam_w: fn(c: u32) -> u32 {
+        return self.cameras[c * 20u + 16u]
+    }
+    cam_h: fn(c: u32) -> u32 {
+        return self.cameras[c * 20u + 17u]
+    }
+    cam_offset: fn(c: u32) -> u64 {
+        return (u64(self.cameras[c * 20u + 19u]) << 32) | u64(self.cameras[c * 20u + 18u])
+    }
+    ray: fn(x: i32, y: i32) -> vec3f {
+        return vec3f((float(x) - self.cam_f(0u, 2u)) / self.cam_f(0u, 0u),
+            (float(y) - self.cam_f(0u, 3u)) / self.cam_f(0u, 1u), 1.0)
+    }
+
+    // ---- deterministic draws ----
+    // SplitMix64 of seed ^ iteration << 48 ^ slot << 40 ^ pixel, as
+    // 2 (z >> 11) / 2^53 - 1 rounded to f32: (u - 2^52) * 2^-52 is exact.
+    draw: fn(iteration: u64, pixel: u64, slot: u64) -> f32 {
+        var z = self.seed ^ (iteration << 48) ^ (slot << 40) ^ pixel
+        z = z + ((u64(2654435769u) << 32) | u64(2135587861u))
+        z = (z ^ (z >> 30)) * ((u64(3210233709u) << 32) | u64(484763065u))
+        z = (z ^ (z >> 27)) * ((u64(2496678331u) << 32) | u64(321982955u))
+        z = z ^ (z >> 31)
+        let s = i64(z >> 11) - i64(u64(1048576u) << 32)
+        return float(s) * asfloat(629145600u)
+    }
+    random_depth: fn(u: f32) -> f32 {
+        let low = 1.0 / self.depth_max
+        return 1.0 / (low + (1.0 / self.depth_min - low) * (u + 1.0) * 0.5)
+    }
+    normalise: fn(a: vec3f) -> vec3f {
+        let length = sqrt(a.x * a.x + a.y * a.y + a.z * a.z)
+        return vec3f(a.x / length, a.y / length, a.z / length)
+    }
+    dot3: fn(a: vec3f, b: vec3f) -> f32 {
+        return fma(a.x, b.x, fma(a.y, b.y, a.z * b.z))
+    }
+    random_normal: fn(direction: vec3f, u1: f32, u2: f32) -> vec3f {
+        var axis = self.normalise(direction)
+        axis = vec3f(-axis.x, -axis.y, -axis.z)
+        let tangent = self.normalise(vec3f(axis.z, 0.0, -axis.x))
+        let bitangent = vec3f(axis.y * tangent.z - axis.z * tangent.y,
+            axis.z * tangent.x - axis.x * tangent.z, axis.x * tangent.y - axis.y * tangent.x)
+        let cosine = (1.0 - u1) * 0.5
+        let azimuth = 3.14159274 * (u2 + 1.0)
+        let sine = sqrt(1.0 - cosine * cosine)
+        let sc = self.sincosf(azimuth)
+        let ca = sc.y
+        let sa = sc.x
+        return self.normalise(vec3f(axis.x * cosine + sine * (tangent.x * ca + bitangent.x * sa),
+            axis.y * cosine + sine * (tangent.y * ca + bitangent.y * sa),
+            axis.z * cosine + sine * (tangent.z * ca + bitangent.z * sa)))
+    }
+    region: fn(x: i32, y: i32) -> bool {
+        let r = i32(self.radius)
+        return x >= r && y >= r && x < i32(self.cam_w(0u)) - r && y < i32(self.cam_h(0u)) - r
+    }
+
+    // Per-pixel reference-patch moments, computed once across all views and
+    // hypotheses: vec4f(1 / sw, mr, vr, centre). Precondition: region(px, py),
+    // so every tap is inside the reference image.
+    ref_stats: fn(rbase: u64, rw: u32, px: i32, py: i32, pi: u64,
+        k_ss: f32, k_sc: f32, n_taps: u32) -> vec4f {
+        let centre = self.images[rbase + pi]
+        var sw = 0.0
+        var sr = 0.0
+        var srr = 0.0
+        let rad = float(self.radius)
+        let x_start = u32(px - i32(self.radius))
+        let y_start = u32(py - i32(self.radius))
+        var ky = 0u
+        while ky < n_taps {
+            let oy = ky * self.step
+            let dy = float(oy) - rad
+            let wy = dy * k_ss
+            let neg_wy2 = -(wy * wy)
+            let ref_row_off = (y_start + oy) * rw + x_start
+            var kx = 0u
+            while kx < n_taps {
+                let ox = kx * self.step
+                let dx = float(ox) - rad
+                let rv = self.images[rbase + u64(ref_row_off + ox)] - centre
+                let wx = dx * k_ss
+                let wc = rv * k_sc
+                let weight = exp2(fma(-wc, wc, fma(-wx, wx, neg_wy2)))
+                sw += weight
+                let wr = weight * rv
+                sr += wr
+                srr = fma(wr, rv, srr)
+                kx += 1u
+            }
+            ky += 1u
+        }
+        let inv_sw = 1.0 / sw
+        let mr = sr * inv_sw
+        let vr = fma(-mr, mr, srr * inv_sw)
+        return vec4f(inv_sw, mr, vr, centre)
+    }
+
+    // Weighted NCC cost of one source view under homography rows h0..h2,
+    // with the reference stats rs = (1 / sw, mr, vr, centre).
+    ncc: fn(rbase: u64, rw: u32, sbase: u64, sw_: u32, sh_: u32,
+        h0: vec3f, h1: vec3f, h2: vec3f,
+        px: i32, py: i32, k_ss: f32, k_sc: f32, n_taps: u32, rs: vec4f) -> f32 {
+        let sw_m1 = sw_ - 1u
+        let sh_m1 = sh_ - 1u
+        let sw_f = float(sw_m1)
+        let sh_f = float(sh_m1)
+        let inv_sw = rs.x
+        let mr = rs.y
+        let vr = rs.z
+        let centre = rs.w
+        let rad = float(self.radius)
+        let fpx = float(px)
+        let fpy = float(py)
+        let x_start = u32(px - i32(self.radius))
+        let y_start = u32(py - i32(self.radius))
+        var ss = 0.0
+        var sss = 0.0
+        var srs = 0.0
+        var first = 0.0
+        var ky = 0u
+        while ky < n_taps {
+            let oy = ky * self.step
+            let dy = float(oy) - rad
+            let qy = fpy + dy
+            let wy = dy * k_ss
+            let neg_wy2 = -(wy * wy)
+            let r0 = fma(h0.y, qy, h0.z)
+            let r1 = fma(h1.y, qy, h1.z)
+            let r2 = fma(h2.y, qy, h2.z)
+            let ref_row_off = (y_start + oy) * rw + x_start
+            var kx = 0u
+            while kx < n_taps {
+                let ox = kx * self.step
+                let dx = float(ox) - rad
+                let qx = fpx + dx
+                let w = fma(h2.x, qx, r2)
+                if !(w > 0.0) || isinf(w) { return 2.0 }
+                let sx = fma(h0.x, qx, r0) / w
+                let sy = fma(h1.x, qx, r1) / w
+                // Rejects NaN and infinities too.
+                if !(sx >= 0.0 && sx <= sw_f && sy >= 0.0 && sy <= sh_f) { return 2.0 }
+                // At large dimensions the f32 rectangle endpoint can round upward.
+                let x0 = min(u32(floor(sx)), sw_m1)
+                let y0 = min(u32(floor(sy)), sh_m1)
+                let x1 = min(x0 + 1u, sw_m1)
+                let y1 = min(y0 + 1u, sh_m1)
+                let tx = sx - float(x0)
+                let ty = sy - float(y0)
+                let row0 = y0 * sw_
+                let row1 = y1 * sw_
+                let v00 = self.images[sbase + u64(row0 + x0)]
+                let v01 = self.images[sbase + u64(row0 + x1)]
+                let v10 = self.images[sbase + u64(row1 + x0)]
+                let v11 = self.images[sbase + u64(row1 + x1)]
+                let rv = self.images[rbase + u64(ref_row_off + ox)] - centre
+                let omt = 1.0 - tx
+                let a = fma(v01, tx, v00 * omt)
+                let b = fma(v11, tx, v10 * omt)
+                var sv = fma(b, ty, a * (1.0 - ty))
+                if (kx | ky) == 0u { first = sv }
+                sv = sv - first
+                let wx = dx * k_ss
+                let wc = rv * k_sc
+                let weight = exp2(fma(-wc, wc, fma(-wx, wx, neg_wy2)))
+                let wsv = weight * sv
+                ss += wsv
+                sss = fma(wsv, sv, sss)
+                srs = fma(wsv, rv, srs)
+                kx += 1u
+            }
+            ky += 1u
+        }
+        let ms = ss * inv_sw
+        let vs = fma(-ms, ms, sss * inv_sw)
+        if !(vs >= 0.000001) || isinf(vs) { return 2.0 }
+        let cov = fma(-mr, ms, srs * inv_sw)
+        return min(2.0, max(0.0, 1.0 - cov / sqrt(vr * vs)))
+    }
+
+    // Mean of the top_k lowest source costs below 2 (2 when none). dir is
+    // ray(px, py); the caller has checked rs's variance.
+    cost: fn(rbase: u64, rw: u32, k_ss: f32, k_sc: f32, n_taps: u32,
+        px: i32, py: i32, dir: vec3f, rs: vec4f, depth: f32, n: vec3f) -> f32 {
+        let nd = self.dot3(n, dir)
+        if !(depth > 0.0) || isinf(depth) || isnan(n.x) || isinf(n.x)
+            || isnan(n.y) || isinf(n.y) || isnan(n.z) || isinf(n.z) || !(nd < 0.0) { return 2.0 }
+        let delta = -depth * nd
+        let ndx = n.x / delta
+        let ndy = n.y / delta
+        let ndz = n.z / delta
+        // Ascending costs, 3 = empty (above every valid cost).
+        var c0 = 3.0
+        var c1 = 3.0
+        var c2 = 3.0
+        var c3 = 3.0
+        var c4 = 3.0
+        var c5 = 3.0
+        var c6 = 3.0
+        var c7 = 3.0
+        var c8 = 3.0
+        var c9 = 3.0
+        var c10 = 3.0
+        var c11 = 3.0
+        var c12 = 3.0
+        var c13 = 3.0
+        var c14 = 3.0
+        var c15 = 3.0
+        var valid = 0u
+        var source = 1u
+        while source <= self.sources {
+            // The reference intrinsics are reloaded (L1-hot) per source so they
+            // are not held live across the ncc window.
+            let rk0 = asfloat(self.cameras[0u])
+            let rk1 = asfloat(self.cameras[1u])
+            let rk2 = asfloat(self.cameras[2u])
+            let rk3 = asfloat(self.cameras[3u])
+            // One u64 base: the 20 camera words become immediate offsets.
+            let cbase = u64(source * 20u)
+            // H = (R - t n^T / delta) K_ref^-1, then K_src on the left.
+            let t0 = asfloat(self.cameras[cbase + u64(13)])
+            let t1 = asfloat(self.cameras[cbase + u64(14)])
+            let t2 = asfloat(self.cameras[cbase + u64(15)])
+            var h0 = vec3f(
+                fma(-t0, ndx, asfloat(self.cameras[cbase + u64(4)])) / rk0,
+                fma(-t0, ndy, asfloat(self.cameras[cbase + u64(5)])) / rk1,
+                fma(-t0, ndz, asfloat(self.cameras[cbase + u64(6)])))
+            var h1 = vec3f(
+                fma(-t1, ndx, asfloat(self.cameras[cbase + u64(7)])) / rk0,
+                fma(-t1, ndy, asfloat(self.cameras[cbase + u64(8)])) / rk1,
+                fma(-t1, ndz, asfloat(self.cameras[cbase + u64(9)])))
+            var h2 = vec3f(
+                fma(-t2, ndx, asfloat(self.cameras[cbase + u64(10)])) / rk0,
+                fma(-t2, ndy, asfloat(self.cameras[cbase + u64(11)])) / rk1,
+                fma(-t2, ndz, asfloat(self.cameras[cbase + u64(12)])))
+            h0.z = h0.z - fma(h0.x, rk2, h0.y * rk3)
+            h1.z = h1.z - fma(h1.x, rk2, h1.y * rk3)
+            h2.z = h2.z - fma(h2.x, rk2, h2.y * rk3)
+            let sk0 = asfloat(self.cameras[cbase])
+            let sk1 = asfloat(self.cameras[cbase + u64(1)])
+            let sk2 = asfloat(self.cameras[cbase + u64(2)])
+            let sk3 = asfloat(self.cameras[cbase + u64(3)])
+            h0 = vec3f(fma(sk0, h0.x, sk2 * h2.x), fma(sk0, h0.y, sk2 * h2.y), fma(sk0, h0.z, sk2 * h2.z))
+            h1 = vec3f(fma(sk1, h1.x, sk3 * h2.x), fma(sk1, h1.y, sk3 * h2.y), fma(sk1, h1.z, sk3 * h2.z))
+            let sw_ = self.cameras[cbase + u64(16)]
+            let sh_ = self.cameras[cbase + u64(17)]
+            let sbase = (u64(self.cameras[cbase + u64(19)]) << 32) | u64(self.cameras[cbase + u64(18)])
+            var v = self.ncc(rbase, rw, sbase, sw_, sh_, h0, h1, h2, px, py, k_ss, k_sc, n_taps, rs)
+            if v < 2.0 {
+                valid += 1u
+                // Insert v: each slot keeps the smaller, passes the larger on.
+                var t = min(c0, v)
+                v = max(c0, v)
+                c0 = t
+                t = min(c1, v)
+                v = max(c1, v)
+                c1 = t
+                t = min(c2, v)
+                v = max(c2, v)
+                c2 = t
+                t = min(c3, v)
+                v = max(c3, v)
+                c3 = t
+                t = min(c4, v)
+                v = max(c4, v)
+                c4 = t
+                t = min(c5, v)
+                v = max(c5, v)
+                c5 = t
+                t = min(c6, v)
+                v = max(c6, v)
+                c6 = t
+                t = min(c7, v)
+                v = max(c7, v)
+                c7 = t
+                t = min(c8, v)
+                v = max(c8, v)
+                c8 = t
+                t = min(c9, v)
+                v = max(c9, v)
+                c9 = t
+                t = min(c10, v)
+                v = max(c10, v)
+                c10 = t
+                t = min(c11, v)
+                v = max(c11, v)
+                c11 = t
+                t = min(c12, v)
+                v = max(c12, v)
+                c12 = t
+                t = min(c13, v)
+                v = max(c13, v)
+                c13 = t
+                t = min(c14, v)
+                v = max(c14, v)
+                c14 = t
+                c15 = min(c15, v)
+            }
+            source += 1u
+        }
+        let count = min(valid, self.top_k)
+        if count == 0u { return 2.0 }
+        var sum = c0
+        if count > 1u { sum += c1 }
+        if count > 2u { sum += c2 }
+        if count > 3u { sum += c3 }
+        if count > 4u { sum += c4 }
+        if count > 5u { sum += c5 }
+        if count > 6u { sum += c6 }
+        if count > 7u { sum += c7 }
+        if count > 8u { sum += c8 }
+        if count > 9u { sum += c9 }
+        if count > 10u { sum += c10 }
+        if count > 11u { sum += c11 }
+        if count > 12u { sum += c12 }
+        if count > 13u { sum += c13 }
+        if count > 14u { sum += c14 }
+        if count > 15u { sum += c15 }
+        return sum / float(count)
+    }
+
+    load: fn(i: u64) -> vec4f {
+        let p = i * u64(5)
+        return vec4f(self.map[p], self.map[p + u64(1)], self.map[p + u64(2)], self.map[p + u64(3)])
+    }
+    load_cost: fn(i: u64) -> f32 {
+        return self.map[i * u64(5) + u64(4)]
+    }
+    save: fn(i: u64, h: vec4f, cost: f32) {
+        let p = i * u64(5)
+        self.map[p] = h.x
+        self.map[p + u64(1)] = h.y
+        self.map[p + u64(2)] = h.z
+        self.map[p + u64(3)] = h.w
+        self.map[p + u64(4)] = cost
+    }
+}
+
+// Random (or loaded) hypotheses and their costs for every pixel.
+let GeometryInit = Geometry{
+    initial: shader.uniform(u32)
+    main: fn() {
+        var i = u64(group_id().x) * u64(128) + u64(local_id().x)
+        let rbase = self.cam_offset(0u)
+        let rw = self.cam_w(0u)
+        let width = u64(rw)
+        // sqrt(0.5 log2(e)) folded into the inverse sigmas.
+        let k_ss = 0.8493218 / self.sigma_spatial
+        let k_sc = 0.8493218 / self.sigma_color
+        let n_taps = (self.radius * 2u) / self.step + 1u
+        // Never past camera 0's map, whatever size the caller states.
+        var count = self.count
+        let pixels = width * u64(self.cam_h(0u))
+        if count > pixels { count = pixels }
+        while i < count {
+            let y = i / width
+            let px = i32(i - y * width)
+            let py = i32(y)
+            let dir = self.ray(px, py)
+            var h = vec4f(0.0, 0.0, 0.0, 0.0)
+            if self.initial != 0u {
+                h = self.load(i)
+            } else {
+                let n = self.random_normal(dir, self.draw(u64(65535), i, u64(1)), self.draw(u64(65535), i, u64(2)))
+                h = vec4f(self.random_depth(self.draw(u64(65535), i, u64(0))), n.x, n.y, n.z)
+            }
+            var c = 2.0
+            if self.region(px, py) {
+                let rs = self.ref_stats(rbase, rw, px, py, i, k_ss, k_sc, n_taps)
+                // A flat reference patch costs 2 under every hypothesis.
+                if rs.z >= 0.000001 && !isinf(rs.z) {
+                    c = self.cost(rbase, rw, k_ss, k_sc, n_taps, px, py, dir, rs, h.x, h.yzw)
+                }
+            }
+            self.save(i, h, c)
+            i += self.threads
+        }
+    }
+}
+
+// One red/black sweep: propagation from 8 neighbours, then refinement
+// relative to the propagation winner. All 13 candidates go through one loop,
+// so cost() is inlined once.
+let GeometrySweep = Geometry{
+    iteration: shader.uniform(u64)
+    colour: shader.uniform(u32)
+    scale: shader.uniform(f32)
+    main: fn() {
+        var index = u64(group_id().x) * u64(128) + u64(local_id().x)
+        let rbase = self.cam_offset(0u)
+        let rw = self.cam_w(0u)
+        let r_i32 = i32(self.radius)
+        let x_lim = i32(rw) - r_i32
+        let y_lim = i32(self.cam_h(0u)) - r_i32
+        // sqrt(0.5 log2(e)) folded into the inverse sigmas.
+        let k_ss = 0.8493218 / self.sigma_spatial
+        let k_sc = 0.8493218 / self.sigma_color
+        let n_taps = (self.radius * 2u) / self.step + 1u
+        let half_width = (u64(rw) + u64(1)) / u64(2)
+        while index < self.count {
+            let yy = index / half_width
+            let px = i32(u64(2) * (index - yy * half_width) + ((u64(self.colour) + yy) & u64(1)))
+            let py = i32(yy)
+            if px >= r_i32 && py >= r_i32 && px < x_lim && py < y_lim {
+                let pi = yy * u64(rw) + u64(px)
+                var best = self.load(pi)
+                var best_cost = self.load_cost(pi)
+                let dir = self.ray(px, py)
+                let rs = self.ref_stats(rbase, rw, px, py, pi, k_ss, k_sc, n_taps)
+                // A flat reference patch costs 2 under every hypothesis.
+                let ref_ok = rs.z >= 0.000001 && !isinf(rs.z)
+                var d = 0.0
+                var n = vec3f(0.0, 0.0, 0.0)
+                var dp = 0.0
+                var np = vec3f(0.0, 0.0, 0.0)
+                var k = 0
+                while k < 13 {
+                    var run_cand = false
+                    var cd = 0.0
+                    var cn = vec3f(0.0, 0.0, 0.0)
+                    if k < 8 {
+                        var dx = 0
+                        var dy = 0
+                        if k == 0 { dy = -1 }
+                        else if k == 1 { dy = 1 }
+                        else if k == 2 { dx = -1 }
+                        else if k == 3 { dx = 1 }
+                        else if k == 4 { dy = -5 }
+                        else if k == 5 { dy = 5 }
+                        else if k == 6 { dx = -5 }
+                        else { dx = 5 }
+                        let nx = px + dx
+                        let ny = py + dy
+                        if nx >= r_i32 && ny >= r_i32 && nx < x_lim && ny < y_lim {
+                            let nb = self.load(u64(ny) * u64(rw) + u64(nx))
+                            cd = nb.x
+                            cn = nb.yzw
+                            run_cand = true
+                        }
+                    } else {
+                        if k == 8 {
+                            // Every refinement is relative to the propagation winner.
+                            d = best.x
+                            n = best.yzw
+                            let it = self.iteration
+                            let inv_dmin = 1.0 / self.depth_min
+                            let inv_dmax = 1.0 / self.depth_max
+                            var inverse = 1.0 / d + self.scale * 0.25 * (inv_dmin - inv_dmax)
+                                * self.draw(it, pi, u64(0))
+                            inverse = min(inv_dmin, max(inv_dmax, inverse))
+                            dp = 1.0 / inverse
+                            let ns = self.scale * 0.5
+                            np = vec3f(
+                                fma(ns, self.draw(it, pi, u64(1)), n.x),
+                                fma(ns, self.draw(it, pi, u64(2)), n.y),
+                                fma(ns, self.draw(it, pi, u64(3)), n.z))
+                            if self.dot3(np, np) > 0.0 {
+                                np = self.normalise(np)
+                                if self.dot3(np, dir) >= 0.0 { np = vec3f(-np.x, -np.y, -np.z) }
+                            } else {
+                                np = n
+                            }
+                            cd = dp
+                            cn = n
+                        } else if k == 9 {
+                            cd = d
+                            cn = np
+                        } else if k == 10 {
+                            cd = dp
+                            cn = np
+                        } else if k == 11 {
+                            cd = self.random_depth(self.draw(self.iteration, pi, u64(4)))
+                            cn = n
+                        } else {
+                            cd = d
+                            cn = self.random_normal(dir, self.draw(self.iteration, pi, u64(5)),
+                                self.draw(self.iteration, pi, u64(6)))
+                        }
+                        run_cand = true
+                    }
+                    if run_cand {
+                        var c = 2.0
+                        if ref_ok {
+                            c = self.cost(rbase, rw, k_ss, k_sc, n_taps, px, py, dir, rs, cd, cn)
+                        }
+                        if c < best_cost {
+                            best = vec4f(cd, cn.x, cn.y, cn.z)
+                            best_cost = c
+                        }
+                    }
+                    k += 1
+                }
+                self.save(pi, best, best_cost)
+            }
+            index += self.threads
+        }
+    }
+}
+
+{
+    geometry_init: GeometryInit{}
+    geometry_sweep: GeometrySweep{}
+}

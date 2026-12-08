@@ -1,5 +1,6 @@
 use super::{next_id, DepNodeIndex, Fingerprint, QueryEngine, QueryError, QueryId};
 use crate::fxhash::{FxHasher, HashMap};
+use crate::CachePadded;
 use std::hash::{Hash, Hasher};
 use std::sync::{OnceLock, RwLock};
 
@@ -37,7 +38,7 @@ pub struct QueryTable<K, V> {
     key_fingerprint: fn(&K) -> Fingerprint,
     value_fingerprint: fn(&V) -> Fingerprint,
     owner: OnceLock<Result<u64, QueryError>>,
-    shards: OnceLock<Vec<RwLock<Shard<K, V>>>>,
+    shards: OnceLock<Vec<CachePadded<RwLock<Shard<K, V>>>>>,
 }
 
 impl<K: Hash + Eq + Clone, V: Clone> QueryTable<K, V> {
@@ -57,11 +58,11 @@ impl<K: Hash + Eq + Clone, V: Clone> QueryTable<K, V> {
         }
     }
 
-    fn shards(&self) -> &[RwLock<Shard<K, V>>] {
+    fn shards(&self) -> &[CachePadded<RwLock<Shard<K, V>>>] {
         self.shards.get_or_init(|| {
             let mut shards = Vec::with_capacity(SHARDS);
             for _ in 0..SHARDS {
-                shards.push(RwLock::new(Shard { keys: HashMap::default(), slots: Vec::new() }));
+                shards.push(CachePadded::new(RwLock::new(Shard { keys: HashMap::default(), slots: Vec::new() })));
             }
             shards
         })

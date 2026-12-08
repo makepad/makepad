@@ -436,17 +436,20 @@ pub fn ecdh_p256(key: &[u8; 97], peer_point: &[u8]) -> io::Result<[u8; 32]> {
     Ok(out)
 }
 
-pub(super) struct NativeAes128Ecb {
+pub(super) type NativeAes128Ecb = NativeAesEcb<16>;
+pub(super) type NativeAes256Ecb = NativeAesEcb<32>;
+
+pub(super) struct NativeAesEcb<const KEY_LEN: usize> {
     key: BKey,
     // Rust drops fields in declaration order, so the provider outlives its key.
     _provider: Alg,
 }
 
 // SAFETY: the CNG handles have no thread affinity and are exclusively owned.
-unsafe impl Send for NativeAes128Ecb {}
+unsafe impl<const KEY_LEN: usize> Send for NativeAesEcb<KEY_LEN> {}
 
-impl NativeAes128Ecb {
-    pub(super) fn new(key: &[u8; 16]) -> io::Result<Self> {
+impl<const KEY_LEN: usize> NativeAesEcb<KEY_LEN> {
+    pub(super) fn new(key: &[u8; KEY_LEN]) -> io::Result<Self> {
         let mut handle = null_mut();
         // SAFETY: the algorithm name is NUL-terminated and handle is a writable out parameter.
         let st = unsafe { BCryptOpenAlgorithmProvider(&mut handle, wide("AES").as_ptr(), null(), 0) };
@@ -464,9 +467,9 @@ impl NativeAes128Ecb {
             return Err(status_error("BCryptSetProperty(ChainingMode)", st));
         }
         let mut handle = null_mut();
-        // SAFETY: CNG reads the 16-byte key and manages its own key-object storage with null/0.
+        // SAFETY: CNG reads the supplied key and manages its own key-object storage with null/0.
         let st = unsafe {
-            BCryptGenerateSymmetricKey(provider.0, &mut handle, null_mut(), 0, key.as_ptr(), 16, 0)
+            BCryptGenerateSymmetricKey(provider.0, &mut handle, null_mut(), 0, key.as_ptr(), key.len() as u32, 0)
         };
         if st != 0 {
             return Err(status_error("BCryptGenerateSymmetricKey", st));

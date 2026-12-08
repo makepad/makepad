@@ -1,0 +1,644 @@
+//! The driver manager: source drivers from the store, matched to this machine's hardware,
+//! verified against the trust gate and safe-Rust sandbox policy, compiled ahead of time at O3,
+//! and kept compiled across boots.
+//!
+//! At boot (`DriverManager::boot`):
+//! 1. the hardware inventory: the kernel's PCI functions, the framebuffer, the network card and
+//!    the platform roles (`boot_diag` always, `pci_bus` with PCI functions present);
+//! 2. the catalog: every `/drivers/<name>/driver.toml` in the store, parsed; a driver whose rules
+//!    name no present hardware is skipped and none of its source is read;
+//! 3. the trust gate (`verify_driver_trust`) over each matched driver's tree digest AND the
+//!    safe-Rust sandbox gate (`verify_driver_safety`, defaulting to `SandboxPolicy::EnforceSafe`),
+//!    before the compiler sees a token of it;
+//! 4. one program: Relax's std, `makepados_driver_api` and the matched boot drivers (verified
+//!    by Relax's `verify_crate_sandbox` when in safe-Rust sandbox mode), and its unit with the
+//!    disk cache of `/cache/relax` attached;
+//! 5. the startup image of an earlier boot installed (`prelink_startup_unit`), then everything
+//!    the drivers' entries reach compiled ahead at O3, or linked from the cache
+//!    (`precompile_o3_from`): no lazy stub is left on a driver's path;
+//! 6. the startup manifest recorded and the cache written to the store, then each driver's
+//!    probe run.
+//!
+//! A device that appears later (`on_device_appeared` / `on_usb_device_appeared`) gets the
+//! hotplug driver that matches it: the trust and safe-sandbox gates (USB drivers are ALWAYS
+//! strictly sandboxed in 100% safe Rust), then the crate loaded into the running unit
+//! (`load_sandboxed_driver_crate` by default), brought under the cache, compiled ahead at O3 or
+//! linked from the cache, the cache written back, and its probe run. `unload_driver` runs its
+//! remove entry, retires its host capability handles, and takes its code out.
+
+use crate::driver_pal;
+use crate::ensure;
+use makepad_os_core::abi::KernelPalTable;
+use makepad_os_core::driver::{
+    compute_driver_tree_digest, parse_driver_manifest, verify_driver_safety, verify_driver_trust,
+    DriverExecutionMode, DriverManifest, HardwareInventory, HardwareMatch, SandboxPolicy,
+    SourceSafetyError, TrustError, TrustPolicy, TrustVerdict,
+};
+use makepad_os_core::drv::UsbDeviceCap;
+use makepad_os_core::pci::PciDeviceDesc;
+use makepad_os_std_shim as shim;
+use relax_compiler::jit::{self, FnKey, PrecompileO3Report, Unit};
+use relax_compiler::modules::{self, TrustedModuleHandle};
+use relax_compiler::owner;
+use relax_compiler::program::{DefId, Program};
+use relax_compiler::tcx::Tcx;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Instant;
+
+/// The store folder of the source drivers.
+pub const DRIVERS_ROOT: &str = "/drivers";
+/// The driver API crate's root, compiled with the drivers.
+pub const DRIVER_API_ROOT: &str = "/drivers/makepados_driver_api/src/lib.rs";
+const DRIVER_API: &str = "makepados_driver_api";
+/// The compiler's disk cache, kept in the store across boots.
+pub const CACHE_ROOT: &str = "/cache/relax";
+
+/// One driver of the catalog: its manifest as written and as parsed.
+#[derive(Clone)]
+pub struct CatalogEntry {
+    pub dir: String,
+    pub raw: Vec<u8>,
+    pub manifest: DriverManifest,
+}
+
+/// Why a driver did not load.
+#[derive(Debug)]
+pub enum LoadError {
+    /// No driver of the catalog is for the device.
+    NoDriver,
+    /// The trust gate refused it: nothing of it was parsed.
+    Untrusted(String, TrustError),
+    /// The safe-Rust sandbox gate refused it (`unsafe` / forbidden construct).
+    UnsafeForbidden(String, SourceSafetyError),
+    /// Its source does not compile.
+    Compile(String),
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoadError::NoDriver => write!(f, "no driver of the catalog is for the device"),
+            LoadError::Untrusted(name, e) => write!(f, "{name} refused by the trust gate: {e}"),
+            LoadError::UnsafeForbidden(name, e) => write!(f, "{name} refused by the safe-Rust sandbox gate: {e}"),
+            LoadError::Compile(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+/// A driver that is loaded.
+struct Loaded {
+    name: String,
+    krate: u32,
+    caps: Vec<makepad_os_core::driver::DriverCap>,
+    probe: u32,
+    remove: Option<u32>,
+    /// A hotplug driver's handle (a boot driver is part of the program).
+    handle: Option<TrustedModuleHandle>,
+}
+
+/// What a boot did.
+#[derive(Clone, Debug, Default)]
+pub struct BootReport {
+    pub matched: Vec<String>,
+    pub skipped_absent: Vec<String>,
+    pub refused: Vec<String>,
+    pub cache_code_stores: u64,
+    pub cache_entries: u64,
+    pub manifest_valid: bool,
+    pub prelink: jit::PrelinkStats,
+    pub precompile: PrecompileO3Report,
+    pub load_ms: u128,
+    pub prelink_ms: u128,
+    pub precompile_ms: u128,
+    pub flushed_entries: usize,
+    pub flushed_files: usize,
+    pub probes: Vec<(String, u64)>,
+}
+
+/// What a hotplug did.
+#[derive(Clone, Debug, Default)]
+pub struct HotplugReport {
+    pub name: String,
+    pub krate: u32,
+    pub verdict: String,
+    pub load_ms: u128,
+    pub precompile: PrecompileO3Report,
+    pub precompile_ms: u128,
+    pub flushed_entries: usize,
+    pub flushed_files: usize,
+    pub probe: u64,
+}
+
+pub struct DriverManager {
+    unit: Box<Unit>,
+    catalog: Vec<CatalogEntry>,
+    loaded: Vec<Loaded>,
+    policy: TrustPolicy,
+    sandbox: SandboxPolicy,
+}
+
+/// The signature check of this image: no signing key is provisioned yet, so a signature never
+/// verifies (a signed driver is refused under every policy rather than run unchecked).
+fn verify_signature(_key_id: &str, _digest: &[u8; 32], _signature: &[u8]) -> bool {
+    false
+}
+
+/// What the compiler needs of the image before a unit is made.
+fn prepare_compiler() {
+    std::env::set_var("RELAX_STD", "/std");
+    std::env::set_var("HOME", "/tmp");
+    std::env::set_var("RELAX_CACHE_DIR", CACHE_ROOT);
+    relax_compiler::pmhost::install();
+    jit::CHECK_FIRST.store(false, Ordering::Relaxed);
+}
+
+/// The hardware of this machine as the kernel's table shows it.
+pub fn probe_inventory(pal: &KernelPalTable) -> HardwareInventory {
+    let mut inv = HardwareInventory::default();
+    let count = (pal.pci_device_count)();
+    for index in 0..count {
+        let mut d = PciDeviceDesc::default();
+        if (pal.pci_device_info)(index, &mut d) == 0 {
+            inv.pci.push(d);
+        }
+    }
+    inv.roles.push("boot_diag".to_string());
+    if !inv.pci.is_empty() {
+        inv.roles.push("pci_bus".to_string());
+    }
+    if pal.fb.present == 1 {
+        inv.roles.push("framebuffer".to_string());
+    }
+    let mut mac = [0u8; 6];
+    if (pal.net_mac)(mac.as_mut_ptr()) == 0 {
+        inv.roles.push("net".to_string());
+    }
+    inv
+}
+
+/// Every driver of the store's catalog whose manifest parses; the ones that do not, with why.
+pub fn scan_catalog() -> (Vec<CatalogEntry>, Vec<String>) {
+    let mut catalog = Vec::new();
+    let mut errors = Vec::new();
+    let Ok(entries) = std::fs::read_dir(DRIVERS_ROOT) else { return (catalog, errors) };
+    let mut dirs: Vec<String> = entries.filter_map(|e| e.ok()).filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| format!("{DRIVERS_ROOT}/{}", e.file_name().to_string_lossy())).collect();
+    dirs.sort();
+    for dir in dirs {
+        let toml = format!("{dir}/driver.toml");
+        let Ok(raw) = std::fs::read(&toml) else { continue }; // a crate the drivers use, no driver
+        match std::str::from_utf8(&raw).map_err(|_| "not UTF-8".to_string()).and_then(|text| parse_driver_manifest(text, &dir).map_err(|e| e.to_string())) {
+            Ok(manifest) => catalog.push(CatalogEntry { dir, raw, manifest }),
+            Err(e) => errors.push(format!("{toml}: {e}")),
+        }
+    }
+    (catalog, errors)
+}
+
+/// The files of a driver's folder but its manifest (path relative to the folder, bytes).
+fn driver_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) -> Result<(), String> {
+        for entry in std::fs::read_dir(dir).map_err(|e| format!("cannot list {}: {e}", dir.display()))? {
+            let entry = entry.map_err(|e| format!("cannot list {}: {e}", dir.display()))?;
+            let path = entry.path();
+            if entry.file_type().map_err(|e| format!("{}: {e}", path.display()))?.is_dir() {
+                walk(root, &path, out)?;
+            } else {
+                let rel = path.strip_prefix(root).ok().and_then(Path::to_str).ok_or_else(|| format!("{} is not under {}", path.display(), root.display()))?.to_string();
+                if rel != "driver.toml" {
+                    out.push((rel, std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?));
+                }
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out)?;
+    Ok(out)
+}
+
+/// The trust gate for one driver under `policy`: its tree digest, then its signature.
+pub fn check_trust(entry: &CatalogEntry, policy: TrustPolicy) -> Result<TrustVerdict, LoadError> {
+    // An unsigned driver under RequireSigned is refused before its source is even read.
+    if policy == TrustPolicy::RequireSigned && entry.manifest.signature_hex.is_none() {
+        return Err(LoadError::Untrusted(entry.manifest.name.clone(), TrustError::UnsignedDriverRefused));
+    }
+    let files = driver_files(Path::new(&entry.dir)).map_err(LoadError::Compile)?;
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(p, b)| (p.as_str(), b.as_slice())).collect();
+    let digest = compute_driver_tree_digest(&entry.raw, &refs);
+    verify_driver_trust(policy, &entry.manifest, &digest, &verify_signature).map_err(|e| LoadError::Untrusted(entry.manifest.name.clone(), e))
+}
+
+/// The safe-Rust sandbox gate for one driver under `sandbox`: enforces `#![forbid(unsafe_code)]`
+/// semantics (zero `unsafe` blocks/fns/impls/extern/raw pointers) before the compiler sees a
+/// token. USB drivers are ALWAYS strictly sandboxed regardless of `sandbox`.
+pub fn check_safety(entry: &CatalogEntry, sandbox: SandboxPolicy) -> Result<DriverExecutionMode, LoadError> {
+    let files = driver_files(Path::new(&entry.dir)).map_err(LoadError::Compile)?;
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(p, b)| (p.as_str(), b.as_slice())).collect();
+    verify_driver_safety(sandbox, &entry.manifest, &refs).map_err(|e| LoadError::UnsafeForbidden(entry.manifest.name.clone(), e))
+}
+
+fn verdict_text(v: &TrustVerdict) -> String {
+    match v {
+        TrustVerdict::Signed { key_id } => format!("signed by {key_id}"),
+        TrustVerdict::UnsignedDevAllowed => "unsigned, allowed in development".to_string(),
+    }
+}
+
+/// The definition `name` at the root of crate `krate`.
+fn def_in(prog: &Program, krate: u32, name: &str) -> Option<DefId> {
+    (0..prog.defs.len()).map(|i| DefId(i as u32)).find(|&d| prog.def(d).krate == krate && prog.name(d) == name)
+}
+
+impl DriverManager {
+    pub fn unit_ptr(&mut self) -> *mut Unit {
+        &mut *self.unit as *mut Unit
+    }
+
+    /// The crates of the program, by name.
+    pub fn has_crate(&self, name: &str) -> bool {
+        self.unit.prog.crates.iter().any(|c| self.unit.prog.syms.str(c.name) == name)
+    }
+
+    pub fn crate_count(&self) -> usize {
+        self.unit.prog.crates.len()
+    }
+
+    /// Whether any file of folder `dir` was read into the program.
+    pub fn read_any_file_of(&self, dir: &str) -> bool {
+        let prefix = format!("{dir}/");
+        self.unit.prog.file_paths.iter().any(|p| p.starts_with(&prefix))
+    }
+
+    pub fn is_loaded(&self, name: &str) -> bool {
+        self.loaded.iter().any(|l| l.name == name)
+    }
+
+    /// The boot: matched drivers loaded in **safe-Rust sandbox mode by default**, compiled ahead
+    /// of time at O3 or linked from the cache, the cache written to the store, each probe run.
+    #[allow(dead_code)]
+    pub fn boot(pal: &'static KernelPalTable, policy: TrustPolicy) -> Result<(DriverManager, BootReport), String> {
+        Self::boot_with_sandbox(pal, policy, SandboxPolicy::EnforceSafe)
+    }
+
+    /// Boot with an explicit `sandbox` policy (used by privileged test suites that explicitly opt
+    /// in non-USB legacy test drivers; USB drivers remain unconditionally sandboxed).
+    pub fn boot_with_sandbox(pal: &'static KernelPalTable, policy: TrustPolicy, sandbox: SandboxPolicy) -> Result<(DriverManager, BootReport), String> {
+        driver_pal::init(pal)?;
+        prepare_compiler();
+        let mut report = BootReport::default();
+        let inventory = probe_inventory(pal);
+        println!(
+            "[driver-mgr] inventory: {} PCI functions, roles {:?}",
+            inventory.pci.len(),
+            inventory.roles
+        );
+        let (catalog, errors) = scan_catalog();
+        for e in &errors {
+            println!("[driver-mgr] catalog: {e}");
+        }
+        let mut boot_drivers: Vec<(CatalogEntry, DriverExecutionMode)> = Vec::new();
+        for entry in &catalog {
+            let m = &entry.manifest;
+            if !m.load_stage.at_boot() {
+                continue;
+            }
+            if !m.matches_inventory(&inventory) {
+                println!("[driver-mgr] skip {}: no matching hardware", m.name);
+                report.skipped_absent.push(m.name.clone());
+                continue;
+            }
+            match check_trust(entry, policy).and_then(|v| check_safety(entry, sandbox).map(|mode| (v, mode))) {
+                Ok((v, mode)) => {
+                    println!("[driver-mgr] match {} {} ({}; mode {:?}; caps {:?})", m.name, m.version, verdict_text(&v), mode, m.capabilities);
+                    report.matched.push(m.name.clone());
+                    boot_drivers.push((entry.clone(), mode));
+                }
+                Err(e) => {
+                    println!("[driver-mgr] refuse {}: {e}", m.name);
+                    report.refused.push(m.name.clone());
+                }
+            }
+        }
+
+        // One program: std, the driver API and the matched boot drivers.
+        let t_load = Instant::now();
+        let session = Arc::new(relax_compiler::Session::default());
+        let cfg = relax_compiler::cfg::CfgSet::host(&session, &[]);
+        let mut prog = Program::new(&session);
+        let (core, base_deps) = relax_compiler::load_std_crates(&session, &mut prog)?;
+        let krate_api = prog.load_crate_deferred(DRIVER_API, DRIVER_API_ROOT, 2021, cfg.clone(), base_deps.clone())?;
+        let mut krates = Vec::new();
+        for (entry, _mode) in &boot_drivers {
+            let m = &entry.manifest;
+            let mut deps = base_deps.clone();
+            for dep in &m.deps {
+                if dep != DRIVER_API {
+                    return Err(format!("{}: dependency `{dep}` is not a crate drivers may use", m.name));
+                }
+                deps.push((prog.syms.intern(DRIVER_API), krate_api));
+            }
+            krates.push(prog.load_crate_deferred(&m.name, &m.root_src, 2021, cfg.clone(), deps)?);
+        }
+        prog.prelude_crate = Some(core);
+        prog.resolve_imports();
+        if !prog.errors.is_empty() {
+            return Err(format!("the drivers do not load:\n{}", prog.errors.join("\n")));
+        }
+        let mut tcx = Tcx::new();
+        tcx.collect(&prog);
+        // Enforce Relax's compiler-level safe-Rust sandbox (expanded AST + resolved paths + const
+        // checks) on every boot driver running in safe-sandbox mode before codegen.
+        for ((entry, mode), &krate) in boot_drivers.iter().zip(&krates) {
+            if *mode == DriverExecutionMode::SandboxedSafe {
+                let violations = modules::verify_crate_sandbox(&prog, &tcx, krate);
+                if !violations.is_empty() {
+                    return Err(format!("{} refused by Relax safe-Rust sandbox:\n{}", entry.manifest.name, violations.join("\n")));
+                }
+            }
+        }
+        let mut unit = Unit::new(prog, tcx, core);
+        let up = &mut *unit as *mut Unit;
+        // a dynamic crate's load at run time finds the running unit through this
+        unsafe { jit::set_runtime_unit(up) };
+        report.load_ms = t_load.elapsed().as_millis();
+
+        // The disk cache in the store, and the startup image of an earlier boot.
+        let attach = unsafe { jit::attach_disk_cache(up, PathBuf::from(CACHE_ROOT), krate_api) }.map_err(|e| format!("the disk cache at {CACHE_ROOT} does not open: {e}"))?;
+        report.cache_code_stores = attach.code_stores;
+        report.cache_entries = attach.index_entries;
+        report.manifest_valid = attach.manifest_valid;
+        let t_prelink = Instant::now();
+        report.prelink = unsafe { jit::prelink_startup_unit(up) };
+        report.prelink_ms = t_prelink.elapsed().as_millis();
+
+        let mut mgr = DriverManager { unit, catalog, loaded: Vec::new(), policy, sandbox };
+        let mut roots = Vec::new();
+        for ((entry, _mode), &krate) in boot_drivers.iter().zip(&krates) {
+            let m = &entry.manifest;
+            let probe = mgr.slot_of(krate, &m.entry_probe).ok_or_else(|| format!("{} defines no `{}`", m.name, m.entry_probe))?;
+            let remove = match &m.entry_remove {
+                Some(name) => Some(mgr.slot_of(krate, name).ok_or_else(|| format!("{} defines no `{name}`", m.name))?),
+                None => None,
+            };
+            roots.push(probe);
+            roots.extend(remove);
+            mgr.loaded.push(Loaded { name: m.name.clone(), krate, caps: m.capabilities.clone(), probe, remove, handle: None });
+        }
+
+        // Everything the drivers reach, ahead of their first call, at O3.
+        let t_pre = Instant::now();
+        let up = mgr.unit_ptr();
+        report.precompile = unsafe { jit::precompile_o3_from(up, &roots, true) };
+        report.precompile_ms = t_pre.elapsed().as_millis();
+
+        // The cache to the store: what the next boot links.
+        let flushed = unsafe { jit::record_startup_and_flush(up, krate_api) }.map_err(|e| format!("the disk cache was not written: {e}"))?;
+        report.flushed_entries = flushed.flushed;
+        report.flushed_files = shim::flush_persistent_cache().map_err(|e| format!("the cache files did not reach the store: error {e}"))?;
+
+        for i in 0..mgr.loaded.len() {
+            let value = mgr.run_entry(i, true)?;
+            report.probes.push((mgr.loaded[i].name.clone(), value));
+        }
+        Ok((mgr, report))
+    }
+
+    /// The slot of root function `name` of crate `krate`, made on the owner.
+    fn slot_of(&mut self, krate: u32, name: &str) -> Option<u32> {
+        let def = def_in(&self.unit.prog, krate, name)?;
+        let unit = &mut self.unit;
+        Some(owner::call(owner::Class::Program, || unit.fn_id(FnKey::Inst(def, vec![]))))
+    }
+
+    /// Runs loaded driver `i`'s probe (`probe`) or remove entry with its capabilities: the value
+    /// it reported (`makepados_driver_api::report`); an entry that reports nothing failed.
+    fn run_entry(&mut self, i: usize, probe: bool) -> Result<u64, String> {
+        let (name, caps, slot) = {
+            let l = &self.loaded[i];
+            let slot = if probe { Some(l.probe) } else { l.remove };
+            (l.name.clone(), l.caps.clone(), slot)
+        };
+        let Some(slot) = slot else { return Ok(0) };
+        let compiled = self.unit.fns[slot as usize].compiled;
+        if !compiled {
+            return Err(format!("{name}'s {} entry has no code before its first call: the ahead-of-time compile missed it", if probe { "probe" } else { "remove" }));
+        }
+        let unit = &mut self.unit;
+        let entry = owner::call(owner::Class::Program, || unit.entry(slot));
+        let up = self.unit_ptr();
+        let (reports0, _) = driver_pal::last_report();
+        let ran = {
+            let _scope = driver_pal::DriverScope::enter(&name, &caps);
+            unsafe { jit::call_jit(up, entry, 0) }
+        };
+        let what = if probe { "probe" } else { "remove" };
+        ran.map_err(|p| format!("{name}'s {what} panicked: {}", p.message))?;
+        let (reports, value) = driver_pal::last_report();
+        ensure(reports > reports0, || format!("{name}'s {what} returned without a report"))?;
+        println!("[driver-mgr] {what} {name} = {value:#x}");
+        Ok(value)
+    }
+
+    /// A device appeared: the hotplug driver for it loaded (`self.policy`).
+    pub fn on_device_appeared(&mut self, device: HardwareMatch) -> Result<HotplugReport, LoadError> {
+        self.on_device_appeared_with_policy(device, self.policy)
+    }
+
+    /// A hotplugged USB device appeared: binds its bounded [`UsbDeviceCap`] to the matched driver
+    /// and compiles/probes it strictly in safe-Rust sandbox mode (`SandboxPolicy::EnforceSafe`).
+    #[allow(dead_code)]
+    pub fn on_usb_device_appeared(&mut self, device: HardwareMatch, cap: Box<dyn UsbDeviceCap + Send>) -> Result<HotplugReport, LoadError> {
+        let driver_name = self
+            .catalog
+            .iter()
+            .find(|e| e.manifest.load_stage.on_hotplug() && e.manifest.matches_device(&device) && !self.loaded.iter().any(|l| l.name == e.manifest.name))
+            .map(|e| e.manifest.name.clone())
+            .ok_or(LoadError::NoDriver)?;
+        let handle = driver_pal::bind_usb_device(&driver_name, cap);
+        let res = self.on_device_appeared_with_policy_and_sandbox(device, self.policy, SandboxPolicy::EnforceSafe);
+        if res.is_err() {
+            driver_pal::unbind_usb_device(handle);
+        }
+        res
+    }
+
+    /// `on_device_appeared` under policy `policy`.
+    pub fn on_device_appeared_with_policy(&mut self, device: HardwareMatch, policy: TrustPolicy) -> Result<HotplugReport, LoadError> {
+        let effective_sandbox = match device {
+            HardwareMatch::UsbId { .. } | HardwareMatch::UsbClass { .. } => SandboxPolicy::EnforceSafe,
+            _ => self.sandbox,
+        };
+        self.on_device_appeared_with_policy_and_sandbox(device, policy, effective_sandbox)
+    }
+
+    /// `on_device_appeared` with explicit trust and sandbox policies. USB drivers ALWAYS run
+    /// under `SandboxPolicy::EnforceSafe` regardless of `sandbox`.
+    pub fn on_device_appeared_with_policy_and_sandbox(
+        &mut self,
+        device: HardwareMatch,
+        policy: TrustPolicy,
+        sandbox: SandboxPolicy,
+    ) -> Result<HotplugReport, LoadError> {
+        let entry = self
+            .catalog
+            .iter()
+            .find(|e| e.manifest.load_stage.on_hotplug() && e.manifest.matches_device(&device) && !self.loaded.iter().any(|l| l.name == e.manifest.name))
+            .cloned()
+            .ok_or(LoadError::NoDriver)?;
+        let m = &entry.manifest;
+        println!("[driver-mgr] device {device:?} appeared: driver {}", m.name);
+        let verdict = check_trust(&entry, policy)?;
+        let effective_sandbox = if m.is_usb_driver() || matches!(device, HardwareMatch::UsbId { .. } | HardwareMatch::UsbClass { .. }) {
+            SandboxPolicy::EnforceSafe
+        } else {
+            sandbox
+        };
+        let mode = check_safety(&entry, effective_sandbox)?;
+        let mut report = HotplugReport { name: m.name.clone(), verdict: verdict_text(&verdict), ..Default::default() };
+
+        let up = self.unit_ptr();
+        let t_load = Instant::now();
+        let handle = match mode {
+            DriverExecutionMode::SandboxedSafe => unsafe { modules::load_sandboxed_driver_crate(up, &m.name, &m.root_src, &m.deps) },
+            DriverExecutionMode::PrivilegedUnsafeOptOut => unsafe { modules::load_trusted_crate(up, &m.name, &m.root_src, &m.deps) },
+        }
+        .map_err(|e| LoadError::Compile(format!("{} does not load: {e}", m.name)))?;
+        report.krate = handle.krate;
+        let reg = unsafe { relax_compiler::cache::register_dynamic_crate(up, handle.krate) }.map_err(|e| LoadError::Compile(format!("{} is not under the disk cache: {e}", m.name)))?;
+        report.load_ms = t_load.elapsed().as_millis();
+        println!("[driver-mgr] {} loaded ({mode:?}) as crate {} (cache over {} crates, {} code stores)", m.name, handle.krate, reg.crates, reg.code_stores);
+
+        let probe = self.slot_of(handle.krate, &m.entry_probe).ok_or_else(|| LoadError::Compile(format!("{} defines no `{}`", m.name, m.entry_probe)))?;
+        let remove = match &m.entry_remove {
+            Some(name) => Some(self.slot_of(handle.krate, name).ok_or_else(|| LoadError::Compile(format!("{} defines no `{name}`", m.name)))?),
+            None => None,
+        };
+        let mut roots = vec![probe];
+        roots.extend(remove);
+        let t_pre = Instant::now();
+        report.precompile = unsafe { jit::precompile_o3_from(up, &roots, true) };
+        report.precompile_ms = t_pre.elapsed().as_millis();
+        report.flushed_entries = unsafe { jit::flush_disk_cache(up) }.map_err(|e| LoadError::Compile(format!("the disk cache was not written: {e}")))?;
+        report.flushed_files = shim::flush_persistent_cache().map_err(|e| LoadError::Compile(format!("the cache files did not reach the store: error {e}")))?;
+
+        self.loaded.push(Loaded { name: m.name.clone(), krate: handle.krate, caps: m.capabilities.clone(), probe, remove, handle: Some(handle) });
+        let i = self.loaded.len() - 1;
+        report.probe = self.run_entry(i, true).map_err(LoadError::Compile)?;
+        Ok(report)
+    }
+
+    /// Runs driver `name`'s remove entry, retires its host capability handles, and takes its code
+    /// out of the unit (a hotplug driver).
+    pub fn unload_driver(&mut self, name: &str) -> Result<u64, String> {
+        let i = self.loaded.iter().position(|l| l.name == name).ok_or_else(|| format!("{name} is not loaded"))?;
+        if self.loaded[i].handle.is_none() {
+            return Err(format!("{name} is a boot driver: it stays"));
+        }
+        let removed = self.run_entry(i, false)?;
+        driver_pal::release_driver_resources(name);
+        let l = self.loaded.remove(i);
+        let up = self.unit_ptr();
+        unsafe { modules::unload_trusted_crate(up, l.handle.expect("checked above")) };
+        println!("[driver-mgr] unloaded {name} (crate {})", l.krate);
+        Ok(removed)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The gate of kvm_test_aot_cache.sh: one boot of four on one store
+// ---------------------------------------------------------------------------------------------
+
+const HOST_BRIDGE: &str = "host_bridge_probe";
+const ABSENT: &str = "absent_fpga";
+const HOTPLUG: &str = "hotplug_sensor";
+const UNSIGNED: &str = "unsigned_rejected";
+/// host_bridge_probe's probe value, v1 and v2 of its source.
+const PROBE_TAGS: [u64; 2] = [0x5052_4f42_0001, 0x5052_4f42_0002];
+const HOTPLUG_TAG: u64 = 0x484f_5450_0001;
+const HOTPLUG_REMOVED: u64 = 0x484f_5450_00ff;
+/// The simulated hotplug: the sensor's PCI function, and the one of the unsigned driver.
+const HOTPLUG_DEVICE: HardwareMatch = HardwareMatch::PciId { vendor: 0x1af4, device: 0x9999 };
+const UNSIGNED_DEVICE: HardwareMatch = HardwareMatch::PciId { vendor: 0x1af4, device: 0x7777 };
+
+/// One boot of the gate: the boot drivers, a hotplug and its unload, and the signing policy. Each
+/// step prints a machine-read `[aot]` line; the script compares them across the four boots.
+pub fn gate_main(pal: &'static KernelPalTable) -> bool {
+    use crate::step;
+    use std::panic::AssertUnwindSafe;
+    let mut running: Option<DriverManager> = None;
+    let mut boot_line = String::new();
+    let boot_ok = step("aot_driver_boot_matched_o3_ok", AssertUnwindSafe(|| {
+        let t = Instant::now();
+        // Legacy KVM AOT-cache fixture exercises privileged opt-out drivers; real boots use
+        // `DriverManager::boot` (`SandboxPolicy::EnforceSafe`).
+        let (mgr, r) = DriverManager::boot_with_sandbox(
+            pal,
+            TrustPolicy::DevAllowUnsigned,
+            SandboxPolicy::AllowPrivilegedTestOptOut { require_source_marker: false },
+        )?;
+        let boot_ms = t.elapsed().as_millis();
+        ensure(r.matched == [HOST_BRIDGE], || format!("matched {:?}, not [{HOST_BRIDGE}]", r.matched))?;
+        ensure(r.refused.is_empty(), || format!("the trust gate refused boot drivers {:?}", r.refused))?;
+        ensure(r.skipped_absent.iter().any(|n| n == ABSENT), || format!("{ABSENT} was not skipped: skipped {:?}", r.skipped_absent))?;
+        ensure(!mgr.has_crate(ABSENT) && !mgr.read_any_file_of(&format!("{DRIVERS_ROOT}/{ABSENT}")), || format!("{ABSENT} (no hardware for it) reached the compiler"))?;
+        let probe = r.probes.iter().find(|(n, _)| n == HOST_BRIDGE).map(|p| p.1);
+        ensure(probe.is_some_and(|v| PROBE_TAGS.contains(&v)), || format!("{HOST_BRIDGE}'s probe gave {probe:x?}, not one of {PROBE_TAGS:x?}"))?;
+        let p = &r.precompile;
+        ensure(p.visited > 0 && p.visited == p.already_compiled + p.linked_from_cache + p.compiled_o3 + p.compiled_fallback, || format!("the walk's counts do not add up: {p:?}"))?;
+        ensure(driver_pal::REFUSED_CALLS.load(Ordering::Relaxed) == 0, || "a driver made a call its manifest does not allow".to_string())?;
+        boot_line = format!(
+            "[aot] boot prelinked={} missed={} image_hit={} manifest_valid={} visited={} already={} linked={} compiled_o3={} fallback={} load_ms={} prelink_ms={} precompile_ms={} boot_ms={} flushed_entries={} flushed_files={} cache_stores={} cache_entries={} probe={:#x}",
+            r.prelink.prelinked_slots, r.prelink.missed_slots, r.prelink.image_hit as u8, r.manifest_valid as u8, p.visited, p.already_compiled, p.linked_from_cache, p.compiled_o3, p.compiled_fallback,
+            r.load_ms, r.prelink_ms, r.precompile_ms, boot_ms, r.flushed_entries, r.flushed_files, r.cache_code_stores, r.cache_entries, probe.unwrap_or(0)
+        );
+        println!("{boot_line}");
+        running = Some(mgr);
+        Ok(format!("{HOST_BRIDGE} matched and run, {ABSENT} skipped; {} slots: {} prelinked, {} linked, {} built at O3, {} fallback", p.visited, r.prelink.prelinked_slots, p.linked_from_cache, p.compiled_o3, p.compiled_fallback))
+    }));
+    let Some(mut mgr) = running else { return false };
+    let mut passed = boot_ok;
+
+    passed &= step("aot_driver_hotplug_load_o3_ok", AssertUnwindSafe(|| {
+        let r = mgr.on_device_appeared(HOTPLUG_DEVICE).map_err(|e| e.to_string())?;
+        ensure(r.name == HOTPLUG, || format!("the device got {}, not {HOTPLUG}", r.name))?;
+        ensure(r.probe == HOTPLUG_TAG, || format!("{HOTPLUG}'s probe gave {:#x}, not {HOTPLUG_TAG:#x}", r.probe))?;
+        let p = &r.precompile;
+        println!(
+            "[aot] hotplug name={} krate={} visited={} already={} linked={} compiled_o3={} fallback={} load_ms={} precompile_ms={} flushed_entries={} flushed_files={} probe={:#x}",
+            r.name, r.krate, p.visited, p.already_compiled, p.linked_from_cache, p.compiled_o3, p.compiled_fallback, r.load_ms, r.precompile_ms, r.flushed_entries, r.flushed_files, r.probe
+        );
+        Ok(format!("{} ({}) loaded into the running unit as crate {}: {} linked, {} built at O3, {} fallback", r.name, r.verdict, r.krate, p.linked_from_cache, p.compiled_o3, p.compiled_fallback))
+    }));
+
+    passed &= step("aot_driver_hotplug_unload_ok", AssertUnwindSafe(|| {
+        let removed = mgr.unload_driver(HOTPLUG)?;
+        ensure(removed == HOTPLUG_REMOVED, || format!("{HOTPLUG}'s remove gave {removed:#x}, not {HOTPLUG_REMOVED:#x}"))?;
+        ensure(!mgr.is_loaded(HOTPLUG), || format!("{HOTPLUG} is still loaded"))?;
+        ensure(mgr.unload_driver(HOST_BRIDGE).is_err(), || "a boot driver was unloaded".to_string())?;
+        println!("[aot] unload name={HOTPLUG} remove={removed:#x}");
+        Ok(format!("{HOTPLUG}'s remove ran ({removed:#x}) and its code was retired"))
+    }));
+
+    passed &= step("aot_driver_require_signed_refuses_unsigned_ok", AssertUnwindSafe(|| {
+        let crates = mgr.crate_count();
+        match mgr.on_device_appeared_with_policy(UNSIGNED_DEVICE, TrustPolicy::RequireSigned) {
+            Err(LoadError::Untrusted(name, TrustError::UnsignedDriverRefused)) if name == UNSIGNED => {}
+            Err(e) => return Err(format!("{UNSIGNED} was refused for another reason: {e}")),
+            Ok(r) => return Err(format!("{UNSIGNED} loaded under RequireSigned (probe {:#x})", r.probe)),
+        }
+        ensure(mgr.crate_count() == crates && !mgr.has_crate(UNSIGNED), || format!("{UNSIGNED} reached the program"))?;
+        ensure(!mgr.read_any_file_of(&format!("{DRIVERS_ROOT}/{UNSIGNED}")), || format!("a file of {UNSIGNED} was parsed"))?;
+        println!("[aot] require_signed name={UNSIGNED} refused=1 parsed=0");
+        Ok(format!("{UNSIGNED} refused before a token was parsed"))
+    }));
+
+    if passed {
+        println!("MAKEPADOS_AOT_DRIVERS_PASS: {}", boot_line.trim_start_matches("[aot] boot "));
+    }
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    // The image ends with this boot: nothing is torn down.
+    std::mem::forget(mgr);
+    passed
+}

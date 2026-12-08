@@ -1,7 +1,7 @@
 use super::borrow_set::{BorrowSet, TwoPhaseActivation};
 use super::dataflow::{Borrowck, Borrows, RegionScope};
 use super::path_utils::is_active;
-use crate::mir::dataflow::{iterate_to_fixpoint, BitSet};
+use crate::mir::dataflow::{iterate_to_fixpoint, BitRow, BitSet};
 use crate::mir::move_paths::MoveData;
 use crate::mir::*;
 use crate::program::{DefId, Program};
@@ -9,7 +9,7 @@ use crate::tcx::{Tcx, TypingEnv};
 use crate::types::{RegionId, TyId, TyKind};
 
 fn local(i: u32) -> Place { Place::local(Local(i)) }
-fn place(i: u32, projection: Vec<PlaceElem>) -> Place { Place { local: Local(i), projection } }
+fn place(i: u32, projection: Vec<PlaceElem>) -> Place { crate::mir::place_table::fixture::place(Local(i), &projection) }
 fn at(block: u32, statement_index: usize) -> Location { Location { block: BasicBlock(block), statement_index } }
 fn block(statements: Vec<StatementKind>, kind: TerminatorKind) -> BasicBlockData {
     BasicBlockData {
@@ -26,7 +26,7 @@ fn body(types: &[TyId], basic_blocks: Vec<BasicBlockData>) -> Body {
         }).collect(),
         basic_blocks, source_scopes: vec![SourceScopeData { span: Span::default(), parent_scope: None }],
         user_type_annotations: Vec::new(), span: Span::default(), upvars: Vec::new(), allocs: AllocMap::default(), var_debug_info: Vec::new(), arg_count: 0,
-        spread_arg: None, promoted: Vec::new(), coroutine: None,
+        spread_arg: None, promoted: Vec::new(), coroutine: None, projs: crate::mir::place_table::fixture::projs(),
     }
 }
 fn reference(tcx: &Tcx, ty: TyId) -> TyId { tcx.tys.intern(TyKind::Ref(true, ty, RegionId::ERASED)) }
@@ -41,14 +41,15 @@ fn switch(a: u32, b: u32) -> TerminatorKind {
         targets: SwitchTargets { values: vec![0], targets: vec![BasicBlock(a)], otherwise: BasicBlock(b) },
     }
 }
-fn gather(tcx: &Tcx, body: &Body, invalidated: bool) -> (MoveData, BorrowSet) {
+fn gather(tcx: &Tcx, body: &mut Body, invalidated: bool) -> (MoveData, BorrowSet) {
     let session = std::sync::Arc::new(crate::Session::default());
     let prog = Program::new(&session);
-    let moves = MoveData::gather_moves(body, &prog, tcx, TypingEnv::fully_monomorphized(&prog), &|_| true);
+    let moves = crate::mir::place_table::fixture::gather_moves(body, &prog, tcx, TypingEnv::fully_monomorphized(&prog), &|_| true);
     let borrows = BorrowSet::build(tcx, body, invalidated, &moves);
     (moves, borrows)
 }
-fn bits(actual: &BitSet, expected: &[usize]) { assert_eq!(actual.iter().collect::<Vec<_>>(), expected); }
+fn bits_row(actual: BitRow<'_>, expected: &[usize]) { assert_eq!(actual.iter().collect::<Vec<_>>(), expected); }
+fn bits(actual: &BitSet, expected: &[usize]) { bits_row(actual.as_row(), expected); }
 
 // Hand-built solved region values: a region is a set of MIR points, not a
 // lexical interval. Deliberately permit holes and different branch endpoints.
@@ -70,10 +71,10 @@ impl RegionScope for RegionValues {
 fn nll_scope_ends_before_statement_and_terminator() {
     let tcx = Tcx::new();
     let t = tcx.tys.i32_;
-    let b = body(&[tcx.tys.unit, t, reference(&tcx, t), reference(&tcx, t)], vec![block(vec![
+    let mut b = body(&[tcx.tys.unit, t, reference(&tcx, t), reference(&tcx, t)], vec![block(vec![
         borrow(2, 0, local(1)), borrow(3, 1, local(1)), StatementKind::Nop,
     ], TerminatorKind::Return)]);
-    let (_, set) = gather(&tcx, &b, true);
+    let (_, set) = gather(&tcx, &mut b, true);
     let regions = RegionValues(vec![vec![at(0, 0), at(0, 1)], vec![at(0, 1), at(0, 2)]]);
     let analysis = Borrows::new(&tcx, &b, &regions, &set);
     let results = iterate_to_fixpoint(&b, &analysis);
@@ -89,12 +90,12 @@ fn nll_scope_ends_before_statement_and_terminator() {
 fn reservation_generation_follows_scope_kill_and_precedes_assignment_kill() {
     let tcx = Tcx::new();
     let r = reference(&tcx, tcx.tys.i32_);
-    let b = body(&[tcx.tys.unit, r, r], vec![block(vec![
+    let mut b = body(&[tcx.tys.unit, r, r], vec![block(vec![
         borrow(2, 0, local(1)),
         // The reborrow is generated, then killed by overwriting its root.
         borrow(1, 1, place(1, vec![PlaceElem::Deref])),
     ], TerminatorKind::Return)]);
-    let (_, set) = gather(&tcx, &b, true);
+    let (_, set) = gather(&tcx, &mut b, true);
     let regions = RegionValues(vec![vec![], vec![at(0, 1), at(0, 2)]]);
     let analysis = Borrows::new(&tcx, &b, &regions, &set);
     let results = iterate_to_fixpoint(&b, &analysis);
@@ -107,14 +108,14 @@ fn reservation_generation_follows_scope_kill_and_precedes_assignment_kill() {
 fn loop_backedge_scans_before_reservation_and_regenerates() {
     let tcx = Tcx::new();
     let t = tcx.tys.i32_;
-    let b = body(&[tcx.tys.unit, t, reference(&tcx, t)], vec![block(vec![
+    let mut b = body(&[tcx.tys.unit, t, reference(&tcx, t)], vec![block(vec![
         StatementKind::Nop, borrow(2, 0, local(1)),
     ], goto(0))]);
-    let (_, set) = gather(&tcx, &b, true);
+    let (_, set) = gather(&tcx, &mut b, true);
     let regions = RegionValues(vec![vec![at(0, 1), at(0, 2)]]);
     let analysis = Borrows::new(&tcx, &b, &regions, &set);
     let results = iterate_to_fixpoint(&b, &analysis);
-    bits(results.entry_state(BasicBlock(0)), &[0]);
+    bits_row(results.entry_state(BasicBlock(0)), &[0]);
     let mut cursor = results.cursor();
     cursor.seek_before_primary_effect(at(0, 0)); bits(cursor.get(), &[]);
     cursor.seek_after_primary_effect(at(0, 1)); bits(cursor.get(), &[0]);
@@ -125,13 +126,13 @@ fn branch_frontiers_stop_dead_paths_reset_visited_and_join_live_paths() {
     let tcx = Tcx::new();
     let t = tcx.tys.i32_;
     let r = reference(&tcx, t);
-    let b = body(&[tcx.tys.unit, t, r, r], vec![
+    let mut b = body(&[tcx.tys.unit, t, r, r], vec![
         block(vec![borrow(2, 0, local(1)), borrow(3, 1, local(1))], switch(1, 2)),
         block(vec![], goto(3)), block(vec![], goto(3)),
         block(vec![], TerminatorKind::Return),
         block(vec![borrow(2, 0, local(1))], TerminatorKind::Return), // unreachable
     ]);
-    let (_, set) = gather(&tcx, &b, true);
+    let (_, set) = gather(&tcx, &mut b, true);
     assert_eq!(set.len(), 2);
     let mut regions = RegionValues::all(&b, 2);
     regions.remove(0, at(1, 0));
@@ -152,13 +153,13 @@ fn assignment_prefix_and_storage_dead_kill_only_their_loans() {
     let pair = tcx.tys.intern(TyKind::Tuple(tcx.tys.mk_list(&[t, t])));
     let nested = tcx.tys.intern(TyKind::Tuple(tcx.tys.mk_list(&[pair, t])));
     let field = |n, ty| PlaceElem::Field(FieldIdx(n), ty);
-    let b = body(&[tcx.tys.unit, nested, reference(&tcx, t), reference(&tcx, t), pair], vec![block(vec![
+    let mut b = body(&[tcx.tys.unit, nested, reference(&tcx, t), reference(&tcx, t), pair], vec![block(vec![
         borrow(2, 0, place(1, vec![field(0, pair), field(1, t)])),
         borrow(3, 0, place(1, vec![field(1, t)])),
         assign(place(1, vec![field(0, pair)]), local(4)),
         StatementKind::StorageLive(Local(1)), StatementKind::StorageDead(Local(1)),
     ], TerminatorKind::Return)]);
-    let (_, set) = gather(&tcx, &b, true);
+    let (_, set) = gather(&tcx, &mut b, true);
     let analysis = Borrows::new(&tcx, &b, &RegionValues::all(&b, 1), &set);
     let results = iterate_to_fixpoint(&b, &analysis);
     let mut cursor = results.cursor();
@@ -175,13 +176,13 @@ fn runtime_indices_do_not_definitely_conflict_but_constant_indices_do() {
     let t = tcx.tys.i32_;
     let arr = tcx.tys.intern(TyKind::Array(t, tcx.tys.const_usize(4)));
     let index = |offset| PlaceElem::ConstantIndex { offset, min_length: 4, from_end: false };
-    let b = body(&[tcx.tys.unit, arr, reference(&tcx, t), tcx.tys.usize_, t], vec![block(vec![
+    let mut b = body(&[tcx.tys.unit, arr, reference(&tcx, t), tcx.tys.usize_, t], vec![block(vec![
         borrow(2, 0, place(1, vec![index(1)])),
         assign(place(1, vec![PlaceElem::Index(Local(3))]), local(4)),
         assign(place(1, vec![index(2)]), local(4)),
         assign(place(1, vec![index(1)]), local(4)),
     ], TerminatorKind::Return)]);
-    let (_, set) = gather(&tcx, &b, true);
+    let (_, set) = gather(&tcx, &mut b, true);
     let analysis = Borrows::new(&tcx, &b, &RegionValues::all(&b, 1), &set);
     let results = iterate_to_fixpoint(&b, &analysis);
     let mut cursor = results.cursor();
@@ -200,8 +201,8 @@ fn static_ref_root_assignment_and_storage_dead_preserve_borrows() {
         assign(local(1), local(3)), StatementKind::StorageDead(Local(1)),
         assign(place(1, vec![PlaceElem::Deref]), local(4)),
     ], TerminatorKind::Return)]);
-    b.local_decls[1].local_info = LocalInfo::StaticRef { def_id: DefId(1), is_thread_local: true };
-    let (_, set) = gather(&tcx, &b, true);
+    b.local_decls.set_local_info(Local(1), LocalInfo::StaticRef { def_id: DefId(1), is_thread_local: true });
+    let (_, set) = gather(&tcx, &mut b, true);
     let analysis = Borrows::new(&tcx, &b, &RegionValues::all(&b, 1), &set);
     let results = iterate_to_fixpoint(&b, &analysis);
     let mut cursor = results.cursor();
@@ -219,8 +220,8 @@ fn ignored_borrow_assignment_returns_before_destination_kill() {
     let mut b = body(&[tcx.tys.unit, t, r, rr], vec![block(vec![
         borrow(3, 0, local(2)), borrow(2, 0, local(1)),
     ], TerminatorKind::Return)]);
-    b.local_decls[1].mutability = Mutability::Not;
-    let (_, set) = gather(&tcx, &b, false);
+    b.local_decls.set_mutability(Local(1), Mutability::Not);
+    let (_, set) = gather(&tcx, &mut b, false);
     assert_eq!(set.len(), 1);
     let analysis = Borrows::new(&tcx, &b, &RegionValues::all(&b, 1), &set);
     let results = iterate_to_fixpoint(&b, &analysis);
@@ -233,11 +234,11 @@ fn two_phase_activation_uses_reservation_bit_and_never_regenerates_dead_loan() {
     let tcx = Tcx::new();
     let t = tcx.tys.i32_;
     let r = reference(&tcx, t);
-    let b = body(&[tcx.tys.unit, t, r, r], vec![block(vec![
+    let mut b = body(&[tcx.tys.unit, t, r, r], vec![block(vec![
         StatementKind::Assign(local(2), Rvalue::Ref(Region(0), BorrowKind::Mut { kind: MutBorrowKind::TwoPhaseBorrow }, local(1))),
         StatementKind::Nop, assign(local(3), local(2)),
     ], TerminatorKind::Return)]);
-    let (_, set) = gather(&tcx, &b, true);
+    let (_, set) = gather(&tcx, &mut b, true);
     assert_eq!(set[0].activation_location, TwoPhaseActivation::ActivatedAt(at(0, 2)));
     assert_eq!(set.activations_at_location(&at(0, 2)), &[0]);
     assert!(!is_active(|a, b| a == b, &set[0], at(0, 1)));
@@ -272,9 +273,9 @@ fn combined_results_keep_init_history_moves_and_call_edges_separate() {
         block(vec![], TerminatorKind::UnwindResume),
     ]);
     b.arg_count = 1;
-    b.local_decls[1].kind = LocalKind::Arg;
+    b.local_decls.set_kind(Local(1), LocalKind::Arg);
     b.basic_blocks[2].is_cleanup = true;
-    let (moves, set) = gather(&tcx, &b, true);
+    let (moves, set) = gather(&tcx, &mut b, true);
     let path = moves.rev_lookup.find_local(Local(1)).unwrap();
     let prog = crate::program::Program::new(&std::sync::Arc::new(crate::Session::default()));
     let analysis = Borrowck::new(&prog, &tcx, &b, &RegionValues::all(&b, 1), &set, &moves);

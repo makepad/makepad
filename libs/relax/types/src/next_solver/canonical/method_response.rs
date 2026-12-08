@@ -14,8 +14,8 @@ fn fold_goal(tcx: &crate::tcx::Tcx, goal: &MethodAutoderefSteps, f: &mut dyn Typ
     let mut predefined_opaques_in_body = Vec::new();
     for (key, ty) in &goal.predefined_opaques_in_body {
         let mut args = Vec::new();
-        for &arg in &*key.args { args.push(crate::next_solver::fold::fold_arg(tys, arg, f, 0)); }
-        predefined_opaques_in_body.push((OpaqueTypeKey { def_id: key.def_id, args: args.into() }, f.fold_ty(tys, *ty, 0)));
+        for &arg in tys.list(key.args) { args.push(crate::next_solver::fold::fold_arg(tys, arg, f, 0)); }
+        predefined_opaques_in_body.push((OpaqueTypeKey { def_id: key.def_id, args: tys.mk_list(&args) }, f.fold_ty(tys, *ty, 0)));
     }
     MethodAutoderefSteps { param_env, self_ty, predefined_opaques_in_body }
 }
@@ -40,7 +40,7 @@ pub fn canonicalize_method_autoderef_goal(infcx: &InferCtxt<'_>, param_env: Para
     (Canonical { value, max_universe, var_kinds }, values)
 }
 pub fn instantiate_method_autoderef_goal(infcx: &InferCtxt<'_>, goal: &Canonical<MethodAutoderefSteps>) -> (MethodAutoderefSteps, Vec<GenericArg>) {
-    let values = instantiate_canonical_vars(infcx, goal.max_universe, &goal.var_kinds);
+    let values = instantiate_canonical_vars(infcx, goal.max_universe, infcx.tcx.tys.list(goal.var_kinds));
     (fold_goal(infcx.tcx, &goal.value, &mut CanonicalInstantiator { values: &values }), values)
 }
 /// query_response.rs:83-121 deliberately ignores region constraints and pending
@@ -58,7 +58,7 @@ pub fn make_query_response_ignoring_pending_obligations(infcx: &InferCtxt<'_>, v
 }
 /// probe.rs:895-907: generalize without relating the query's input assignments.
 pub fn generalize_response(infcx: &InferCtxt<'_>, response: &Canonical<QueryResponse>) -> TyId {
-    let values = instantiate_canonical_vars(infcx, response.max_universe, &response.var_kinds);
+    let values = instantiate_canonical_vars(infcx, response.max_universe, infcx.tcx.tys.list(response.var_kinds));
     CanonicalInstantiator { values: &values }.fold_ty(&infcx.tcx.tys, response.value.value, 0)
 }
 pub fn probe_instantiate_query_response(infcx: &InferCtxt<'_>, prog: &crate::program::Program, env: &ParamEnvId, original: &[GenericArg], response: &Canonical<QueryResponse>) -> Result<(TyId, Vec<Goal>), NoSolution> {

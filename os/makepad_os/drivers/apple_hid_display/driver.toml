@@ -1,0 +1,24 @@
+# MakepadOS source-driver manifest. The driver manager loads this crate only when the hardware
+# matches, compiles it ahead of time and caches the result.
+
+[driver]
+name = "apple_hid_display"
+crate = "makepad-os-driver-apple-hid-display"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+entry = "src/lib.rs"
+# Pixels go to the framebuffer the kernel maps as a byte slice; DCP talks through the RTKit
+# driver and SPI-HID through the SPI controller's seam: no register access of its own.
+allow_unsafe = false
+# The boot framebuffer and the built-in keyboard are needed from the first screen.
+load_stage = "boot"
+
+[match]
+dtb_compatible = ["simple-framebuffer", "apple,dcp", "apple,spi-hid-transport"]
+
+[capabilities]
+# The framebuffer's `reg`, the DCP mailbox and the SPI controller come from the matched nodes.
+mmio = "dtb"
+display = true
+input = true
+irq = true

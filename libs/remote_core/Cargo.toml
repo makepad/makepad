@@ -1,0 +1,19 @@
+[package]
+name = "makepad-remote-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "The local core of Makepad's remote protocol: frames, connections, the endpoint and its local carriers"
+
+[dependencies]
+makepad-thread-local = { path = "../thread_local", version = "1.0.0" }
+makepad-core-util = { path = "../core_util", version = "0.1.0" }
+
+[lib]
+name = "makepad_remote_core"
+path = "src/lib.rs"
+
+[target.'cfg(windows)'.dependencies.windows]
+package = "makepad-windows-sys"
+path = "../windows/sys"
+version = "0.1.0"

@@ -11,18 +11,14 @@ pub struct Session {
     pub unit: Box<Unit>,
     pub root: u32,
     pub own_crates: Vec<u32>,
-    pub items: HashMap<DefId, Vec<Diagnostic>>,
+    bank: crate::check::ResidentBank,
+    front_lines: Vec<String>,
     pub front: HashMap<String, Vec<Diagnostic>>,
-    /// Dense reverse index; updated after each checked owner (including its instances).
-    pub dependents: Vec<Vec<u32>>,
-    edges: HashMap<DefId, Vec<DefId>>,
+    pub items: HashMap<DefId, Vec<Diagnostic>>,
+    checked: Vec<Diagnostic>,
+    exit_code: i32,
     deep: bool,
     lazy: bool,
-    deep_errors: Vec<Diagnostic>,
-    /// per own crate, the errors of its item checks (`check_signature_errors`: an impl's items
-    /// against its trait's, E0053/E0046, ..) as of the crate's last check; the front holds them
-    /// beside the collection's errors, as the startup check does
-    item_checks: HashMap<u32, Vec<String>>,
     /// per path, its modules' current versions in module order (one file declared as two
     /// modules is two); the last is the path's file for lookups
     files: HashMap<String, Vec<u32>>,
@@ -30,6 +26,9 @@ pub struct Session {
     failed_probes: Vec<(String, bool)>,
     sources: HashMap<String, Vec<u8>>,
     pub rechecked: usize,
+    /// Bumped whenever `paths()` may have changed (a recollection, a rebuild, a new path, a
+    /// native macro reload); a body-only commit keeps it, so watchers skip their path scan.
+    pub paths_gen: u64,
     pub rss_before_trim_mb: f64,
     pub rss_mb: f64,
     pub ms: f64,
@@ -71,7 +70,7 @@ impl Session {
 
     pub fn load(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> Result<Self, String> { crate::run::load_check_session(sess, args) }
 
-    pub fn new(mut unit: Box<Unit>, root: u32, mut errors: Vec<String>) -> Self {
+    pub fn new(mut unit: Box<Unit>, root: u32, errors: Vec<String>) -> Self {
         crate::borrowck::lazy::disable_gandalf();
         crate::jit::COMPILE_ERRORS_FATAL.store(false, std::sync::atomic::Ordering::Relaxed);
         crate::layout::set_root_crate(root);
@@ -79,22 +78,13 @@ impl Session {
         // the root crate's own errors are reported even when the rule leaves it out
         let own_crates: Vec<_> = (0..unit.prog.crates.len() as u32)
             .filter(|k| *k == root || crate::borrowck::event::app_crate(&unit.prog, *k)).collect();
-        let mut item_checks = HashMap::new();
-        for &k in &own_crates {
-            let checks = unit.tcx.check_signature_errors(&unit.prog, k);
-            errors.extend(checks.iter().cloned());
-            item_checks.insert(k, checks);
-            if k != root {
-                errors.extend(crate::check::own_errors(&unit.prog, k, &unit.prog.errors, "resolve"));
-                errors.extend(crate::check::own_errors(&unit.prog, k, &unit.tcx.errors, "typeck"));
-            }
-        }
+        let mut bank = crate::check::ResidentBank::new(&unit.prog, &own_crates);
         let mut files = HashMap::new();
         for (p, of) in unit.prog.current_source_module_files(|_| true) { files.insert(p, of); }
-        let mut front: HashMap<String, Vec<Diagnostic>> = HashMap::new();
         let mut parse_errors = HashMap::new();
-        for e in errors {
-            let d = crate::diag::from_legacy(&e, "resolve");
+        let mut front: HashMap<String, Vec<Diagnostic>> = HashMap::new();
+        for e in &errors {
+            let d = crate::diag::from_legacy(e, "resolve");
             if d.phase == "parse" { parse_errors.insert(d.file.clone(), d.clone()); }
             front.entry(d.file.clone()).or_default().push(d);
         }
@@ -111,12 +101,16 @@ impl Session {
         hot.sort_unstable_by_key(|(f, _)| *f);
         let mut normalize = Vec::new();
         let mut primed = Vec::new();
+        let mut primed_paths = HashSet::new();
         for (file, path) in hot {
+            if primed_paths.insert(path.clone()) { bank.macro_uses.remove(&path); }
             if let Ok(v) = unit.prog.parse_version(file, &path, sources[&path].clone()) {
                 if let Ok(plan) = crate::reload::classify(&unit.prog, file, &v.pf, &path, &Default::default()) {
                     if plan.changes.is_empty() && plan.added.is_empty() && plan.removed.is_empty() && plan.removed_uses.is_empty() && !plan.attributes_changed {
+                        let digest = crate::cache::file_digest(&v.pf);
                         if let Ok(f) = unit.prog.commit_body_version(v, &plan.pairs) {
                             unit.prog.lower_body_declarations(&[], &[f]);
+                            bank.edited(&unit.prog, file, f, digest);
                             primed.push(file);
                             primed.push(f);
                             if let Some(old) = files.get_mut(&path).and_then(|of| of.iter_mut().find(|v| **v == file)) { *old = f; }
@@ -130,9 +124,10 @@ impl Session {
             unit.tcx.queries.register_files(unit.prog.files.len());
             unit.tcx.publish_file_bodies(&primed);
         }
+        relax_front::macros::uses::take_snapshot().distribute(&mut bank.macro_uses);
         let lazy = !unit.prog.session.options.source_eager;
-        let mut session = Self { unit, root, own_crates, sources, deep: false, lazy, deep_errors: Vec::new(), item_checks, items: HashMap::new(), front, dependents: Vec::new(), edges: HashMap::new(), files,
-            parse_errors, failed_probes: Vec::new(), rechecked: 0, rss_before_trim_mb: 0.0, rss_mb: 0.0, ms: 0.0 };
+        let mut session = Self { unit, root, own_crates, sources, deep: false, lazy, checked: Vec::new(), exit_code: 0, bank, front_lines: errors, front, items: HashMap::new(), files,
+            parse_errors, failed_probes: Vec::new(), rechecked: 0, paths_gen: 1, rss_before_trim_mb: 0.0, rss_mb: 0.0, ms: 0.0 };
         // Late-resolved item macros initially live in separate expansion files. Normalize
         // those crates once, before readiness, so the first body edit pairs the same items.
         if !normalize.is_empty() {
@@ -142,140 +137,48 @@ impl Session {
         session
     }
 
-    fn functions(&self) -> Vec<DefId> {
-        self.unit.prog.defs.iter().enumerate().filter_map(|(i, d)| {
-            if !self.own_crates.contains(&d.krate) || !matches!(d.kind, DefKind::Fn | DefKind::AssocFn) { return None; }
-            match &self.unit.prog.files[d.file as usize].ast.item(d.item).kind {
-                crate::ast::ItemKind::Fn(s, b, _) if b.is_some() || self.unit.prog.files[d.file as usize].ast.fn_sig(*s).lazy_body.is_some() => Some(DefId(i as u32)),
-                _ => None,
-            }
-        }).collect()
-    }
-
     pub fn check(&mut self) {
         if let Err(error) = crate::native_macros::verdict() {
             self.parse_errors.insert("native-macros".into(), Diagnostic::new("macro", "", 0, 0, error));
             return;
         }
-        let sess = &self.unit.prog.session.clone();
-        let options = &sess.options;
         let start = Instant::now();
-        self.rechecked = 0;
-        for d in self.functions() { self.check_item(options, d); }
-        if self.deep { self.deep_errors = crate::check::collect_deep(&mut self.unit, self.root); }
+        self.check_current();
+        let checked_ms = start.elapsed().as_secs_f64() * 1000.0;
         self.trim();
         self.ms = start.elapsed().as_secs_f64() * 1000.0;
+        if crate::reload::reload_trace() { eprintln!("relax check timing: check {:.3}, trim {:.3} ms", checked_ms, self.ms - checked_ms); }
     }
 
-    fn check_item(&mut self, options: &crate::options::Options, d: DefId) {
-        let mut borrow_diagnostics = Vec::new();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let u = &mut self.unit;
-            let generic = u.tcx.fn_sig(&u.prog, d).map_or(true, |s| s.n_generics > 0)
-                || u.prog.def(u.prog.def(d).parent).kind == DefKind::Trait;
-            let args = if generic { crate::borrowck::identity_args(&u.tcx, &u.prog, d).unwrap_or_default() } else { Vec::new() };
-            let mut queue = vec![(d, args)];
-            let mut seen = HashSet::new();
-            let mut errors = Vec::new();
-            let mut edges = Vec::new();
-            while let Some((item, args)) = queue.pop() {
-                if !seen.insert((item, args.clone())) { continue; }
-                if seen.len() > 50_000 {
-                    errors.push("internal compiler error: check instance limit exceeded".to_string());
-                    break;
-                }
-                // Body diagnostics are returned on Body. Do not let speculative type
-                // queries leak into the signature collector's next flush_errs call.
-                let state = crate::tcx::EvalState::new();
-                let check = |u: &crate::jit::Unit| {
-                    let cx = crate::tcx::EvalCx::new(&u.prog, &u.tcx, crate::tcx::TypingEnv::fully_monomorphized(&u.prog), &state);
-                    u.tcx.with_errors(&cx, || crate::typeck::instantiate_body(&cx, &u.prog, &u.tcx, item, &args)).0
-                };
-                let body = check(u);
-                edges.extend_from_slice(&body.dependencies);
-                for r in body.res.values().chain(body.pat_res.values()).chain(body.fmt_named.values()) {
-                    if let crate::typeck::Res::Def(d) = r { edges.push(*d); }
-                }
-                for m in body.methods.values().chain(body.binops.values()) { edges.push(m.def); }
-                for (d, _) in body.overloaded_derefs().map(|(_, _, ov)| ov).collect::<Vec<_>>().iter().chain(body.ov_index.values()).chain(body.for_next.values()) { edges.push(*d); }
-                for (d, _, _) in body.for_into.values() { edges.push(*d); }
-                for (d, _, _) in body.try_branch.values() { edges.push(*d); }
-                for (d, _) in body.try_from_residual.values() { edges.push(*d); }
-                for t in body.expr_ty.iter().chain(body.pat_ty.iter()) { crate::typeck::type_dependencies(&u.tcx, *t, &mut edges); }
-                // Check concrete instances reached in the package, with diagnostics owned by
-                // the caller. Closure bodies are already checked in their enclosing Body.
-                let cx = crate::tcx::EvalCx::new(&u.prog, &u.tcx, crate::tcx::TypingEnv::fully_monomorphized(&u.prog), &state);
-                for (callee, args) in u.tcx.with_errors(&cx, || crate::jit::body_callees(&u.prog, &u.tcx, &body, &[], false, None)).0 {
-                    edges.push(callee);
-                    if self.own_crates.contains(&u.prog.def(callee).krate) && !args.is_empty() { queue.push((callee, args)); }
-                }
-                let polymorphic = args.iter().any(|a| !u.tcx.tys.is_concrete(*a));
-                if body.errors.is_empty() && crate::borrowck::enabled(options) {
-                    // the check reads the body as it types it (opaques kept), not the revealed instance
-                    let verdict = match crate::typeck::borrowck_body(&u.prog, &u.tcx, item, &args) {
-                        Ok(checked) => u.tcx.with_errors(&cx, || crate::borrowck::check_body(&cx, &u.prog, &u.tcx, &checked)).0,
-                        Err(_) => crate::check::unnormalized_verdict(&u.prog, item),
-                    };
-                    errors.extend(crate::check::verdict_gaps(&u.prog, item, &verdict));
-                    borrow_diagnostics.extend(crate::borrowck::lazy::report_checked(&u.prog, 0, u.tcx.collect_epoch.load(std::sync::atomic::Ordering::SeqCst), item, &args, verdict.errors, crate::borrowck::event::Origin::Serve).iter().map(|e| e.error.to_diagnostic()));
-                }
-                // Match check_crate's treatment of polymorphic bodies: concrete instances
-                // supply type errors; identity checking supplies borrow errors when supported.
-                if !polymorphic { errors.extend(body.errors); }
+    fn check_current(&mut self) {
+        self.rechecked = 0;
+        if !self.parse_errors.is_empty() { self.exit_code = 1; return; }
+        crate::syms::set_unit(&mut *self.unit);
+        (self.exit_code, self.checked) = crate::check::check_resident(&mut self.unit, self.root,
+            &self.own_crates, self.front_lines.clone(), &mut self.bank);
+        self.rechecked = self.bank.bodies_checked;
+        self.items = std::mem::take(&mut self.bank.item_diagnostics);
+        if self.deep {
+            for d in crate::check::collect_deep(&mut self.unit, self.root) {
+                if !self.checked.contains(&d) { self.checked.push(d); }
             }
-            (errors, edges)
-        }));
-        let (errors, mut edges) = match result {
-            Ok(v) => v,
-            Err(_) => {
-                let p = &self.unit.prog;
-                let def = p.def(d);
-                let pos = p.files[def.file as usize].ast.item(def.item).lo;
-                (vec![p.record_error(def.file, pos, "typeck", format!("internal compiler error while type-checking {} -- Relax bug, report it", p.def_path(d)))], Vec::new())
-            }
-        };
-        edges.sort_unstable(); edges.dedup();
-        if let Some(old) = self.edges.insert(d, edges.clone()) {
-            for dep in old { if let Some(v) = self.dependents.get_mut(dep.0 as usize) { v.retain(|i| *i != d.0); } }
         }
-        self.dependents.resize_with(self.unit.prog.defs.len(), Vec::new);
-        for dep in edges { if let Some(v) = self.dependents.get_mut(dep.0 as usize) { v.push(d.0); } }
-        let mut diagnostics: Vec<_> = errors.iter().map(|e| crate::diag::from_legacy(e, "typeck")).collect();
-        diagnostics.extend(borrow_diagnostics);
-        self.items.insert(d, diagnostics);
-        self.rechecked += 1;
+    }
+
+    pub(crate) fn item_count(&self) -> usize {
+        self.unit.prog.defs.iter().enumerate().filter(|(i, d)| self.own_crates.contains(&d.krate)
+            && matches!(d.kind, DefKind::Fn | DefKind::AssocFn) && self.unit.prog.is_live_def(DefId(*i as u32))).count()
     }
 
     fn refresh_front(&mut self) {
+        self.front_lines = crate::macro_reg::derive_failures();
+        for &k in &self.own_crates {
+            self.front_lines.extend(crate::check::own_errors(&self.unit.prog, k, &self.unit.prog.errors, "resolve"));
+            self.front_lines.extend(crate::check::own_errors(&self.unit.prog, k, &self.unit.tcx.errors, "typeck"));
+        }
         self.front.clear();
-        let p = &self.unit.prog;
-        for (errors, phase) in [(&p.errors, "resolve"), (&self.unit.tcx.errors, "typeck")] {
-            for &krate in &self.own_crates {
-                for e in crate::check::own_errors(p, krate, errors, phase) {
-                    let d = crate::diag::from_legacy(&e, phase);
-                    self.front.entry(d.file.clone()).or_default().push(d);
-                }
-            }
-        }
-        for e in crate::macro_reg::derive_failures() {
-            let d = crate::diag::from_legacy(&e, "macro");
-            self.front.entry(d.file.clone()).or_default().push(d);
-        }
-        self.front_item_checks();
-    }
-
-    /// The item checks of `crates` (the own ones) run again, after the crates are collected again.
-    fn check_items(&mut self, crates: &[u32]) {
-        for &k in crates {
-            if !self.own_crates.contains(&k) { continue; }
-            let errors = self.unit.tcx.check_signature_errors(&self.unit.prog, k);
-            self.item_checks.insert(k, errors);
-        }
-    }
-
-    fn front_item_checks(&mut self) {
-        for e in self.item_checks.values().flatten() {
-            let d = crate::diag::from_legacy(e, "typeck");
+        for e in &self.front_lines {
+            let d = crate::diag::from_legacy(e, "resolve");
             self.front.entry(d.file.clone()).or_default().push(d);
         }
     }
@@ -301,8 +204,12 @@ impl Session {
             return;
         }
         self.parse_errors.remove("native-macros");
+        let n = edits.len();
         let edits: Vec<_> = edits.into_iter().filter(|(p, _)| !crate::native_macros::owns_path(p)).collect();
+        // (a native macro source's edit can change the graph's watched paths)
+        if edits.len() != n { self.paths_gen += 1; }
         if edits.is_empty() { return; }
+        let probes = self.unit.prog.module_probes.len();
         // A skipped/appearing file has no old DefId to invalidate. Recompute the
         // demand closure and publish a canonical program before any query runs.
         if !self.unit.prog.load_recipe.is_empty() && (self.lazy
@@ -310,8 +217,8 @@ impl Session {
             self.rebuild_sources(edits, check_bodies, false);
             return;
         }
-        let sess = &self.unit.prog.session.clone();
-        let options = &sess.options;
+        relax_front::macros::uses::clear();
+        self.bank.iface_changed = false;
         let start = Instant::now();
         let trace = crate::reload::reload_trace();
         if trace { crate::parse_work::begin(); }
@@ -329,6 +236,7 @@ impl Session {
         let mut rebuild = HashSet::new();
         let mut macro_rebuild = false;
         let mut versions = Vec::new();
+        let mut parsed_paths = HashSet::new();
         for (path, src) in edits {
             let path = if self.files.contains_key(&path) { path } else {
                 let canonical = crate::vfs::canonicalize(&path).map(|p| p.to_string_lossy().into_owned()).unwrap_or(path);
@@ -347,6 +255,7 @@ impl Session {
             // is two versions, each parsed as its module (relax issue 135); a version that does
             // not parse keeps the path's error
             self.parse_errors.remove(&path);
+            parsed_paths.insert(path.clone());
             for file in files {
                 let parsed = src.clone().and_then(|s| self.unit.prog.parse_version(file, &path, s));
                 let v = match parsed {
@@ -361,7 +270,9 @@ impl Session {
                     }
                 };
                 let krate = self.unit.prog.file_crate[file as usize];
-                if self.front.get(&path).is_some_and(|v| !v.is_empty()) { rebuild.insert(krate); }
+                let digest = crate::cache::file_digest(&v.pf);
+                if self.bank.interface_changed(&self.unit.prog, file, &digest) || self.front_lines.iter()
+                    .any(|e| crate::check_order::path_of(e) == Some(path.as_str())) { rebuild.insert(krate); }
                 let plan = crate::reload::classify(&self.unit.prog, file, &v.pf, &path, &Default::default());
                 let pairs = match plan {
                     Ok(plan) => {
@@ -396,27 +307,24 @@ impl Session {
                         crate::reload::pair_items(&self.unit.prog.files[file as usize], &v.pf).0
                     }
                 };
-                // Retained errors in this file need new source coordinates even if their item
-                // is unchanged. Re-derive them instead of guessing span offsets through macros.
-                for (&d, errors) in &self.items {
-                    if !errors.is_empty() && errors.iter().any(|e| e.file == path) { dirty.insert(d); }
-                }
-                versions.push((v, pairs));
+                versions.push((v, pairs, digest));
             }
         }
         let mut body_files = Vec::new();
-        for (v, pairs) in versions {
+        let imports0 = self.unit.prog.imports.len();
+        for path in parsed_paths { self.bank.macro_uses.remove(&path); }
+        relax_front::macros::uses::take_snapshot().distribute(&mut self.bank.macro_uses);
+        for (v, pairs, digest) in versions {
             let path = v.path.clone();
             let old = v.old;
             let committed = if rebuild.is_empty() { self.unit.prog.commit_body_version(v, &pairs) }
                 else { self.unit.prog.commit_version(v, &pairs) };
             match committed {
-                Ok(f) => { body_files.push(old); body_files.push(f); self.replace_file(&path, old, f); },
+                Ok(f) => { self.bank.edited(&self.unit.prog, old, f, digest); body_files.push(old); body_files.push(f); self.replace_file(&path, old, f); },
                 Err(e) => { self.parse_errors.insert(path.clone(), crate::diag::from_legacy(&e, "parse")); }
             }
         }
         let parsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-        let mut items_ms = 0.0;
         if rebuild.is_empty() {
             self.unit.prog.lower_body_declarations(&legacy_owners, &body_files);
             // The edited versions' body inputs, as reload.rs publish_reload.
@@ -424,29 +332,33 @@ impl Session {
             self.unit.tcx.publish_file_bodies(&body_files);
             // the commits' new defs (closures of the edited bodies) have declaration cells
             self.unit.tcx.grow_to(&self.unit.prog);
+            // the imports those items brought (a `use` in a body): resolved now, only theirs, as
+            // reload's publish does (left open, the import lints took them for unresolved ones;
+            // an error stays in prog.errors and the file is collected again when edited)
+            if self.unit.prog.imports.len() > imports0 {
+                let visible = self.unit.prog.crates_seeing_files(self.unit.prog.imports.iter().skip(imports0).map(|i| i.file));
+                self.unit.prog.resolve_imports_from_in(imports0, &visible);
+                // (their import simulation runs again: a nested block's imports are its too)
+                self.bank.imports_added(&visible);
+            }
             // items added inside an edited body (a `use` in a closure) got defs at the commit
             let body_added = self.unit.prog.take_body_added();
+            self.bank.items_added |= !body_added.is_empty();
             if !body_added.is_empty() {
                 // (its errors stay in tcx.errors, where collect_added put them)
                 let _ = self.unit.tcx.collect_added(&self.unit.prog, &body_added, false);
             }
             // (the item checks stand: a file with front errors is collected again when edited)
             self.refresh_front();
-            // Include callers before invalidating hidden opaque types: an unchanged
-            // caller's inferred return can change when its callee's body changes.
-            let mut queue: Vec<_> = dirty.iter().copied().collect();
-            while let Some(d) = queue.pop() {
-                if let Some(v) = self.dependents.get(d.0 as usize) {
-                    for &dep in v { if dirty.insert(DefId(dep)) { queue.push(DefId(dep)); } }
-                }
-            }
         }
+        if rebuild.is_empty() { self.bank.dirty_defs.extend(dirty.iter().copied()); }
         if rebuild.is_empty() { self.unit.tcx.invalidate_check_bodies(&self.unit.prog, &dirty.iter().copied().collect::<Vec<_>>()); }
         else { self.unit.tcx.invalidate_check(&[]); }
         for i in 0..self.unit.fns.len() {
             let f = &mut self.unit.fns[i];
             f.compiled = false; f.rir = None; f.build_err = None; f.building = false;
         }
+        let recollected = !rebuild.is_empty();
         if !rebuild.is_empty() {
             self.parse_errors.remove(""); // Retry any failed crate recollection.
             // Recollect only edited crates. All package functions are rechecked because new
@@ -468,12 +380,17 @@ impl Session {
             // Consumers contain expanded syntax, so changing a macro also requires
             // reparsing dependent crates, in their original dependency/load order.
             if macro_rebuild { crates = affected.clone(); crates.sort_unstable(); }
+            self.bank.before_recollect(&self.unit.prog, &affected);
+            // Every affected crate leaves the tables before any is collected again: a dependent's
+            // impl or signature can name a def the recollection tombstones.
+            let in_affected: Vec<_> = (0..self.unit.prog.crates.len()).map(|k| affected.contains(&(k as u32))).collect();
+            let old: Vec<_> = self.unit.prog.defs.iter().enumerate().filter(|(i, d)| in_affected[d.krate as usize] && self.unit.prog.is_live_def(DefId(*i as u32))).map(|(i, _)| DefId(i as u32)).collect();
+            let impls: Vec<_> = old.iter().copied().filter(|d| self.unit.prog.def(*d).kind == DefKind::Impl).collect();
+            self.unit.tcx.uncollect_impls(&impls);
+            self.unit.tcx.invalidate_check(&old);
+            let mut reparsed = HashSet::new();
             let mut prescanned = HashMap::new();
             for &krate in &crates {
-                let old: Vec<_> = self.unit.prog.defs.iter().enumerate().filter(|(_, d)| d.krate == krate).map(|(i, _)| DefId(i as u32)).collect();
-                let impls: Vec<_> = old.iter().copied().filter(|d| self.unit.prog.def(*d).kind == DefKind::Impl).collect();
-                self.unit.tcx.uncollect_impls(&impls);
-                self.unit.tcx.invalidate_check(&old);
                 let mut texts: Vec<_> = self.files.iter().flat_map(|(p, of)| of.iter().map(move |&f| (p, f)))
                     .filter(|(_, f)| self.unit.prog.file_crate[*f as usize] == krate)
                     .filter_map(|(p, f)| self.sources.get(p).map(|t| (f, t.clone()))).collect();
@@ -494,6 +411,7 @@ impl Session {
                 for (f, _) in &texts { self.parse_errors.remove(&self.unit.prog.file_paths[*f as usize]); }
                 for (f, text) in texts {
                     let path = self.unit.prog.file_paths[f as usize].clone();
+                    reparsed.insert(path.clone());
                     let mut snapshot = self.unit.prog.parse_snapshot(f, &path);
                     snapshot.reuse = Default::default();
                     match snapshot.parse(text) {
@@ -511,6 +429,8 @@ impl Session {
                     .filter(|(_, of)| !of.is_empty()).collect();
                 match self.unit.prog.recollect_check_crate(krate, files) {
                     Ok(defs) => {
+                        // (the other crates' impls were renumbered)
+                        self.unit.tcx.renumber_impls(&self.unit.prog);
                         self.unit.tcx.errors.retain(|e| !self.files.iter().any(|(p, of)| of.iter().any(|f| self.unit.prog.file_crate[*f as usize] == krate) && e.starts_with(p)));
                         self.unit.consts.clear(); self.unit.statics.clear(); self.unit.syms.clear_static_spans(); self.unit.tls_places.clear();
                         self.unit.tcx.collect_check(&self.unit.prog, &defs);
@@ -519,13 +439,10 @@ impl Session {
                 }
             }
             // Dependent crates keep their files and DefIds, but signatures may name the
-            // replaced definitions and must be collected again.
+            // replaced definitions and must be collected again (they left the tables above).
             let collected = affected.clone();
             for krate in affected.into_iter().filter(|k| !crates.contains(k)) {
-                let defs: Vec<_> = self.unit.prog.defs.iter().enumerate().filter(|(_, d)| d.krate == krate).map(|(i, _)| DefId(i as u32)).collect();
-                let impls: Vec<_> = defs.iter().copied().filter(|d| self.unit.prog.def(*d).kind == DefKind::Impl).collect();
-                self.unit.tcx.uncollect_impls(&impls);
-                self.unit.tcx.invalidate_check(&defs);
+                let defs: Vec<_> = self.unit.prog.defs.iter().enumerate().filter(|(i, d)| d.krate == krate && self.unit.prog.is_live_def(DefId(*i as u32))).map(|(i, _)| DefId(i as u32)).collect();
                 self.unit.tcx.errors.retain(|e| !self.files.iter().any(|(p, of)| of.iter().any(|f| self.unit.prog.file_crate[*f as usize] == krate) && e.starts_with(p)));
                 self.unit.tcx.collect_check(&self.unit.prog, &defs);
             }
@@ -534,34 +451,38 @@ impl Session {
                 self.sources.entry(path.clone()).or_insert_with(|| self.unit.prog.files[i as usize].src[..self.unit.prog.files[i as usize].src_len as usize].to_vec());
                 self.files.insert(path, of);
             }
-            self.items.clear(); self.edges.clear(); self.dependents.clear();
-            dirty = self.functions().into_iter().collect();
-            let t = Instant::now();
-            self.check_items(&collected);
-            items_ms = t.elapsed().as_secs_f64() * 1000.0;
+            for path in reparsed { self.bank.macro_uses.remove(&path); }
+            relax_front::macros::uses::take_snapshot().distribute(&mut self.bank.macro_uses);
+            let mask: Vec<_> = (0..self.unit.prog.crates.len()).map(|k| collected.contains(&(k as u32))).collect();
+            self.unit.prog.run_import_sim(&mask);
+            // coherence once, after every affected crate is collected again
+            self.unit.tcx.check_coherence_of(&self.unit.prog, Some(&collected));
+            self.bank.recollected(&self.unit.prog, &collected);
             self.refresh_front();
         }
-        let mut dirty: Vec<_> = dirty.into_iter().filter(|d| self.own_crates.contains(&self.unit.prog.def(*d).krate) && matches!(self.unit.prog.def(*d).kind, DefKind::Fn | DefKind::AssocFn)).collect();
-        dirty.sort_unstable();
+        if recollected || probes != self.unit.prog.module_probes.len() { self.paths_gen += 1; }
         if !check_bodies {
-            if trace { crate::parse_work::finish().print("check startup"); }
+            if trace {
+                crate::parse_work::finish().print("check startup");
+                eprintln!("relax check timing: parse/classify/commit {:.3}, invalidate/front {:.3} ms", parsed_ms, start.elapsed().as_secs_f64() * 1000.0 - parsed_ms);
+            }
             return;
         }
         let invalidated_ms = start.elapsed().as_secs_f64() * 1000.0;
-        for d in dirty { self.check_item(options, d); }
-        if self.deep { self.deep_errors = crate::check::collect_deep(&mut self.unit, self.root); }
+        self.check_current();
         let checked_ms = start.elapsed().as_secs_f64() * 1000.0;
         self.trim();
         self.ms = start.elapsed().as_secs_f64() * 1000.0;
         if trace {
             crate::parse_work::finish().print("check");
-            eprintln!("relax check timing: parse/classify/commit {:.3}, invalidate/front {:.3} (item checks {:.3}), check {:.3}, trim {:.3} ms",
-                parsed_ms, invalidated_ms - parsed_ms, items_ms, checked_ms - invalidated_ms, self.ms - checked_ms);
+            eprintln!("relax check timing: parse/classify/commit {:.3}, invalidate/front {:.3}, check {:.3}, trim {:.3} ms",
+                parsed_ms, invalidated_ms - parsed_ms, checked_ms - invalidated_ms, self.ms - checked_ms);
         }
     }
 
     fn rebuild_sources(&mut self, edits: Vec<(String, std::io::Result<Vec<u8>>)>, check_bodies: bool, force_eager: bool) {
         let start = Instant::now();
+        self.paths_gen += 1;
         for (path, text) in edits {
             // the program's own spelling of the file: the overlay is looked up by it. A skipped
             // file has no id: an alias (macOS /var -> /private/var) maps to the path the program
@@ -588,6 +509,7 @@ impl Session {
         let eager = force_eager || !self.lazy;
         let mut probes = Vec::new();
         crate::macro_reg::clear_derive_failures(&self.paths());
+        relax_front::macros::uses::clear();
         let replacement = self.unit.prog.replay_watched_sources(std::sync::Arc::new(sources), eager, None, &mut probes).and_then(|mut prog| {
             // A missing module was demanded by collection, even if its new
             // outline has no used items. Check the recovered file before
@@ -624,14 +546,6 @@ impl Session {
             }
         };
         let mut tcx = crate::tcx::Tcx::new(); tcx.collect(&prog);
-        let mut front: HashMap<String, Vec<Diagnostic>> = HashMap::new();
-        for &krate in &self.own_crates {
-            for error in crate::check::own_errors(&prog, krate, &prog.errors, "resolve").into_iter()
-                .chain(crate::check::own_errors(&prog, krate, &tcx.errors, "typeck")) {
-                let diagnostic = crate::diag::from_legacy(&error, "resolve");
-                front.entry(diagnostic.file.clone()).or_default().push(diagnostic);
-            }
-        }
         let core = self.unit.core_crate;
         // No checking job can retain the old definition/type IDs after a graph
         // replacement. Use the existing auxiliary-unit retirement protocol.
@@ -644,14 +558,11 @@ impl Session {
                 let pf = &self.unit.prog.files[file as usize]; pf.src[..pf.src_len as usize].to_vec()
             });
         }
-        self.items.clear(); self.edges.clear(); self.dependents.clear();
-        self.parse_errors.clear(); self.failed_probes.clear(); self.deep_errors.clear(); self.front = front;
-        self.item_checks.clear();
-        let own = self.own_crates.clone();
-        let t = Instant::now();
-        self.check_items(&own);
-        if crate::reload::reload_trace() { eprintln!("relax check timing: rebuilt sources, item checks {:.3} ms", t.elapsed().as_secs_f64() * 1000.0); }
-        self.front_item_checks();
+        self.parse_errors.clear();
+        self.failed_probes.clear();
+        self.checked.clear();
+        self.refresh_front();
+        self.bank = crate::check::ResidentBank::new(&self.unit.prog, &self.own_crates);
         if check_bodies { self.check(); }
         self.ms = start.elapsed().as_secs_f64() * 1000.0;
     }
@@ -668,14 +579,9 @@ impl Session {
     pub fn diagnostics(&self) -> Vec<Diagnostic> {
         // A failed parse has no new semantic snapshot. As in a one-shot load, publish
         // parse failures alone until recovery; never label old semantic errors current.
-        let mut out: Vec<_> = if self.parse_errors.is_empty() {
-            self.front.values().chain(self.items.values()).flatten().chain(self.deep_errors.iter()).cloned().collect()
-        } else { self.parse_errors.values().cloned().collect() };
-        out.sort_by(|a, b| (&a.file, a.line, a.col, &a.message, a.phase).cmp(&(&b.file, b.line, b.col, &b.message, b.phase)));
-        out.dedup();
-        // As in a one-shot check: typeck's cascade notes go when an error they follow is reported.
-        let follow_on = |d: &Diagnostic| crate::check::is_follow_on(&d.notes.first().map_or(d.message.clone(), |n| format!("{} -- {n}", d.message)));
-        if out.iter().any(|d| d.severity == crate::diag::Severity::Error && !follow_on(d)) { out.retain(|d| !follow_on(d)); }
+        if self.parse_errors.is_empty() { return self.checked.clone(); }
+        let mut out: Vec<_> = self.parse_errors.values().cloned().collect();
+        out.sort_by(|a, b| (&a.file, a.line, a.col, &a.message).cmp(&(&b.file, b.line, b.col, &b.message)));
         out
     }
 
@@ -688,9 +594,11 @@ impl Session {
 
     fn emit(&self) {
         self.emit_diagnostics();
-        let errors = self.diagnostics().len();
+        let ds = self.diagnostics();
+        let errors = ds.iter().filter(|d| d.severity == crate::diag::Severity::Error).count();
+        let warnings = ds.iter().filter(|d| d.severity == crate::diag::Severity::Warning).count();
         if crate::diag::enabled() {
-            println!("{{\"type\":\"summary\",\"errors\":{},\"warnings\":0,\"ms\":{:.3},\"rechecked\":{},\"rss_mb\":{:.3},\"rss_before_trim_mb\":{:.3}}}", errors, self.ms, self.rechecked, self.rss_mb, self.rss_before_trim_mb);
+            println!("{{\"type\":\"summary\",\"errors\":{},\"warnings\":{warnings},\"ms\":{:.3},\"rechecked\":{},\"rss_mb\":{:.3},\"rss_before_trim_mb\":{:.3}}}", errors, self.ms, self.rechecked, self.rss_mb, self.rss_before_trim_mb);
         } else {
             println!("relax check: {} errors, {} rechecked, {:.3} ms, {:.1} MB RSS", errors, self.rechecked, self.ms, self.rss_mb);
         }
@@ -783,6 +691,447 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) { unsafe { crate::jit::retire_unit(&mut *self.unit); } }
+}
+
+#[cfg(test)]
+mod resident_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) { std::fs::remove_dir_all(&self.0).unwrap(); }
+    }
+
+    fn unit(dir: &Path) -> (Box<Unit>, u32, u32) {
+        relax_front::macros::uses::clear();
+        relax_front::macros::uses::record(true);
+        relax_front::program::set_record_import_uses(true);
+        crate::borrowck::event::set_check_scope();
+        let mut session = crate::Session::default();
+        session.options.source_eager = true;
+        let sess = std::sync::Arc::new(session);
+        let mut prog = crate::program::Program::new(&sess);
+        let cfg = crate::cfg::CfgSet::host(&sess, &[]);
+        let dep_path = dir.join("dep.rs").to_string_lossy().into_owned();
+        let app_path = dir.join("app.rs").to_string_lossy().into_owned();
+        crate::borrowck::event::set_app_scope(vec![dep_path.clone(), app_path.clone()]);
+        let dep = prog.load_crate("dep", &dep_path, 2021, cfg.clone(), Vec::new()).unwrap();
+        let name = prog.syms.intern("dep");
+        let app = prog.load_crate("app", &app_path, 2021, cfg, vec![(name, dep)]).unwrap();
+        prog.resolve_imports();
+        prog.own_crates = vec![true; prog.crates.len()];
+        for c in &mut prog.crates { c.validate = true; }
+        prog.run_import_sim(&prog.own_crates.clone());
+        let mut tcx = crate::tcx::Tcx::new();
+        tcx.collect(&prog);
+        (Unit::new(prog, tcx, 0), dep, app)
+    }
+
+    fn parity(s: &Session, dir: &Path, step: &str) -> Vec<Diagnostic> {
+        relax_types::lint::reset_sink();
+        relax_types::lint_levels::clear_expectations();
+        crate::borrowck::clear_verdict_notes();
+        let (mut u, dep, app) = unit(dir);
+        crate::syms::set_unit(&mut *u);
+        let front = u.prog.errors.iter().chain(&u.tcx.errors).cloned().collect();
+        let (code, expected, _) = crate::check::check_crate_impl(&mut u, app, &[dep, app], front, false, false, None, None);
+        unsafe { crate::jit::retire_unit(&mut *u); }
+        assert_eq!(s.exit_code, code, "{step}: exit status, resident {:?}, one-shot {expected:?}", s.diagnostics());
+        assert_eq!(s.diagnostics(), expected, "{step}: ordered diagnostics and spans");
+        expected
+    }
+
+    #[test]
+    fn serve_resident_parity_matches_one_shot_across_edits() {
+        isolated_test!(serve_resident_parity_matches_one_shot_across_edits);
+        let dir = Fixture(std::env::temp_dir().join(format!("relax-resident-{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let dep = "#![no_std]\npub const BASE: u32 = 1;\npub fn value() -> u32 { 1 }\npub fn other() -> u32 { 4 }\n";
+        let app = "#![no_std]\nmod sub;\npub fn f() -> u32 { dep::value() }\n";
+        let sub = "use dep::BASE;\nconst LOCAL: u32 = BASE;\npub fn helper() { let _ = LOCAL; }\n";
+        // Reach the submodule's item from the beginning, so the baseline is clean.
+        let app = app.replace("dep::value()", "sub::helper(); dep::value()");
+        for (file, src) in [("app.rs", app.as_str()), ("dep.rs", dep), ("sub.rs", sub)] {
+            std::fs::write(dir.0.join(file), src).unwrap();
+        }
+        let (u, dependency, root) = unit(&dir.0);
+        let mut s = Session::new(u, root, Vec::new());
+        s.check();
+        assert!(parity(&s, &dir.0, "initial").is_empty());
+        let edit = |s: &mut Session, file: &str, text: &str, step: &str| {
+            let path = dir.0.join(file);
+            std::fs::write(&path, text).unwrap();
+            s.did_change(path.to_string_lossy().into_owned(), text.into());
+            parity(s, &dir.0, step)
+        };
+        let has = |ds: &[Diagnostic], text: &str| ds.iter().any(|d| d.message.contains(text));
+        let imported = app.replace("pub fn f", "use dep::value;\npub fn f").replace("dep::value()","value()");
+        assert!(edit(&mut s, "app.rs", &app.replace("sub::helper();", "let _ = 0; sub::helper();"), "unchanged constant import").is_empty());
+        assert!(edit(&mut s, "app.rs", &app, "restored body with unchanged constant import").is_empty());
+        assert!(edit(&mut s, "app.rs", &imported, "used import").is_empty());
+        assert!(has(&edit(&mut s, "app.rs", &imported.replace("value() }", "2 }"), "last import use removed"), "unused import"));
+        let macros = "#![no_std]\nmacro_rules! priv_m { () => { 1u32 }; }\npub fn f() -> u32 { priv_m!() }\n#[macro_export]\nmacro_rules! pub_m { () => { 2u32 }; }\nfn dead() {}\n";
+        assert!(has(&edit(&mut s, "app.rs", macros, "private macro in use"), "dead"));
+        let ds = edit(&mut s, "app.rs", &macros.replace("priv_m!()", "\n    let x = 1u32;\n    x\n"), "private macro call removed");
+        assert!(!s.bank.iface_changed, "removing the invocation is a body edit");
+        let warning = ds.iter().find(|d| d.message.contains("unused macro definition: `priv_m`")).expect("private macro warning");
+        assert_eq!((warning.line, warning.col), (2, 14));
+        assert!(ds.iter().all(|d| d.code != "E0428"), "shifted exported macro");
+
+        let expect = "#![no_std]\n#[expect(unused_variables)]\npub fn f() -> u32 { let x = 1; true }\n";
+        assert!(edit(&mut s, "app.rs", expect, "type error before expectation").iter().any(|d| d.code == "E0308"));
+        assert!(edit(&mut s, "app.rs", &expect.replace("true", "1"), "fulfilled expectation").is_empty());
+        assert!(has(&edit(&mut s, "app.rs", &expect.replace("true", "x"), "unfulfilled expectation"), "unfulfilled"));
+        let borrow = "#![no_std]\npub fn f(x: &mut u32) -> &mut u32 { let y = &mut *x; *x = 2; y }";
+        assert!(edit(&mut s, "app.rs", borrow, "borrow conflict").iter().any(|d| d.severity == crate::diag::Severity::Error));
+        assert!(edit(&mut s, "app.rs", &borrow.replace("*x = 2;", ""), "borrow fix").is_empty());
+        assert!(edit(&mut s, "app.rs", &app.replace("dep::value()", "false"), "wrong return").iter().any(|d| d.code == "E0308"));
+        assert!(edit(&mut s, "app.rs", &app, "return fixed").is_empty());
+        assert!(edit(&mut s, "dep.rs", &dep.replace("{ 1 }", "{ 2 }"), "dependency body").is_empty());
+        assert_eq!(s.bank.fresh_crates, [dependency], "downstream crate stayed cached");
+        assert_eq!(s.rechecked, 1, "only the changed owner was checked");
+        assert!(!s.bank.iface_changed);
+        let ds = edit(&mut s, "dep.rs", &dep.replace("value() -> u32 { 1 }", "value() -> bool { true }"), "dependency interface");
+        assert!(s.bank.iface_changed && s.bank.fresh_crates.contains(&root));
+        assert!(ds.iter().any(|d| d.code == "E0308"));
+        assert!(edit(&mut s, "dep.rs", dep, "dependency restored").is_empty());
+
+        let linted = app.replace("mod sub;", "#![warn(non_ascii_idents)]\nmod sub;");
+        assert!(edit(&mut s, "app.rs", &linted, "token lint enabled").is_empty());
+        let ds = edit(&mut s, "app.rs", &linted.replace("sub::helper();", "let café = 1; let _ = café; sub::helper();"), "non-ASCII identifier");
+        assert!(has(&ds, "non_ascii_idents") && !s.bank.iface_changed);
+        assert!(edit(&mut s, "app.rs", &linted, "identifier removed").is_empty() && !s.bank.iface_changed);
+        let array = linted.replace("sub::helper();", "let n = 4; let _ = [0u8; n]; sub::helper();");
+        assert!(edit(&mut s, "app.rs", &array, "body anonymous const").iter().any(|d| d.severity == crate::diag::Severity::Error));
+        assert!(edit(&mut s, "app.rs", &array.replace("let n = 4; ", "").replace("0u8; n", "0u8; 4"), "array length fixed").is_empty());
+        let sub = "use dep::other;\n#[expect(dead_code)]\nfn quiet() {}\npub fn helper() {}\n";
+        let ds = edit(&mut s, "sub.rs", sub, "submodule recollection");
+        assert_eq!(ds.len(), 1);
+        assert!(has(&ds, "unused import") && s.bank.iface_changed);
+        let ds = edit(&mut s, "app.rs", &linted.replace("mod sub;", "mod sub;\nfn spare() {}"), "root recollection with submodule warnings");
+        assert!(s.bank.iface_changed);
+        assert_eq!(ds.len(), 2, "one unused import and one unused function");
+        assert!(has(&ds, "unused import") && has(&ds, "function `spare` is never used"));
+    }
+    /// A fixture of `dep.rs` (a small dependency), `app.rs` and the other `files`, and a resident
+    /// session on it after its first check (in parity with one-shot).
+    fn start(name: &str, files: &[(&str, &str)]) -> (Fixture, Session) {
+        let dir = Fixture(std::env::temp_dir().join(format!("relax-6a3-{name}-{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        std::fs::write(dir.0.join("dep.rs"), "#![no_std]\npub const BASE: u32 = 1;\npub fn value() -> u32 { 1 }\n").unwrap();
+        for (file, src) in files { std::fs::write(dir.0.join(file), src).unwrap(); }
+        let (u, _, root) = unit(&dir.0);
+        let mut s = Session::new(u, root, Vec::new());
+        s.check();
+        parity(&s, &dir.0, "initial");
+        (dir, s)
+    }
+
+    /// Writes `text` to `file`, tells the session and checks parity: the diagnostics.
+    fn step(s: &mut Session, dir: &Fixture, file: &str, text: &str, step: &str) -> Vec<Diagnostic> {
+        let path = dir.0.join(file);
+        std::fs::write(&path, text).unwrap();
+        s.did_change(path.to_string_lossy().into_owned(), text.into());
+        parity(s, &dir.0, step)
+    }
+
+    fn has(ds: &[Diagnostic], text: &str) -> bool { ds.iter().any(|d| d.message.contains(text)) }
+
+    #[test]
+    fn serve_6a3_body_edit_keeps_non_hole_and_raw_string_const_cached() {
+        isolated_test!(serve_6a3_body_edit_keeps_non_hole_and_raw_string_const_cached);
+        let app = "#![no_std]\npub fn f() -> u32 { let _ = GUIDE; AFTER + S(1).0 }\nconst GUIDE: &str = r#\"# heading \"quoted\"\"#;\nconst AFTER: u32 = 1;\n#[derive(Clone)]\npub struct S(pub u32);\npub fn g() -> u32 { AFTER }\n";
+        let (dir, mut s) = start("const_cached", &[("app.rs", app)]);
+        assert!(s.diagnostics().is_empty(), "{:?}", s.diagnostics());
+        let grown = app.replace("{ let _ = GUIDE;", "{\n    let a = 2;\n    let _ = a;\n    let _ = GUIDE;");
+        assert!(step(&mut s, &dir, "app.rs", &grown, "three lines into the first body").is_empty());
+        assert!(!s.bank.iface_changed, "a body edit");
+        assert_eq!(s.rechecked, 1, "the constants, the derive and `g` below the edit stayed cached");
+        assert!(step(&mut s, &dir, "app.rs", &grown.replace("let a = 2;", "let a = 3;"), "same lines, other body").is_empty());
+        assert_eq!(s.rechecked, 1, "a second body edit");
+        let ds = step(&mut s, &dir, "app.rs", &grown.replace("AFTER + S(1).0", "AFTER + S(1).0 + true"), "error in the edited body");
+        assert!(ds.iter().any(|d| d.severity == crate::diag::Severity::Error), "{ds:?}");
+        assert!(step(&mut s, &dir, "app.rs", app, "restored").is_empty());
+    }
+
+    #[test]
+    fn serve_6a3_body_edit_toggles_private_dead_code_and_field_reads() {
+        isolated_test!(serve_6a3_body_edit_toggles_private_dead_code_and_field_reads);
+        let app = "#![no_std]\nstruct P { x: u32, y: u32 }\nfn helper() -> u32 { 1 }\nfn unused_too() {}\npub fn f() -> u32 { let p = P { x: 1, y: 2 }; p.x }\n";
+        let (dir, mut s) = start("dead_toggle", &[("app.rs", app)]);
+        let ds = s.diagnostics();
+        assert!(has(&ds, "`y` is never read") && has(&ds, "`helper` is never used") && has(&ds, "`unused_too` is never used"), "{ds:?}");
+        let live = app.replace("p.x }", "p.x + p.y + helper() }");
+        let ds = step(&mut s, &dir, "app.rs", &live, "field read and helper called");
+        assert!(!has(&ds, "`y` is never read") && !has(&ds, "`helper`") && has(&ds, "`unused_too` is never used"), "{ds:?}");
+        assert!(!s.bank.iface_changed);
+        let ds = step(&mut s, &dir, "app.rs", &live.replace(" + helper()", ""), "helper dead again");
+        assert!(!has(&ds, "`y` is never read") && has(&ds, "`helper` is never used"), "{ds:?}");
+        let ds = step(&mut s, &dir, "app.rs", app, "field dead again");
+        assert!(has(&ds, "`y` is never read") && has(&ds, "`helper` is never used"), "{ds:?}");
+    }
+
+    #[test]
+    fn serve_6a3_body_edit_shifts_lines_of_item_and_late_iface_warnings() {
+        isolated_test!(serve_6a3_body_edit_shifts_lines_of_item_and_late_iface_warnings);
+        let app = "#![no_std]\npub fn f() -> u32 { 1 }\npub const lower: u32 = 1;\npub struct bad_name;\n#[allow(dead_code)]\nfn Bad() {}\npub fn g(x: (u32)) -> u32 { x }\n\
+            pub struct S;\nimpl S {\n    pub fn m(&self) -> u32 { 1 }\n    pub fn n(_x: (u32)) {}\n}\npub fn after(_y: (u8)) {}\n";
+        let (dir, mut s) = start("shift_lines", &[("app.rs", app)]);
+        let before = s.diagnostics();
+        assert!(before.len() >= 3, "{before:?}");
+        let ds = step(&mut s, &dir, "app.rs", &app.replace("{ 1 }\npub const", "{\n    let a = 1;\n    a\n}\npub const"), "body grows by three lines");
+        assert!(!s.bank.iface_changed);
+        assert_eq!(ds.len(), before.len(), "{ds:?}");
+        for (a, b) in before.iter().zip(&ds) { assert_eq!((b.message.as_str(), b.line), (a.message.as_str(), a.line + 3), "shifted warning"); }
+        let ds = step(&mut s, &dir, "app.rs", &app.replace("{ 1 }\npub const", "{\n    1 }\npub const"), "body shrinks to one more line");
+        for (a, b) in before.iter().zip(&ds) { assert_eq!(b.line, a.line + 1, "{}", b.message); }
+        let method = app.replace("{\n    1 }\npub const", "{ 1 }\npub const").replace("-> u32 { 1 }\n    pub fn n", "-> u32 {\n        2\n    }\n    pub fn n");
+        let ds = step(&mut s, &dir, "app.rs", &method, "a method body inside an impl grows");
+        assert_eq!(ds.len(), before.len(), "{ds:?}");
+        let ds = step(&mut s, &dir, "app.rs", app, "restored");
+        for (a, b) in before.iter().zip(&ds) { assert_eq!((b.message.as_str(), b.line), (a.message.as_str(), a.line)); }
+    }
+
+    #[test]
+    fn serve_6a3_non_ascii_dedup_across_files_and_dirty_file() {
+        isolated_test!(serve_6a3_non_ascii_dedup_across_files_and_dirty_file);
+        let app = "#![no_std]\n#![warn(non_ascii_idents)]\nmod a;\nmod b;\npub fn f() { a::g(); b::h(); }\n";
+        let a = "pub fn g() { let café = 1; let _ = café; }\n";
+        let b = "pub fn h() { let café = 2; let _ = café; }\n";
+        let (dir, mut s) = start("non_ascii", &[("app.rs", app), ("a.rs", a), ("b.rs", b)]);
+        let in_file = |ds: &[Diagnostic], f: &str| ds.iter().filter(|d| d.message.contains("non-ASCII")).map(|d| d.file.ends_with(f)).collect::<Vec<_>>();
+        assert_eq!(in_file(&s.diagnostics(), "a.rs"), [true], "{:?}", s.diagnostics());
+        let ds = step(&mut s, &dir, "a.rs", &a.replace("= 1", "= 3"), "first file's body edit");
+        assert_eq!(in_file(&ds, "a.rs"), [true], "the edited file is still the first: {ds:?}");
+        let ds = step(&mut s, &dir, "a.rs", "pub fn g() {}\n", "first file loses it");
+        assert_eq!(in_file(&ds, "b.rs"), [true], "{ds:?}");
+        let ds = step(&mut s, &dir, "b.rs", &format!("\n{b}"), "second file shifts");
+        assert_eq!(in_file(&ds, "b.rs"), [true], "{ds:?}");
+        let ds = step(&mut s, &dir, "a.rs", a, "first file has it again");
+        assert_eq!(in_file(&ds, "a.rs"), [true], "{ds:?}");
+    }
+
+    #[test]
+    fn serve_6a3_body_lint_levels_expect_and_forbid_conflict() {
+        isolated_test!(serve_6a3_body_lint_levels_expect_and_forbid_conflict);
+        let app = "#![no_std]\n#![forbid(unused_variables)]\npub fn f() { let _x = 1; }\n#[expect(unused_mut)]\npub fn g() -> u32 { let mut y = 1; y }\n";
+        let (dir, mut s) = start("levels", &[("app.rs", app)]);
+        assert!(s.diagnostics().is_empty(), "{:?}", s.diagnostics());
+        let ds = step(&mut s, &dir, "app.rs", &app.replace("let _x = 1;", "#[allow(unused_variables)] let x = 1;"), "allow under forbid");
+        assert!(ds.iter().any(|d| d.severity == crate::diag::Severity::Error), "{ds:?}");
+        let ds = step(&mut s, &dir, "app.rs", &app.replace("let _x = 1;", "let x = 1;"), "forbidden unused variable");
+        assert!(ds.iter().any(|d| d.severity == crate::diag::Severity::Error && d.message.contains("unused variable")), "{ds:?}");
+        assert!(step(&mut s, &dir, "app.rs", app, "clean again").is_empty());
+        assert_eq!(s.rechecked, 1, "the recovery from a level error checks only the edited owner");
+        let stmt = app.replace("let _x = 1;", "#[expect(unused_mut)] let mut w = 1; let _ = w;");
+        assert!(step(&mut s, &dir, "app.rs", &stmt, "statement expectation fulfilled").is_empty());
+        assert!(has(&step(&mut s, &dir, "app.rs", &stmt.replace("let mut w", "let w"), "statement expectation unfulfilled"), "unfulfilled"));
+        let ds = step(&mut s, &dir, "app.rs", &app.replace("let mut y", "let y"), "expectation unfulfilled by a body edit");
+        assert!(has(&ds, "unfulfilled"), "{ds:?}");
+        assert!(step(&mut s, &dir, "app.rs", app, "expectation fulfilled again").is_empty());
+    }
+
+    #[test]
+    fn serve_6a3_parent_module_expect_fallback_soundness() {
+        isolated_test!(serve_6a3_parent_module_expect_fallback_soundness);
+        let app = "#![no_std]\n#[expect(non_snake_case, unused_variables)]\nmod sub;\npub fn f() { sub::g(); }\n";
+        let sub = "pub fn g() { let Odd = 1; }\n";
+        let (dir, mut s) = start("parent_expect", &[("app.rs", app), ("sub.rs", sub)]);
+        assert!(s.diagnostics().is_empty(), "{:?}", s.diagnostics());
+        let unfulfilled = |ds: &[Diagnostic]| ds.iter().filter(|d| d.message.contains("unfulfilled") && d.file.ends_with("app.rs")).count();
+        let ds = step(&mut s, &dir, "sub.rs", &sub.replace("Odd", "_odd"), "child body edit unfulfils both");
+        assert_eq!((unfulfilled(&ds), ds.len()), (2, 2), "{ds:?}");
+        assert!(step(&mut s, &dir, "sub.rs", sub, "child body edit fulfils both again").is_empty());
+        let ds = step(&mut s, &dir, "sub.rs", &sub.replace("let Odd = 1;", "let Odd = 1; let _ = Odd;"), "one unfulfilled");
+        assert_eq!((unfulfilled(&ds), ds.len()), (1, 1), "{ds:?}");
+        assert!(step(&mut s, &dir, "sub.rs", sub, "both fulfilled").is_empty());
+        let ds = step(&mut s, &dir, "app.rs", &app.replace("#[expect", "pub fn above() {\n    let _ = 1;\n\n}\n#[expect"), "lines above the parent's expectation");
+        assert!(ds.is_empty(), "no false unfulfilled expectation: {ds:?}");
+        let ds = step(&mut s, &dir, "app.rs", &app.replace("#[expect", "pub fn above() {\n    let _ = 2;\n\n\n}\n#[expect"), "a body edit above it");
+        assert!(ds.is_empty() && !s.bank.iface_changed, "{ds:?}");
+    }
+
+    #[test]
+    fn serve_6a3_body_edit_feature_gate_and_local_use_in_body() {
+        isolated_test!(serve_6a3_body_edit_feature_gate_and_local_use_in_body);
+        let app = "#![no_std]\npub fn f() -> u32 { 2 }\npub fn g() -> u32 { 3 }\n";
+        let (dir, mut s) = start("gate_use", &[("app.rs", app)]);
+        assert!(s.diagnostics().is_empty(), "{:?}", s.diagnostics());
+        let ds = step(&mut s, &dir, "app.rs", &app.replace("{ 2 }", "{ use dep::BASE; 2 }"), "unused local import");
+        assert!(has(&ds, "unused import"), "{ds:?}");
+        assert!(step(&mut s, &dir, "app.rs", &app.replace("{ 2 }", "{ use dep::BASE; BASE }"), "local import used").is_empty());
+        let ds = step(&mut s, &dir, "app.rs", &app.replace("{ 2 }", "{ use dep::NOPE; 2 }"), "unresolved local import");
+        assert!(ds.iter().any(|d| d.severity == crate::diag::Severity::Error), "{ds:?}");
+        assert!(step(&mut s, &dir, "app.rs", &app.replace("{ 2 }", "{ use dep::BASE; BASE }"), "local import resolves again").is_empty());
+        let ds = step(&mut s, &dir, "app.rs", &app.replace("{ 3 }", "{ let v: Option<u32> = try { 3 }; v.unwrap() }"), "gated expression in a body");
+        assert!(ds.iter().any(|d| d.severity == crate::diag::Severity::Error), "{ds:?}");
+        assert!(step(&mut s, &dir, "app.rs", app, "gate gone").is_empty());
+        assert!(step(&mut s, &dir, "app.rs", &app.replace("{ 3 }", "{ 4 }"), "plain body edit after").is_empty());
+    }
+
+    #[test]
+    fn serve_6a3_error_then_fix_stays_incremental() {
+        isolated_test!(serve_6a3_error_then_fix_stays_incremental);
+        let app = "#![no_std]\npub fn f() -> u32 { 2 }\npub fn g() -> u32 { 3 }\npub fn h() -> u32 { dep::value() }\npub const K: u32 = 4;\n";
+        let (dir, mut s) = start("error_fix", &[("app.rs", app)]);
+        assert!(s.diagnostics().is_empty(), "{:?}", s.diagnostics());
+        let ds = step(&mut s, &dir, "app.rs", &app.replace("{ 2 }", "{ false }"), "type error");
+        assert!(ds.iter().any(|d| d.code == "E0308"), "{ds:?}");
+        assert_eq!(s.rechecked, 1);
+        assert!(step(&mut s, &dir, "app.rs", app, "fixed").is_empty());
+        assert!(!s.bank.iface_changed);
+        assert_eq!(s.rechecked, 1, "the fix rechecks only the owner that had the error");
+        let ds = step(&mut s, &dir, "app.rs", &app.replace("{ 2 }", "{ let x: u32 = \"s\"; x }"), "another error");
+        assert!(ds.iter().any(|d| d.code == "E0308"), "{ds:?}");
+        assert!(step(&mut s, &dir, "app.rs", &app.replace("{ 3 }", "{ 5 }").replace("{ 2 }", "{ 6 }"), "fix plus another body").is_empty());
+        assert_eq!(s.rechecked, 2);
+        // (a constant whose evaluation fails is evaluated again after a body edit: its error stays)
+        let bad = app.replace("pub const K: u32 = 4;", "pub const K: u32 = dep::BASE - 2;");
+        let said = |ds: &[Diagnostic]| ds.iter().map(|d| (d.code.clone(), d.message.clone())).collect::<Vec<_>>();
+        let before = step(&mut s, &dir, "app.rs", &bad, "a constant whose evaluation fails");
+        assert!(!before.is_empty());
+        let after = step(&mut s, &dir, "app.rs", &bad.replace("{ 3 }", "{ 7 }"), "a body edit beside it");
+        assert_eq!(said(&before), said(&after));
+    }
+
+    #[test]
+    fn serve_6a3_paths_gen_skips_refresh_on_body_edit() {
+        isolated_test!(serve_6a3_paths_gen_skips_refresh_on_body_edit);
+        let app = "#![no_std]\npub fn f() -> u32 { 2 }\n";
+        let (dir, mut s) = start("paths_gen", &[("app.rs", app)]);
+        let paths = s.paths();
+        let gen = s.paths_gen;
+        assert!(step(&mut s, &dir, "app.rs", &app.replace("{ 2 }", "{ 3 }"), "body edit").is_empty());
+        assert_eq!(s.paths_gen, gen, "a body edit keeps the file set");
+        std::fs::write(dir.0.join("extra.rs"), "pub fn e() {}\n").unwrap();
+        assert!(step(&mut s, &dir, "app.rs", &format!("{app}pub mod extra;\n"), "new module").is_empty());
+        assert_ne!(s.paths_gen, gen, "a new module file bumps the generation");
+        assert!(s.paths().len() > paths.len() && s.paths().iter().any(|p| p.ends_with("extra.rs")));
+        let gen = s.paths_gen;
+        assert!(step(&mut s, &dir, "extra.rs", "pub fn e() { let _ = 1; }\n", "body edit in the new module").is_empty());
+        assert_eq!(s.paths_gen, gen);
+    }
+
+    /// An out-of-line module's `#[expect]` in its parent, met by an interface late lint in the
+    /// module's file: a body edit of the parent keys the expectation anew, and the module's kept
+    /// late lints meet it again (no false unfulfilled expectation).
+    #[test]
+    fn serve_6a3_cross_file_late_iface_expect() {
+        isolated_test!(serve_6a3_cross_file_late_iface_expect);
+        let app = "#![no_std]\npub fn f() -> sub::S { sub::S }\n#[expect(unnameable_types)]\nmod sub;\n";
+        let sub = "pub struct S;\n";
+        let (dir, mut s) = start("late_expect", &[("app.rs", app), ("sub.rs", sub)]);
+        assert!(s.diagnostics().is_empty(), "{:?}", s.diagnostics());
+        let grown = |app: &str| app.replace("{ sub::S }", "{\n    let a = 1;\n    let _ = a;\n    sub::S\n}");
+        let ds = step(&mut s, &dir, "app.rs", &grown(app), "parent body grows by three lines");
+        assert!(ds.is_empty() && !s.bank.iface_changed, "{ds:?}");
+        assert!(step(&mut s, &dir, "app.rs", &grown(app).replace("let a = 1;", "let a = 2;"), "parent body edited again").is_empty());
+        let root = "#![no_std]\n#![expect(unnameable_types)]\npub fn f() -> sub::S { sub::S }\nmod sub;\n";
+        assert!(step(&mut s, &dir, "app.rs", root, "the expectation at the crate root").is_empty());
+        let ds = step(&mut s, &dir, "app.rs", &grown(root), "root body grows by three lines");
+        assert!(ds.is_empty() && !s.bank.iface_changed, "{ds:?}");
+        assert!(step(&mut s, &dir, "app.rs", &grown(root).replace("let a = 1;", "let a = 2;"), "root body edited again").is_empty());
+    }
+
+    /// A body edit that removes an item inside a body (`inner`) drops its stored facts: the import
+    /// only it used is reported unused.
+    #[test]
+    fn serve_6a3_removed_local_fn_drops_agg_import_use() {
+        isolated_test!(serve_6a3_removed_local_fn_drops_agg_import_use);
+        let app = "#![no_std]\nuse dep::value;\npub fn f() -> u32 { fn inner() -> u32 { value() } inner() }\npub fn g() -> u32 { 1 }\n";
+        let (dir, mut s) = start("local_fn", &[("app.rs", app)]);
+        assert!(s.diagnostics().is_empty(), "{:?}", s.diagnostics());
+        let ds = step(&mut s, &dir, "app.rs", &app.replace("{ fn inner() -> u32 { value() } inner() }", "{ 1 }"), "local fn removed");
+        assert!(!s.bank.iface_changed, "removing a local fn is a body edit");
+        assert!(has(&ds, "unused import: `dep::value`"), "{ds:?}");
+        let ds = step(&mut s, &dir, "app.rs", &app.replace("pub fn g() -> u32 { 1 }", "pub fn g() -> u32 { 2 }")
+            .replace("{ fn inner() -> u32 { value() } inner() }", "{ 1 }"), "another body edit after");
+        assert!(has(&ds, "unused import: `dep::value`"), "{ds:?}");
+        assert!(step(&mut s, &dir, "app.rs", app, "local fn back").is_empty());
+    }
+
+    /// A body edit of an out-of-line module whose items pass reports in its parent (the module's
+    /// name) runs the crate's item lints whole: its lint attributes and their expectations in the
+    /// other files run whole with them, and stay reported on later body edits.
+    #[test]
+    fn serve_6a3_item_lint_again_preserves_other_files_lint_levels() {
+        isolated_test!(serve_6a3_item_lint_again_preserves_other_files_lint_levels);
+        let app = "#![no_std]\n#[allow(unknown_bogus_lint)]\n#[expect(unused_variables)]\nfn live() {}\npub mod BadMod;\npub fn entry() { live(); BadMod::h(); }\n";
+        let bad = "pub fn h() -> u32 { 1 }\n";
+        let (dir, mut s) = start("again_levels", &[("app.rs", app), ("BadMod.rs", bad)]);
+        let before = s.diagnostics();
+        assert!(has(&before, "snake case") && has(&before, "unknown lint") && has(&before, "unfulfilled"), "{before:?}");
+        let ds = step(&mut s, &dir, "BadMod.rs", &bad.replace("1", "2"), "module body edit");
+        assert!(!s.bank.iface_changed);
+        assert_eq!(ds, before, "the parent's lint level reports stay");
+        let ds = step(&mut s, &dir, "BadMod.rs", &bad.replace("1", "3"), "second module body edit");
+        assert_eq!(ds, before, "and stay on the next edit");
+    }
+
+    /// A body edit of a block's lint attributes gives the dead code pass no base kept from before
+    /// it. (The removed body-local `use` half of this case is not here: removing `use m::BASE;`
+    /// from a body still leaves `m`'s re-export used, with no base kept; it waits on a ruling.)
+    #[test]
+    fn serve_6a3_block_allow_and_removed_local_use_invalidate_dead_base() {
+        isolated_test!(serve_6a3_block_allow_and_removed_local_use_invalidate_dead_base);
+        let app = "#![no_std]\npub fn f() -> u32 { #[allow(dead_code)] { fn dead_in_block() {} } 1 }\n";
+        let (dir, mut s) = start("block_allow", &[("app.rs", app)]);
+        assert!(s.diagnostics().is_empty(), "{:?}", s.diagnostics());
+        let ds = step(&mut s, &dir, "app.rs", &app.replace("#[allow(dead_code)] ", ""), "block allow removed");
+        assert!(has(&ds, "`dead_in_block` is never used") && !s.bank.iface_changed, "{ds:?}");
+        let ds = step(&mut s, &dir, "app.rs", app, "block allow back");
+        assert!(ds.is_empty() && !s.bank.iface_changed, "{ds:?}");
+    }
+
+    /// A body edit of the root while the submodule's owner, whose signature holds a constant, is
+    /// replayed together with its crate's others: neither the signature's constant nor the body's
+    /// is dead; one the body stops using is.
+    #[test]
+    fn serve_6a3_implicit_owner_with_sig_anon_const_joined() {
+        isolated_test!(serve_6a3_implicit_owner_with_sig_anon_const_joined);
+        let app = "#![no_std]\nmod sub;\npub fn f() -> usize { sub::use_both([0; 3]) }\n";
+        let sub = "const SIG_N: usize = 2;\nconst BODY_N: usize = 7;\npub fn use_both(_: [u8; SIG_N + 1]) -> usize { BODY_N }\n";
+        let (dir, mut s) = start("sig_anon", &[("app.rs", app), ("sub.rs", sub)]);
+        assert!(s.diagnostics().is_empty(), "{:?}", s.diagnostics());
+        let ds = step(&mut s, &dir, "app.rs", &app.replace("[0; 3]", "[1; 3]"), "root body edit");
+        assert!(ds.is_empty() && !s.bank.iface_changed, "{ds:?}");
+        let ds = step(&mut s, &dir, "app.rs", app, "root body restored");
+        assert!(ds.is_empty(), "{ds:?}");
+        let ds = step(&mut s, &dir, "sub.rs", &sub.replace("{ BODY_N }", "{ 0 }"), "submodule body stops using BODY_N");
+        assert!(has(&ds, "`BODY_N` is never used") && !has(&ds, "SIG_N"), "{ds:?}");
+        let ds = step(&mut s, &dir, "app.rs", &app.replace("[0; 3]", "[2; 3]"), "root body edit with BODY_N dead");
+        assert!(has(&ds, "`BODY_N` is never used") && !has(&ds, "SIG_N"), "{ds:?}");
+    }
+
+    #[test]
+    fn a_base_trait_edit_recollects_its_dependents_before_coherence() {
+        // A base crate's interface edit tombstones its old trait. The dependent impl of it
+        // leaves the tables before the base is collected again, and coherence runs once,
+        // after every affected crate is collected (it panicked in complete_args).
+        isolated_test!(a_base_trait_edit_recollects_its_dependents_before_coherence);
+        let dir = Fixture(std::env::temp_dir().join(format!("relax-resident-coherence-{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let dep = "#![no_std]\npub trait Name { fn n(&self) -> u32; }\npub struct A;\nimpl Name for A { fn n(&self) -> u32 { 0 } }\n";
+        let app = "#![no_std]\npub struct L;\nimpl dep::Name for L { fn n(&self) -> u32 { 1 } }\npub fn f() -> u32 { dep::Name::n(&L) }\n";
+        for (file, src) in [("app.rs", app), ("dep.rs", dep)] { std::fs::write(dir.0.join(file), src).unwrap(); }
+        let (u, _, root) = unit(&dir.0);
+        let mut s = Session::new(u, root, Vec::new());
+        s.check();
+        assert!(parity(&s, &dir.0, "initial").is_empty());
+        let edit = |s: &mut Session, text: &str, step: &str| {
+            let path = dir.0.join("dep.rs");
+            std::fs::write(&path, text).unwrap();
+            s.did_change(path.to_string_lossy().into_owned(), text.into());
+            parity(s, &dir.0, step)
+        };
+        // a defaulted method: the trait is replaced, the dependent impl stays valid
+        assert!(edit(&mut s, &dep.replace("u32; }", "u32; fn m(&self) -> u32 { 0 } }"), "defaulted method added").is_empty());
+        let prog = &s.unit.prog;
+        let name = (0..prog.defs.len() as u32).rev().map(DefId)
+            .find(|&d| prog.def(d).kind == DefKind::Trait && prog.syms.str(prog.def(d).name) == "Name" && prog.is_live_def(d)).expect("the recollected trait");
+        assert_eq!(s.unit.tcx.trait_impls_of(prog, name).len(), 2, "the base's and the app's impl name the recollected trait");
+    }
 }
 
 #[cfg(test)]

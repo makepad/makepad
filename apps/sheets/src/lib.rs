@@ -14,5 +14,6 @@ pub mod module;
 pub mod sheet;
 pub mod theme;
 pub mod view;
+pub mod xlsx;
 
 pub use module::{SheetsModule, SHEETS_MODULE};

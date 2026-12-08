@@ -11,7 +11,7 @@ use crate::protocol::{
 };
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 /// Finished (done/error/cancelled) job records retained for late pollers.
 /// Beyond this the oldest-finished records are evicted together with their
@@ -23,12 +23,7 @@ const LOG_CAP: usize = 64;
 /// Same-phase ticks are logged at most this often; phase CHANGES always log.
 const LOG_MIN_INTERVAL_MS: u64 = 5000;
 
-pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
+pub use crate::protocol::now_ms;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum QueuePolicy {

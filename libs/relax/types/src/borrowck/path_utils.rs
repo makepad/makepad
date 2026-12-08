@@ -1,7 +1,7 @@
 // ported from N:rustc_borrowck/src/path_utils.rs @8d1a764
 use super::borrow_set::{BorrowData, BorrowIndex, BorrowSet, TwoPhaseActivation};
 use super::places_conflict::{borrow_conflicts_with_place, AccessDepth, PlaceConflictBias};
-use crate::mir::{BasicBlock, Body, Location, Place, PlaceElem};
+use crate::mir::{BasicBlock, Body, Local, Location, Place, PlaceElem, PlaceTy};
 use crate::tcx::Tcx;
 use std::ops::ControlFlow;
 
@@ -51,22 +51,26 @@ pub fn is_active(block_dominates: impl Fn(BasicBlock, BasicBlock) -> bool, borro
     !dominates(Location { block: reserve.block, statement_index: reserve.statement_index + 1 })
 }
 
-pub fn borrow_of_local_data(place: &Place) -> bool {
-    !place.projection.iter().any(|elem| *elem == PlaceElem::Deref)
+pub fn borrow_of_local_data(projs: &crate::mir::ProjTable, place: &Place) -> bool {
+    !projs.is_indirect(place.proj)
 }
 
 /// path_utils.rs `is_upvar_field_projection`: if `place` is a field of a closure/coroutine environment
 /// (directly, or through the reference that a by-reference capture is), the upvar's index. This can only
 /// be `self` in the current MIR, because that is the only time we directly access the fields of a closure.
 pub fn is_upvar_field_projection(tcx: &Tcx, body: &Body, place: &Place) -> Option<crate::mir::FieldIdx> {
-    let mut projection = &place.projection[..];
+    is_upvar_field_projection_slice(tcx, body, place.local, body.projs.elems(place.proj))
+}
+pub fn is_upvar_field_projection_slice(tcx: &Tcx, body: &Body, local: Local, mut projection: &[PlaceElem]) -> Option<crate::mir::FieldIdx> {
     let mut by_ref = false;
     if let Some((PlaceElem::Deref, base)) = projection.split_last() {
         projection = base;
         by_ref = true;
     }
     let (PlaceElem::Field(field, _), base) = projection.split_last()? else { return None };
-    let base_ty = Place { local: place.local, projection: base.to_vec() }.ty(body, tcx)?.ty;
+    let local_ty = body.local_decls.get_ty(local.0 as usize)?;
+    if !tcx.tys.contains(local_ty) { return None; }
+    let base_ty = base.iter().try_fold(PlaceTy::from_ty(local_ty), |ty, elem| ty.projection_ty(tcx, elem))?.ty;
     (matches!(tcx.tys.kind(base_ty), crate::types::TyKind::Closure(..))
         && (!by_ref || body.upvars.get(field.0 as usize)?.is_by_ref())).then_some(*field)
 }

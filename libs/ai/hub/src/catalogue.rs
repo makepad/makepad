@@ -337,7 +337,7 @@ impl Downloads {
 }
 
 fn worker(rx: Receiver<String>, shared: Arc<Mutex<DlShared>>, registry: Registry, cache_dir: PathBuf, downloader: Downloader) {
-    let node_key = crate::server::load_or_create_node_key(&cache_dir);
+    let node_key = crate::node_conf::load_or_create_node_key(&cache_dir);
     let secret = crate::peer::TransferSecret::resolve(None, &cache_dir);
     // Fleet peers are found by their beacons.
     let _ = crate::discovery::start_listener();

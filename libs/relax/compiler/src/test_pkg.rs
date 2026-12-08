@@ -5,7 +5,9 @@
 //! `cargo test` builds them in one go, so every target after the first restores its collected
 //! image. Each target runs in a process of its own, one after the other (`makepad run --harness
 //! --subject <its source>`, run.rs): its own main, statics, environment, threads, exit status
-//! and errors, as under cargo. A file of the program that does not parse stops the run there, as
+//! and errors, as under cargo. The daily case, one harness target and no bin to check beside it
+//! (not --live), runs in this process instead, with the child's command line as its own
+//! (runs_in_process, run.rs cmd_run_harness_in_process). A file of the program that does not parse stops the run there, as
 //! cargo builds no target then. Without a selection all of them run (cargo test's default minus
 //! doc tests, which are counted and said). `--tests` is cargo's set (the lib and bins as unit tests,
 //! the integration tests, the examples with `test = true`), and a selector that matches no target
@@ -18,8 +20,9 @@
 //! default), `release` with `--release`, another with `--profile <name>` (run.rs `--profile`,
 //! resolve.rs `profile`). Before, every test ran release (relax issue 141).
 
-pub fn cmd_test_package(args: &[String], grants: &[String]) -> i32 {
-    stop::install();
+/// `run_sess`: the command's session (lib.rs), the one a single harness target runs with in this
+/// process (`run::cmd_run_harness_in_process`) instead of a `makepad run` child of its own.
+pub fn cmd_test_package_with_session(run_sess: &std::sync::Arc<crate::Session>, args: &[String], grants: &[String]) -> i32 {
     // Loader options go before each run's package; feature flags go after it. This invocation's
     // grants (`--allow-*`, which the session took out of `args`) are each run's: words of its
     // command line (options.rs GRANTS).
@@ -211,8 +214,18 @@ pub fn cmd_test_package(args: &[String], grants: &[String]) -> i32 {
     }
     let sess = std::sync::Arc::new(crate::Session::default());
     let live_default = live && !lib && bins.is_none() && tests.is_none();
-    let package_targets = match crate::resolve::test_targets(&sess, &crate::run::workspace_dir(), &package,
-        &feature_flags, bins.as_deref().unwrap_or_default(), tests.as_deref().unwrap_or_default(), examples.as_deref().unwrap_or_default()) {
+    let ws = crate::run::workspace_dir();
+    let bins_arg = bins.as_deref().unwrap_or_default();
+    let tests_arg = tests.as_deref().unwrap_or_default();
+    let examples_arg = examples.as_deref().unwrap_or_default();
+    let targets = match (!crate::vfs::is_virtual(&ws))
+        .then(|| crate::pack::unit_graph_cache(&crate::dirs::relax_dir()))
+        .flatten()
+    {
+        Some(cache) => cache.test_targets(&sess, &ws, &package, &profile, &feature_flags, bins_arg, tests_arg, examples_arg),
+        None => crate::resolve::test_targets_with_dir(&sess, &ws, &package, &feature_flags, bins_arg, tests_arg, examples_arg),
+    };
+    let (pkg_dir, package_targets) = match targets {
         Ok(t) => t,
         Err(e) => {
             eprintln!("relax test: {e}");
@@ -253,7 +266,6 @@ pub fn cmd_test_package(args: &[String], grants: &[String]) -> i32 {
             return 101;
         }
     };
-    let pkg_dir = crate::resolve::package_dir(&sess, &crate::run::workspace_dir(), &package).unwrap_or_default();
     let mut code = 0;
     // a filter no target matched is no pass (a target exits NO_TESTS_EXIT when it matched none)
     let (mut matched, mut unmatched) = (false, false);
@@ -272,6 +284,15 @@ pub fn cmd_test_package(args: &[String], grants: &[String]) -> i32 {
     // `makepad check` checks it, in a process of its own beside the runs, and its errors fail the
     // command at its end, as a path dependency's do (check.rs start_test_deps). The bins are no
     // crates of the test program.
+    // the daily case (one harness target, no bins to check beside it, not --live): its run is
+    // this process's, as the child's would be (its own executable, its self-spawns, its exit
+    // status), without a second process's start and unit graph. RELAX_TEST_IN_PROCESS=0: a child.
+    let in_process = runs_in_process(&runs, live, every_bin.len(), std::env::var("RELAX_TEST_IN_PROCESS").ok().as_deref());
+    // a signal ends the child run's group, then this command (stop.rs); an in-process run is
+    // ended by it as any process is
+    if !in_process {
+        stop::install();
+    }
     let mut bin_checks = BinChecks(Vec::new());
     if runs_tests && !live {
         for (name, _, _) in every_bin {
@@ -285,61 +306,76 @@ pub fn cmd_test_package(args: &[String], grants: &[String]) -> i32 {
         }
     }
     for run in runs {
-        let mut a: Vec<String> = vec!["run".to_string()];
-        match &run {
-            Some((path, true)) => {
-                let rel = path.strip_prefix(pkg_dir.as_str()).map_or(path.as_str(), |r| r.trim_start_matches(['/', '\\']));
-                eprintln!("     Running {rel} (harness = false)");
-                a.extend(["--plain-test".to_string(), "--subject".to_string(), path.clone()]);
+        if let Some((path, true)) = &run {
+            let rel = path.strip_prefix(pkg_dir.as_str()).map_or(path.as_str(), |r| r.trim_start_matches(['/', '\\']));
+            eprintln!("     Running {rel} (harness = false)");
+        }
+        // the run's command line, with the loader options `pre` (the grants first)
+        let words = |pre: &[String]| -> Vec<String> {
+            let mut a: Vec<String> = vec!["run".to_string()];
+            match &run {
+                Some((path, true)) => a.extend(["--plain-test".to_string(), "--subject".to_string(), path.clone()]),
+                Some((path, false)) => a.extend(["--harness".to_string(), "--subject".to_string(), path.clone()]),
+                None => a.push("--harness".to_string()),
             }
-            Some((path, false)) => a.extend(["--harness".to_string(), "--subject".to_string(), path.clone()]),
-            None => a.push("--harness".to_string()),
-        }
-        a.extend(["--profile".to_string(), profile.clone()]);
-        a.extend(pre.iter().cloned());
-        a.push(package.clone());
-        a.extend(flags.iter().cloned());
-        match &run {
-            Some(_) => a.extend(graph.iter().cloned()),
-            None => a.push("--lib".to_string()),
-        }
-        a.push("--".to_string());
-        a.extend(prog.iter().cloned());
-        // started from a link named as its program: its process has the program's name, as cargo's
-        // test executable's has (selfexe.rs launch_link)
-        let dd = a.iter().position(|w| w == "--").unwrap_or(a.len());
-        let launch = crate::selfexe::launch_link(&exe, &crate::selfexe::program_name(&a[..dd], &package));
-        let mut cmd = std::process::Command::new(launch.as_deref().unwrap_or(&exe));
-        cmd.args(&a).env(makepad_remote::hot::TEST_PACKAGE_ENV, "1");
-        // the run leads a process group of its own, which a signal to this command ends (`stop`)
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-        let status = cmd.spawn().and_then(|mut child| {
-            stop::started(child.id());
-            let status = child.wait();
-            stop::ended();
-            status
-        });
-        // ended by a signal: the run it started has ended with it, and so does the command
-        if let Some(sig) = stop::signalled() { return 128 + sig; }
+            a.extend(["--profile".to_string(), profile.clone()]);
+            a.extend(pre.iter().cloned());
+            a.push(package.clone());
+            a.extend(flags.iter().cloned());
+            match &run {
+                Some(_) => a.extend(graph.iter().cloned()),
+                None => a.push("--lib".to_string()),
+            }
+            a.push("--".to_string());
+            a.extend(prog.iter().cloned());
+            a
+        };
         let what = match &run {
             Some((path, _)) => path.strip_prefix(pkg_dir.as_str()).map_or(path.as_str(), |r| r.trim_start_matches(['/', '\\'])).to_string(),
             None => "the lib's unit tests".to_string(),
         };
-        let c = match status {
-            Ok(s) => match s.code() {
-                Some(c) => c,
-                // ended by a signal of its own (a crash, a kill from outside): it printed no test
-                // result or panic for it, so this line is the only word of it (a bucket's listing
-                // printed its list, then failed and said nothing else: 11-18)
-                None => {
-                    eprintln!("relax test: the run of {what} ended by {}: no test result is from it", ended_by(&s));
+        let c = if in_process {
+            // what the child's start would have: TEST_PACKAGE (its no-match exit), its command
+            // line as its own (the program's self-spawns run it again: run.rs `pre`), and the
+            // grants the session took out of the words (cli_main), which its session has
+            crate::harness::set_test_package(true);
+            let argv: Vec<Vec<u8>> = std::iter::once(exe.display().to_string()).chain(words(&pre)).map(String::into_bytes).collect();
+            let run_words = words(pre.get(grants.len()..).unwrap_or_default());
+            crate::run::cmd_run_harness_in_process(run_sess, &run_words[1..], argv)
+        } else {
+            let a = words(&pre);
+            // started from a link named as its program: its process has the program's name, as cargo's
+            // test executable's has (selfexe.rs launch_link)
+            let dd = a.iter().position(|w| w == "--").unwrap_or(a.len());
+            let launch = crate::selfexe::launch_link(&exe, &crate::selfexe::program_name(&a[..dd], &package));
+            let mut cmd = std::process::Command::new(launch.as_deref().unwrap_or(&exe));
+            cmd.args(&a).env(makepad_remote::hot::TEST_PACKAGE_ENV, "1");
+            // the run leads a process group of its own, which a signal to this command ends (`stop`)
+            #[cfg(unix)]
+            std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+            let status = cmd.spawn().and_then(|mut child| {
+                stop::started(child.id());
+                let status = child.wait();
+                stop::ended();
+                status
+            });
+            // ended by a signal: the run it started has ended with it, and so does the command
+            if let Some(sig) = stop::signalled() { return 128 + sig; }
+            match status {
+                Ok(s) => match s.code() {
+                    Some(c) => c,
+                    // ended by a signal of its own (a crash, a kill from outside): it printed no test
+                    // result or panic for it, so this line is the only word of it (a bucket's listing
+                    // printed its list, then failed and said nothing else: 11-18)
+                    None => {
+                        eprintln!("relax test: the run of {what} ended by {}: no test result is from it", ended_by(&s));
+                        101
+                    }
+                },
+                Err(e) => {
+                    eprintln!("relax test: starting {}: {e}", exe.display());
                     101
                 }
-            },
-            Err(e) => {
-                eprintln!("relax test: starting {}: {e}", exe.display());
-                101
             }
         };
         if c == makepad_remote::hot::NO_TESTS_EXIT {
@@ -622,6 +658,13 @@ mod stop {
     }
 }
 
+/// The runs go in this process (test_pkg's in-process path): one harness target (not a
+/// `harness = false` program, whose own exit is its verdict), not --live, no bin checked beside
+/// it, and RELAX_TEST_IN_PROCESS (`kill`) not 0.
+fn runs_in_process(runs: &[Option<(String, bool)>], live: bool, bins: usize, kill: Option<&str>) -> bool {
+    runs.len() == 1 && !live && bins == 0 && !runs[0].as_ref().is_some_and(|r| r.1) && kill != Some("0")
+}
+
 fn live_accepts(runs: &[Option<(String, bool)>]) -> bool {
     runs.len() == 1
 }
@@ -725,6 +768,34 @@ mod tests {
         assert!(live_accepts(std::slice::from_ref(&plain)), "one plain target runs live");
         assert!(live_accepts(std::slice::from_ref(&harness)), "one harness target runs live");
         assert!(!live_accepts(&[plain, harness]), "two targets cannot share a live run");
+    }
+
+    /// The daily single-target run goes in-process, every other shape still in a child, and the
+    /// in-process run's command line is the one the child had: its self-spawns (test_child, a
+    /// test running `current_exe()`) run that line, never `makepad test`'s; its program words are
+    /// the process's own bytes; its exit status takes the child's one path (the shared tail).
+    #[test]
+    fn single_target_test_runs_in_process_with_identical_exit_code() {
+        use super::runs_in_process;
+        let lib: Option<(String, bool)> = None;
+        let harness = Some(("tests/suite.rs".to_string(), false));
+        let plain = Some(("tests/plain.rs".to_string(), true));
+        assert!(runs_in_process(std::slice::from_ref(&lib), false, 0, None), "the lib's unit tests run in-process");
+        assert!(runs_in_process(std::slice::from_ref(&harness), false, 0, Some("1")), "one integration test runs in-process");
+        assert!(!runs_in_process(std::slice::from_ref(&plain), false, 0, None), "a harness = false program exits on its own: a child");
+        assert!(!runs_in_process(std::slice::from_ref(&lib), true, 0, None), "--live keeps its child");
+        assert!(!runs_in_process(std::slice::from_ref(&lib), false, 1, None), "bins checked beside the run: a child");
+        assert!(!runs_in_process(&[lib.clone(), harness], false, 0, None), "two targets: a child each");
+        assert!(!runs_in_process(std::slice::from_ref(&lib), false, 0, Some("0")), "RELAX_TEST_IN_PROCESS=0: a child");
+
+        let b = |w: &[&str]| -> Vec<Vec<u8>> { w.iter().map(|w| w.as_bytes().to_vec()).collect() };
+        let process = b(&["makepad", "test", "pkg", "--lib", "--", "filter", "--exact"]);
+        let child = b(&["/x/makepad", "run", "--harness", "--profile", "test", "--allow-net", "pkg", "--lib", "--", "filter", "--exact"]);
+        assert_eq!(crate::run::run_line(Some(&child), process.clone()), child, "a self-spawn re-runs the child's line");
+        assert_eq!(crate::run::run_line(None, process.clone()), process, "a child run's own line");
+        assert_eq!(crate::run::program_words(Some(&child), process.clone()), b(&["filter", "--exact"]), "the program's words are the process's");
+        assert_eq!(crate::run::program_words(Some(&child), b(&["makepad", "test", "pkg"])), b(&["filter", "--exact"]), "no `--` in the process: the run's");
+        assert_eq!(crate::run::program_words(None, b(&["makepad", "run", "pkg"])), Vec::<Vec<u8>>::new(), "no words at all");
     }
 
     #[test]

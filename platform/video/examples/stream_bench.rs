@@ -27,7 +27,7 @@ fn main() {
         eprintln!("no Vulkan device");
         std::process::exit(1);
     }
-    let options = VideoStreamEncoderOptions { codec, width: w, height: h, fps, bitrate_kbps: kbps, keyint: 0, low_latency: true, full_chroma };
+    let options = VideoStreamEncoderOptions { codec, width: w, height: h, fps, bitrate_kbps: kbps, keyint: 0, low_latency: true, full_chroma, constrained_baseline: false };
     let mut encoder = VideoStreamEncoder::new_tuned(options, StreamTile { engine: value("--engine").unwrap_or(0), x0: 0, y0: 0, source_height: h }, tuning).unwrap_or_else(|e| {
         eprintln!("open: {e:?}");
         std::process::exit(1);

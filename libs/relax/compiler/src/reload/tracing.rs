@@ -167,23 +167,173 @@ impl Drop for TraceTransaction {
 /// directory for a standalone package). Path dependencies need not be workspace members.
 /// Framework exclusions are rooted at that tree, never a substring of an app's path.
 pub(crate) fn gandalf_app_roots(units: &crate::unitgraph::Units, launched_dir: &str) -> Vec<String> {
-    let tree = crate::resolve::find_root(launched_dir).unwrap_or_else(|_| launched_dir.to_string());
+    let tree = project_tree(units, launched_dir);
     // Canonical paths prevent a path dependency's symlink from escaping the project. Virtual
     // (git/VFS) workspaces have no filesystem path; lexical normalization works there.
     let tree = crate::vfs::canonical(&tree);
+    // each source's answer once (a package's targets and its build and test units share
+    // sources), and each manifest folder's metadata once
+    let mut kept: std::collections::HashMap<&str, bool> = std::collections::HashMap::new();
+    let mut excluded: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     units.units.iter().filter_map(|unit| {
         if !unit.pkg_id.starts_with("path+file://") { return None; }
         if matches!(unit.name.as_str(), "std" | "core" | "alloc" | "proc_macro") { return None; }
         let source = unit.src_path.as_str();
-        let path = crate::vfs::canonical(source);
-        let rel = std::path::Path::new(&path).strip_prefix(&tree).ok()?;
-        // tools/: the framework's runtime crates apps link (relax, ...)
-        if ["platform", "draw", "widgets", "libs", "tools", "engine", "relax",
-            "apps/commercial/engine", "apps/apps/engine"].iter().any(|p| rel.starts_with(p)) {
-            return None;
-        }
-        Some(crate::vfs::normalize_path(source))
+        let keep = *kept.entry(source).or_insert_with(|| app_root_source(source, &tree, &mut excluded));
+        keep.then(|| crate::vfs::normalize_path(source))
     }).collect()
+}
+
+/// `resolve::find_root(launched_dir)` (else `launched_dir`): the launched package's resolver
+/// workspace. The resolved graph names the workspace the resolver found the package in
+/// (`Units::workspace_root`). When the package lies under it, no manifest from the package's
+/// folder up to it declares a workspace of its own, and its manifest declares one that does not
+/// exclude the package, that is find_root's answer (the resolver that named it found the package
+/// among its members: find_root's own walk, or cargo's), and the walk is skipped: it loads the workspace's lock
+/// file and reads its members' manifests to find the package among them (~30 ms on a large
+/// workspace, every start).
+fn project_tree(units: &crate::unitgraph::Units, launched_dir: &str) -> String {
+    let walk = || crate::resolve::find_root(launched_dir).unwrap_or_else(|_| launched_dir.to_string());
+    let ws = crate::vfs::normalize_path(&units.workspace_root);
+    let dir = crate::vfs::normalize_path(launched_dir);
+    let under = |root: &str| dir == root || dir.starts_with(&format!("{}/", root.trim_end_matches('/')));
+    if ws.is_empty() || dir.is_empty() || !under(&ws) || crate::vfs::is_virtual(&dir) {
+        return walk();
+    }
+    // a manifest's top-level table (None: none there; Err: one that does not parse)
+    let manifest = |d: &std::path::Path| -> Result<Option<crate::toml::TomlTable>, ()> {
+        let path = d.join("Cargo.toml");
+        if !crate::vfs::is_file(&path) { return Ok(None); }
+        let text = crate::vfs::read_to_string(&path).map_err(|_| ())?;
+        crate::toml::parse_toml(&text).map(|t| Some(t.root)).map_err(|_| ())
+    };
+    let mut d = Some(std::path::Path::new(&dir));
+    while let Some(p) = d.filter(|p| *p != std::path::Path::new(&ws)) {
+        match manifest(p) {
+            Ok(None) => {}
+            Ok(Some(t)) if !t.contains_key("workspace") => {}
+            _ => return walk(),
+        }
+        d = p.parent();
+    }
+    // find_root stops at the workspace only when its manifest declares one (the package's
+    // own included: a plain package manifest there sends the walk further up)
+    let Ok(Some(root)) = manifest(std::path::Path::new(&ws)) else { return walk() };
+    let Some(w) = root.get("workspace").and_then(|w| w.as_table()) else { return walk() };
+    if ws == dir {
+        return ws;
+    }
+    let excluded = w.get("exclude").and_then(|e| e.as_array()).unwrap_or(&[]).iter().any(|e| match e.as_str() {
+        // a glob pattern: find_root's Workspace::excluded decides it, not this prefix test
+        Some(e) => e.contains(['*', '?', '[']) || under(&crate::vfs::normalize_path(&format!("{}/{}", ws, e))),
+        None => true,
+    });
+    if excluded { walk() } else { ws }
+}
+
+/// Whether path package source `source` is an app root (`gandalf_app_roots`) under the project
+/// tree `tree` (canonical); `excluded` memoizes each manifest folder's `app-scope = false`.
+fn app_root_source(source: &str, tree: &str, excluded: &mut std::collections::HashMap<String, bool>) -> bool {
+    let path = crate::vfs::canonical(source);
+    let Ok(rel) = std::path::Path::new(&path).strip_prefix(tree) else { return false };
+    // tools/: the framework's runtime crates apps link (relax, ...)
+    if ["platform", "draw", "widgets", "libs", "tools", "engine", "relax",
+        "apps/commercial/engine", "apps/apps/engine"].iter().any(|p| rel.starts_with(p)) {
+        return false;
+    }
+    let pkg_dir = crate::unitgraph::manifest_dir_of(source);
+    !*excluded.entry(pkg_dir).or_insert_with_key(|d| crate::unitgraph::app_scope_excluded(d))
+}
+
+#[test]
+fn gandalf_app_roots_respects_package_metadata() {
+    let tree = std::env::temp_dir().join(format!("relax-gandalf-app-roots-{}", std::process::id()));
+    std::fs::create_dir_all(&tree).unwrap();
+    std::fs::write(tree.join("Cargo.toml"), "[workspace]\nmembers = [\"plain\", \"synced\"]\n").unwrap();
+    let mut units = crate::unitgraph::Units::default();
+    for (name, metadata) in [("plain", ""), ("synced", "[package.metadata.relax]\napp-scope = false\n")] {
+        let dir = tree.join(name);
+        let source = dir.join("src/lib.rs");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, "").unwrap();
+        std::fs::write(dir.join("Cargo.toml"), format!("[package]\nname = {name:?}\nversion = \"0.1.0\"\n{metadata}")).unwrap();
+        units.units.push(crate::resolve::GraphUnit {
+            name: name.into(),
+            pkg_id: format!("path+file://{}#0.1.0", dir.display()),
+            src_path: source.to_str().unwrap().into(),
+            ..Default::default()
+        });
+    }
+    let roots = gandalf_app_roots(&units, tree.to_str().unwrap());
+    std::fs::remove_dir_all(&tree).unwrap();
+    assert_eq!(roots, [crate::vfs::normalize_path(&units.units[0].src_path)]);
+}
+
+/// The resolved workspace's shortcut (`project_tree`) and the memo give what the walk gives
+/// (the uncached code before them, below) for a member app, a nested path-dependency app, a
+/// framework crate, an `app-scope = false` package, a registry unit, a duplicate source, a
+/// package the workspace excludes and one inside a workspace of its own; and with no resolved
+/// workspace at all.
+#[test]
+fn gandalf_app_roots_from_the_resolved_workspace_match_the_walk() {
+    fn reference(units: &crate::unitgraph::Units, launched_dir: &str) -> Vec<String> {
+        let tree = crate::vfs::canonical(&crate::resolve::find_root(launched_dir).unwrap_or_else(|_| launched_dir.to_string()));
+        units.units.iter().filter_map(|unit| {
+            if !unit.pkg_id.starts_with("path+file://") { return None; }
+            if matches!(unit.name.as_str(), "std" | "core" | "alloc" | "proc_macro") { return None; }
+            let source = unit.src_path.as_str();
+            let path = crate::vfs::canonical(source);
+            let rel = std::path::Path::new(&path).strip_prefix(&tree).ok()?;
+            if ["platform", "draw", "widgets", "libs", "tools", "engine", "relax",
+                "apps/commercial/engine", "apps/apps/engine"].iter().any(|p| rel.starts_with(p)) {
+                return None;
+            }
+            if crate::unitgraph::app_scope_excluded(&crate::unitgraph::manifest_dir_of(source)) { return None; }
+            Some(crate::vfs::normalize_path(source))
+        }).collect()
+    }
+    let tree = std::env::temp_dir().join(format!("relax-gandalf-tree-{}", std::process::id()));
+    let tree = std::path::PathBuf::from(crate::vfs::canonical(&{ std::fs::create_dir_all(&tree).unwrap(); tree.to_str().unwrap().to_string() }));
+    std::fs::write(tree.join("Cargo.toml"), "workspace.members = [\"apps/app\", \"libs/*\"]\nworkspace.exclude = [\"apps/outside\"]\n").unwrap();
+    let mut units = crate::unitgraph::Units::default();
+    for (dir, name, manifest) in [
+        ("apps/app", "app", "[dependencies]\nplugin = { path = \"plugin\" }\nsynced = { path = \"../synced\" }\n"),
+        ("apps/app/plugin", "plugin", ""),
+        ("apps/synced", "synced", "[package.metadata.relax]\napp-scope = false\n"),
+        ("libs/core", "core_kit", ""),
+        ("apps/outside", "outside", ""),
+        ("apps/inner", "inner", "[workspace]\n"),
+    ] {
+        let d = tree.join(dir);
+        let source = d.join(if name == "app" { "src/main.rs" } else { "src/lib.rs" });
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, "").unwrap();
+        std::fs::write(d.join("Cargo.toml"), format!("[package]\nname = {name:?}\nversion = \"0.1.0\"\n{manifest}")).unwrap();
+        for _ in 0..if name == "app" { 2 } else { 1 } {
+            units.units.push(crate::resolve::GraphUnit { name: name.into(), pkg_id: format!("path+file://{}#0.1.0", d.display()), src_path: source.to_str().unwrap().into(), ..Default::default() });
+        }
+    }
+    units.units.push(crate::resolve::GraphUnit { name: "dep".into(), pkg_id: "registry+https://example.invalid#dep@1.0.0".into(), src_path: tree.join("vendor/dep/src/lib.rs").to_str().unwrap().into(), ..Default::default() });
+    let at = |d: &str| tree.join(d).to_str().unwrap().to_string();
+    for (ws, launched) in [(at(""), "apps/app"), (at(""), "apps/app/plugin"), (at(""), "apps/outside"), (at(""), "apps/inner"), (String::new(), "apps/app"), (at("apps/app"), "apps/app")] {
+        units.workspace_root = ws.trim_end_matches('/').to_string();
+        let launched = at(launched);
+        let want = reference(&units, &launched);
+        assert_eq!(gandalf_app_roots(&units, &launched), want, "launched {launched} (resolved workspace {:?})", units.workspace_root);
+        if launched.ends_with("apps/app") && !units.workspace_root.is_empty() && units.workspace_root == at("").trim_end_matches('/') {
+            assert_eq!(want.len(), 5, "the app (twice: two units), its nested plugin, and the excluded and inner packages (the walk keeps every path package under the tree): {want:?}");
+            assert_eq!(project_tree(&units, &launched), units.workspace_root, "the shortcut answers a member");
+        }
+    }
+    // a glob exclude: the shortcut steps aside and the walk answers, whatever it covers
+    std::fs::write(tree.join("Cargo.toml"), "workspace.members = [\"apps/app\", \"libs/*\"]\nworkspace.exclude = [\"apps/out*\"]\n").unwrap();
+    units.workspace_root = at("").trim_end_matches('/').to_string();
+    for launched in ["apps/app", "apps/outside"] {
+        let launched = at(launched);
+        assert_eq!(gandalf_app_roots(&units, &launched), reference(&units, &launched), "launched {launched} under a glob exclude");
+        assert_eq!(project_tree(&units, &launched), crate::resolve::find_root(&launched).unwrap(), "a glob exclude takes the walk");
+    }
+    std::fs::remove_dir_all(&tree).unwrap();
 }
 
 /// A live edit refused by the gate: one strictly technical console line, the event's

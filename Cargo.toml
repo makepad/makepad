@@ -165,6 +165,22 @@ workspace.members = [
     "libs/mesh_edit",
     "libs/uv_unwrap",
     "libs/model",
+    # === MakepadOS Web Browser ===
+    "libs/web/types",
+    "libs/web/js",
+    "libs/web/net",
+    "libs/web/dom",
+    "libs/web/css",
+    "libs/web/layout",
+    "libs/web/paint",
+    "libs/web/renderer",
+    "libs/web/runtime",
+    "libs/web/wpt",
+    # === agent micro-VM: coding agents in a hardware-isolated Linux guest ===
+    "libs/agent_vm_proto",
+    "libs/agent_vm_init",
+    "libs/agent_vm",
+    "apps/agent_vm",
     # === examples ===
     "examples/teamtalk",
     "examples/spritelab",
@@ -315,8 +331,10 @@ workspace.members = [
     "tools/map_tiles",
     "tools/map_bake",
     "libs/remote",
+    "libs/remote_core",
     "libs/devhub",
     "libs/devhub/client",
+    "libs/devhub/stores",
     "libs/devhub_conf",
     "libs/stack",
     "tools/service_host",
@@ -364,6 +382,7 @@ workspace.members = [
     "platform/shader",
     "platform/script/test",
     "platform/script/audio_aot",
+    "platform/network_api",
     "platform/hal",
     "libs/cpu_budget",
     "platform/script/compute",
@@ -393,6 +412,23 @@ workspace.members = [
     "widgets/families/hotkeys",
     "widgets/families/editors",
     "widgets/families/fab",
+    # === MakepadOS (host-tested core; boot, kernel and kvm_run are standalone) ===
+    "os/makepad_os/core",
+    "os/makepad_os/net",
+    "os/makepad_os/wm",
+    "os/makepad_os/desklink",
+    # Source drivers of the RK3399 / DHO900 board (no_std + alloc, host-tested with mock hardware)
+    "os/makepad_os/drivers/rk3399_pcie_xdma",
+    "os/makepad_os/drivers/dho900_fpga",
+    "os/makepad_os/drivers/rk3399_display",
+    "os/makepad_os/drivers/dho900_input",
+    "os/makepad_os/drivers/rk3399_net_usb",
+    # Source drivers of Apple Silicon M1..M5 (no_std + alloc, host-tested with mock hardware)
+    "os/makepad_os/drivers/apple_dart",
+    "os/makepad_os/drivers/apple_rtkit",
+    "os/makepad_os/drivers/apple_smc",
+    "os/makepad_os/drivers/apple_ans_nvme",
+    "os/makepad_os/drivers/apple_hid_display",
     # === private app repositories ===
     # Every app directory with a `src/`: the public apps above, and a private
     # repository cloned into apps/<name> whose root Cargo.toml is a package
@@ -500,6 +536,12 @@ workspace.exclude = [
     "libs/linux/wayland-sys",
     "tools/file_router",
     "tools/wasm_strip",
+    # MakepadOS bare-metal and VMM crates: their own [workspace] and targets
+    "os/makepad_os/boot",
+    "os/makepad_os/kernel",
+    "os/makepad_os/kvm_run",
+    "os/makepad_os/std_shim",
+    "os/makepad_os/jit_host",
 ]
 
 workspace.resolver = "2"
@@ -541,6 +583,7 @@ relax-provided-fixture = { path = "tools/run/fixture", version = "0.1.0" }
 makepad-live-id = { path = "libs/live_id", version = "1.0.0" }
 makepad-stack = { path = "libs/stack", version = "1.0.0" }
 makepad-remote = { path = "libs/remote", version = "0.1.0" }
+makepad-remote-core = { path = "libs/remote_core", version = "0.1.0" }
 makepad-strict-json = { path = "libs/strict_json", version = "0.1.0" }
 makepad-gpu-trace = { path = "libs/gpu_trace", version = "1.0.0" }
 makepad-prof-stream = { path = "libs/prof_stream", version = "1.0.0" }

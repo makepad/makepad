@@ -1,0 +1,29 @@
+# Standalone workspace: the bare-metal NVIDIA Blackwell driver of MakepadOS (GSP-RM bring-up,
+# GPU page tables, copy engine, QMDV05 compute launch of Slice 3A's SASS). No outside crates.
+# `mock-hw` adds the register-level Mock-Blackwell device the host tests and `makepad-kvm
+# --mock-nv` run the driver against.
+[workspace]
+
+[package]
+name = "makepad-os-nv"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Bare-metal NVIDIA Blackwell driver for MakepadOS"
+publish = false
+
+[lib]
+name = "makepad_os_nv"
+path = "src/lib.rs"
+
+[dependencies]
+makepad-os-core = { path = "../core" }
+makepad-os-nv-sass = { path = "../nv_sass" }
+makepad-shader = { path = "../../../platform/shader" }
+
+[features]
+default = []
+mock-hw = []
+
+[dev-dependencies]
+makepad-script = { path = "../../../platform/script" }

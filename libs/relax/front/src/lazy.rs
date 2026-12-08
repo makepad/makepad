@@ -65,11 +65,15 @@ impl EarlyCrates {
     }
 }
 
+pub type CfgBarrier = Arc<dyn Fn() -> Result<Vec<CfgSet>, String> + Send + Sync>;
+
 /// Cold planning runs on a preload worker. A conservative Rust-only prefix can
 /// collect once its expansion surfaces are published.
 /// The final closure retains that prefix in full. A restored certificate is
 /// ready synchronously so ordinary crate-image restoration remains unchanged.
 pub struct PendingPlan {
+    cfg_barrier: Option<CfgBarrier>,
+    resolved_crates: std::sync::OnceLock<Vec<PreCrate>>,
     pending_crates: Vec<PreCrate>,
     pending_contexts: Vec<Arc<crate::source_context::Context>>,
     plan: std::sync::OnceLock<Plan>,
@@ -91,7 +95,7 @@ impl PendingPlan {
     /// the edit (a full selection is always a sound one), so nothing is planned. Its parts stay
     /// the stored ones (the next plan validates them by their own inputs).
     pub fn carried(crates: &[PreCrate], contexts: Vec<Arc<crate::source_context::Context>>, image: Arc<DemandImage>) -> Self {
-        let pending = Self { pending_crates: crates.to_vec(), pending_contexts: contexts, plan: std::sync::OnceLock::new(), started: Default::default(), early: EarlyCrates::default(), parts: None, carried: true, outlined: std::sync::OnceLock::new(), failed: Default::default() };
+        let pending = Self { cfg_barrier: None, resolved_crates: Default::default(), pending_crates: crates.to_vec(), pending_contexts: contexts, plan: std::sync::OnceLock::new(), started: Default::default(), early: EarlyCrates::default(), parts: None, carried: true, outlined: std::sync::OnceLock::new(), failed: Default::default() };
         let plan = Plan::build(&pending.pending_crates, pending.pending_contexts.clone(), Some(image), &pending.early, None);
         let _ = pending.plan.set(plan);
         pending
@@ -112,7 +116,7 @@ impl PendingPlan {
             && !crates.iter().any(|c| c.cfg.session.runtime.lazy_verify) {
             images.and_then(|i| i.demand_parts(crates, recipe_identity(crates)))
         } else { None };
-        let pending = Self { pending_crates: crates.to_vec(), pending_contexts: contexts, plan: std::sync::OnceLock::new(), started: Default::default(), early: EarlyCrates::default(), parts, carried: false, outlined: std::sync::OnceLock::new(), failed: Default::default() };
+        let pending = Self { cfg_barrier: None, resolved_crates: Default::default(), pending_crates: crates.to_vec(), pending_contexts: contexts, plan: std::sync::OnceLock::new(), started: Default::default(), early: EarlyCrates::default(), parts, carried: false, outlined: std::sync::OnceLock::new(), failed: Default::default() };
         // The crates selected in full (Plan::build) are known before planning.
         pending.early.publish(selected_prefix(crates, pending.parts.as_ref()));
         if image.is_some() || !parallel {
@@ -121,6 +125,38 @@ impl PendingPlan {
         }
         pending
     }
+    pub fn new_streaming(crates: &[PreCrate], contexts: Vec<Arc<crate::source_context::Context>>, first_pending: usize, barrier: CfgBarrier) -> Self {
+        let pending = Self { cfg_barrier: Some(barrier), resolved_crates: Default::default(),
+            pending_crates: crates.to_vec(), pending_contexts: contexts, plan: Default::default(),
+            started: Default::default(), early: Default::default(), parts: None, carried: false,
+            outlined: Default::default(), failed: Default::default() };
+        pending.early.publish(selected_prefix(crates, None).min(first_pending));
+        pending
+    }
+
+    pub(super) fn publish_unlocked_prefix(&self, prefix: usize) {
+        let prefix = prefix.min(selected_prefix(&self.pending_crates, None));
+        if prefix > self.early_prefix() { self.early.publish(prefix); }
+    }
+
+    pub(super) fn fail(&self) {
+        self.failed.store(true, std::sync::atomic::Ordering::Release);
+        self.early.wake_all();
+    }
+
+    fn resolve_cfgs(&self) -> Result<(), String> {
+        if let Some(barrier) = &self.cfg_barrier {
+            if self.resolved_crates.get().is_none() {
+                let cfgs = barrier()?;
+                let mut crates = self.pending_crates.clone();
+                assert_eq!(cfgs.len(), crates.len());
+                for (c, cfg) in crates.iter_mut().zip(cfgs) { c.cfg = cfg; }
+                let _ = self.resolved_crates.set(crates);
+            }
+        }
+        Ok(())
+    }
+
     /// Plans on this thread (the pool's planning thread). A panic here is the plan's failure:
     /// its waiters are woken and fail (`failed`), none waits for a plan nobody makes.
     pub fn complete(&self) {
@@ -128,12 +164,15 @@ impl PendingPlan {
         impl Drop for Failing<'_> {
             fn drop(&mut self) {
                 if std::thread::panicking() {
-                    self.0.failed.store(true, std::sync::atomic::Ordering::Release);
-                    self.0.early.wake_all();
+                    self.0.fail();
                 }
             }
         }
         let _failing = Failing(self);
+        if self.resolve_cfgs().is_err() {
+            self.fail();
+            return;
+        }
         let _reads = self.pending_contexts.first().map(|c| c.bind_source_reads());
         let _ = std::ops::Deref::deref(self);
         self.early.wake_all();
@@ -167,6 +206,7 @@ impl PendingPlan {
             if !self.started.load(std::sync::atomic::Ordering::Acquire) {
                 // made here: a panic is the plan's failure, as on its planning thread (`complete`),
                 // so no writer makes it again and again
+                if self.resolve_cfgs().is_err() { self.fail(); return None; }
                 return match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| std::ops::Deref::deref(self))) {
                     Ok(plan) => Some(plan),
                     Err(_) => {
@@ -201,24 +241,26 @@ impl PendingPlan {
     /// (an earlier load's, whose inputs the sources still match) holds no outline: the crates
     /// are planned again for it, once, from their sources as they are now.
     pub(crate) fn outline_macros(&self, ci: usize) -> Option<Vec<crate::macros::MacroRef>> {
+        self.resolve_cfgs().ok()?;
         if let Some(defs) = std::ops::Deref::deref(self).image.outline_macros(ci) {
             return Some(defs);
         }
-        self.outlined.get_or_init(|| Plan::build(&self.pending_crates, self.pending_contexts.clone(), None, &EarlyCrates::default(), None))
+        self.outlined.get_or_init(|| Plan::build(self.crates(), self.pending_contexts.clone(), None, &EarlyCrates::default(), None))
             .image.outline_macros(ci)
     }
     /// The imports the outline's expansions of crate `ci` wrote, with outline_macros' plan.
     pub(crate) fn outline_expansions(&self, ci: usize) -> Option<Arc<HashMap<(String, String), Vec<crate::macros::ExpUse>>>> {
+        self.resolve_cfgs().ok()?;
         if let Some(uses) = std::ops::Deref::deref(self).image.outline_expansions(ci) {
             return Some(uses);
         }
-        self.outlined.get_or_init(|| Plan::build(&self.pending_crates, self.pending_contexts.clone(), None, &EarlyCrates::default(), None))
+        self.outlined.get_or_init(|| Plan::build(self.crates(), self.pending_contexts.clone(), None, &EarlyCrates::default(), None))
             .image.outline_expansions(ci)
     }
     /// The crates' source contexts (the plan's own, without waiting for it).
     pub fn contexts(&self) -> &[Arc<crate::source_context::Context>] { &self.pending_contexts }
     /// The crates the plan is for (without waiting for it).
-    pub fn crates(&self) -> &[PreCrate] { &self.pending_crates }
+    pub fn crates(&self) -> &[PreCrate] { self.resolved_crates.get().unwrap_or(&self.pending_crates) }
     /// How many load-order crates are selected in full so far (`eagerly_selected`).
     pub fn early_prefix(&self) -> usize { self.early.prefix.load(std::sync::atomic::Ordering::Acquire) }
     /// Waits until the early prefix passes `seen` or the plan is complete (a caller that needs
@@ -238,16 +280,15 @@ impl PendingPlan {
         let _ = self.early.notify.set(Box::new(notify));
     }
     pub fn skips(&self, root: &str, test: bool, path: &str) -> bool {
-        // RELAX_LAZY_DEFER=<path suffix>,..: these files are skipped whatever the
-        // closure says; the post-boot loader brings them in when code needs them (its test)
-        if self.pending_crates.first().is_some_and(|c| c.cfg.session.options.rs_lazy) && forced_deferral(path) {
-            return true;
-        }
-        if self.pending_crates.iter().position(|c| c.root == root && c.cfg.holds("test") == test).is_some_and(|ci| self.eagerly_selected(ci)) {
-            return false;
-        }
-        self.pending_crates.first().is_some_and(|c| c.cfg.session.options.rs_lazy)
-            && std::ops::Deref::deref(self).skips(root, test, path)
+        let ci = self.crates().iter().position(|c| c.root == root && c.cfg.holds("test") == test);
+        self.skips_at(ci, root, test, path)
+    }
+
+    pub(super) fn skips_at(&self, ci: Option<usize>, root: &str, test: bool, path: &str) -> bool {
+        if !self.pending_crates.first().is_some_and(|c| c.cfg.session.options.rs_lazy) { return false; }
+        // RELAX_LAZY_DEFER forces these files into the post-boot loader.
+        if forced_deferral(path) { return true; }
+        !ci.is_some_and(|ci| self.eagerly_selected(ci)) && std::ops::Deref::deref(self).skips(root, test, path)
     }
 }
 impl std::ops::Deref for PendingPlan {
@@ -269,7 +310,8 @@ impl std::ops::Deref for PendingPlan {
                 }
             }
             let _unwound = Unwound(self);
-            Plan::build(&self.pending_crates, self.pending_contexts.clone(), None, &self.early, self.parts.as_ref())
+            self.resolve_cfgs().unwrap_or_else(|e| panic!("build scripts: {e}"));
+            Plan::build(self.crates(), self.pending_contexts.clone(), None, &self.early, self.parts.as_ref())
         });
         self.early.wake_all();
         plan
@@ -805,7 +847,7 @@ fn unindexed_items(src: &[u8], toks: &[Tok], names: &Names, ci: usize, module: &
             && matches!(toks[i - 1].kind, T::OpenBrace | T::Semi | T::CloseBrace | T::CloseBracket) {
             let Some(open) = (i + 1..toks.len()).find(|&at| toks[at].kind == T::OpenBrace) else { return true; };
             let end = demand::close(toks, open);
-            let local = crate::pm_tokens::from_toks(src, &toks[i..=end], &|_, _| crate::pm_tokens::Span::DUMMY).ok()
+            let local = crate::pm_tokens::from_toks_no_docs(src, &toks[i..=end], &|_, _| crate::pm_tokens::Span::DUMMY).ok()
                 .map(|tokens| crate::rs_index::of_tokens(&tokens))
                 .is_some_and(|index| index.impls.len() == 1 && local_types.iter().any(|(_, name)|
                     index.impls[0].self_path.split('<').next().is_some_and(|head| head.trim() == name)));

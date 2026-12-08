@@ -25,7 +25,7 @@ impl Qualifs {
     ///
     /// Only updates the cursor if absolutely necessary
     fn needs_drop(&mut self, ccx: &ConstCx<'_>, local: Local, location: Location) -> bool {
-        let ty = ccx.body.local_decls[local.0 as usize].ty;
+        let ty = ccx.body.local_decls.ty(local);
         if !NeedsDrop::in_any_value_of_ty(ccx, ty) {
             return false;
         }
@@ -34,7 +34,7 @@ impl Qualifs {
 
     /// Returns `true` if `local` is `NeedsNonConstDrop` at the given `Location`.
     fn needs_non_const_drop(&mut self, ccx: &ConstCx<'_>, local: Local, location: Location) -> bool {
-        let ty = ccx.body.local_decls[local.0 as usize].ty;
+        let ty = ccx.body.local_decls.ty(local);
         if !NeedsNonConstDrop::in_any_value_of_ty(ccx, ty) {
             return false;
         }
@@ -43,7 +43,7 @@ impl Qualifs {
 
     /// Returns `true` if `local` is `HasMutInterior` at the given `Location`.
     fn has_mut_interior(&mut self, ccx: &ConstCx<'_>, local: Local, location: Location) -> bool {
-        let ty = ccx.body.local_decls[local.0 as usize].ty;
+        let ty = ccx.body.local_decls.ty(local);
         if !HasMutInterior::in_any_value_of_ty(ccx, ty) {
             return false;
         }
@@ -53,7 +53,7 @@ impl Qualifs {
     /// Finds `NotSync` in `local` at `location`, computing value flow only if the type may qualify,
     /// like rustc_const_eval/src/check_consts/check.rs:55 for `HasMutInterior`.
     fn not_sync(&mut self, ccx: &ConstCx<'_>, local: Local, location: Location) -> bool {
-        let ty = ccx.body.local_decls[local.0 as usize].ty;
+        let ty = ccx.body.local_decls.ty(local);
         if !NotSync::in_any_value_of_ty(ccx, ty) {
             return false;
         }
@@ -68,7 +68,7 @@ impl Qualifs {
         let return_block = ccx.body.basic_blocks.iter().position(|block| matches!(block.terminator.as_ref().map(|t| &t.kind), Some(TerminatorKind::Return)));
 
         let Some(return_block) = return_block else {
-            return in_any_value_of_ty(ccx, ccx.body.local_decls[0].ty, tainted_by_errors);
+            return in_any_value_of_ty(ccx, ccx.body.local_decls.ty_at(0), tainted_by_errors);
         };
 
         let return_loc = Location { block: BasicBlock(return_block as u32), statement_index: ccx.body.basic_blocks[return_block].statements.len() };
@@ -152,7 +152,7 @@ impl<'a> Checker<'a> {
             if block.is_cleanup {
                 continue;
             }
-            self.visit_basic_block_data(bb, block);
+            self.visit_basic_block_data(&self.ccx.body.projs, bb, block);
         }
     }
 
@@ -213,7 +213,7 @@ impl<'a> Checker<'a> {
                 // the final value of the constant.
                 // Note: This is only sound if every local that has a `StorageDead` has a
                 // `StorageDead` in every control flow path leading to a `return` terminator.
-                super::super::qualifs::is_indirect(place) || self.local_is_transient(place.local)
+                super::super::qualifs::is_indirect(&self.ccx.body.projs, place) || self.local_is_transient(place.local)
             }
         };
         // Transient places cannot possibly escape because the place doesn't exist any more at the
@@ -225,7 +225,7 @@ impl<'a> Checker<'a> {
         let ccx = self.ccx;
         let ty_of_dropped_place = super::super::qualifs::place_ty(ccx, dropped_place);
 
-        let as_local = if dropped_place.projection.is_empty() { Some(dropped_place.local) } else { None };
+        let as_local = if dropped_place.proj.is_empty() { Some(dropped_place.local) } else { None };
         let needs_drop = match as_local {
             Some(local) => self.qualifs.needs_drop(ccx, local, location),
             None => NeedsDrop::in_any_value_of_ty(ccx, ty_of_dropped_place),
@@ -239,7 +239,7 @@ impl<'a> Checker<'a> {
         let needs_non_const_drop = match as_local {
             Some(local) => {
                 // Use the span where the local was declared as the span of the drop error.
-                err_span = ccx.body.local_decls[local.0 as usize].source_info.span;
+                err_span = ccx.body.local_decls.source_info(local).span;
                 self.qualifs.needs_non_const_drop(ccx, local, location)
             }
             None => NeedsNonConstDrop::in_any_value_of_ty(ccx, ty_of_dropped_place),
@@ -259,8 +259,8 @@ impl<'a> Checker<'a> {
 }
 
 impl Visitor for Checker<'_> {
-    fn visit_rvalue(&mut self, rvalue: &Rvalue, location: Location) {
-        self.super_rvalue(rvalue, location);
+    fn visit_rvalue(&mut self, projs: &ProjTable, rvalue: &Rvalue, location: Location) {
+        self.super_rvalue(projs, rvalue, location);
         let ccx = self.ccx;
 
         match rvalue {
@@ -327,14 +327,14 @@ impl Visitor for Checker<'_> {
         self.span = source_info.span;
     }
 
-    fn visit_statement(&mut self, statement: &Statement, location: Location) {
+    fn visit_statement(&mut self, projs: &ProjTable, statement: &Statement, location: Location) {
         self.visit_source_info(&statement.source_info);
-        self.super_statement(statement, location);
+        self.super_statement(projs, statement, location);
     }
 
-    fn visit_terminator(&mut self, terminator: &Terminator, location: Location) {
+    fn visit_terminator(&mut self, projs: &ProjTable, terminator: &Terminator, location: Location) {
         self.visit_source_info(&terminator.source_info);
-        self.super_terminator(terminator, location);
+        self.super_terminator(projs, terminator, location);
         let ccx = self.ccx;
 
         match &terminator.kind {
@@ -414,13 +414,13 @@ impl Checker<'_> {
         let through_trait = parent != crate::program::NO_DEF
             && match prog.def(parent).kind {
                 DefKind::Trait => true,
-                DefKind::Impl => tcx.impl_trait.get(&parent).is_some(),
+                DefKind::Impl => tcx.impl_trait(prog, parent).is_some(),
                 _ => false,
             };
         let non_const = if through_trait {
             !ccx.features.const_traits
         } else {
-            if def.kind == DefKind::ForeignFn { !super::const_intrinsic(prog, callee) } else { !tcx.fn_sig(prog, callee).map_or(true, |s| s.is_const) }
+            if def.kind == DefKind::ForeignFn { !super::const_intrinsic(prog, callee) } else { !tcx.fn_sig(prog, callee).map_or(true, |s| s.is_const()) }
         };
         if non_const {
             self.check_op(ops::fn_call_non_const(ccx, callee, span, call_source));

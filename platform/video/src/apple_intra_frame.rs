@@ -268,7 +268,7 @@ thread_local! {
     /// Sessions are not shared between threads: a session is stateful and the
     /// callback writes into storage owned beside it. Each encode thread keeps
     /// its own few.
-    static SESSIONS: RefCell<Vec<Session>> = const { RefCell::new(Vec::new()) };
+    static SESSIONS: RefCell<Vec<Session>> = RefCell::new(Vec::new());
 }
 
 /// How many sizes one thread keeps sessions for. Small on purpose: each live

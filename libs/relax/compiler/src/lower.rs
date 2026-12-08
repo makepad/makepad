@@ -22,6 +22,9 @@ use crate::typeck::{Body, Coerce, Res};
 use crate::types::{TyId, TyKind};
 use crate::fxhash::HashMap;
 
+mod small_vregs;
+pub use small_vregs::SmallVRegs;
+
 mod asm;
 mod match_tree;
 mod simd;
@@ -42,6 +45,9 @@ mod fmt;
 mod glue;
 mod host_entries;
 mod coro;
+pub(crate) mod mono_fold;
+pub(crate) mod drop_plan;
+pub(crate) mod shape;
 
 use host_entries::*;
 use coro::*;
@@ -81,14 +87,14 @@ pub(crate) fn rt_check_notes(u: &Unit, id: u32, f: &Func) {
 #[derive(Clone)]
 pub enum Val {
     /// scalar leaves in registers
-    L(Vec<VReg>),
+    L(SmallVRegs),
     /// aggregate in memory at base + offset
     M(VReg, i32),
 }
 
 #[derive(Clone)]
 pub enum Place {
-    Regs(Vec<VReg>),
+    Regs(SmallVRegs),
     Mem(VReg, i32),
 }
 
@@ -192,8 +198,69 @@ impl ArgPointee {
 
 #[derive(Clone)]
 enum LocalSt {
-    Regs(Vec<VReg>),
+    Regs(SmallVRegs),
     Slot(VReg),
+}
+
+/// These arrays have a fixed length for the lifetime of a body. Their backing buffers
+/// grow only on checkout, in the kept allocator. A spill owned by a local is cleared
+/// while the lowering still owns it.
+#[derive(Default)]
+struct LocalTables {
+    locals: Vec<Option<LocalSt>>,
+    addr_taken: Vec<bool>,
+    foreign: Vec<bool>,
+    drop_flags: Vec<Option<VReg>>,
+    decl_depth: Vec<Option<usize>>,
+}
+
+crate::memo_local! {
+    static LCX_SCRATCH: std::cell::Cell<LocalTables>;
+}
+
+/// Each active lowering owns its tables, including during recursive constant evaluation.
+struct LcxScratch(LocalTables);
+
+impl LcxScratch {
+    fn take(n: usize) -> Self {
+        crate::zone_alloc::kept_with(|| {
+            let mut s = LCX_SCRATCH.try_with(|slot| slot.take()).unwrap_or_default();
+            s.locals.resize(n, None);
+            s.addr_taken.resize(n, false);
+            s.foreign.resize(n, false);
+            s.drop_flags.resize(n, None);
+            s.decl_depth.resize(n, None);
+            Self(s)
+        })
+    }
+}
+
+impl std::ops::Deref for LcxScratch {
+    type Target = LocalTables;
+    fn deref(&self) -> &LocalTables { &self.0 }
+}
+
+impl std::ops::DerefMut for LcxScratch {
+    fn deref_mut(&mut self) -> &mut LocalTables { &mut self.0 }
+}
+
+impl Drop for LcxScratch {
+    fn drop(&mut self) {
+        // A large body can use all the space it needs. Keep at most this much idle per thread.
+        const MAX_RETAIN_BYTES: usize = 256 * 1024;
+        let s = &mut self.0;
+        let bytes = s.locals.capacity() * std::mem::size_of::<Option<LocalSt>>()
+            + s.addr_taken.capacity() + s.foreign.capacity()
+            + s.drop_flags.capacity() * std::mem::size_of::<Option<VReg>>()
+            + s.decl_depth.capacity() * std::mem::size_of::<Option<usize>>();
+        if bytes == 0 || bytes > MAX_RETAIN_BYTES { return }
+        s.locals.clear();
+        s.addr_taken.clear();
+        s.foreign.clear();
+        s.drop_flags.clear();
+        s.decl_depth.clear();
+        let _ = LCX_SCRATCH.try_with(|slot| slot.set(std::mem::take(s)));
+    }
 }
 
 /// drop_tree's leaf-by-leaf state (drop_tree_top)
@@ -308,7 +375,21 @@ struct LoopCx {
     temps_depth: usize,
 }
 
+/// Start offsets of a lexical drop scope in the body's flat stacks.
+#[derive(Default)]
+struct ScopeMark {
+    locals: u32,
+    temps: u32,
+    /// Statement temporaries and tracked coroutine slots live when the scope opened.
+    stmt: usize,
+    sd: usize,
+    /// A pre-2024 block tail's temporaries live to the enclosing scope.
+    tail: Option<usize>,
+}
+
 pub struct Lcx<'a> {
+    /// Target of inline assembly in a bare-metal build. The JIT uses its host.
+    pub(crate) asm_target: Option<(relax_backend::asm::TargetArch, relax_backend::asm::Format)>,
     /// SPEC-V: this body is unverified code: calls that pass `&mut` beside another pointer-holding
     /// argument go to the callee's unverified-mode twin
     plain_calls: bool,
@@ -337,8 +418,7 @@ pub struct Lcx<'a> {
     pub f: Func,
     cur: u32,
     pos: u32,
-    locals: Vec<Option<LocalSt>>,
-    addr_taken: Vec<bool>,
+    scratch: LcxScratch,
     loops: Vec<LoopCx>,
     /// Some(ptr) when the function returns through a hidden pointer
     sret: Option<VReg>,
@@ -360,21 +440,15 @@ pub struct Lcx<'a> {
     /// Repeated uses of a type need the same cleanup decision.
     drop_types: HashMap<TyId, bool>,
     /// Trait dispatch is fully monomorphized here; repeated calls in this body share it.
-    trait_methods: HashMap<DefId, HashMap<Vec<TyId>, crate::instance::Instance>>,
+    trait_methods: HashMap<(DefId, crate::types::TyList), crate::instance::Instance>,
     /// drop scopes: locals (index) that own a value needing drop, innermost last
-    scopes: Vec<Vec<u32>>,
-    /// per local: its drop flag (1 = holds a live value)
-    drop_flags: Vec<Option<VReg>>,
-    /// scope depth a `let` declared each local at (its drop flag registers there)
-    decl_depth: Vec<Option<usize>>,
+    scope_locals: Vec<u32>,
     /// a coroutine body's slots whose type holds a coroutine by value, in creation order: (the
     /// slot, the address it was made with, the scope depth its storage lives to; None: a
     /// temporary of the statement that made it). Where that storage ends, lowering emits
     /// `Inst::StorageDead` (rustc's StorageDead), which the coroutine transform reads to leave the
     /// slot out of the frame where nothing reaches it any more
     sd: Vec<(u32, VReg, Option<usize>)>,
-    /// per scope: `sd`'s length when it was pushed
-    sd_scope_marks: Vec<usize>,
     /// a type -> whether it holds a coroutine by value
     holds_coro_memo: HashMap<TyId, bool>,
     /// an async fn's pattern parameter's bindings, declared right after the parameter's whole
@@ -418,18 +492,11 @@ pub struct Lcx<'a> {
     indirect_tracked: bool,
     /// integer SIMD values evaluated at compile time: (slot base, offset) -> their bytes
     pub(crate) simd_consts: HashMap<(u32, i32), Vec<u8>>,
-    /// temporaries whose lifetime a `let` extends to the end of its block (`let r = &make();`),
-    /// one list per drop scope (parallel to `scopes`)
-    /// temporaries living to the end of a scope (let-extended; `while let` scrutinees), with
-    /// the drop flag of a scrutinee parts of which may be moved out
-    scope_temps: Vec<Vec<(VReg, TyId, Option<VReg>)>>,
-    /// per scope temporary: how many of the scope's locals were declared before it (it drops
-    /// after those, before later ones: rustc schedules an extended temporary's drop when the
-    /// `let` initializer makes it, before the `let`'s own bindings)
-    scope_temp_pos: Vec<Vec<usize>>,
-    /// per scope: how many statement temporaries existed when it was entered (an early exit
-    /// drops each scope's locals after the temporaries of the statements inside it)
-    scope_marks: Vec<usize>,
+    /// Temporaries living to the end of a scope and their optional drop flags.
+    scope_temps: Vec<(VReg, TyId, Option<VReg>)>,
+    /// Per temporary, how many locals in its own scope were declared before it.
+    scope_temp_pos: Vec<usize>,
+    scope_marks: Vec<ScopeMark>,
     /// or-pattern -> vreg holding the index of the alternative that matched (set by test_pat,
     /// read by bind_pat_place: bindings come from the matching alternative)
     or_sel: HashMap<u32, VReg>,
@@ -461,9 +528,6 @@ pub struct Lcx<'a> {
     field_moved: HashMap<u32, Vec<(Vec<(u32, u32)>, VReg)>>,
     /// the place being lowered is written or mutably borrowed (DerefMut / IndexMut)
     want_mut: bool,
-    /// locals owned by the enclosing function (captured by the closure being lowered):
-    /// the closure neither drops them nor tracks their drop flags
-    foreign: Vec<bool>,
     /// the unreachable block opened after the last diverging expression
     dead_blk: Option<u32>,
     /// > 0 while emitting a cleanup pad or a drop: calls there are plain calls (a panic in a
@@ -487,10 +551,6 @@ pub struct Lcx<'a> {
     coro: Option<Coro>,
     tree_cx: Option<TreeCx>,
 
-    /// per scope: where the statement temporaries of its block's tail expression start
-    /// (edition < 2024: they belong to the enclosing temporary scope, so an exit drops them
-    /// after this scope's locals)
-    tail_marks: Vec<Option<usize>>,
 }
 
 /// A definition's path as source names it: an impl's item is named through its self type
@@ -559,16 +619,27 @@ fn ty_label(file: &crate::parser::ParsedFile, t: crate::ast::TyId, depth: u32) -
 }
 
 pub fn fn_name(u: &Unit, key: &FnKey) -> String {
-    match key {
-        FnKey::Inst(d, _) => display_path(&u.prog, *d),
-        FnKey::Closure(_, e, p) => format!("{{closure#{}}}@{}", e, p),
-        FnKey::Shim(shim) => shim_name(&u.prog, &u.tcx, shim),
-        FnKey::Glue(k, t) => format!("glue{}<{}>", k, crate::typeck::ty_to_string(false, &u.prog, &u.tcx, *t)),
-        FnKey::Sandbox(b) if *b == u32::MAX => "sandbox:invalid-fn-pointer".to_string(),
-        FnKey::Sandbox(b) => format!("sandbox:{}", u.fns[*b as usize].name),
-        FnKey::Plain(b) => format!("{} [unverified]", u.fns[*b as usize].name),
-        FnKey::Ctfe(b) => format!("ctfe:{}", u.fns[*b as usize].name),
-    }
+    let mut out = String::new();
+    fn_name_into(u, key, &mut out);
+    out
+}
+
+/// `fn_name` written into `out` (cleared first): the startup image's decode names tens of
+/// thousands of slots into one scratch buffer each worker keeps.
+pub fn fn_name_into(u: &Unit, key: &FnKey, out: &mut String) {
+    use std::fmt::Write;
+    out.clear();
+    let _ = match key {
+        FnKey::Inst(d, _) => { out.push_str(&display_path(&u.prog, *d)); Ok(()) }
+        FnKey::Closure(_, e, p) => write!(out, "{{closure#{}}}@{}", e, p),
+        FnKey::Shim(shim) => { out.push_str(&shim_name(&u.prog, &u.tcx, shim)); Ok(()) }
+        FnKey::Glue(k, _) if crate::jit::is_drop_plan_glue(*k) => { out.push_str(&drop_plan::plan_name(u, crate::jit::drop_plan_id(*k))); Ok(()) }
+        FnKey::Glue(k, t) => write!(out, "glue{}<{}>", k, crate::typeck::ty_to_string(false, &u.prog, &u.tcx, *t)),
+        FnKey::Sandbox(b) if *b == u32::MAX => { out.push_str("sandbox:invalid-fn-pointer"); Ok(()) }
+        FnKey::Sandbox(b) => write!(out, "sandbox:{}", u.fns[*b as usize].name),
+        FnKey::Plain(b) => write!(out, "{} [unverified]", u.fns[*b as usize].name),
+        FnKey::Ctfe(b) => write!(out, "ctfe:{}", u.fns[*b as usize].name),
+    };
 }
 
 /// A move-path step through `*box` (field paths are (variant, field) pairs otherwise).
@@ -637,6 +708,7 @@ impl<'a> Lcx<'a> {
         // twins run as written, SPEC-V)
         let d3 = if plain_calls || (cur_fn as usize) >= u.fns.len() { None } else { u.disjoint_checks(cur_fn) };
         Lcx {
+            asm_target: None,
             closure_storage,
             u,
             cur_fn,
@@ -649,8 +721,7 @@ impl<'a> Lcx<'a> {
             f,
             cur: entry,
             pos: 0,
-            locals: vec![None; n],
-            addr_taken: vec![false; n],
+            scratch: LcxScratch::take(n),
             loops: Vec::new(),
             sret: None,
             ret_ty: ret,
@@ -664,11 +735,8 @@ impl<'a> Lcx<'a> {
             partial_upvars: Vec::new(),
             drop_types: HashMap::default(),
             trait_methods: HashMap::default(),
-            scopes: vec![Vec::new()],
-            drop_flags: vec![None; n],
-            decl_depth: vec![None; n],
+            scope_locals: Vec::new(),
             sd: Vec::new(),
-            sd_scope_marks: vec![0],
             holds_coro_memo: HashMap::default(),
             decl_after: HashMap::default(),
             decl_follow: None,
@@ -678,9 +746,9 @@ impl<'a> Lcx<'a> {
             caller_loc: None,
             stmt_temps: Vec::new(),
             match_root: None,
-            scope_temps: vec![Vec::new()],
-            scope_temp_pos: vec![Vec::new()],
-            scope_marks: vec![0],
+            scope_temps: Vec::new(),
+            scope_temp_pos: Vec::new(),
+            scope_marks: vec![ScopeMark::default()],
             or_sel: HashMap::default(),
             probe_pts: PROBE_POINTS.try_with(|p| p.borrow().iter().filter(|x| lowers_slot(u, x.slot, cur_fn)).map(|x| (x.clone(), false)).collect()).unwrap_or_default(),
             probe_scope: Vec::new(),
@@ -707,7 +775,6 @@ impl<'a> Lcx<'a> {
             // the crate's profile (cfg(overflow_checks): `makepad test`'s, unitgraph.rs TEST_PROFILE);
             // a run's crates, and Relax's std, build without checks
             overflow_checks: u.prog.file_crate.get(b.file as usize).and_then(|&k| u.prog.crates.get(k as usize)).is_some_and(|c| c.cfg.holds("overflow_checks")),
-            foreign: vec![false; n],
             dead_blk: None,
             nounwind: 0,
             pad_cache: HashMap::default(),
@@ -717,8 +784,6 @@ impl<'a> Lcx<'a> {
             last_pad: None,
             coro: None,
             tree_cx: None,
-
-            tail_marks: vec![None],
         }
     }
 

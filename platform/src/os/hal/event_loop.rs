@@ -114,6 +114,33 @@ const REREQUEST: std::time::Duration = std::time::Duration::from_millis(500);
 const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 /// One budget for all glyph waits and rebuilds of a frame, including newly revealed text.
 const GLYPH_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+/// How long a window's first frame, drawn and with all its glyphs, waits in place for the
+/// pipelines it draws (`Cx::first_frame_pipeline_wait`) before it is drawn again on a later beat.
+const FIRST_FRAME_PIPELINE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// How a first frame's wait for its pipelines ended (`Cx::first_frame_pipeline_wait`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PipelineHold {
+    /// Every pipeline the frame draws answered. `redraw`: the app was told
+    /// `Event::DrawShadersReady` meanwhile, so the drawing held may show a fallback and is
+    /// drawn once more; otherwise it is the frame.
+    Ready { redraw: bool },
+    /// The budget ran out with pipelines still compiling: drawn again on a later beat.
+    TimedOut,
+    /// The app is quitting.
+    Quit,
+}
+
+impl PipelineHold {
+    /// The frame goes on: whether the drawing held is drawn once more first.
+    pub(crate) fn ready(self) -> Option<bool> {
+        if let Self::Ready { redraw } = self { Some(redraw) } else { None }
+    }
+
+    pub(crate) fn quit(self) -> bool {
+        self == Self::Quit
+    }
+}
 
 enum PumpWait {
     Idle,
@@ -145,7 +172,7 @@ impl Cx {
     }
 
     fn hal_init_session(&mut self, info: makepad_hal::HalInfo) {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(makepad_os)))]
         if info.backend == makepad_hal::backend_id::VULKAN { crate::screen_capture::set_surfaces_supported(); }
         #[cfg(target_os = "linux")]
         { self.os_type = if info.flags & info_flags::DIRECT_DISPLAY != 0 { crate::cx::OsType::LinuxDirect } else { crate::cx::OsType::LinuxWindow(crate::cx::LinuxWindowParams {
@@ -406,11 +433,11 @@ impl Cx {
 
     fn hal_run(&mut self) {
         let _loop_guard = GLOBAL_UI_PROGRESS.enter_loop();
-        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "macos", target_os = "windows"))]
         fn termination_requested() -> bool {
             crate::os::termination_signal::seen()
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        #[cfg(not(any(all(target_os = "linux", not(makepad_os)), target_os = "macos", target_os = "windows")))]
         fn termination_requested() -> bool {
             false
         }
@@ -432,7 +459,7 @@ impl Cx {
             }
             self.in_makepad_studio = true;
             self.hal.hosted = Some(Default::default());
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(makepad_os)))]
             if let Err(error) = self.hal_hosted_start_transport() {
                 crate::error!("hal hosted transport: {error}");
                 return;
@@ -444,7 +471,7 @@ impl Cx {
         // `MAKEPAD_HAL_BACKEND=headless|offscreen|metal|vulkan`: Metal is the macOS default;
         // Linux defaults to desktop Vulkan; hidden/offscreen requests do not start an OS shell.
         let mut windows = 0;
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(makepad_os)))]
         if hosted { windows |= open_flags::OFFSCREEN_WINDOWS; }
         // a script (or the remote bridge) reads windows back: they keep their newest frame
         if std::env::var_os("MAKEPAD_HAL_SCRIPT").is_some() || crate::remote::requested() {
@@ -474,7 +501,7 @@ impl Cx {
         }
         self.hal_init_session(info);
         // Controllers wake the pump. Linux hosted apps own an evdev reader too.
-        #[cfg(any(target_vendor = "apple", target_os = "windows", target_os = "linux"))]
+        #[cfg(any(target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(makepad_os))))]
         self.hal.frames.w.game_out(0, makepad_hal::media::game_op::ENABLE, 0, 0, 0, 0, &[]);
         let display_clock = info.flags & info_flags::DISPLAY_CLOCK != 0;
         // a batch renderer beats as the GPU completes frames, not 60 times a second
@@ -619,7 +646,7 @@ impl Cx {
             // app asked to quit during its Startup drew its first frame first, which compiled its
             // whole tree's draw code after the quit (5,300 lazy compiles of a counter's 14,600).
             if !hosted {
-                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "macos", target_os = "windows"))]
                 if crate::os::termination_signal::requested() {
                     self.handle_termination_signal();
                     if !self.hal_handle_platform_ops() {
@@ -735,6 +762,12 @@ impl Cx {
     /// The normal session pump, also used while a built draw waits for its glyphs. Input,
     /// media, close and wake events keep their usual order and handling during that wait.
     fn hal_pump_events(&mut self, timeout_ns: u64, wait: PumpWait) -> bool {
+        self.hal_pump_events_answered(timeout_ns, wait).0
+    }
+
+    /// `hal_pump_events`, and whether it told the app `Event::DrawShadersReady` (a pipeline
+    /// answered while a caller with a fallback waited on it).
+    fn hal_pump_events_answered(&mut self, timeout_ns: u64, wait: PumpWait) -> (bool, bool) {
         let mut store = self.hal.events.take().expect("event store");
         let mut buf = store.buf();
         if let Some(resize) = self.hal.event_arena.resize(buf.arena_cap as usize, makepad_hal::clock_ns) {
@@ -827,11 +860,79 @@ impl Cx {
         }
         self.hal.events = Some(store);
         // a pipeline was made or failed while an app waited on `draw_shader_ready`: it asks again
-        if alive && self.hal.frames.take_answer() {
+        let answered = alive && self.hal.frames.take_answer();
+        if answered {
             self.call_event_handler(&Event::DrawShadersReady);
         }
         if let Some(start) = intake_start { self.hal.profile_input_ns += makepad_hal::clock_ns() - start; }
-        alive
+        (alive, answered)
+    }
+
+    /// The HAL pipelines of the shaders queued for compilation go into the next batch. Whether
+    /// any were queued.
+    pub(crate) fn hal_compile_queued_shaders(&mut self) -> bool {
+        if self.draw_shaders.compile_set.is_empty() {
+            return false;
+        }
+        let mut fb = std::mem::take(&mut self.hal.frames);
+        {
+            let _phase = crate::thread::ui_phase(crate::thread::UiPhase::PipelineUpload);
+            self.fb_compile_shaders(&mut fb);
+        }
+        self.hal.frames = fb;
+        true
+    }
+
+    /// The app's Startup handler returned: the pipelines of the shaders it instantiated go to the
+    /// HAL now, not after the first draw walk, so they compile while the windows open and the
+    /// first frame is drawn, and that frame is held for less. The set is the one the first beat
+    /// would send (no prediction list); shaders the first draw adds follow from the beat as before.
+    pub(crate) fn hal_startup_shaders(&mut self) {
+        if self.hal_compile_queued_shaders() {
+            self.hal_submit_batch();
+        }
+    }
+
+    /// A window's first frame is drawn, all its glyphs are there, and the HAL still compiles
+    /// pipelines it draws: waits for them in place, until `end`, instead of drawing the frame
+    /// again on every beat until they answer. `turn(cx, timeout_ns)` is one turn of the wait
+    /// (`hal_first_frame_pipeline_turn`: the batch out, the HAL's events in, signals and platform
+    /// ops served): `None` when the app quits, else whether the app heard
+    /// `Event::DrawShadersReady` in it. Never a partial first frame: the frame goes on only once
+    /// nothing it draws is pending, and a drawing that may hold a fallback is drawn again.
+    pub(crate) fn first_frame_pipeline_wait(&mut self, end: std::time::Instant, mut turn: impl FnMut(&mut Cx, u64) -> Option<bool>) -> PipelineHold {
+        let mut redraw = false;
+        loop {
+            let remaining = end.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return PipelineHold::TimedOut;
+            }
+            let Some(answered) = turn(self, remaining.as_nanos() as u64) else { return PipelineHold::Quit };
+            redraw |= answered;
+            let mut fb = std::mem::take(&mut self.hal.frames);
+            let pending = self.fb_frame_pipelines_pending(&mut fb);
+            self.hal.frames = fb;
+            if pending == 0 {
+                return PipelineHold::Ready { redraw };
+            }
+        }
+    }
+
+    /// One turn of the first frame's wait for its pipelines, with the glyph wait's primitives.
+    /// No FramePacket exists yet: the batch carries the pipeline requests and wants only.
+    fn hal_first_frame_pipeline_turn(&mut self, timeout_ns: u64) -> Option<bool> {
+        self.hal_submit_batch();
+        let (alive, answered) = self.hal_pump_events_answered(timeout_ns, PumpWait::Nested);
+        if !alive {
+            return None;
+        }
+        if std::mem::take(&mut self.hal.wake) {
+            self.hal_service_signals();
+        }
+        if !self.hal_handle_platform_ops() {
+            return None;
+        }
+        Some(answered)
     }
 
     /// One batch to the HAL, then the memory its slices pointed at is ours again.
@@ -1102,7 +1203,7 @@ impl Cx {
             self.hal.frame_trace.next_frame(time_now);
             self.call_next_frame_event(time_now);
             // the frame saw this beat's game input taps (held for it); later frames see them released
-            #[cfg(any(target_vendor = "apple", target_os = "windows", target_os = "linux"))]
+            #[cfg(any(target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(makepad_os))))]
             self.hal.game.frame_end();
             self.hal.beat_phases[1] = [next_start, makepad_hal::clock_ns()];
         }
@@ -1110,6 +1211,7 @@ impl Cx {
         let draws = self.app_draws_now();
         self.remote_present_owed = false;
         let mut deadline = None;
+        let mut pipeline_hold = None;
         loop {
             // A control-channel visibility message may arrive during the glyph wait.
             if self.hosted_frames_held() {
@@ -1122,14 +1224,7 @@ impl Cx {
                 // and this one did not: `call_draw_event` keeps it)
                 self.call_draw_event(time_now);
             }
-            if !self.draw_shaders.compile_set.is_empty() {
-                let mut fb = std::mem::take(&mut self.hal.frames);
-                {
-                    let _phase = crate::thread::ui_phase(crate::thread::UiPhase::PipelineUpload);
-                    self.fb_compile_shaders(&mut fb);
-                }
-                self.hal.frames = fb;
-            }
+            self.hal_compile_queued_shaders();
             // Embedders must remain responsive while resources arrive. Keep the last
             // complete frame until every glyph of this draw and every pipeline it draws is
             // ready (pipelines nothing draws compile on behind it); submit just
@@ -1168,6 +1263,34 @@ impl Cx {
                         if log_enabled() {
                             eprintln!("[hal-client] first window FramePacket deferred: pending_glyphs={} pending_pipelines={}; waiting for resources before submission",
                                 pending_glyphs, pending_pipelines);
+                        }
+                    }
+                    // Only pipelines are missing: the drawing is whole, so it waits here for them
+                    // (one budget per beat) and is not drawn again on every beat until they
+                    // answer. An embedder pumps its session's events itself: it keeps the beat's
+                    // return. Glyphs still pending are consumed by a new drawing, as before.
+                    if first_frame && !self.hal.externally_driven && pending_glyphs == 0 {
+                        let end = *pipeline_hold.get_or_insert_with(|| std::time::Instant::now() + FIRST_FRAME_PIPELINE_WAIT);
+                        let hold = {
+                            let _phase = crate::thread::ui_phase(crate::thread::UiPhase::PipelineUpload);
+                            self.first_frame_pipeline_wait(end, Cx::hal_first_frame_pipeline_turn)
+                        };
+                        if hold.quit() {
+                            return false;
+                        }
+                        if let Some(redraw) = hold.ready() {
+                            // (a redraw the app asked for in the wait is drawn as the hold's
+                            // redraws always were: whole, keeping what it does not record again)
+                            if redraw || self.need_redrawing() {
+                                self.frame_drawn_again();
+                                self.redraw_all();
+                            }
+                            continue;
+                        }
+                        // (timed out: drawn again on the next beat, as below)
+                        if log_enabled() {
+                            eprintln!("[hal-client] first window FramePacket: pipelines still compiling after {} ms in place; drawn again on the next beat",
+                                FIRST_FRAME_PIPELINE_WAIT.as_millis());
                         }
                     }
                     self.frame_drawn_again();

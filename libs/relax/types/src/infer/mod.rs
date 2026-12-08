@@ -15,6 +15,8 @@ pub mod opaque_types;
 pub mod unify_key;
 use crate::tcx::{Tcx, TypingMode};
 use crate::types::{RegionId, TyId, TyKind, UniverseIndex};
+use crate::next_solver::canonical::CanonicalizerState;
+use crate::next_solver::scratch::{recycle_vec, PooledInferStorage};
 use std::cell::{Cell, RefCell};
 use std::panic::Location;
 
@@ -34,6 +36,31 @@ pub struct InferCtxtInner {
 }
 
 impl InferCtxtInner {
+    pub(crate) fn new_kept() -> Self {
+        Self {
+            type_variable_storage: type_variable::TypeVariableStorage::new_kept(),
+            region_constraint_storage: Some(region_constraints::RegionConstraintStorage::new_kept()),
+            undo_log: snapshot::undo_log::InferCtxtUndoLogs::new_kept(),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn reset_for_pool(&mut self) {
+        self.type_variable_storage.reset_for_pool();
+        if let Some(regions) = &mut self.region_constraint_storage {
+            regions.reset_for_pool();
+        } else {
+            self.region_constraint_storage = Some(Default::default());
+        }
+        recycle_vec(&mut self.region_obligations, 128);
+        recycle_vec(&mut self.hir_typeck_potentially_region_dependent_goals, 64);
+        self.opaque_type_storage.reset_for_pool();
+        self.const_unification_storage.reset_for_pool();
+        self.int_unification_storage.reset_for_pool();
+        self.float_unification_storage.reset_for_pool();
+        self.undo_log.reset_for_pool();
+    }
+
     pub fn region_obligations(&self) -> &[(TyId, RegionId, u32)] { &self.region_obligations }
     pub fn const_unification_table(&mut self) -> unify_key::ConstUnificationTable<'_> { self.const_unification_storage.with_log(&mut self.undo_log) }
     pub fn int_unification_table(&mut self) -> unify_key::IntUnificationTable<'_> { self.int_unification_storage.with_log(&mut self.undo_log) }
@@ -44,6 +71,7 @@ impl InferCtxtInner {
 }
 
 pub struct InferCtxt<'a> {
+    pooled: bool,
     pub tcx: &'a Tcx,
     pub typing_mode: Cell<TypingMode>,
     pub recursion_limit: crate::tcx::RecursionLimit,
@@ -108,7 +136,18 @@ impl<'a> InferCtxt<'a> {
         std::mem::take(&mut inner.hir_typeck_potentially_region_dependent_goals)
     }
     pub fn new(tcx: &'a Tcx, typing_mode: TypingMode, recursion_limit: crate::tcx::RecursionLimit) -> Self {
-        Self { tcx, typing_mode: Cell::new(typing_mode), recursion_limit, recursion_read: Cell::new(crate::program::NO_DEF), skip_leak_check: false, cause: Default::default(), in_hir_typeck: false, origin_span: Cell::new(0), errors: tcx.dcx.into_taintable(), diagnostic_checkpoint: tcx.dcx.checkpoint(), tainted: Cell::new(false), first_taint: Cell::new(None), coherence_crate: None, impl_view: None, inner: RefCell::new(InferCtxtInner { region_constraint_storage: Some(Default::default()), ..Default::default() }), rerun_overflow_at_twice_the_limit: true, lexical_region_resolutions: RefCell::new(None), universe: Cell::new(UniverseIndex::ROOT), canonicalizer_state: RefCell::new(Default::default()) }
+        let inner = InferCtxtInner { region_constraint_storage: Some(Default::default()), ..Default::default() };
+        Self::with_storage(tcx, typing_mode, recursion_limit, inner, CanonicalizerState::default(), false)
+    }
+
+    pub(crate) fn new_pooled(tcx: &'a Tcx, typing_mode: TypingMode, recursion_limit: crate::tcx::RecursionLimit) -> Self {
+        let storage = PooledInferStorage::take();
+        Self::with_storage(tcx, typing_mode, recursion_limit, storage.inner, storage.canonicalizer, true)
+    }
+
+    fn with_storage(tcx: &'a Tcx, typing_mode: TypingMode, recursion_limit: crate::tcx::RecursionLimit,
+        inner: InferCtxtInner, canonicalizer: CanonicalizerState, pooled: bool) -> Self {
+        Self { pooled, tcx, typing_mode: Cell::new(typing_mode), recursion_limit, recursion_read: Cell::new(crate::program::NO_DEF), skip_leak_check: false, cause: Default::default(), in_hir_typeck: false, origin_span: Cell::new(0), errors: tcx.dcx.into_taintable(), diagnostic_checkpoint: tcx.dcx.checkpoint(), tainted: Cell::new(false), first_taint: Cell::new(None), coherence_crate: None, impl_view: None, inner: RefCell::new(inner), rerun_overflow_at_twice_the_limit: true, lexical_region_resolutions: RefCell::new(None), universe: Cell::new(UniverseIndex::ROOT), canonicalizer_state: RefCell::new(canonicalizer) }
     }
     pub fn for_item(tcx: &'a Tcx, prog: &crate::program::Program, typing_mode: TypingMode, def: crate::program::DefId) -> Self {
         let mut infcx = Self::new(tcx, typing_mode, crate::tcx::RecursionLimit::for_item(prog, def));
@@ -162,38 +201,55 @@ impl<'a> InferCtxt<'a> {
         let vid = self.inner.borrow_mut().float_unification_table().new_key(unify_key::FloatVarValue::Unknown);
         self.tcx.tys.intern(TyKind::FloatVar(vid))
     }
-    pub fn shallow_resolve(&self, ty: TyId) -> TyId {
+    pub fn shallow_resolve(&self, mut ty: TyId) -> TyId {
+        let mut kind = *self.tcx.tys.kind(ty);
+        if !matches!(kind, TyKind::Infer(_) | TyKind::IntVar(_) | TyKind::FloatVar(_)) {
+            return ty;
+        }
         let mut inner = self.inner.borrow_mut();
-        match *self.tcx.tys.kind(ty) {
-            TyKind::Infer(vid) => {
-                let mut table = inner.type_variables();
-                let root = table.root_var(vid);
-                let value = table.probe(root).known();
-                drop(inner);
-                // infer/mod.rs:1268: an unknown root var is `ty` itself when `ty` names the root
-                match value { Some(ty) => self.shallow_resolve(ty), None if root == vid => ty, None => self.tcx.tys.intern(TyKind::Infer(root)) }
-            }
-            TyKind::IntVar(vid) => {
-                use unify_key::IntVarValue::*;
-                let mut table = inner.int_unification_table();
-                let root = table.find(vid);
-                match table.probe_value(root) {
-                    Unknown if root == vid => ty,
-                    Unknown => self.tcx.tys.intern(TyKind::IntVar(root)),
-                    IntType(p) | UintType(p) => self.tcx.tys.intern(TyKind::Int(p)),
+        loop {
+            match kind {
+                TyKind::Infer(vid) => {
+                    let mut table = inner.type_variables();
+                    let root = table.root_var(vid);
+                    match table.probe(root).known() {
+                        Some(next) => {
+                            ty = next;
+                            kind = *self.tcx.tys.kind(ty);
+                        }
+                        None if root == vid => return ty,
+                        None => {
+                            drop(inner);
+                            return self.tcx.tys.intern(TyKind::Infer(root));
+                        }
+                    }
                 }
-            }
-            TyKind::FloatVar(vid) => {
-                use unify_key::FloatVarValue::*;
-                let mut table = inner.float_unification_table();
-                let root = table.find(vid);
-                match table.probe_value(root) {
-                    Unknown if root == vid => ty,
-                    Unknown => self.tcx.tys.intern(TyKind::FloatVar(root)),
-                    Known(p) => self.tcx.tys.intern(TyKind::Float(p)),
+                TyKind::IntVar(vid) => {
+                    use unify_key::IntVarValue::*;
+                    let mut table = inner.int_unification_table();
+                    let root = table.find(vid);
+                    let value = table.probe_value(root);
+                    drop(inner);
+                    return match value {
+                        Unknown if root == vid => ty,
+                        Unknown => self.tcx.tys.intern(TyKind::IntVar(root)),
+                        IntType(p) | UintType(p) => self.tcx.tys.intern(TyKind::Int(p)),
+                    };
                 }
+                TyKind::FloatVar(vid) => {
+                    use unify_key::FloatVarValue::*;
+                    let mut table = inner.float_unification_table();
+                    let root = table.find(vid);
+                    let value = table.probe_value(root);
+                    drop(inner);
+                    return match value {
+                        Unknown if root == vid => ty,
+                        Unknown => self.tcx.tys.intern(TyKind::FloatVar(root)),
+                        Known(p) => self.tcx.tys.intern(TyKind::Float(p)),
+                    };
+                }
+                _ => return ty,
             }
-            _ => ty,
         }
     }
     pub fn shallow_resolve_const(&self, ct: crate::consts::Const) -> crate::consts::Const {
@@ -232,6 +288,17 @@ impl<'a> InferCtxt<'a> {
     }
 }
 
+impl Drop for InferCtxt<'_> {
+    fn drop(&mut self) {
+        if self.pooled {
+            PooledInferStorage {
+                inner: std::mem::take(self.inner.get_mut()),
+                canonicalizer: std::mem::take(self.canonicalizer_state.get_mut()),
+            }.recycle();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -241,5 +308,51 @@ impl InferCtxt<'_> {
             Ok(def) => Some(def),
             Err(error) => { self.errors.report(self.cause, error.to_string()); None }
         }
+    }
+}
+
+#[cfg(test)]
+mod shallow_resolve_tests {
+    use super::*;
+    use crate::program::Prim;
+
+    #[test]
+    fn shallow_resolve_skips_borrow_mut_on_concrete_and_compound_and_resolves_var_chains() {
+        let tcx = Tcx::new();
+        let infcx = InferCtxt::new(&tcx, TypingMode::PostAnalysis, Default::default());
+        let a = infcx.next_ty_var();
+        let b = infcx.next_ty_var();
+        let int = infcx.next_int_var();
+        let tuple = tcx.tys.intern(TyKind::Tuple(tcx.tys.mk_list(&[a, tcx.tys.u8_])));
+        {
+            let _guard = infcx.inner.borrow();
+            assert_eq!(infcx.shallow_resolve(tcx.tys.i32_), tcx.tys.i32_);
+            assert_eq!(infcx.shallow_resolve(tuple), tuple);
+        }
+        let TyKind::Infer(av) = *tcx.tys.kind(a) else { unreachable!() };
+        let TyKind::Infer(bv) = *tcx.tys.kind(b) else { unreachable!() };
+        let TyKind::IntVar(iv) = *tcx.tys.kind(int) else { unreachable!() };
+        assert_eq!(infcx.shallow_resolve(a), a);
+        infcx.probe(|_| {
+            infcx.inner.borrow_mut().type_variables().equate(av, bv);
+            assert_eq!(infcx.shallow_resolve(b), a);
+        });
+        {
+            let mut inner = infcx.inner.borrow_mut();
+            inner.type_variables().instantiate(av, b);
+            inner.type_variables().instantiate(bv, int);
+        }
+        assert_eq!(infcx.shallow_resolve(a), int);
+        infcx.inner.borrow_mut().int_unification_table().union_value(iv, unify_key::IntVarValue::UintType(Prim::U32));
+        for ty in [a, b, int] { assert_eq!(infcx.shallow_resolve(ty), tcx.tys.u32_); }
+
+        let root = infcx.next_float_var();
+        let child = infcx.next_float_var();
+        let TyKind::FloatVar(rv) = *tcx.tys.kind(root) else { unreachable!() };
+        let TyKind::FloatVar(cv) = *tcx.tys.kind(child) else { unreachable!() };
+        infcx.inner.borrow_mut().float_unification_table().union(rv, cv);
+        assert_eq!(infcx.shallow_resolve(child), root);
+        infcx.inner.borrow_mut().float_unification_table().union_value(rv, unify_key::FloatVarValue::Known(Prim::F32));
+        assert_eq!(infcx.shallow_resolve(child), tcx.tys.f32_);
     }
 }

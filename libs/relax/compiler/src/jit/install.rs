@@ -2,6 +2,25 @@
 
 use super::*;
 
+impl Default for CodeRefs {
+    fn default() -> Self { Self { ids: Box::default(), ends: [0; 4] } }
+}
+
+/// What a batch of image installs reports, read once for the batch (publish_prelinked_at_fast).
+#[derive(Clone, Copy)]
+pub(crate) struct PublishFlags {
+    /// the execution census is on (Unit::exec_event)
+    pub census: bool,
+    /// the execution profile is on (Unit::exec_note)
+    pub profile: bool,
+}
+
+impl PublishFlags {
+    pub(crate) fn of(u: &Unit) -> Self {
+        PublishFlags { census: relax_codegen::exec_census::active(), profile: u.prog.session.runtime.profile }
+    }
+}
+
 impl Unit {
     /// `pc_to_src` of a pc in slot `id`'s code.
     pub(super) fn src_at(&self, id: u32, pc: u64) -> (u32, String) {
@@ -202,11 +221,13 @@ impl Unit {
                 self.fns[id as usize].unverified.store(true, Ordering::Relaxed);
                 note_unverified(self, id);
                 self.fns[id as usize].rir = None;
+                // (no summary of the body without its checks outlives it)
+                self.ip_summaries.invalidate(id);
                 unsafe { (*tier_rec(&self.slots, id).add(5)).fetch_or(RETIER_FIX, Ordering::Relaxed) };
                 tier_push(id, Q_RETIER, 0);
             }
         }
-        self.install_unchecked(id, code, relocs, pc_map, gen)
+        self.install_unchecked(id, code, relocs, &pc_map, gen)
     }
 
     /// check-before-run: whether slot `id` (an app fn instance about to get its first code) may
@@ -259,7 +280,7 @@ impl Unit {
     }
 
     #[track_caller]
-    pub(super) fn install_unchecked(&mut self, id: u32, code: &[u8], relocs: &[relax_backend::rir::RelocAt], pc_map: Vec<(u32, u64)>, gen: u32) -> Result<u64, String> {
+    pub(super) fn install_unchecked(&mut self, id: u32, code: &[u8], relocs: &[relax_backend::rir::RelocAt], pc_map: &[(u32, u64)], gen: u32) -> Result<u64, String> {
         // a forwarder runs its lineage's newest code: a build of the slot's own body is an older
         // version of it and is dropped (a tier-up, a verdict's rebuild, a probe); only the next
         // forwarder or a rollback replaces it
@@ -276,7 +297,7 @@ impl Unit {
     }
 
     #[track_caller]
-    pub(super) fn install_code(&mut self, id: u32, code: &[u8], relocs: &[relax_backend::rir::RelocAt], pc_map: Vec<(u32, u64)>, gen: u32) -> Result<u64, String> {
+    pub(super) fn install_code(&mut self, id: u32, code: &[u8], relocs: &[relax_backend::rir::RelocAt], pc_map: &[(u32, u64)], gen: u32) -> Result<u64, String> {
         let t = if main_compile_log() { wall_ns() } else { 0 };
         let refs = CodeRefs::of_relocs(self, relocs);
         if t != 0 { let e = wall_ns(); main_rec(|r| r.inst[0] += e - t); }
@@ -287,8 +308,12 @@ impl Unit {
     /// forwarder's jump, which holds its target's address). (Its caller is the install site
     /// realtime_installed names: `#[track_caller]` from Unit::install down.)
     #[track_caller]
-    pub(super) fn install_code_refs(&mut self, id: u32, code: &[u8], relocs: &[relax_backend::rir::RelocAt], refs: CodeRefs, pc_map: Vec<(u32, u64)>, gen: u32) -> Result<u64, String> {
+    pub(super) fn install_code_refs(&mut self, id: u32, code: &[u8], relocs: &[relax_backend::rir::RelocAt], refs: CodeRefs, pc_map: &[(u32, u64)], gen: u32) -> Result<u64, String> {
         let _cost_install = relax_codegen::fncost::phase(6);
+        // (SPCS: an alias that gets code of its own stops running its exemplar's)
+        if self.fns[id as usize].alias_of.is_some() {
+            self.detach_alias(id);
+        }
         // (RELAX_MAIN_COMPILE_LOG: the install's parts)
         let tm = main_compile_log();
         let mut lt = if tm { wall_ns() } else { 0 };
@@ -325,28 +350,31 @@ impl Unit {
             Some(t) => t,
             None => self.emit_grouped(group, code, relocs)?,
         };
+        if gen > 0 { self.detach_all_aliases_of(id); }
         lap!(1);
         if redirect.is_none() && !self.fns[id as usize].compiled {
             self.first_code.fetch_add(code.len() as u64, Ordering::Relaxed);
         }
         self.mark_interpreted(id, at);
+        unsafe { realtime_installed(self, id, refs.as_ref(), std::panic::Location::caller()) };
         if redirect.is_none() {
-            self.index_code(at, code.len() as u32, id, unwind.host, unwind.part);
+            let kind = code_as_now().unwrap_or_else(|| self.default_code_kind(id));
             // every non-O3 build uses the slot's RIR; linked code's RIR may be another build's
-            if code_as_now().is_none_or(|k| !matches!(k.origin, origin::CACHE | origin::IMAGE) && !matches!(k.tier, tier::O3 | tier::STUB)) {
-                if let Some(rir) = &self.fns[id as usize].rir {
-                    let mut inl_slots = rir.inl_slots.clone();
-                    inl_slots.sort_unstable();
-                    inl_slots.dedup();
-                    inl_slots.retain(|&s| s != id);
-                    let digest = crate::gate::keeping().then(|| crate::gate::of_func(rir));
-                    let mut code = self.code.write().unwrap_or_else(|e| e.into_inner());
-                    if !inl_slots.is_empty() {
-                        code.note_inlined(at, &inl_slots);
-                    }
-                    code.note_digest(at, digest, crate::gate::DigestOrigin::Built);
-                }
+            let rir = self.fns[id as usize].rir.as_ref().filter(|_| code_as_now().is_none_or(|k|
+                !matches!(k.origin, origin::CACHE | origin::IMAGE) && !matches!(k.tier, tier::O3 | tier::STUB)));
+            let mut inlined = rir.map_or_else(Vec::new, |r| r.inl_slots.clone());
+            inlined.sort_unstable();
+            inlined.dedup();
+            inlined.retain(|&s| s != id);
+            let digest = rir.map(|r| (crate::gate::keeping().then(|| crate::gate::of_func(r)), crate::gate::DigestOrigin::Built));
+            {
+                let mut tables = self.code.write().unwrap_or_else(|e| e.into_inner());
+                tables.install_body(at, code.len() as u32, id, unwind.host, unwind.part, kind, twin,
+                    (!inlined.is_empty()).then_some(inlined.as_slice()), digest, Some(refs));
             }
+            self.notify_code_indexed(id, code.len() as u32, kind);
+        } else {
+            self.code.write().unwrap_or_else(|e| e.into_inner()).note_refs(at, refs);
         }
         lap!(2);
         if redirect.is_none() {
@@ -363,13 +391,10 @@ impl Unit {
         }
         f.code = at;
         f.code_len = code.len() as u32;
-        f.pc_map = PcMap::new(&pc_map);
+        f.pc_map = PcMap::new(pc_map);
         lap!(3);
         if code_as_now().is_none_or(|k| k.tier != tier::STUB) { self.note_first_code(id); }
         crate::inspect::patches::code_installed(self, id);
-        // real-time code: what the new code references was walked before this install (or is now)
-        unsafe { realtime_installed(self, id, &refs, std::panic::Location::caller()) };
-        self.code.write().unwrap_or_else(|e| e.into_inner()).note_refs(at, refs);
         lap!(4);
         let f = &mut self.fns[id as usize];
         let first = !f.compiled;
@@ -396,12 +421,17 @@ impl Unit {
             SPECV_BORROWS_OWN.fetch_add(1, Ordering::Relaxed);
         }
         SlotWord::of(&self.slots, id).store(at, Ordering::SeqCst);
+        // SPCS: the exemplar's aliases follow its new code. (A live edit's exemplar has none
+        // left: the transaction detached every alias of a slot it rebuilds before its install,
+        // reload/transaction/install.rs commit_patch, and builds them their own code.)
+        self.propagate_aliases(id, at);
         // SPEC-V: a base borrowing this twin follows it; this code's uncompiled callees whose twins
         // ran borrow their twins' code (its first calls never compile on the calling thread)
         if matches!(self.fns[id as usize].key, FnKey::Plain(_)) {
             self.follow_twin(id);
         }
-        if TWINS_RAN.load(Ordering::Relaxed) > 0 && code_as_now().is_none_or(|k| k.tier != tier::STUB) {
+        if TWINS_RAN.load(Ordering::Relaxed) > 0 && !INSTALLING_MANIFEST.with(|f| f.get())
+            && code_as_now().is_none_or(|k| k.tier != tier::STUB && k.origin != origin::CACHE) {
             self.borrow_callees(relocs.iter().filter_map(|r| match r.target { relax_backend::rir::Reloc::Call(c) | relax_backend::rir::Reloc::Body(c) => Some(c), _ => None }));
         }
         self.stats.code_bytes += code.len() as u64;
@@ -584,7 +614,9 @@ impl Unit {
         }
     }
 
-    pub(crate) fn set_cache(&mut self, cache: crate::cache::Cache) {
+    /// Attaches the disk cache `cache`: every install is recorded in it from here on, and every
+    /// first call looks in it (an embedder opens it with `Cache::open_in`).
+    pub fn set_cache(&mut self, cache: crate::cache::Cache) {
         self.cache = Some(Box::new(crate::cache::CacheCell::new(cache)));
         self.publish_owner_verdicts();
     }
@@ -777,38 +809,37 @@ impl Unit {
         true
     }
 
-    /// Installs slot `id`'s first code from the startup image (cache.rs prelink placed and linked
-    /// it at `at`): what `install` does for a first install outside a patch group, except the
-    /// borrowck note (prelink_startup sends those in the background).
-    #[track_caller]
-    pub(crate) fn install_prelinked(&mut self, id: u32, at: u64, len: u32, trailer: &'static [u8], pc_map: PcMap, refs: CodeRefs) {
-        unsafe { realtime_installed(self, id, &refs, std::panic::Location::caller()) };
-        let twin = matches!(self.fns[id as usize].key, FnKey::Sandbox(_));
-        {
-            let mut t = self.code.write().unwrap_or_else(|e| e.into_inner());
-            t.add_image_trailers(at, len, trailer, &pc_map);
-            let kind = code_as_now().unwrap_or(CodeKind::new(tier::O1, origin::IMAGE));
-            t.add(at, len, id, None, None, kind, twin);
-            t.note_refs(at, refs);
-        }
+    /// Publishes an image body after the batch installed its trailers, refs and digest.
+    #[cfg(test)]
+    pub(super) fn publish_prelinked_at(&mut self, id: u32, at: u64, len: u32, pc_map: PcMap, now_unix_ns: u64) {
+        let flags = PublishFlags::of(self);
+        self.publish_prelinked_at_fast(id, at, len, pc_map, now_unix_ns, true, flags);
+    }
+
+    /// `publish_prelinked_at` for the startup image's batch: `write_word` false leaves the
+    /// slot word to arm_prelinked (its count stub); `flags` are read once for the batch.
+    pub(super) fn publish_prelinked_at_fast(&mut self, id: u32, at: u64, len: u32, pc_map: PcMap, now_unix_ns: u64, write_word: bool, flags: PublishFlags) {
         let f = &mut self.fns[id as usize];
         f.code = at;
         f.code_len = len;
         f.pc_map = pc_map.into_slots();
         f.compiled = true;
         f.version += 1;
-        self.note_first_code(id);
+        self.note_first_code_prelink(id, now_unix_ns);
         crate::inspect::patches::code_installed(self, id);
         if std::mem::take(&mut self.fns[id as usize].borrowed) {
             SPECV_BORROWS_OWN.fetch_add(1, Ordering::Relaxed);
         }
-        SlotWord::of(&self.slots, id).store(at, Ordering::SeqCst);
+        if write_word {
+            SlotWord::of(&self.slots, id).store(at, Ordering::SeqCst);
+        }
+        if !self.aliased_by.is_empty() { self.propagate_aliases(id, at); }
         if matches!(self.fns[id as usize].key, FnKey::Plain(_)) {
             self.follow_twin(id);
         }
         self.stats.code_bytes += len as u64;
-        self.exec_event(id, "install");
-        self.exec_note(id, crate::exec_profile::AHEAD);
+        if flags.census { self.exec_event(id, "install"); }
+        if flags.profile { self.exec_note(id, crate::exec_profile::AHEAD); }
     }
 
     /// makepad inspect: slot `id` gets back the code it ran before its install of generation
@@ -847,6 +878,9 @@ impl Unit {
                 SlotWord::of(&self.slots, id).store(at, Ordering::SeqCst);
                 if f.compiled {
                     realtime_seen(id, true);
+                    self.propagate_aliases(id, at);
+                } else {
+                    self.detach_all_aliases_of(id);
                 }
             } else {
                 self.stub_if_invalidated(id);
@@ -887,6 +921,9 @@ impl Unit {
                 SlotWord::of(&self.slots, id as u32).store(prev.0, Ordering::SeqCst);
                 if f.compiled {
                     realtime_seen(id as u32, true);
+                    self.propagate_aliases(id as u32, prev.0);
+                } else {
+                    self.detach_all_aliases_of(id as u32);
                 }
             } else {
                 self.stub_if_invalidated(id as u32);
@@ -899,6 +936,42 @@ impl Unit {
             out.push(id as u32);
         }
         out
+    }
+
+    /// Tier 4 (superopt): verified superoptimised machine code for slot `id`, installed as O3
+    /// code linked from a cache (no RIR, no pc map, no unwind trailer: leaf code). The code it
+    /// replaces stays the slot's previous version (`superopt_rollback`). Err: the install was
+    /// refused (a forwarder, a lean code window) or failed.
+    pub(crate) fn install_superopt(&mut self, id: u32, code: &[u8]) -> Result<u64, String> {
+        let before = self.fns[id as usize].code;
+        let at = {
+            let _as = code_as(CodeKind::new(tier::O3, origin::CACHE));
+            self.install_unchecked(id, code, &[], &[], 0)?
+        };
+        if at == before {
+            return Err("the slot kept its code (a forwarder or a lean code window)".to_string());
+        }
+        self.fns[id as usize].o3.store(true, Ordering::Relaxed);
+        Ok(at)
+    }
+
+    /// Gives slot `id` back the code its last install replaced (superopt's rollback: the O3 code
+    /// a Tier-4 body replaced). False: no previous version.
+    pub(crate) fn superopt_rollback(&mut self, id: u32) -> bool {
+        let f = &mut self.fns[id as usize];
+        let Some(prev) = f.history.as_mut().and_then(|h| h.prev.pop()) else { return false };
+        if prev.1 == 0 {
+            f.history.as_mut().unwrap().prev.push(prev);
+            return false;
+        }
+        f.code = prev.0;
+        f.code_len = prev.1;
+        f.pc_map = prev.2;
+        f.patch_gen = prev.3;
+        f.version += 1;
+        SlotWord::of(&self.slots, id).store(prev.0, Ordering::SeqCst);
+        self.propagate_aliases(id, prev.0);
+        true
     }
 }
 
@@ -913,6 +986,29 @@ impl Unit {
 /// the cold run's incomplete code ran for good: a warm sort_by_key ran 2.3x slower than with
 /// the cache off (its quicksort kept the closure its cold build had no verdict for as a call).
 pub(super) unsafe fn cached_tier1(up: *mut Unit, id: u32, inlined: &[u32], kept: &[u32]) {
+    cached_tier1_with_copy(up, id, inlined, kept, false, note_inlined_copy);
+}
+
+/// Check the same per-instance key that note_first_borrowck will read after startup.
+fn callee_stored_clean(u: &Unit, c: u32) -> bool {
+    if specv_held() {
+        return false;
+    }
+    let Some(owner) = u.borrowck_owner_slot(c) else { return false };
+    if u.verdict_owner(c).is_none() {
+        return false;
+    }
+    let Some(cp) = u.cache.as_ref().map(|cell| cell.get()) else { return false };
+    // SAFETY: the owner serializes cache access. Linker holds only its raw pointer
+    // across this callback, and neither lookup accesses the cache through the unit.
+    let cache = unsafe { &mut *cp };
+    let Some(key) = cache.borrowck_key(u, owner) else { return false };
+    matches!(cache.borrowck_stored(key), Some(crate::borrowck::lazy::StoredVerdict::Clean))
+}
+
+pub(super) unsafe fn cached_tier1_with_copy(
+    up: *mut Unit, id: u32, inlined: &[u32], kept: &[u32], from_image: bool, mut note_copy: impl FnMut(&mut Unit, u32, u32),
+) {
     let u = &mut *up;
     u.fns[id as usize].o3.store(true, Ordering::Relaxed);
     let mut wait = Vec::new();
@@ -921,11 +1017,12 @@ pub(super) unsafe fn cached_tier1(up: *mut Unit, id: u32, inlined: &[u32], kept:
         if c == id || c as usize >= u.fns.len() {
             continue;
         }
+        let c_o3 = u.fns[c as usize].o3.load(Ordering::Relaxed);
         match u.verdict_state(c) {
             Verdict::Failed(_) => continue,
-            Verdict::Pending if u.verdict_owner(c).is_some() => wait.push(c),
-            _ if u.fns[c as usize].o3.load(Ordering::Relaxed) => {
-                again = true;
+            Verdict::Pending if u.verdict_owner(c).is_some() && !callee_stored_clean(u, c) => wait.push(c),
+            _ if c_o3 => {
+                if !from_image && !u.cache.as_ref().is_some_and(|cache| cache.is_linked(c)) { again = true; }
                 continue;
             }
             _ => {}
@@ -945,11 +1042,11 @@ pub(super) unsafe fn cached_tier1(up: *mut Unit, id: u32, inlined: &[u32], kept:
         prioritize_verdicts(up, &wait);
     }
     let u = &mut *up;
-    // ... and the O3 code that kept calls to this slot: linked O3 code is the proof that it is
-    // hot, as its own build is
-    if let Some(users) = u.kept_users.remove(&id) {
+    // A demand link can improve a caller built this run. Relinking two cached O3 bodies
+    // gives the caller no new information about the callee.
+    if let Some(users) = u.kept_users.remove(&id).filter(|_| !from_image) {
         for t in users {
-            if t != id {
+            if t != id && !u.cache.as_ref().is_some_and(|cache| cache.is_linked(t)) {
                 u.retier(t);
             }
         }
@@ -981,7 +1078,7 @@ pub(super) unsafe fn cached_tier1(up: *mut Unit, id: u32, inlined: &[u32], kept:
     for &c in inlined {
         u.exec_event(c, "inline");
         if c != id {
-            note_inlined_copy(u, c, id);
+            note_copy(u, c, id);
         }
     }
     u.stats.tier1_cached += 1;
@@ -1010,6 +1107,19 @@ pub(super) fn take_linked_ahead(u: &mut Unit, id: u32) -> Option<(Vec<u8>, Vec<(
     Some((code, map, relocs))
 }
 
+/// The callable body of an installed slot. A damaged alias must re-enter the build
+/// path: handing its own lazy stub back to that stub would loop forever.
+fn installed_target(u: &mut Unit, id: u32) -> Option<u64> {
+    let f = &u.fns[id as usize];
+    if !f.compiled { return None; }
+    if f.alias_of.is_none() { return Some(f.code); }
+    let word = SlotWord::of(&u.slots, id).load(Ordering::SeqCst);
+    if word != 0 && word != u.slots.stub(id) { return Some(word); }
+    debug_assert!(false, "alias #{id} word is stub/null");
+    u.detach_alias(id);
+    None
+}
+
 /// Code that needs no compile (on the owner thread): already compiled, linked ahead from the disk
 /// cache, found in the disk cache, or built ahead by a speculative worker. None: compile it.
 pub(super) unsafe fn ready_code_locked(up: *mut Unit, id: u32) -> Option<u64> {
@@ -1017,9 +1127,9 @@ pub(super) unsafe fn ready_code_locked(up: *mut Unit, id: u32) -> Option<u64> {
     // publish; a background thread links in a take (publish_or_bail), which bails on them
     owner::forbid_in_strict_publish("a warm-cache link", id);
     let u = &mut *up;
-    if u.fns[id as usize].compiled {
+    if let Some(target) = installed_target(u, id) {
         main_how(0);
-        return Some(u.fns[id as usize].code);
+        return Some(target);
     }
     SPEC_UNIT.store(up, Ordering::Release);
     // linked from the disk cache ahead by a speculative worker: install it as it is
@@ -1042,9 +1152,15 @@ pub(super) unsafe fn ready_code_locked(up: *mut Unit, id: u32) -> Option<u64> {
         None if CODE_CACHE_EMPTY.load(Ordering::Relaxed) && startup_phase() => None,
         None => cache_lookup(up, id),
     };
+    // SPCS: the lookup found the alias an earlier run's instance made (KIND_ALIAS), not code
+    let alias = if cached.is_none() { (&mut *up).cache.as_mut().and_then(|c| c.last_alias.take()) } else { None };
     // A relocation may install this slot recursively even if a later relocation
     // fails. Reuse that installation regardless of the outer lookup's result.
-    if u.fns[id as usize].compiled { return Some(u.fns[id as usize].code); }
+    // (SPCS: an alias made by that installation runs its exemplar's code as its word holds it)
+    if let Some(target) = installed_target(u, id) { return Some(target); }
+    if let Some((logical, p, deps)) = alias.filter(|a| a.0 == id) {
+        return cached_alias(up, logical, p, deps);
+    }
     if let Some((code, map, crelocs)) = cached {
         main_how(1);
         u.reload_specs.remove(&id);
@@ -1071,8 +1187,9 @@ pub(super) unsafe fn ready_code_locked(up: *mut Unit, id: u32) -> Option<u64> {
         let callees = (&mut *up).cache.as_mut().map(|c| std::mem::take(&mut c.last_callees)).unwrap_or_default();
         let t1 = (&mut *up).cache.as_mut().and_then(|c| c.last_tier1.take());
         let kept = (&mut *up).cache.as_mut().map(|c| std::mem::take(&mut c.last_kept)).unwrap_or_default();
+        let seeding = INSTALLING_MANIFEST.with(|f| f.get());
         if let Some(inl) = &t1 {
-            cached_tier1(up, id, inl, &kept);
+            cached_tier1_with_copy(up, id, inl, &kept, seeding, note_inlined_copy);
         }
         twin_stored(up, id, t1.is_some());
         if (&mut *up).cache.as_mut().is_some_and(|c| std::mem::take(&mut c.last_o2)) {
@@ -1089,9 +1206,13 @@ pub(super) unsafe fn ready_code_locked(up: *mut Unit, id: u32) -> Option<u64> {
             }
             c.note_digest(at, digest, crate::gate::DigestOrigin::CacheLink);
         }
+        // Tier 4: verified superoptimised code replaces O3 code linked from the disk cache too
+        if t1.is_some() {
+            crate::superopt::jit_link::on_o3_installed(up, id);
+        }
         // an entry an earlier run made from an unverified lowering (it calls SPEC-V twins): its
         // verified O1 rebuild becomes the entry (o1v_begin checks the verdict)
-        {
+        if !seeding {
             let u = &*up;
             if t1.is_none() && callees.iter().any(|&c| (c as usize) < u.fns.len() && matches!(u.fns[c as usize].key, FnKey::Plain(_))) {
                 o1v_enqueue(up, id, false);
@@ -1100,10 +1221,7 @@ pub(super) unsafe fn ready_code_locked(up: *mut Unit, id: u32) -> Option<u64> {
         // provisional code (an earlier session's build that left slots out) starts nothing: the
         // entry is valid code for its recorded inputs, upgraded when the slot is built again
         linked_provisional(up, id);
-        if TWINS_RAN.load(Ordering::Relaxed) > 0 {
-            (&mut *up).borrow_callees(callees.iter().copied());
-        }
-        if !INSTALLING_MANIFEST.with(|f| f.get()) {
+        if !seeding {
             spec_enqueue_cached(up, &callees, 0);
         }
         return Some(a);
@@ -1128,6 +1246,37 @@ pub(super) unsafe fn ready_code_locked(up: *mut Unit, id: u32) -> Option<u64> {
     None
 }
 
+/// SPCS: slot `id` runs exemplar `p`'s code, as an earlier run's did (its lookup found the
+/// KIND_ALIAS entry: Cache::last_alias), with `p` linked or built first. A warm hit, no shape
+/// computed. None: the exemplar lends no code (a miss: the slot builds its own).
+pub(super) unsafe fn cached_alias(up: *mut Unit, id: u32, p: u32, deps: Box<[u32]>) -> Option<u64> {
+    if ready_code_locked(up, p).is_some() {
+        // (linking the exemplar may have built this slot itself: its relocations, a static's
+        // initializer -- that code stands)
+        if (&*up).fns[id as usize].compiled {
+            return ready_code_locked(up, id);
+        }
+        let p = (&*up).resolve_alias(p);
+        if lends(&*up, p, id) {
+            let u = &mut *up;
+            if !deps.is_empty() {
+                u.shape_pool.alias_deps.insert(id, deps);
+            }
+            u.fns[id as usize].spec = None;
+            u.reload_specs.remove(&id);
+            u.attach_alias(id, p);
+            if let Some(c) = u.cache.as_mut() {
+                c.note_alias_hit();
+            }
+            return Some(SlotWord::of(&u.slots, id).load(Ordering::SeqCst));
+        }
+    }
+    if let Some(c) = (&mut *up).cache.as_mut() {
+        c.note_alias_miss(id);
+    }
+    None
+}
+
 /// A module load's twin `id` (reload.rs compile_reachable_in, owner thread): installs the code
 /// its first call would find ready (ready_code_locked: the disk cache's), returning the slots
 /// that code calls or names for the load to follow. None: the load compiles it.
@@ -1137,9 +1286,12 @@ pub(super) unsafe fn ready_code_locked(up: *mut Unit, id: u32) -> Option<u64> {
 /// never have called it; left final, a module's twins stayed at O1 in every later run.
 pub(crate) unsafe fn ready_twin(up: *mut Unit, id: u32) -> Option<Vec<u32>> {
     let at = ready_code_locked(up, id)?;
-    let u = &*up;
+    let u = &mut *up;
     if let Some(threshold) = u.tier1.as_ref().map(|t| t.threshold) {
-        if (*tier_rec(&u.slots, id).add(5)).load(Ordering::Relaxed) & STORED_PARKED == 0 {
+        let rec = tier_rec(&u.slots, id);
+        if (*rec.add(3)).load(Ordering::Acquire) == T_FINAL
+            && (*rec.add(5)).load(Ordering::Relaxed) & STORED_PARKED == 0
+            && u.ensure_count_stub_for_final(id, false) {
             settle_unfinal(u, id, threshold);
         }
     }
@@ -1164,23 +1316,206 @@ pub(super) fn plain_path(u: &Unit, id: u32) -> bool {
     }
 }
 
+/// SPCS (lower/shape.rs): slot `id`, a generic instance with no code yet, runs the code of the
+/// exemplar of its shape key when that exemplar has code (attach_alias); the first instance of a
+/// key compiled becomes its exemplar. A warm run takes the alias its cache recorded. The drop glue
+/// of a type a live session watches runs its plan's code (`spcs_glue_alias`, W2.2c). None: it
+/// builds its own code. Owner thread.
+unsafe fn spcs_alias(up: *mut Unit, id: u32) -> Option<u64> {
+    let u = &mut *up;
+    if u.aux || u.reload_rir.is_some() || !crate::lower::shape::enabled() {
+        return None;
+    }
+    let f = &u.fns[id as usize];
+    if f.compiled || f.patch_gen != 0 || f.build_err.is_some() || f.alias_of.is_some() {
+        return None;
+    }
+    let (def, args) = match &f.key {
+        FnKey::Inst(def, args) if !args.is_empty() => (*def, args.clone()),
+        FnKey::Glue(GLUE_DROP, t) => return spcs_glue_alias(up, id, *t),
+        FnKey::Glue(g, _) if is_drop_plan_glue(*g) => {
+            let plan = drop_plan_id(*g);
+            let (shape, deps) = shape_guarded(|| {
+                let mut deps = Vec::new();
+                (crate::lower::shape::plan_equiv_with_deps(u, plan, 0, &mut deps), deps)
+            })?;
+            return pool_alias(up, id, crate::lower::shape::PoolKey::PlanShape(shape), deps);
+        }
+        _ => return None,
+    };
+    // (a warm run's recorded alias was taken by the lookup before this: ready_code_locked. An
+    // alias read from callees outside Relax std is stored with their crates' fingerprints:
+    // MonoParamSummary::dep_crates)
+    let (key, deps) = shape_guarded(|| crate::lower::shape::shape_key_with_deps(u, def, &args))??;
+    pool_alias(up, id, crate::lower::shape::PoolKey::Inst(key), deps)
+}
+
+/// Runs a shape query (it type-checks bodies) as the compile would: a cancellation of the owner
+/// goes on unwinding, any other panic answers None (the slot builds its own code).
+unsafe fn shape_guarded<R>(f: impl FnOnce() -> R) -> Option<R> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(r) => Some(r),
+        Err(p) => {
+            if p.is::<crate::preempt::OwnerBusy>() || p.is::<crate::preempt::PublishBail>() {
+                std::panic::resume_unwind(p);
+            }
+            None
+        }
+    }
+}
+
+/// Exemplar `p` can lend its code to slot `id` now.
+pub(crate) fn lends(u: &Unit, p: u32, id: u32) -> bool {
+    let pf = &u.fns[p as usize];
+    p != id && pf.compiled && pf.code_len > 0 && pf.alias_of.is_none() && pf.build_err.is_none() && pf.patch_gen == 0
+        && crate::stale::lookup(pf.code).is_none()
+}
+
+/// Slot `id` runs the code of `key`'s exemplar, or becomes it (None). `deps`: the crates other
+/// than Relax std's its key was read from beyond its code key (lower/shape.rs
+/// `shape_key_with_deps`); the alias goes to the disk cache with them and the exemplar's own.
+unsafe fn pool_alias(up: *mut Unit, id: u32, key: crate::lower::shape::PoolKey, mut deps: Vec<u32>) -> Option<u64> {
+    deps.sort_unstable();
+    deps.dedup();
+    let u = &mut *up;
+    let p = u.shape_pool.exemplar_or_register(key.clone(), id);
+    let become_exemplar = |u: &mut Unit, deps: Vec<u32>| {
+        if !deps.is_empty() {
+            u.shape_pool.phys_deps.insert(id, deps.into_boxed_slice());
+        }
+    };
+    if p == id {
+        become_exemplar(u, deps);
+        return None;
+    }
+    if !lends(u, p, id) {
+        // (an exemplar whose build failed lends nothing: this slot takes its place)
+        let pf = &u.fns[p as usize];
+        if pf.build_err.is_some() || pf.alias_of.is_some() || pf.patch_gen != 0 || crate::stale::lookup(pf.code).is_some() {
+            u.shape_pool.replace(key, p, id);
+            become_exemplar(u, deps);
+        }
+        return None;
+    }
+    if crate::lower::shape::verify_on() {
+        let raw_p = match u.shape_pool.verify_raw_rir.get(&p) {
+            Some(r) => r.clone(),
+            None => {
+                let r = std::sync::Arc::new(crate::jit::source_rir(up, p).ok()?);
+                (&mut *up).shape_pool.verify_raw_rir.insert(p, r.clone());
+                r
+            }
+        };
+        let raw_l = crate::jit::source_rir(up, id).ok()?;
+        let u = &*up;
+        if let Err(why) = crate::lower::shape::verify_shape_rir_eq(u, p, &raw_p, id, &raw_l) {
+            panic!("RELAX_SHAPE_VERIFY: #{id} would run #{p}'s code, but their lowerings differ: {why}");
+        }
+        // (the verifier's lowerings may have built the slot itself)
+        if u.fns[id as usize].compiled || !lends(u, p, id) {
+            return None;
+        }
+    }
+    let u = &mut *up;
+    if let Some(pd) = u.shape_pool.phys_deps.get(&p) {
+        deps.extend_from_slice(pd);
+        deps.sort_unstable();
+        deps.dedup();
+    }
+    attach_recorded(u, id, p, deps);
+    Some(SlotWord::of(&u.slots, id).load(Ordering::SeqCst))
+}
+
+/// SPCS: slot `id` runs exemplar `p`'s code (attach_alias), the alias stored in the disk cache
+/// with dependency crates `deps` (sorted, deduplicated: Cache::record_alias).
+fn attach_recorded(u: &mut Unit, id: u32, p: u32, deps: Vec<u32>) {
+    u.attach_alias(id, p);
+    let mut c = u.cache.take();
+    if let Some(c) = c.as_mut() {
+        c.record_alias(u, id, p, &deps);
+    }
+    u.cache = c;
+    if !deps.is_empty() {
+        u.shape_pool.alias_deps.insert(id, deps.into_boxed_slice());
+    }
+}
+
+/// W2.2c: the drop glue of `ty`, a type that keeps its own glue key because a live session
+/// watches it, runs the code of the slot its plan folds to (drop_plan.rs `live_glue_key`: built
+/// here first when needed). Plans with equivalent steps share an exemplar, including the
+/// field drop in `MutexGuard<'_, T>`. Destructor-only glues such as `Weak<T>` share by
+/// destructor shape and unwind behavior. Each watched glue keeps its type key so reload's
+/// `ty_holds` finds it when the type changes. These aliases are stored in the disk cache with
+/// the crates they were read from (Cache::record_alias). Owner thread.
+unsafe fn spcs_glue_alias(up: *mut Unit, id: u32, ty: crate::types::TyId) -> Option<u64> {
+    let u = &mut *up;
+    // live_glue_key gates on fold safety itself. Destructor-only glues of immutable
+    // types can use the same pool as those of watched types.
+    if let Some(k) = shape_guarded(|| crate::lower::drop_plan::live_glue_key(u, ty)).flatten() {
+        let plan = match &k {
+            FnKey::Glue(g, _) if is_drop_plan_glue(*g) => Some(drop_plan_id(*g)),
+            _ => None,
+        };
+        let p0 = u.fn_id(k);
+        if p0 == id {
+            return None;
+        }
+        let pf = &u.fns[p0 as usize];
+        if !pf.compiled && pf.build_err.is_none() && !pf.building && !pf.inflight.load(Ordering::Acquire) {
+            let _ = compile_slot_locked(up, p0, false);
+        }
+        let u = &*up;
+        if u.fns[id as usize].compiled {
+            return ready_code_locked(up, id);
+        }
+        let p = u.resolve_alias(p0);
+        if !lends(u, p, id) {
+            return None;
+        }
+        if crate::lower::shape::verify_on() {
+            if let Err(why) = crate::lower::drop_plan::verify_live_ty(u, ty) {
+                panic!("RELAX_SHAPE_VERIFY: #{id} would run #{p}'s drop code: {why}");
+            }
+        }
+        let u = &mut *up;
+        // what the glue's code was read from: `ty` (its plan), and when the plan's slot is
+        // itself an alias, what that alias was read from (and its exemplar's own)
+        let mut deps = Vec::new();
+        crate::lower::shape::ty_dep_crates(u, ty, &mut deps);
+        if p != p0 {
+            deps.extend(u.shape_pool.alias_deps.get(&p0).into_iter().flatten().copied());
+        }
+        deps.extend(u.shape_pool.phys_deps.get(&p).into_iter().flatten().copied());
+        deps.sort_unstable();
+        deps.dedup();
+        if let Some(plan) = plan { u.shape_pool.watched_plans.insert(id, plan); }
+        attach_recorded(u, id, p, deps);
+        return Some(SlotWord::of(&u.slots, id).load(Ordering::SeqCst));
+    }
+    let (key, unwinds, deps) = shape_guarded(|| crate::lower::shape::dtor_glue_key_with_deps(u, ty)).flatten()?;
+    pool_alias(up, id, crate::lower::shape::PoolKey::DtorGlue(key, unwinds), deps)
+}
+
 /// Compiles slot `id` (unit call). `outer`: the outermost compile of a program thread's request
 /// (it may wait for an in-flight build, load deferred modules and split off its back end); a
 /// nested one (a constant's initializer running code) builds everything here.
 pub(super) unsafe fn compile_slot_locked(up: *mut Unit, id: u32, outer: bool) -> Compiled {
     // A suspended caller can re-enter a different unit from the one current at fork.
-    if !queue::takes_jobs() { (&mut *up).fns[id as usize].inflight = false; }
+    if !queue::takes_jobs() { end_flight(up, &[id]); }
     cost_name(up, id);
     if let Some(c) = ready_code_locked(up, id) {
         return Compiled::Code(c);
     }
-    if queue::takes_jobs() && relax_level(&*up, id) == 4 && !(&*up).fns[id as usize].inflight {
+    if let Some(c) = spcs_alias(up, id) {
+        return Compiled::Code(c);
+    }
+    if queue::takes_jobs() && relax_level(&*up, id) == 4 && !(&*up).fns[id as usize].inflight.load(Ordering::Acquire) {
         if let Some(c) = compile_o3_always(up, id) {
             return Compiled::Code(c);
         }
     }
     let u = &mut *up;
-    if u.fns[id as usize].inflight {
+    if u.fns[id as usize].inflight.load(Ordering::Acquire) {
         if outer {
             // another thread optimises / generates it off the unit: wait for that build
             // instead of making a second one (its finish is served meanwhile)
@@ -1273,13 +1608,19 @@ impl Unit {
 
     /// Encodes every deferred cache record (owner thread).
     pub(crate) fn flush_cache_records(&mut self) {
-        self.record_cache_batch(u64::MAX);
+        self.record_cache_batch(u64::MAX, true);
+        if let Some(mut cache) = self.cache.take() {
+            cache.flush_deferred_consts(self);
+            self.cache = Some(cache);
+        }
     }
 
-    /// Encodes deferred cache records in install order (owner thread): at least one, then until
-    /// `budget` ns have passed or a program thread asks the owner. True: more are left.
-    pub(super) fn record_cache_batch(&mut self, budget: u64) -> bool {
+    /// Encodes deferred cache records in install order until the budget expires or a program
+    /// request needs the owner. A forced batch encodes at least one before yielding.
+    /// An unbounded flush always finishes. True: more are left.
+    pub(super) fn record_cache_batch(&mut self, budget: u64, force_one: bool) -> bool {
         if self.pending_cache_records.is_empty() { return false; }
+        if !force_one && budget != u64::MAX && (owner::main_waiting() || owner::program_waiting()) { return true; }
         let Some(mut cache) = self.cache.take() else { return false };
         let t0 = wall_ns();
         while self.pending_cache_cursor < self.pending_cache_records.len() {
@@ -1303,23 +1644,25 @@ impl Unit {
     }
 }
 
-/// After the first present: a full batch of deferred cache records waits. The run monitor then
+/// After the first present or in a one-shot test, a full batch of deferred cache records waits. The run monitor then
 /// drains them (`drain_records_bounded`); an install never posts a drain itself: a drain posted at
 /// a lazy compile's install ran just before that thread's next request and delayed it (a large app's
 /// cold start: the UI queued behind 736 of 1279 drains)
 pub(crate) fn records_due() -> bool {
-    FIRST_PRESENT.load(Ordering::Acquire) && PENDING_RECORDS.load(Ordering::Relaxed) >= RECORD_DUE
+    (FIRST_PRESENT.load(Ordering::Acquire) || test_harness_mode()) && PENDING_RECORDS.load(Ordering::Relaxed) >= RECORD_DUE
 }
 
 /// Encodes every deferred cache record in publishes of RECORD_BATCH_NS, from a thread that is not
 /// the owner (the startup release, the run monitor, the cache writer, the settle): what a program
 /// thread waits for is one batch, never the whole backlog (OWNERARCH.DESIGN.md §6.1, step 4).
 pub(crate) fn drain_records_bounded() {
+    const MAX_DRAIN_STALLS: u32 = 8;
     debug_assert!(!owner::is_owner());
     let mut batches = 0u32;
+    let mut stalls = 0u32;
     loop {
         let _job = compile_job();
-        let more = owner::publish(|| {
+        let (more, stalled) = owner::publish(|| {
             let up = SPEC_UNIT.load(Ordering::Acquire);
             {
                 // (diagnostic: why the last drain stopped)
@@ -1328,10 +1671,22 @@ pub(crate) fn drain_records_bounded() {
                 wc::N[wc::DRAIN_WHY].store(why, Ordering::Relaxed);
                 if !up.is_null() { wc::N[wc::DRAIN_LEN].store(unsafe { (&*up).pending_cache_records.len() - (&*up).pending_cache_cursor } as u64, Ordering::Relaxed); }
             }
-            (!SPEC_STOP.load(Ordering::SeqCst) || DRAIN_ANYWAY.load(Ordering::SeqCst)) && !up.is_null() && unsafe { (&mut *up).record_cache_batch(RECORD_BATCH_NS) }
+            if up.is_null() || owner::exit_tid() != 0 || SPEC_STOP.load(Ordering::SeqCst) && !DRAIN_ANYWAY.load(Ordering::SeqCst) {
+                return (false, false);
+            }
+            let u = unsafe { &mut *up };
+            let cursor = u.pending_cache_cursor;
+            let more = u.record_cache_batch(RECORD_BATCH_NS, stalls >= MAX_DRAIN_STALLS);
+            (more, more && u.pending_cache_cursor == cursor)
         });
         if !more { break; }
-        batches += 1;
+        if stalled {
+            stalls = stalls.saturating_add(1);
+            job_sleep(std::time::Duration::from_micros(200));
+        } else {
+            stalls = 0;
+            batches += 1;
+        }
     }
     if crate::run::VERBOSE.load(Ordering::Relaxed) {
         use crate::cache::warm_count as wc;
@@ -1348,6 +1703,12 @@ pub(crate) fn drain_records_bounded() {
 /// stores it -- false for code that came from the cache).
 /// `pc`: the record's pc map section when the back end made it (else the record makes it).
 pub(super) unsafe fn install_compiled(up: *mut Unit, id: u32, code: &[u8], map: Vec<(u32, u64)>, relocs: &[relax_backend::rir::RelocAt], record: bool, pc: Option<crate::cache::PcSection>) -> u64 {
+    install_compiled_owned(up, id, code.into(), map, relocs.into(), record, pc)
+}
+
+pub(super) unsafe fn install_compiled_owned(up: *mut Unit, id: u32, code: std::borrow::Cow<'_, [u8]>,
+    map: Vec<(u32, u64)>, relocs: std::borrow::Cow<'_, [relax_backend::rir::RelocAt]>, record: bool,
+    pc: Option<crate::cache::PcSection>) -> u64 {
     note_progress(PROGRESS_JIT);
     let _cost_install = relax_codegen::fncost::phase(6);
     // made in this run (recorded or not) vs linked from the disk cache
@@ -1381,30 +1742,6 @@ pub(super) unsafe fn install_compiled(up: *mut Unit, id: u32, code: &[u8], map: 
     };
     {
         {
-            let u = &mut *up;
-            if record && recorded.is_none() {
-                let _ph = rt_ph(4);
-                if let Some(c) = u.cache.take() {
-                    // its entry (slot keys, dependency certificate) is encoded later, in the record
-                    // batches (records_due): a publish that runs long holds whatever thread asks the
-                    // owner next, and a background install's publish did that as well as one a
-                    // program thread waits for (a large body's record encodes for tens of ms: 63
-                    // ms at a real-time crossing, 59-100 ms for one body at a cold launch, 11-19)
-                    let foreground = RT_KEEP.with(|k| k.get()) || if FIRST_PRESENT.load(Ordering::Acquire) {
-                        owner::serving().0 == owner::Class::Program || owner::serving().0 == owner::Class::Publish && !owner::serving_background()
-                    } else {
-                        startup_phase() && owner::for_main()
-                    };
-                    if foreground { crate::cache::trace_lookup(u, id, "fg-compile"); }
-                    let t = if main_compile_log() { wall_ns() } else { 0 };
-                    let deferred = c.defer_record(u, id, code, relocs, &map, pc);
-                    u.cache = Some(c);
-                    if let Some(p) = deferred {
-                        u.defer_cache_record(p);
-                    }
-                    if t != 0 { main_rec(|r| r.fin[3] += wall_ns() - t); }
-                }
-            }
             let u = &mut *up;
             // the session's install order (the manifest): everything installed before the first
             // present (the startup image's slots), then every first install of the session, so a
@@ -1443,17 +1780,41 @@ pub(super) unsafe fn install_compiled(up: *mut Unit, id: u32, code: &[u8], map: 
                 CodeKind::new(t, origin::CACHE)
             };
             let _as = code_as(kind);
+            let code_len = code.len();
             let a = {
                 let _ph = rt_ph(5);
-                u.install_unchecked(id, code, relocs, map, 0)
+                u.install_unchecked(id, &code, &relocs, &map, 0)
             };
-            let ti = if main_compile_log() { wall_ns() } else { 0 };
             let a = match a {
                 Ok(a) => a,
                 Err(e) => return install_error(up, id, &format!("link: {}", e)),
             };
+            if record && recorded.is_none() {
+                let _ph = rt_ph(4);
+                if let Some(c) = u.cache.take() {
+                    // its entry (slot keys, dependency certificate) is encoded later, in the record
+                    // batches (records_due): a publish that runs long holds whatever thread asks the
+                    // owner next, and a background install's publish did that as well as one a
+                    // program thread waits for (a large body's record encodes for tens of ms: 63
+                    // ms at a real-time crossing, 59-100 ms for one body at a cold launch, 11-19)
+                    let foreground = RT_KEEP.with(|k| k.get()) || if FIRST_PRESENT.load(Ordering::Acquire) {
+                        owner::serving().0 == owner::Class::Program || owner::serving().0 == owner::Class::Publish && !owner::serving_background()
+                    } else {
+                        startup_phase() && owner::for_main()
+                    };
+                    if foreground { crate::cache::trace_lookup(u, id, "fg-compile"); }
+                    let t = if main_compile_log() { wall_ns() } else { 0 };
+                    let deferred = c.defer_record(u, id, code, relocs, map, pc);
+                    u.cache = Some(c);
+                    if let Some(p) = deferred {
+                        u.defer_cache_record(p);
+                    }
+                    if t != 0 { main_rec(|r| r.fin[3] += wall_ns() - t); }
+                }
+            }
+            let ti = if main_compile_log() { wall_ns() } else { 0 };
             if linked_from_cache {
-                crate::boot_stats::fn_installed(id, u.aux, code.len());
+                crate::boot_stats::fn_installed(id, u.aux, code_len);
             }
             if perf_map_on() {
                 // the code's level: cached O3 / baseline / O2 (cached or marked) / O1
@@ -1466,13 +1827,15 @@ pub(super) unsafe fn install_compiled(up: *mut Unit, id: u32, code: &[u8], map: 
                 } else {
                     " [O1]"
                 };
-                perf_map(a, code.len(), &format!("{}{}", perf_name(u, id), tier));
+                perf_map(a, code_len, &format!("{}{}", perf_name(u, id), tier));
             }
-            u.arm_counter(id, a);
             if linked_from_cache {
+                u.arm_counter_linked(id, a);
                 if let Some(v) = u.cache.as_ref().and_then(|c| c.tier_verdict(id)) {
                     stored_tier_verdict(u, id, v, base);
                 }
+            } else {
+                u.arm_counter(id, a);
             }
             if base {
                 note_base(up, id);
@@ -1547,15 +1910,7 @@ pub(crate) fn note_body_deps(u: &mut Unit, id: u32, deps: impl Iterator<Item = u
 /// Records that slot `id`'s build read the bodies `reads` for a callee's nocapture answer: in
 /// `body_deps` (the disk cache's keys) and `fact_deps` (a live edit of one rebuilds `id`).
 pub(super) fn note_fact_reads(u: &mut Unit, id: u32, reads: Vec<u32>) {
-    if !reads.is_empty() {
-        let _k = crate::zone_alloc::kept();
-        let e = u.fact_deps.entry(id).or_default();
-        for &r in &reads {
-            if r != id && !e.contains(&r) {
-                e.push(r);
-            }
-        }
-    }
+    u.fact_deps.record_nocapture(id, reads.iter().copied());
     note_body_deps(u, id, reads.into_iter());
 }
 
@@ -1642,7 +1997,7 @@ pub(crate) unsafe fn install_unforwarded(up: *mut Unit, id: u32, code: &[u8], ma
     let t = if u.fns[id as usize].rir.as_ref().is_some_and(|r| r.baseline) { tier::BASELINE } else { tier::O1 };
     let _as = code_as(CodeKind::new(t, origin::PATCH));
     let old = crate::gate::before_install(u, id);
-    let a = u.install_code(id, code, relocs, map, gen)?;
+    let a = u.install_code(id, code, relocs, &map, gen)?;
     note_built_digest(u, id, a);
     crate::gate::installed(u, id, old, a);
     u.arm_after_patch(id, a);
@@ -1666,7 +2021,7 @@ pub(crate) unsafe fn install_forward(up: *mut Unit, id: u32, target: u32, cell: 
     f.rir = None;
     f.unverified.store(false, Ordering::Relaxed);
     // (its jump holds the target's address: what it references, real-time code walks as a call)
-    let a = u.install_code_refs(id, &code, &[], CodeRefs::new(RefList { slots: vec![target], ..Default::default() }), Vec::new(), gen)?;
+    let a = u.install_code_refs(id, &code, &[], CodeRefs::new(RefList { slots: vec![target], ..Default::default() }), &[], gen)?;
     crate::zone_alloc::kept_with(|| u.forwards.insert(a, (target, cell)));
     Ok(a)
 }
@@ -1724,7 +2079,7 @@ pub(super) unsafe fn install_error(up: *mut Unit, id: u32, e: &str) -> u64 {
             let msg = format!("compile error in {}: {}", name, e.lines().next().unwrap_or(""));
             let (code, relocs) = error_stub(u, &msg);
             let _as = code_as(CodeKind::new(tier::STUB, origin::FRESH));
-            u.install_unchecked(id, &code, &relocs, Vec::new(), 0).expect("error stub links")
+            u.install_unchecked(id, &code, &relocs, &[], 0).expect("error stub links")
         }
     }
 }
@@ -1764,3 +2119,109 @@ pub(super) fn why_function(u: &Unit, id: u32, phase: &str) -> Option<crate::why:
 }
 
 pub(super) fn why_compile(u: &Unit, id: u32) -> Option<crate::why::Scope> { why_function(u, id, "compile") }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installing_manifest_skips_borrow_callees_and_o1v_enqueue() {
+        isolated_test!(installing_manifest_skips_borrow_callees_and_o1v_enqueue);
+        use crate::cache::{tests::open_test_cache, warm_count as wc, CacheCell};
+        use relax_backend::rir::{Reloc, RelocAt, RelocKind};
+        crate::borrowck::lazy::disable_gandalf();
+        let (mut u, ids) = crate::jit::tests::unit_of_opt("manifest_borrow", "#![no_std]
+            pub fn base() {} pub fn seeded() {} pub fn demanded() {}",
+            &["base", "seeded", "demanded"], false, &["-twinlink"]);
+        let [base, seeded, demanded] = ids[..] else { unreachable!() };
+        let up: *mut Unit = &mut *u;
+        queue::stop_workers(std::time::Duration::from_secs(1));
+        let root = std::env::temp_dir().join(format!("relax-manifest-borrow-{}", std::process::id()));
+        owner::call(owner::Class::Program, || unsafe {
+            let twin = u.plain_twin(base);
+            let (code, pc, relocs) = compile_fn(up, twin).unwrap();
+            u.install(twin, &code, &relocs, pc, 0).unwrap();
+            assert!(u.fns[base as usize].twin_ran.load(Ordering::Relaxed));
+            let mut c = open_test_cache(&u, &root);
+            let edges = [
+                RelocAt { at: 0, kind: RelocKind::Pool64, target: Reloc::Call(base) },
+                RelocAt { at: 8, kind: RelocKind::Pool64, target: Reloc::Slot(twin) },
+            ];
+            for id in [seeded, demanded] { c.record(&u, id, &[0; 16], &edges, &[]); }
+            c.flush().unwrap();
+            u.cache = Some(Box::new(CacheCell::new(open_test_cache(&u, &root))));
+            let _manifest = InstallingManifest::enter();
+            assert!(ready_code_locked(up, seeded).is_some());
+            assert_eq!(SPECV_BORROWS.load(Ordering::Relaxed), 0);
+            assert_eq!(queue::o2_non_verified_pending(), 0);
+            assert_eq!(wc::get(wc::O1V_LATE), 0);
+        });
+        let before = LAZY_FRONTS.load(Ordering::Relaxed);
+        let at = unsafe { compile_slot(up, base) };
+        owner::call(owner::Class::Program, || unsafe {
+            assert!(u.fns[base as usize].borrowed && !u.fns[base as usize].compiled);
+            assert_eq!(at, SlotWord::of(&u.slots, base).load(Ordering::Acquire));
+            assert_eq!(LAZY_FRONTS.load(Ordering::Relaxed), before);
+            assert!(ready_code_locked(up, demanded).is_some());
+            assert_eq!(wc::get(wc::O1V_LATE), 1, "the same twin edge on a demand link requests verification");
+        });
+        drop(u);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn prelink_o3_kept_stored_clean_and_image_o3_does_not_retier() {
+        isolated_test!(prelink_o3_kept_stored_clean_and_image_o3_does_not_retier);
+        use crate::borrowck::lazy::StoredVerdict;
+        use crate::cache::{tests::open_test_cache, CacheCell};
+        let (mut u, ids) = crate::jit::tests::unit_of("prelink_kept", "#![no_std]
+            pub fn caller() {} pub fn early() {} pub fn late() {} pub fn clean(x: u32) -> u32 { x ^ 3 }",
+            &["caller", "early", "late", "clean"], false);
+        let [caller, early, late, clean] = ids[..] else { unreachable!() };
+        let up: *mut Unit = &mut *u;
+        queue::stop_workers(std::time::Duration::from_secs(1));
+        CHECK_FIRST.store(false, Ordering::Relaxed);
+        crate::borrowck::event::set_app_scope(vec![u.prog.crates[0].root_path().to_owned()]);
+        let root = std::env::temp_dir().join(format!("relax-prelink-kept-{}", std::process::id()));
+        owner::call(owner::Class::Program, || unsafe {
+            let mut c = open_test_cache(&u, &root);
+            for id in [early, late, clean] {
+                let key = c.borrowck_key(&u, id).unwrap();
+                c.record_borrowck(key, StoredVerdict::Clean);
+            }
+            c.flush().unwrap();
+            u.cache = Some(Box::new(CacheCell::new(open_test_cache(&u, &root))));
+            assert!(matches!(u.verdict_state(clean), Verdict::Pending));
+            cached_tier1_with_copy(up, early, &[], &[], true, note_inlined_copy);
+            cached_tier1_with_copy(up, caller, &[], &[early, late, clean], true, note_inlined_copy);
+            cached_tier1_with_copy(up, late, &[], &[], true, note_inlined_copy);
+            assert!(u.retiers.is_empty(), "neither image publication order triggers a rebuild");
+            assert!(!UNVERIFIED_LEFT.lock().unwrap().iter().any(|&(unit, _, host)| unit == up as usize && host == caller));
+            assert_eq!(u.kept_users.get(&clean).map(Vec::as_slice), Some(&[caller][..]));
+            // The checker has caught up. A live O3 install must still notify the caller.
+            crate::borrowck::lazy::disable_gandalf();
+            let (code, pc, relocs) = compile_fn(up, clean).unwrap();
+            u.install(clean, &code, &relocs, pc, 0).unwrap();
+        });
+        assert!(unsafe { compile_tier1(up, clean) });
+        owner::call(owner::Class::Program, || {
+            assert_eq!(u.retiers.get(&caller), Some(&1));
+            assert!(!u.kept_users.contains_key(&clean));
+        });
+        drop(u);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn records_due_drains_in_test_harness_mode_without_first_present() {
+        isolated_test!(records_due_drains_in_test_harness_mode_without_first_present);
+        FIRST_PRESENT.store(false, Ordering::Release);
+        PENDING_RECORDS.store(RECORD_DUE, Ordering::Relaxed);
+        crate::run::TEST_HARNESS_MODE.store(false, Ordering::Relaxed);
+        assert!(!records_due());
+        crate::run::TEST_HARNESS_MODE.store(true, Ordering::Relaxed);
+        assert!(records_due());
+        PENDING_RECORDS.store(RECORD_DUE - 1, Ordering::Relaxed);
+        assert!(!records_due(), "the test monitor still waits for a batch");
+    }
+}

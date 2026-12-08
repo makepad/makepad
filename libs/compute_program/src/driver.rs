@@ -782,7 +782,7 @@ fn code_key(code: &KernelCode) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     match code {
         KernelCode::Spirv(words) => words.hash(&mut h),
-        KernelCode::Msl(text) | KernelCode::Hlsl(text) => text.hash(&mut h),
+        KernelCode::Msl(text) | KernelCode::Hlsl(text) | KernelCode::Ptx(text) => text.hash(&mut h),
     }
     h.finish()
 }
@@ -908,13 +908,17 @@ fn shader_params(vm: &ScriptVm, layout: &ComputeLayout, params: ScriptValue, wha
         }
         let mut bytes: Vec<u8> = Vec::with_capacity(slot.size as usize);
         for x in values {
-            bytes.extend(match scalar {
-                IrScalar::F32 => (x as f32).to_le_bytes(),
-                IrScalar::U32 => (x as u32).to_le_bytes(),
-                IrScalar::I32 => (x as i32).to_le_bytes(),
-                IrScalar::Bool => ((x != 0.0) as u32).to_le_bytes(),
-                IrScalar::F16 => return Err(format!("{what}: param `{name}` is f16, which a program does not set").into()),
-            });
+            match scalar {
+                IrScalar::F32 => bytes.extend((x as f32).to_le_bytes()),
+                IrScalar::U32 => bytes.extend((x as u32).to_le_bytes()),
+                IrScalar::I32 => bytes.extend((x as i32).to_le_bytes()),
+                IrScalar::Bool => bytes.extend(((x != 0.0) as u32).to_le_bytes()),
+                IrScalar::I64 => bytes.extend((x as i64).to_le_bytes()),
+                IrScalar::U64 => bytes.extend((x as u64).to_le_bytes()),
+                IrScalar::F16 | IrScalar::BF16 | IrScalar::I8 | IrScalar::U8 | IrScalar::I16 | IrScalar::U16 => {
+                    return Err(format!("{what}: narrow scalar {scalar:?} is unsupported for param `{name}`").into());
+                }
+            }
         }
         bytes.resize(slot.size as usize, 0);
         out.push((name, bytes));
@@ -1739,6 +1743,7 @@ fn op_device(vm: &mut ScriptVm, d: &mut Driver) -> Res<ScriptValue> {
                 ComputeTarget::Spirv => "spirv",
                 ComputeTarget::Msl => "msl",
                 ComputeTarget::Hlsl => "hlsl",
+                ComputeTarget::Ptx => "ptx",
             });
             object(vm, &[("target", target), ("buffer_bytes", num(info.budget_bytes as f64)), ("max_buffer_bytes", num(info.max_buffer_bytes as f64))])
         }

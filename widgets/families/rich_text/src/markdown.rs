@@ -1368,6 +1368,8 @@ fn draw_inline_image(
     let src = match source {
         ImageSource::File(path) | ImageSource::FileIn { path, .. } => path.to_string_lossy(),
         ImageSource::Http(url) | ImageSource::Data(url) => url.as_str().into(),
+        // The owner's short name stands for the bytes: a draw compares it, and copies nothing else.
+        ImageSource::Bytes { key, .. } => key.as_str().into(),
     };
     match supplied {
         Some(None) => return false,
@@ -1428,6 +1430,9 @@ pub enum ImageSource {
     Http(String),
     /// A data URL decoded from the body's own text.
     Data(String),
+    /// Bytes the owner already holds, under a short `key` that names them: two answers with one
+    /// key are one picture. A draw compares the key and shares the bytes; nothing is encoded.
+    Bytes { key: String, bytes: Arc<[u8]> },
 }
 
 impl ImageSource {
@@ -1435,7 +1440,7 @@ impl ImageSource {
     pub fn file_path(&self) -> Option<&Path> {
         match self {
             Self::File(path) | Self::FileIn { path, .. } => Some(path),
-            Self::Http(_) | Self::Data(_) => None,
+            Self::Http(_) | Self::Data(_) | Self::Bytes { .. } => None,
         }
     }
 }
@@ -1608,7 +1613,7 @@ pub fn image_source(src: &str, dirs: Option<&PictureDirs>, resolver: Option<&Ima
 /// Whether the current VM's grants permit this image to load.
 pub fn image_allowed(cx: &Cx, source: &ImageSource, load_http: bool) -> bool {
     match source {
-        ImageSource::Data(_) => true,
+        ImageSource::Data(_) | ImageSource::Bytes { .. } => true,
         ImageSource::Http(_) => load_http && cx.script_data.std.has_grant(HostGrants::NETWORK),
         ImageSource::File(_) | ImageSource::FileIn { .. } => cx.script_data.std.has_grant(HostGrants::LOCAL_RESOURCES),
     }
@@ -1629,6 +1634,15 @@ fn request_inline_image(cx: &mut Cx, image: &ImageRef, source: &ImageSource) -> 
             }
             let key = PathBuf::from(format!("data:{:016x}", LiveId::from_str(url).0));
             image.load_image_from_data_async(cx, &key, Arc::new(bytes)).ok()?;
+            Some(key)
+        }
+        ImageSource::Bytes { key, bytes } => {
+            if looks_like_svg(bytes) {
+                image.load_svg_from_data(cx, bytes).ok()?;
+                return None;
+            }
+            let key = PathBuf::from(format!("bytes:{key}"));
+            image.load_image_from_data_async(cx, &key, bytes.clone()).ok()?;
             Some(key)
         }
         ImageSource::File(path) | ImageSource::FileIn { path, .. } => {
@@ -1665,6 +1679,7 @@ pub fn picture_bytes(source: &ImageSource) -> Option<Vec<u8>> {
         ImageSource::File(path) => read_image_file(path).ok(),
         ImageSource::FileIn { path, root } => read_image_file_within(root, path).ok(),
         ImageSource::Data(url) => decode_data_url(url.split_once(':')?.1),
+        ImageSource::Bytes { bytes, .. } => Some(bytes.to_vec()),
         ImageSource::Http(_) => None,
     }
 }
@@ -2224,5 +2239,54 @@ mod tests {
             assert_eq!(image_file_in(&blobs, Path::new(name)), None, "{name:?} leaves the folder");
         }
         assert_eq!(PictureDirs::new(Path::new("blobs")), None, "a relative folder confines nothing");
+    }
+
+    /// Bytes an owner holds load as they are: allowed under any grants, requested once under
+    /// their key, shared and never encoded.
+    #[test]
+    fn image_source_bytes_loads_held_bytes_by_key() {
+        use crate::makepad_draw::image_cache::{ensure_image_cache, ImageCache};
+        let png: Arc<[u8]> = makepad_base64::base64_decode(b"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEElEQVR4nGNgaGD4D8YwBgAw9AX9i91uTAAAAABJRU5ErkJggg==").unwrap().into();
+        let key = "ab".repeat(32);
+        let source = ImageSource::Bytes { key: key.clone(), bytes: png.clone() };
+        assert_eq!(picture_bytes(&source).as_deref(), Some(&*png), "a print reads the held bytes");
+        assert_eq!(source.file_path(), None, "held bytes name no file");
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(crate::script_mod);
+        cx.global::<crate::widget_hooks::IsolateFamilies>().0.push(crate::rich_text_mod);
+        ensure_image_cache(&mut cx);
+        let pass = DrawPass::new(&mut cx);
+        let mut list = DrawList2d::new(&mut cx);
+        let none = cx.alloc_splash_vm();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let resolver: ImageResolver = {
+            let (calls, source) = (calls.clone(), source.clone());
+            Arc::new(move |dest| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                (dest == "blob:held").then(|| source.clone())
+            })
+        };
+        let answer = image_source("blob:held", None, Some(&resolver));
+        assert!(matches!(&answer, Some(ImageSource::Bytes { bytes, .. }) if Arc::ptr_eq(bytes, &png)), "the owner's answer keeps its bytes shared");
+        with_isolate(&mut cx, none, |cx| {
+            assert!(image_allowed(cx, &source, false), "held bytes need no grant");
+            let mut md = cx.with_vm(|vm| {
+                let v = crate::script_eval!(vm, {use mod.widgets.* Markdown{}});
+                Markdown::script_from_value(vm, v)
+            });
+            md.set_image_resolver(cx, Some(resolver));
+            md.set_text(cx, "![shot](blob:held) ![gone](blob:other)");
+            let cache_key = PathBuf::from(format!("bytes:{key}"));
+            for frame in 0..2 {
+                guard_test_support::frame(cx, &pass, &mut list, |cx| {
+                    md.draw_walk_all(cx, &mut Scope::empty(), Walk::fixed(240., 100.));
+                });
+                let requests: Vec<_> = md.image_requests.values().cloned().collect();
+                assert_eq!(requests, vec![(key.clone(), Some(cache_key.clone()))], "frame {frame}: one request, named by the key");
+            }
+            assert!(cx.get_global::<ImageCache>().map.keys().all(|path| !path.to_string_lossy().starts_with("data:")), "nothing was encoded as a data URL");
+        });
+        cx.free_splash_vm(none);
     }
 }

@@ -1,0 +1,24 @@
+# MakepadOS source-driver manifest. The driver manager loads this crate only when the hardware
+# matches, compiles it ahead of time and caches the result.
+
+[driver]
+name = "apple_dart"
+crate = "makepad-os-driver-apple-dart"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+entry = "src/lib.rs"
+# Pure safe Rust: hardware MMIO/DMA is supplied by the kernel through safe capabilities.
+allow_unsafe = false
+# Every DMA master behind a DART (ANS2 NVMe, DCP, USB, the RTKit coprocessors) needs it first.
+load_stage = "boot"
+
+[match]
+# M1 (t8103), M1 Pro/Max/Ultra (t600x), M2..M5 (t8110 layout, 4-level tables).
+dtb_compatible = ["apple,t8020-dart", "apple,t6000-dart", "apple,t8110-dart"]
+
+[capabilities]
+# The register blocks come from each DART node's `reg`; there are many per SoC.
+mmio = "dtb"
+irq = true
+# Page tables live in DMA memory the DART walks; Apple Silicon DMA is cache coherent.
+dma = "coherent"

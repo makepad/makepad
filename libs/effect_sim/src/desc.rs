@@ -6,8 +6,8 @@
 
 use crate::layouts::BodyRecord;
 use crate::time::{SimTime, StepDt};
-use makepad_render_kernels::compute::kernel::KernelRef;
-use makepad_render_kernels::RecordLayout;
+#[cfg(feature = "kernels")]
+use makepad_render_kernels::{compute::kernel::KernelRef, RecordLayout};
 use std::sync::Arc;
 
 /// A collider.
@@ -63,10 +63,12 @@ pub enum SpawnFrom {
     /// A kernel run once at the spawn's time: its `output(Body)` (one
     /// record per element) or `emit_buffer(Body, n)` (what it emits)
     /// buffer `buffer`, with `count` elements.
+    #[cfg(feature = "kernels")]
     Kernel(KernelCall),
 }
 
 /// A kernel as the stepper runs it.
+#[cfg(feature = "kernels")]
 #[derive(Clone)]
 pub struct KernelCall {
     pub kernel: KernelRef,
@@ -82,6 +84,7 @@ pub struct KernelCall {
     pub program: u64,
 }
 
+#[cfg(feature = "kernels")]
 impl std::fmt::Debug for KernelCall {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "KernelCall({:?} -> {}, program {:016x})", self.kernel, self.buffer, self.program)
@@ -89,6 +92,7 @@ impl std::fmt::Debug for KernelCall {
 }
 
 /// A buffer a kernel reads from the running sim.
+#[cfg(feature = "kernels")]
 #[derive(Clone, Debug, PartialEq)]
 pub enum SimInput {
     /// `Rigid` records of a group's live bodies (every body when empty).
@@ -123,6 +127,7 @@ pub struct SpawnDesc {
 /// written by `init` at step 0 and by `update` (reading the previous state
 /// as `prev`) every `every` steps; both write `next` (see
 /// [`crate::sim_sources`]).
+#[cfg(feature = "kernels")]
 #[derive(Clone, Debug)]
 pub struct SimDesc {
     pub name: String,
@@ -158,6 +163,7 @@ pub struct PhysicsDesc {
     pub sleep: bool,
     pub bodies: Vec<BodyDesc>,
     pub spawns: Vec<SpawnDesc>,
+    #[cfg(feature = "kernels")]
     pub sims: Vec<SimDesc>,
     /// The document's own identity (text hash) and its external input
     /// revisions (tempo map, inputs): part of the version stamp.
@@ -181,6 +187,7 @@ impl PhysicsDesc {
             sleep: true,
             bodies: Vec::new(),
             spawns: Vec::new(),
+            #[cfg(feature = "kernels")]
             sims: Vec::new(),
             doc_hash,
             revisions: 0,

@@ -576,8 +576,18 @@ mod imp {
 
     /// The interrupted context's (pc, sp, fp, lr) (`uc`: a handler's third argument).
     pub(crate) unsafe fn regs(uc: *mut u8) -> (u64, u64, u64, u64) {
-        let gregs = uc.add(40) as *const u64;
-        (*gregs.add(16), *gregs.add(15), *gregs.add(10), 0)
+        #[cfg(target_arch = "x86_64")]
+        {
+            let gregs = uc.add(40) as *const u64;
+            (*gregs.add(16), *gregs.add(15), *gregs.add(10), 0)
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            // Linux AArch64 ucontext_t: uc_mcontext at 176 (fault_address, regs[0..31], sp, pc):
+            // x29 (fp) = 416, x30 (lr) = 424, sp = 432, pc = 440.
+            let reg = |off: usize| *(uc.add(off) as *const u64);
+            (reg(440), reg(432), reg(416), reg(424))
+        }
     }
 
     /// The fault's data address (`info`: a handler's second argument; 0 without one).
@@ -627,12 +637,12 @@ mod imp {
             let _errno = crate::os::progsig::KeepErrno::new();
             // the handler allocates: in the system heap, never in the faulting thread's arena (the fault may be inside its allocator)
             let _kept = crate::zone_alloc::kept();
-            let gregs = uc.add(40) as *mut u64;
+            let (pc, sp, fp, lr) = regs(uc);
             if sig == SIGABRT {
-                super::note_abort(*gregs.add(16), *gregs.add(10));
+                super::note_abort(pc, fp);
                 let handled = super::program_abort(sig, info, uc);
                 if !crate::os::progsig::take_sent_on_abort() {
-                    report_abort(*gregs.add(16), *gregs.add(10));
+                    report_abort(pc, fp);
                 }
                 if handled {
                     return;
@@ -647,11 +657,10 @@ mod imp {
             }
             // RELAX_COMPILE_WATCH: the watcher asks a thread stuck in one step where it is
             if sig == watchdog_signal() && crate::jit::WATCH_DUMP.load(std::sync::atomic::Ordering::Relaxed) {
-                let (pc, fp) = (*gregs.add(16), *gregs.add(10));
                 eprintln!("relax watch: stuck thread {:#x} at pc {:#x} ({}) fp {:#x}", crate::os::thread::current(), pc, crate::jit::fn_name_at(pc), fp);
                 return;
             }
-            let f = Fault { kind: kind(sig), sig, pc: *gregs.add(16), sp: *gregs.add(15), fp: *gregs.add(10), addr: *(info.add(16) as *const u64), lr: 0 };
+            let f = Fault { kind: kind(sig), sig, pc, sp, fp, addr: fault_addr(info), lr };
             let chained = CHAINED[sig as usize][0].load(Ordering::SeqCst) > 1;
             match crate::jit::on_fault(&f, &Hooks { prepare: &|| {}, chained, debug: &|| {} }) {
                 Action::Ignore | Action::Retry => {}
@@ -662,9 +671,20 @@ mod imp {
                 }
                 Action::Die => default_action(sig),
                 Action::Resume { pc, a0, a1 } => {
-                    *gregs.add(16) = pc;
-                    *gregs.add(8) = a0;
-                    *gregs.add(9) = a1;
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        let gregs = uc.add(40) as *mut u64;
+                        *gregs.add(16) = pc;
+                        *gregs.add(8) = a0;
+                        *gregs.add(9) = a1;
+                    }
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        // Linux AArch64 uc_mcontext: x0 = 184, x1 = 192, pc = 440.
+                        *(uc.add(440) as *mut u64) = pc;
+                        *(uc.add(184) as *mut u64) = a0;
+                        *(uc.add(192) as *mut u64) = a1;
+                    }
                 }
             }
         }

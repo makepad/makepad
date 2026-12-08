@@ -245,7 +245,7 @@ fn fetch_one_chunk(
     progress: &mut dyn FnMut(DownloadProgress),
     cancel: &CancelToken,
 ) -> Result<ChunkOutcome, AssetAiError> {
-    let url = format!("{base}{}{digest}", crate::peer_serve::BLOB_PATH_PREFIX);
+    let url = format!("{base}{}{digest}", crate::protocol::BLOB_PATH_PREFIX);
     let requested_end = offset
         .saturating_add(MAX_RECEIVE_CHUNK - 1)
         .min(total.saturating_sub(1));

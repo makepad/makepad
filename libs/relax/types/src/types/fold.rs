@@ -250,15 +250,16 @@ impl Types {
 pub fn super_fold_const<F: TypeFolder + ?Sized>(tys: &Types, ct: Const, f: &mut F, depth: DebruijnIndex) -> Const {
     let kind = match tys.const_kind(ct) {
         ConstKind::Alias(rigid, mut alias) => {
-            let mut args = Vec::with_capacity(alias.args.len());
-            for arg in &*alias.args {
-                args.push(match *arg {
-                    GenericArg::Type(ty) => GenericArg::Type(f.fold_ty(tys, ty, depth)),
-                    GenericArg::Lifetime(region) => GenericArg::Lifetime(f.fold_region(tys, region, depth)),
-                    GenericArg::Const(ct) => GenericArg::Const(f.fold_const(tys, ct, depth)),
-                });
+            let fold = |f: &mut F, arg: GenericArg| match arg {
+                GenericArg::Type(ty) => GenericArg::Type(f.fold_ty(tys, ty, depth)),
+                GenericArg::Lifetime(region) => GenericArg::Lifetime(f.fold_region(tys, region, depth)),
+                GenericArg::Const(ct) => GenericArg::Const(f.fold_const(tys, ct, depth)),
+            };
+            // (an unchanged list is kept, not interned again)
+            match fold_elems(tys.list(alias.args), |a| fold(f, a)) {
+                Some(args) => alias.args = tys.mk_list(&args),
+                None => return ct,
             }
-            alias.args = args.into();
             ConstKind::Alias(rigid, alias)
         }
         ConstKind::Value(value) => {

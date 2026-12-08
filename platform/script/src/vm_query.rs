@@ -77,12 +77,10 @@ pub struct ScriptQueryOut<'a> {
 impl<'a> ScriptQueryOut<'a> {
     /// # Safety
     /// The callback and context must remain valid for the writer's lifetime.
-    #[inline(always)]
     pub unsafe fn from_callback(ctx: *mut u8, write: unsafe extern "C-unwind" fn(*mut u8, u32, *const u8, usize)) -> Self {
         Self { ctx, write, _out: std::marker::PhantomData }
     }
 
-    #[inline(always)]
     pub fn discard() -> ScriptQueryOut<'static> {
         unsafe extern "C-unwind" fn nowhere(_ctx: *mut u8, _channel: u32, _ptr: *const u8, _len: usize) {}
         ScriptQueryOut { ctx: std::ptr::null_mut(), write: nowhere, _out: std::marker::PhantomData }
@@ -118,7 +116,6 @@ pub struct ScriptQueryReq<'a> {
 }
 
 impl<'a> ScriptQueryReq<'a> {
-    #[inline(always)]
     pub fn new(kind: u32, out: ScriptQueryOut<'a>) -> Self {
         Self { kind, ip: ScriptIp::default(), id: LiveId(0), index: 0, flag: false, value: NIL, text: "", at: ScriptLineCol::default(), out }
     }
@@ -137,31 +134,27 @@ pub struct ScriptQuerySink<'a> {
 }
 
 impl<'a> ScriptQuerySink<'a> {
-    #[inline(always)]
     pub fn new() -> Self {
         Self { text0: std::ptr::null_mut(), text1: std::ptr::null_mut(), fields: std::ptr::null_mut(), records: None, field_id: 0, _sink: std::marker::PhantomData }
     }
 
     /// Where [`CH_TEXT0`] goes.
-    #[inline(always)]
     pub fn text0(&mut self, out: &'a mut ScriptTextOut) {
         self.text0 = out as *mut ScriptTextOut as *mut ScriptTextOut<'static>;
     }
 
     /// Where [`CH_TEXT1`] goes.
-    #[inline(always)]
     pub fn text1(&mut self, out: &'a mut ScriptTextOut) {
         self.text1 = out as *mut ScriptTextOut as *mut ScriptTextOut<'static>;
     }
 
     /// Where [`CH_FIELD_ID`] / [`CH_FIELD_TEXT`] go.
-    #[inline(always)]
     pub fn fields(&mut self, out: &'a mut ScriptFieldDocsOut) {
         self.fields = out as *mut ScriptFieldDocsOut as *mut ScriptFieldDocsOut<'static>;
     }
 
     /// The writer for this sink (the sink must not move while the query runs).
-    #[inline(always)]
+    #[inline(never)]
     pub fn out(&mut self) -> ScriptQueryOut<'_> {
         unsafe extern "C-unwind" fn write(ctx: *mut u8, channel: u32, ptr: *const u8, len: usize) {
             let sink = &mut *(ctx as *mut ScriptQuerySink<'static>);
@@ -210,7 +203,7 @@ pub struct ScriptQueryAnswer {
 
 /// Runs the op `run` on a request of kind `kind`, `set` filling the request in and its text and
 /// records going to `sink`.
-#[inline(always)]
+#[inline]
 fn run_query<'q>(kind: u32, sink: &'q mut ScriptQuerySink, set: impl FnOnce(&mut ScriptQueryReq<'q>), run: impl FnOnce(&mut ScriptQueryReq<'q>) -> bool) -> ScriptQueryAnswer {
     let mut req = ScriptQueryReq::new(kind, sink.out());
     set(&mut req);
@@ -221,7 +214,7 @@ fn run_query<'q>(kind: u32, sink: &'q mut ScriptQuerySink, set: impl FnOnce(&mut
 impl ScriptVmBase {
     /// Runs the thread-and-heap query `kind` ([`Self::vm_query`]) with `set` filling in the
     /// request, its text and records going to `sink`.
-    #[inline(always)]
+    #[inline]
     pub fn query<'q>(&self, kind: u32, sink: &'q mut ScriptQuerySink, set: impl FnOnce(&mut ScriptQueryReq<'q>)) -> ScriptQueryAnswer {
         run_query(kind, sink, set, |req| self.vm_query(req))
     }
@@ -229,7 +222,7 @@ impl ScriptVmBase {
 
 impl ScriptCode {
     /// The doc on the `let` / `var` named `name` in body `body` (JIT-callable: a query, not a field read).
-    #[inline(always)]
+    #[inline(never)]
     pub fn body_let_doc(&self, body: u16, name: LiveId) -> Option<String> {
         let mut text = String::new();
         let mut out = crate::vm_api::ScriptTextOut::new(&mut text);
@@ -244,7 +237,7 @@ impl ScriptCode {
 
     /// Runs the code query `kind` ([`Self::code_query`]) with `set` filling in the request, its
     /// text and records going to `sink`.
-    #[inline(always)]
+    #[inline]
     pub fn query<'q>(&self, kind: u32, sink: &'q mut ScriptQuerySink, set: impl FnOnce(&mut ScriptQueryReq<'q>)) -> ScriptQueryAnswer {
         run_query(kind, sink, set, |req| self.code_query(req))
     }

@@ -247,11 +247,11 @@ pub fn count(what: &'static str) {
 /// The app was given frame credit (FrameReady) / submitted a window frame now.
 #[relax_api]
 pub fn credit() { if on() { CREDIT.store(crate::clock_ns(), Ordering::Relaxed); } }
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 pub(crate) fn credit_at() -> u64 { CREDIT.load(Ordering::Relaxed) }
 #[relax_api]
 pub fn submitted() { if on() { SUBMIT.store(crate::clock_ns(), Ordering::Relaxed); } }
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 pub(crate) fn submitted_at() -> u64 { SUBMIT.swap(0, Ordering::Relaxed) }
 
 fn report(samples: &Samples) -> String {

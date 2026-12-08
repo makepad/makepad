@@ -5,7 +5,7 @@
 use crate::ast::*;
 
 pub fn strip_paren(ast: &Ast, mut e: ExprId) -> ExprId {
-    while let ExprKind::Paren(x) = &ast.expr(e).kind {
+    while let ExprKind::Paren(x) = &ast.expr(e).kind() {
         e = *x;
     }
     e
@@ -262,13 +262,13 @@ fn parse_spec(s: &str) -> FmtSpec {
 /// Is `a` the left side of a destructuring assignment (`(a, b) = ..`, `[x, ..] = ..`,
 /// `S { f, .. } = ..`, `_ = ..`)?
 pub fn is_assignee_pattern(ast: &crate::ast::Ast, a: ExprId) -> bool {
-    match &ast.expr(a).kind {
+    match &ast.expr(a).kind() {
         // `(..) = e` (a parenthesized rest is the empty tuple pattern with a rest)
-        ExprKind::Paren(x) if matches!(ast.expr(*x).kind, ExprKind::Range(OptExprId::NONE, OptExprId::NONE, false)) => true,
+        ExprKind::Paren(x) if matches!(ast.expr(*x).kind(), ExprKind::Range(OptExprId::NONE, OptExprId::NONE, false)) => true,
         ExprKind::Paren(x) => is_assignee_pattern(ast, *x),
         ExprKind::Tuple(_) | ExprKind::Array(_) | ExprKind::Struct(..) | ExprKind::Underscore => true,
         // a tuple-struct / variant constructor (`S(a, b) = v`), as rustc's assignee grammar
-        ExprKind::Call(f, _) => matches!(ast.expr(*f).kind, ExprKind::Path(_)),
+        ExprKind::Call(f, _) => matches!(ast.expr(*f).kind(), ExprKind::Path(_)),
         _ => false,
     }
 }

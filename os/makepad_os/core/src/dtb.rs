@@ -1,0 +1,971 @@
+//! Flattened device tree (FDT/DTB v17) parser: zero allocation, bounds-checked, big-endian.
+//! Enough for boot discovery on QEMU `virt`, Raspberry Pi 5 (BCM2712) and Apple Silicon (m1n1):
+//! memory, CPUs, the interrupt controller by `compatible`, and a `simple-framebuffer`.
+//!
+//! The Rockchip RK3399 boards (the Rigol DHO900 among them) add what their memory map and
+//! drivers need: memory banks split around the TrustZone carve-out, `/reserved-memory` and
+//! `/memreserve/` entries, the root `compatible` list, `/chosen` boot arguments and initrd,
+//! `reg-names` lookups and interrupt specifiers decoded to GIC interrupt ids.
+
+use crate::abi::PixelFormat;
+use crate::hal::HalError;
+
+const FDT_MAGIC: u32 = 0xD00D_FEED;
+const FDT_BEGIN_NODE: u32 = 1;
+const FDT_END_NODE: u32 = 2;
+const FDT_PROP: u32 = 3;
+const FDT_NOP: u32 = 4;
+const FDT_END: u32 = 9;
+const MAX_DEPTH: usize = 16;
+
+#[derive(Clone, Copy)]
+pub struct DtbView<'a> {
+    bytes: &'a [u8],
+    struct_off: usize,
+    struct_end: usize,
+    strings_off: usize,
+    strings_end: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct DtbNode<'a> {
+    pub name: &'a str,
+    pub unit_addr: &'a str,
+    pub depth: usize,
+    /// `#address-cells` / `#size-cells` of the parent: how this node's `reg` is laid out.
+    pub addr_cells: u32,
+    pub size_cells: u32,
+    parent: &'a str,
+    view: DtbView<'a>,
+    props_off: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DtbProp<'a> {
+    pub name: &'a str,
+    pub value: &'a [u8],
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DtbMemRegion {
+    pub base: u64,
+    pub size: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DtbFramebuffer {
+    pub phys_base: u64,
+    pub size: u64,
+    pub width: u32,
+    pub height: u32,
+    pub stride_bytes: u32,
+    pub format: PixelFormat,
+}
+
+/// At most this many ranges in a `DtbRegionList`: memory banks, or reserved carve-outs.
+pub const DTB_MAX_REGIONS: usize = 32;
+
+/// A fixed-capacity list of physical ranges, so the parser stays allocation-free. Ranges past
+/// the capacity are counted in `dropped`, never silently lost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DtbRegionList {
+    regions: [DtbMemRegion; DTB_MAX_REGIONS],
+    len: usize,
+    /// Ranges that did not fit.
+    pub dropped: usize,
+}
+
+impl Default for DtbRegionList {
+    fn default() -> Self {
+        Self { regions: [DtbMemRegion::default(); DTB_MAX_REGIONS], len: 0, dropped: 0 }
+    }
+}
+
+impl DtbRegionList {
+    pub fn push(&mut self, region: DtbMemRegion) {
+        if region.size == 0 {
+            return;
+        }
+        if self.len < DTB_MAX_REGIONS {
+            self.regions[self.len] = region;
+            self.len += 1;
+        } else {
+            self.dropped += 1;
+        }
+    }
+    pub fn as_slice(&self) -> &[DtbMemRegion] {
+        &self.regions[..self.len]
+    }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    /// Total bytes over every range.
+    pub fn total_bytes(&self) -> u64 {
+        self.as_slice().iter().map(|r| r.size).sum()
+    }
+}
+
+/// One interrupt specifier of a node's `interrupts` property, as many cells as the interrupt
+/// parent's `#interrupt-cells` says (up to four are kept).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DtbIrqSpec {
+    pub cells: [u32; 4],
+    pub count: u32,
+}
+
+/// GIC specifier type cell: shared peripheral interrupt.
+pub const GIC_SPI: u32 = 0;
+/// GIC specifier type cell: private peripheral interrupt.
+pub const GIC_PPI: u32 = 1;
+
+impl DtbIrqSpec {
+    /// The GIC interrupt id of a 3- or 4-cell `arm,gic-v3` / `arm,gic-400` specifier
+    /// (`<type number flags [ppi-partition]>`): SPI n is id 32 + n, PPI n is id 16 + n.
+    pub fn gic_intid(&self) -> Option<u32> {
+        if self.count < 3 {
+            return None;
+        }
+        match self.cells[0] {
+            GIC_SPI => self.cells[1].checked_add(32),
+            GIC_PPI if self.cells[1] < 16 => Some(16 + self.cells[1]),
+            _ => None,
+        }
+    }
+    /// The trigger flags cell of a GIC specifier (1 = rising edge, 4 = level high, 8 = level low).
+    pub fn gic_flags(&self) -> Option<u32> {
+        (self.count >= 3).then_some(self.cells[2])
+    }
+}
+
+/// The interrupt specifiers of one node, decoded `cells` at a time.
+#[derive(Clone, Copy)]
+pub struct DtbIrqIter<'a> {
+    value: &'a [u8],
+    cells: u32,
+    off: usize,
+}
+
+impl Iterator for DtbIrqIter<'_> {
+    type Item = DtbIrqSpec;
+    fn next(&mut self) -> Option<DtbIrqSpec> {
+        let step = self.cells as usize * 4;
+        if step == 0 || self.off + step > self.value.len() {
+            return None;
+        }
+        let mut spec = DtbIrqSpec { cells: [0; 4], count: self.cells };
+        for i in 0..self.cells as usize {
+            let v = be32(self.value, self.off + i * 4)?;
+            if i < 4 {
+                spec.cells[i] = v;
+            }
+        }
+        spec.count = self.cells.min(4);
+        self.off += step;
+        Some(spec)
+    }
+}
+
+/// The NUL-separated strings of a string-list property (`compatible`, `reg-names`, ...).
+#[derive(Clone, Copy)]
+pub struct DtbStrIter<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Iterator for DtbStrIter<'a> {
+    type Item = &'a str;
+    fn next(&mut self) -> Option<&'a str> {
+        while !self.rest.is_empty() {
+            let end = self.rest.iter().position(|&b| b == 0).unwrap_or(self.rest.len());
+            let (s, rest) = self.rest.split_at(end);
+            self.rest = rest.get(1..).unwrap_or(&[]);
+            if s.is_empty() {
+                continue;
+            }
+            if let Ok(s) = core::str::from_utf8(s) {
+                return Some(s);
+            }
+        }
+        None
+    }
+}
+
+/// Removes `[cut.base, cut.base + cut.size)` from every range of `list`, splitting a range a
+/// cut lands inside of.
+fn subtract_range(list: &mut DtbRegionList, cut: DtbMemRegion) {
+    let cut_end = cut.base.saturating_add(cut.size);
+    if cut.size == 0 {
+        return;
+    }
+    let mut out = DtbRegionList { dropped: list.dropped, ..DtbRegionList::default() };
+    for r in list.as_slice() {
+        let end = r.base.saturating_add(r.size);
+        if cut_end <= r.base || cut.base >= end {
+            out.push(*r);
+            continue;
+        }
+        if cut.base > r.base {
+            out.push(DtbMemRegion { base: r.base, size: cut.base - r.base });
+        }
+        if cut_end < end {
+            out.push(DtbMemRegion { base: cut_end, size: end - cut_end });
+        }
+    }
+    *list = out;
+}
+
+enum Token<'a> {
+    Begin(&'a str),
+    End,
+    Prop(&'a str, &'a [u8]),
+    Finish,
+}
+
+fn be32(bytes: &[u8], off: usize) -> Option<u32> {
+    let s = bytes.get(off..off.checked_add(4)?)?;
+    Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn cstr(bytes: &[u8], off: usize, end: usize) -> Option<(&str, usize)> {
+    let s = bytes.get(off..end)?;
+    let nul = s.iter().position(|&b| b == 0)?;
+    Some((core::str::from_utf8(&s[..nul]).ok()?, off + nul + 1))
+}
+
+fn cells(value: &[u8], off: usize, n: u32) -> Option<u64> {
+    let mut v = 0u64;
+    for i in 0..n as usize {
+        v = v << 32 | u64::from(be32(value, off + i * 4)?);
+    }
+    Some(v)
+}
+
+impl<'a> DtbProp<'a> {
+    pub fn as_u32(&self) -> Option<u32> {
+        if self.value.len() == 4 {
+            be32(self.value, 0)
+        } else {
+            None
+        }
+    }
+    /// The first string of the value, without its NUL.
+    pub fn as_str(&self) -> Option<&'a str> {
+        cstr(self.value, 0, self.value.len()).map(|(s, _)| s)
+    }
+    /// Every string of a string-list value.
+    pub fn strings(&self) -> DtbStrIter<'a> {
+        DtbStrIter { rest: self.value }
+    }
+    /// A one- or two-cell number (`u32` or big-endian `u64`), as `/chosen/linux,initrd-*` are.
+    pub fn as_u64(&self) -> Option<u64> {
+        match self.value.len() {
+            4 => be32(self.value, 0).map(u64::from),
+            8 => cells(self.value, 0, 2),
+            _ => None,
+        }
+    }
+}
+
+impl<'a> DtbNode<'a> {
+    pub fn parent_name(&self) -> &'a str {
+        self.parent
+    }
+
+    pub fn prop(&self, name: &str) -> Option<DtbProp<'a>> {
+        let mut off = self.props_off;
+        // A node's properties come before its children.
+        while let Ok(Token::Prop(n, value)) = self.view.token(&mut off) {
+            if n == name {
+                return Some(DtbProp { name: n, value });
+            }
+        }
+        None
+    }
+
+    pub fn is_compatible(&self, compat: &str) -> bool {
+        self.prop("compatible").is_some_and(|p| p.value.split(|&b| b == 0).any(|s| s == compat.as_bytes()))
+    }
+
+    /// The `index`-th `(address, size)` pair of `reg`.
+    pub fn reg(&self, index: usize) -> Option<(u64, u64)> {
+        let reg = self.prop("reg")?;
+        let entry = (self.addr_cells + self.size_cells) as usize * 4;
+        let off = index.checked_mul(entry)?;
+        if entry == 0 || off + entry > reg.value.len() {
+            return None;
+        }
+        let addr = cells(reg.value, off, self.addr_cells)?;
+        let size = cells(reg.value, off + self.addr_cells as usize * 4, self.size_cells)?;
+        Some((addr, size))
+    }
+
+    /// The `reg` entry `reg-names` calls `name`.
+    pub fn reg_by_name(&self, name: &str) -> Option<(u64, u64)> {
+        let index = self.prop("reg-names")?.strings().position(|n| n == name)?;
+        self.reg(index)
+    }
+
+    /// The node's `phandle` (or legacy `linux,phandle`).
+    pub fn phandle(&self) -> Option<u32> {
+        self.prop("phandle").or_else(|| self.prop("linux,phandle")).and_then(|p| p.as_u32())
+    }
+
+    /// `status` is absent, `"okay"` or `"ok"`.
+    pub fn is_enabled(&self) -> bool {
+        self.prop("status").and_then(|p| p.as_str()).is_none_or(|s| s == "okay" || s == "ok")
+    }
+
+    /// The specifiers of `interrupts`, `cells` cells each (the interrupt parent's
+    /// `#interrupt-cells`; `DtbView::interrupt_cells` finds it).
+    pub fn interrupts_with_cells(&self, cells: u32) -> DtbIrqIter<'a> {
+        let value = self.prop("interrupts").map_or(&[][..], |p| p.value);
+        DtbIrqIter { value, cells, off: 0 }
+    }
+}
+
+impl<'a> DtbView<'a> {
+    /// Checks the header (magic, version, block bounds) and walks the whole structure block
+    /// once, so a truncated or unbalanced blob is refused here and not half-way through boot.
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, HalError> {
+        if be32(bytes, 0) != Some(FDT_MAGIC) {
+            return Err(HalError::InvalidArg);
+        }
+        let field = |i: usize| be32(bytes, i * 4).map(|v| v as usize).ok_or(HalError::InvalidArg);
+        let total = field(1)?;
+        let struct_off = field(2)?;
+        let strings_off = field(3)?;
+        let version = field(5)?;
+        let last_compatible = field(6)?;
+        let strings_size = field(8)?;
+        let struct_size = field(9)?;
+        if total > bytes.len() || !(16..=17).contains(&last_compatible) || version < 16 {
+            return Err(HalError::InvalidArg);
+        }
+        let struct_end = struct_off.checked_add(struct_size).ok_or(HalError::InvalidArg)?;
+        let strings_end = strings_off.checked_add(strings_size).ok_or(HalError::InvalidArg)?;
+        if struct_off < 40 || struct_end > total || strings_end > total || struct_off % 4 != 0 {
+            return Err(HalError::InvalidArg);
+        }
+        let view = Self { bytes: &bytes[..total], struct_off, struct_end, strings_off, strings_end };
+        let mut off = struct_off;
+        let mut depth = 0usize;
+        loop {
+            match view.token(&mut off)? {
+                Token::Begin(_) => {
+                    depth += 1;
+                    if depth > MAX_DEPTH {
+                        return Err(HalError::InvalidArg);
+                    }
+                }
+                Token::End => depth = depth.checked_sub(1).ok_or(HalError::InvalidArg)?,
+                Token::Prop(..) => {
+                    if depth == 0 {
+                        return Err(HalError::InvalidArg);
+                    }
+                }
+                Token::Finish => break,
+            }
+        }
+        if depth != 0 {
+            return Err(HalError::InvalidArg);
+        }
+        Ok(view)
+    }
+
+    pub fn total_size(&self) -> usize {
+        self.bytes.len()
+    }
+
+    fn token(&self, off: &mut usize) -> Result<Token<'a>, HalError> {
+        loop {
+            if *off + 4 > self.struct_end {
+                return Err(HalError::InvalidArg);
+            }
+            let tag = be32(self.bytes, *off).ok_or(HalError::InvalidArg)?;
+            *off += 4;
+            match tag {
+                FDT_NOP => continue,
+                FDT_BEGIN_NODE => {
+                    let (name, next) = cstr(self.bytes, *off, self.struct_end).ok_or(HalError::InvalidArg)?;
+                    *off = next.next_multiple_of(4);
+                    return Ok(Token::Begin(name));
+                }
+                FDT_END_NODE => return Ok(Token::End),
+                FDT_PROP => {
+                    let len = be32(self.bytes, *off).ok_or(HalError::InvalidArg)? as usize;
+                    let name_off = be32(self.bytes, *off + 4).ok_or(HalError::InvalidArg)? as usize;
+                    let start = *off + 8;
+                    let end = start.checked_add(len).ok_or(HalError::InvalidArg)?;
+                    if end > self.struct_end {
+                        return Err(HalError::InvalidArg);
+                    }
+                    let name_at = self.strings_off.checked_add(name_off).ok_or(HalError::InvalidArg)?;
+                    let (name, _) = cstr(self.bytes, name_at, self.strings_end).ok_or(HalError::InvalidArg)?;
+                    *off = end.next_multiple_of(4);
+                    return Ok(Token::Prop(name, &self.bytes[start..end]));
+                }
+                FDT_END => return Ok(Token::Finish),
+                _ => return Err(HalError::InvalidArg),
+            }
+        }
+    }
+
+    /// Visits every node in tree order; returns the first one `visit` accepts.
+    pub fn find_node(&self, mut visit: impl FnMut(&DtbNode<'a>) -> bool) -> Option<DtbNode<'a>> {
+        let mut child_cells = [(2u32, 1u32); MAX_DEPTH + 1];
+        let mut names = [""; MAX_DEPTH + 1];
+        let mut off = self.struct_off;
+        let mut depth = 0usize;
+        loop {
+            match self.token(&mut off).ok()? {
+                Token::Begin(full) => {
+                    let (name, unit_addr) = full.split_once('@').unwrap_or((full, ""));
+                    let (addr_cells, size_cells) = if depth == 0 { (2, 1) } else { child_cells[depth - 1] };
+                    let parent = if depth == 0 { "" } else { names[depth - 1] };
+                    let node = DtbNode { name, unit_addr, depth, addr_cells, size_cells, parent, view: *self, props_off: off };
+                    child_cells[depth] = (
+                        node.prop("#address-cells").and_then(|p| p.as_u32()).unwrap_or(2),
+                        node.prop("#size-cells").and_then(|p| p.as_u32()).unwrap_or(1),
+                    );
+                    names[depth] = name;
+                    if visit(&node) {
+                        return Some(node);
+                    }
+                    depth += 1;
+                }
+                Token::End => depth = depth.checked_sub(1)?,
+                Token::Prop(..) => {}
+                Token::Finish => return None,
+            }
+        }
+    }
+
+    pub fn find_by_compatible(&self, compat: &str) -> Option<DtbNode<'a>> {
+        self.find_node(|n| n.is_compatible(compat))
+    }
+
+    /// Every `reg` range of every `device_type = "memory"` node. Returns how many were written.
+    pub fn collect_memory_regions(&self, out: &mut [DtbMemRegion]) -> usize {
+        let mut count = 0;
+        self.find_node(|n| {
+            if n.prop("device_type").and_then(|p| p.as_str()) == Some("memory") {
+                let mut i = 0;
+                while let Some((base, size)) = n.reg(i) {
+                    if count < out.len() {
+                        out[count] = DtbMemRegion { base, size };
+                        count += 1;
+                    }
+                    i += 1;
+                }
+            }
+            false
+        });
+        count
+    }
+
+    /// The MPIDR (`reg`) of every `device_type = "cpu"` node under `/cpus`.
+    pub fn collect_cpu_mpidrs(&self, out: &mut [u64]) -> usize {
+        let mut count = 0;
+        self.find_node(|n| {
+            if n.parent_name() == "cpus" && n.prop("device_type").and_then(|p| p.as_str()) == Some("cpu") {
+                let reg = n.prop("reg").and_then(|p| cells(p.value, 0, n.addr_cells));
+                if let (Some(mpidr), true) = (reg, count < out.len()) {
+                    out[count] = mpidr;
+                    count += 1;
+                }
+            }
+            false
+        });
+        count
+    }
+
+    /// The root node.
+    pub fn root(&self) -> Option<DtbNode<'a>> {
+        self.find_node(|n| n.depth == 0)
+    }
+
+    /// The first node at `depth` 1 named `name` (unit address ignored), e.g. `chosen`.
+    pub fn top_level(&self, name: &str) -> Option<DtbNode<'a>> {
+        self.find_node(|n| n.depth == 1 && n.name == name)
+    }
+
+    pub fn find_by_phandle(&self, phandle: u32) -> Option<DtbNode<'a>> {
+        self.find_node(|n| n.phandle() == Some(phandle))
+    }
+
+    /// Every `reg` range of every `device_type = "memory"` node, in tree order.
+    pub fn memory_regions(&self) -> DtbRegionList {
+        let mut list = DtbRegionList::default();
+        self.find_node(|n| {
+            if n.prop("device_type").and_then(|p| p.as_str()) == Some("memory") && n.is_enabled() {
+                let mut i = 0;
+                while let Some((base, size)) = n.reg(i) {
+                    list.push(DtbMemRegion { base, size });
+                    i += 1;
+                }
+            }
+            false
+        });
+        list
+    }
+
+    /// The `/memreserve/` block of the header, then every `reg` of the children of
+    /// `/reserved-memory` (`ramoops`, a TrustZone `no-map` carve-out, a boot logo, ...). Empty
+    /// (zero-size) entries are skipped.
+    pub fn reserved_regions(&self) -> DtbRegionList {
+        let mut list = DtbRegionList::default();
+        if let Some(mut off) = be32(self.bytes, 16).map(|v| v as usize) {
+            // Entries of two big-endian u64s up to a (0, 0) terminator, before the structure block.
+            while off + 16 <= self.struct_off {
+                let (Some(base), Some(size)) = (cells(self.bytes, off, 2), cells(self.bytes, off + 8, 2)) else { break };
+                if base == 0 && size == 0 {
+                    break;
+                }
+                list.push(DtbMemRegion { base, size });
+                off += 16;
+            }
+        }
+        self.find_node(|n| {
+            if n.depth == 2 && n.parent_name() == "reserved-memory" && n.is_enabled() {
+                let mut i = 0;
+                while let Some((base, size)) = n.reg(i) {
+                    list.push(DtbMemRegion { base, size });
+                    i += 1;
+                }
+            }
+            false
+        });
+        list
+    }
+
+    /// Memory the kernel may hand out: `memory_regions` minus `reserved_regions` minus `extra`
+    /// (the kernel image, the tree itself, an initrd, fixed firmware carve-outs).
+    pub fn usable_memory(&self, extra: &[DtbMemRegion]) -> DtbRegionList {
+        let mut list = self.memory_regions();
+        for cut in self.reserved_regions().as_slice().iter().chain(extra) {
+            subtract_range(&mut list, *cut);
+        }
+        list
+    }
+
+    /// The root `compatible` list, most specific board first (`"rigol,dho900", "rockchip,rk3399"`).
+    pub fn all_compatibles(&self) -> DtbStrIter<'a> {
+        let value = self.root().and_then(|r| r.prop("compatible")).map_or(&[][..], |p| p.value);
+        DtbStrIter { rest: value }
+    }
+
+    /// The root `compatible` list holds `compat`.
+    pub fn machine_is(&self, compat: &str) -> bool {
+        self.all_compatibles().any(|c| c == compat)
+    }
+
+    /// `/chosen/bootargs`.
+    pub fn chosen_bootargs(&self) -> Option<&'a str> {
+        self.top_level("chosen")?.prop("bootargs")?.as_str()
+    }
+
+    /// `/chosen/stdout-path` up to its `:options`.
+    pub fn chosen_stdout_path(&self) -> Option<&'a str> {
+        let path = self.top_level("chosen")?.prop("stdout-path")?.as_str()?;
+        Some(path.split_once(':').map_or(path, |(p, _)| p))
+    }
+
+    /// `/chosen/linux,initrd-start` .. `linux,initrd-end` as (start, end), when both are there
+    /// and the range is not empty.
+    pub fn chosen_initrd(&self) -> Option<(u64, u64)> {
+        let chosen = self.top_level("chosen")?;
+        let start = chosen.prop("linux,initrd-start")?.as_u64()?;
+        let end = chosen.prop("linux,initrd-end")?.as_u64()?;
+        (end > start).then_some((start, end))
+    }
+
+    /// `#interrupt-cells` of `node`'s interrupt parent: its own `interrupt-parent`, else the
+    /// root's. 3 (the GIC's) when neither names a controller that says.
+    pub fn interrupt_cells(&self, node: &DtbNode<'a>) -> u32 {
+        let parent = node.prop("interrupt-parent").or_else(|| self.root().and_then(|r| r.prop("interrupt-parent")));
+        parent
+            .and_then(|p| p.as_u32())
+            .and_then(|ph| self.find_by_phandle(ph))
+            .and_then(|ic| ic.prop("#interrupt-cells"))
+            .and_then(|p| p.as_u32())
+            .filter(|&c| (1..=4).contains(&c))
+            .unwrap_or(3)
+    }
+
+    /// The interrupt specifiers of `node`, decoded with its interrupt parent's cell count.
+    pub fn interrupts(&self, node: &DtbNode<'a>) -> DtbIrqIter<'a> {
+        node.interrupts_with_cells(self.interrupt_cells(node))
+    }
+
+    pub fn find_simple_framebuffer(&self) -> Option<DtbFramebuffer> {
+        let node = self.find_by_compatible("simple-framebuffer")?;
+        let (phys_base, reg_size) = node.reg(0)?;
+        let width = node.prop("width")?.as_u32()?;
+        let height = node.prop("height")?.as_u32()?;
+        let stride_bytes = node.prop("stride")?.as_u32()?;
+        let format = match node.prop("format")?.as_str()? {
+            "a8r8g8b8" | "x8r8g8b8" => PixelFormat::Bgrx8888, // little-endian words: B, G, R, X in memory
+            "a8b8g8r8" | "x8b8g8r8" => PixelFormat::Rgbx8888,
+            _ => PixelFormat::Unknown,
+        };
+        let size = if reg_size != 0 { reg_size } else { u64::from(stride_bytes) * u64::from(height) };
+        Some(DtbFramebuffer { phys_base, size, width, height, stride_bytes, format })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::vec::Vec;
+
+    #[derive(Default)]
+    struct FdtBuilder {
+        structs: Vec<u8>,
+        strings: Vec<u8>,
+        /// `/memreserve/` entries.
+        rsv: Vec<(u64, u64)>,
+    }
+
+    impl FdtBuilder {
+        fn pad(&mut self) {
+            while self.structs.len() % 4 != 0 {
+                self.structs.push(0);
+            }
+        }
+        fn begin(&mut self, name: &str) -> &mut Self {
+            self.structs.extend_from_slice(&FDT_BEGIN_NODE.to_be_bytes());
+            self.structs.extend_from_slice(name.as_bytes());
+            self.structs.push(0);
+            self.pad();
+            self
+        }
+        fn end(&mut self) -> &mut Self {
+            self.structs.extend_from_slice(&FDT_END_NODE.to_be_bytes());
+            self
+        }
+        fn prop(&mut self, name: &str, value: &[u8]) -> &mut Self {
+            let name_off = self.strings.len() as u32;
+            self.strings.extend_from_slice(name.as_bytes());
+            self.strings.push(0);
+            self.structs.extend_from_slice(&FDT_PROP.to_be_bytes());
+            self.structs.extend_from_slice(&(value.len() as u32).to_be_bytes());
+            self.structs.extend_from_slice(&name_off.to_be_bytes());
+            self.structs.extend_from_slice(value);
+            self.pad();
+            self
+        }
+        fn cells(&mut self, name: &str, values: &[u32]) -> &mut Self {
+            let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_be_bytes()).collect();
+            self.prop(name, &bytes)
+        }
+        fn text(&mut self, name: &str, value: &str) -> &mut Self {
+            let mut bytes = value.as_bytes().to_vec();
+            bytes.push(0);
+            self.prop(name, &bytes)
+        }
+        fn nop(&mut self) -> &mut Self {
+            self.structs.extend_from_slice(&FDT_NOP.to_be_bytes());
+            self
+        }
+        fn finish(&mut self) -> Vec<u8> {
+            self.structs.extend_from_slice(&FDT_END.to_be_bytes());
+            let rsv_len = (self.rsv.len() + 1) * 16;
+            let struct_off = 40 + rsv_len; // header + the memory reservation block and its terminator
+            let strings_off = struct_off + self.structs.len();
+            let total = strings_off + self.strings.len();
+            let header = [
+                FDT_MAGIC,
+                total as u32,
+                struct_off as u32,
+                strings_off as u32,
+                40,
+                17,
+                16,
+                0,
+                self.strings.len() as u32,
+                self.structs.len() as u32,
+            ];
+            let mut out: Vec<u8> = header.iter().flat_map(|v| v.to_be_bytes()).collect();
+            for &(base, size) in &self.rsv {
+                out.extend_from_slice(&base.to_be_bytes());
+                out.extend_from_slice(&size.to_be_bytes());
+            }
+            out.extend_from_slice(&[0; 16]);
+            out.extend_from_slice(&self.structs);
+            out.extend_from_slice(&self.strings);
+            out
+        }
+    }
+
+    fn cpus(b: &mut FdtBuilder, addr_cells: u32, mpidrs: &[u64]) {
+        b.begin("cpus").cells("#address-cells", &[addr_cells]).cells("#size-cells", &[0]);
+        for &m in mpidrs {
+            b.begin(&std::format!("cpu@{m:x}")).text("device_type", "cpu");
+            if addr_cells == 2 {
+                b.cells("reg", &[(m >> 32) as u32, m as u32]);
+            } else {
+                b.cells("reg", &[m as u32]);
+            }
+            b.end();
+        }
+        b.end();
+    }
+
+    fn qemu_virt() -> Vec<u8> {
+        let mut b = FdtBuilder::default();
+        b.begin("").cells("#address-cells", &[2]).cells("#size-cells", &[2]).text("compatible", "linux,dummy-virt");
+        b.begin("memory@40000000").text("device_type", "memory").cells("reg", &[0, 0x4000_0000, 0, 0x2000_0000]).end();
+        cpus(&mut b, 1, &[0, 1]);
+        b.begin("intc@8000000").prop("compatible", b"arm,gic-v3\0").cells("reg", &[0, 0x0800_0000, 0, 0x1_0000]).end();
+        b.end();
+        b.finish()
+    }
+
+    fn pi5() -> Vec<u8> {
+        let mut b = FdtBuilder::default();
+        b.begin("").cells("#address-cells", &[2]).cells("#size-cells", &[1]).prop("compatible", b"raspberrypi,5-model-b\0brcm,bcm2712\0");
+        b.begin("memory@0").text("device_type", "memory").cells("reg", &[0, 0, 0x3FC0_0000, 0, 0x4000_0000, 0xC000_0000]).end();
+        cpus(&mut b, 1, &[0x000, 0x100, 0x200, 0x300]);
+        b.begin("soc").cells("#address-cells", &[2]).cells("#size-cells", &[2]);
+        b.nop();
+        b.begin("interrupt-controller@107fff9000")
+            .prop("compatible", b"arm,gic-400\0")
+            .cells("reg", &[0x10, 0x7FFF_9000, 0, 0x1000, 0x10, 0x7FFF_A000, 0, 0x2000])
+            .end();
+        b.end();
+        b.begin("chosen").cells("#address-cells", &[2]).cells("#size-cells", &[1]);
+        b.begin("framebuffer@3e000000")
+            .text("compatible", "simple-framebuffer")
+            .cells("reg", &[0, 0x3E00_0000, 0x007E_9000])
+            .cells("width", &[1920])
+            .cells("height", &[1080])
+            .cells("stride", &[7680])
+            .text("format", "a8r8g8b8")
+            .end();
+        b.end();
+        b.end();
+        b.finish()
+    }
+
+    fn apple() -> Vec<u8> {
+        let mut b = FdtBuilder::default();
+        b.begin("").cells("#address-cells", &[2]).cells("#size-cells", &[2]).prop("compatible", b"apple,j413\0apple,t8112\0apple,arm-platform\0");
+        b.begin("memory@800000000").text("device_type", "memory").cells("reg", &[8, 0, 2, 0]).end();
+        cpus(&mut b, 2, &[0x0, 0x1, 0x10100, 0x10101]);
+        b.begin("soc").cells("#address-cells", &[2]).cells("#size-cells", &[2]);
+        b.begin("interrupt-controller@23b0c0000").prop("compatible", b"apple,t8112-aic\0apple,aic2\0").cells("reg", &[2, 0x3B0C_0000, 0, 0x8000]).end();
+        b.end();
+        b.end();
+        b.finish()
+    }
+
+    #[test]
+    fn dtb_parses_qemu_virt_pi5_gic400_and_apple_aic() {
+        // QEMU virt: one memory range, two CPUs, GICv3.
+        let blob = qemu_virt();
+        let dtb = DtbView::parse(&blob).ok().expect("qemu virt blob parses");
+        assert_eq!(dtb.total_size(), blob.len());
+        let mut mem = [DtbMemRegion::default(); 4];
+        assert_eq!(dtb.collect_memory_regions(&mut mem), 1);
+        assert_eq!(mem[0], DtbMemRegion { base: 0x4000_0000, size: 0x2000_0000 });
+        let mut mpidrs = [0u64; 8];
+        assert_eq!(dtb.collect_cpu_mpidrs(&mut mpidrs), 2);
+        assert_eq!(&mpidrs[..2], &[0, 1]);
+        let gic = dtb.find_by_compatible("arm,gic-v3").expect("GICv3 node");
+        assert_eq!((gic.name, gic.unit_addr), ("intc", "8000000"));
+        assert_eq!(gic.reg(0), Some((0x0800_0000, 0x1_0000)));
+        assert!(dtb.find_by_compatible("arm,gic-400").is_none());
+        assert!(dtb.find_simple_framebuffer().is_none());
+
+        // Raspberry Pi 5: two memory ranges (2+1 cells), four A76 MPIDRs, GIC-400 below /soc
+        // (2+2 cells there), simple-framebuffer below /chosen.
+        let blob = pi5();
+        let dtb = DtbView::parse(&blob).ok().expect("pi 5 blob parses");
+        assert_eq!(dtb.collect_memory_regions(&mut mem), 2);
+        assert_eq!(mem[0], DtbMemRegion { base: 0, size: 0x3FC0_0000 });
+        assert_eq!(mem[1], DtbMemRegion { base: 0x4000_0000, size: 0xC000_0000 });
+        assert_eq!(dtb.collect_cpu_mpidrs(&mut mpidrs), 4);
+        assert_eq!(&mpidrs[..4], &[0x000, 0x100, 0x200, 0x300]);
+        let gic = dtb.find_by_compatible("arm,gic-400").expect("GIC-400 node");
+        assert_eq!(gic.parent_name(), "soc");
+        assert_eq!(gic.reg(0), Some((0x10_7FFF_9000, 0x1000)), "distributor");
+        assert_eq!(gic.reg(1), Some((0x10_7FFF_A000, 0x2000)), "CPU interface");
+        assert_eq!(gic.reg(2), None);
+        assert!(dtb.find_by_compatible("brcm,bcm2712").is_some(), "a later entry of a compatible list matches");
+        assert_eq!(
+            dtb.find_simple_framebuffer(),
+            Some(DtbFramebuffer { phys_base: 0x3E00_0000, size: 0x007E_9000, width: 1920, height: 1080, stride_bytes: 7680, format: PixelFormat::Bgrx8888 })
+        );
+
+        // Apple Silicon (m1n1): memory above 32 GiB, two-cell MPIDRs with cluster bits, AIC2.
+        let blob = apple();
+        let dtb = DtbView::parse(&blob).ok().expect("apple blob parses");
+        assert_eq!(dtb.collect_memory_regions(&mut mem), 1);
+        assert_eq!(mem[0], DtbMemRegion { base: 0x8_0000_0000, size: 0x2_0000_0000 });
+        assert_eq!(dtb.collect_cpu_mpidrs(&mut mpidrs), 4);
+        assert_eq!(&mpidrs[..4], &[0x0, 0x1, 0x10100, 0x10101]);
+        let aic = dtb.find_by_compatible("apple,aic2").expect("AIC2 node");
+        assert_eq!(aic.reg(0), Some((0x2_3B0C_0000, 0x8000)));
+        assert!(dtb.find_by_compatible("apple,aic").is_none(), "compatible strings match whole, not by prefix");
+        let mut two = [0u64; 2];
+        assert_eq!(dtb.collect_cpu_mpidrs(&mut two), 2, "a short output slice is filled, not overrun");
+
+        // Malformed blobs are refused: bad magic, every truncation, a block that never ends.
+        let mut bad = blob.clone();
+        bad[0] ^= 0xFF;
+        assert!(DtbView::parse(&bad).is_err(), "bad magic");
+        for cut in [0, 3, 39, 60, blob.len() / 2, blob.len() - 1] {
+            assert!(DtbView::parse(&blob[..cut]).is_err(), "truncated to {cut} bytes");
+        }
+        let mut bad = blob.clone();
+        let struct_size = u32::from_be_bytes([blob[36], blob[37], blob[38], blob[39]]);
+        bad[36..40].copy_from_slice(&(struct_size - 8).to_be_bytes());
+        assert!(DtbView::parse(&bad).is_err(), "a structure block cut before FDT_END");
+    }
+
+    /// The Rigol DHO900 (RK3399) as its loader hands it over: two banks around the TrustZone
+    /// carve-out, `ramoops`, a zero-size boot-logo node, a `/memreserve/` entry, six CPUs in two
+    /// clusters, GICv3 with phandle-resolved `#interrupt-cells`, `/chosen` with bootargs and an
+    /// initrd, and `reg-names`.
+    fn rk3399_dho900() -> Vec<u8> {
+        let mut b = FdtBuilder { rsv: std::vec![(0x0400_0000, 0x1000)], ..FdtBuilder::default() };
+        b.begin("")
+            .cells("#address-cells", &[2])
+            .cells("#size-cells", &[2])
+            .prop("compatible", b"rigol,dho900\0rockchip,rk3399\0")
+            .cells("interrupt-parent", &[1]);
+        b.begin("chosen")
+            .text("bootargs", "earlycon=uart8250,mmio32,0xff1a0000 console=ttyS2,115200n8")
+            .text("stdout-path", "serial2:115200n8")
+            .cells("linux,initrd-start", &[0x04BF_0000])
+            .cells("linux,initrd-end", &[0, 0x04CF_0000])
+            .end();
+        b.begin("memory").text("device_type", "memory").cells("reg", &[0, 0x0020_0000, 0, 0x0820_0000, 0, 0x0A20_0000, 0, 0xEDE0_0000]).end();
+        b.begin("reserved-memory").cells("#address-cells", &[2]).cells("#size-cells", &[2]).prop("ranges", &[]);
+        b.begin("drm-logo@0").text("compatible", "rockchip,drm-logo").cells("reg", &[0, 0, 0, 0]).end();
+        b.begin("ramoops@110000").text("compatible", "ramoops").cells("reg", &[0, 0x0011_0000, 0, 0x000E_0000]).end();
+        b.begin("trust-os@8400000").cells("reg", &[0, 0x0840_0000, 0, 0x01E0_0000]).prop("no-map", &[]).end();
+        b.end();
+        cpus(&mut b, 2, &[0x000, 0x001, 0x002, 0x003, 0x100, 0x101]);
+        b.begin("timer").text("compatible", "arm,armv8-timer").cells("interrupts", &[1, 13, 8, 0, 1, 14, 8, 0, 1, 11, 8, 0, 1, 10, 8, 0]).end();
+        b.begin("pcie@f8000000")
+            .text("compatible", "rockchip,rk3399-pcie")
+            .cells("reg", &[0, 0xF800_0000, 0, 0x0200_0000, 0, 0xFD00_0000, 0, 0x0100_0000])
+            .prop("reg-names", b"axi-base\0apb-base\0")
+            .cells("interrupts", &[0, 49, 4, 0, 0, 50, 4, 0, 0, 51, 4, 0])
+            .text("status", "okay")
+            .end();
+        b.begin("serial@ff1a0000")
+            .prop("compatible", b"rockchip,rk3399-uart\0snps,dw-apb-uart\0")
+            .cells("reg", &[0, 0xFF1A_0000, 0, 0x100])
+            .cells("interrupts", &[0, 100, 4, 0])
+            .cells("reg-shift", &[2])
+            .end();
+        b.begin("serial@ff190000").prop("compatible", b"rockchip,rk3399-uart\0snps,dw-apb-uart\0").cells("reg", &[0, 0xFF19_0000, 0, 0x100]).text("status", "disabled").end();
+        b.begin("interrupt-controller@fee00000")
+            .text("compatible", "arm,gic-v3")
+            .cells("#interrupt-cells", &[4])
+            .prop("interrupt-controller", &[])
+            .cells("reg", &[0, 0xFEE0_0000, 0, 0x1_0000, 0, 0xFEF0_0000, 0, 0xC_0000, 0, 0xFFF0_0000, 0, 0x1_0000])
+            .cells("interrupts", &[1, 9, 4, 0])
+            .cells("phandle", &[1])
+            .end();
+        b.end();
+        b.finish()
+    }
+
+    #[test]
+    fn dtb_rk3399_dho900_memory_map_reserved_compatibles_chosen_and_interrupts() {
+        let blob = rk3399_dho900();
+        let dtb = DtbView::parse(&blob).ok().expect("DHO900 blob parses");
+
+        // Two banks: the TrustZone hole 0x0840_0000..0x0a20_0000 sits between them.
+        let mem = dtb.memory_regions();
+        assert_eq!(mem.as_slice(), &[DtbMemRegion { base: 0x0020_0000, size: 0x0820_0000 }, DtbMemRegion { base: 0x0A20_0000, size: 0xEDE0_0000 }], "memory banks");
+        assert_eq!(mem.as_slice()[0].base + mem.as_slice()[0].size, 0x0840_0000, "bank 0 ends where TrustZone starts");
+        assert_eq!(mem.total_bytes(), 0x0820_0000 + 0xEDE0_0000, "memory total");
+
+        // /memreserve/ first, then /reserved-memory in tree order; the zero-size logo is skipped.
+        let rsv = dtb.reserved_regions();
+        assert_eq!(
+            rsv.as_slice(),
+            &[
+                DtbMemRegion { base: 0x0400_0000, size: 0x1000 },
+                DtbMemRegion { base: 0x0011_0000, size: 0x000E_0000 },
+                DtbMemRegion { base: 0x0840_0000, size: 0x01E0_0000 },
+            ],
+            "reserved regions"
+        );
+
+        // Usable: the banks minus the /memreserve/ page minus a kernel image at 0x0028_0000.
+        let kernel = DtbMemRegion { base: 0x0028_0000, size: 0x0010_0000 };
+        let usable = dtb.usable_memory(&[kernel]);
+        assert_eq!(
+            usable.as_slice(),
+            &[
+                DtbMemRegion { base: 0x0020_0000, size: 0x0008_0000 },
+                DtbMemRegion { base: 0x0038_0000, size: 0x0400_0000 - 0x0038_0000 },
+                DtbMemRegion { base: 0x0400_1000, size: 0x0840_0000 - 0x0400_1000 },
+                DtbMemRegion { base: 0x0A20_0000, size: 0xEDE0_0000 },
+            ],
+            "usable memory splits around the kernel and the reserved page"
+        );
+        for r in usable.as_slice() {
+            let end = r.base + r.size;
+            assert!(end <= 0x0840_0000 || r.base >= 0x0A20_0000, "no usable range overlaps TrustZone: {r:?}");
+            assert!(r.base >= 0x001F_0000, "no usable range overlaps ramoops: {r:?}");
+        }
+
+        // Root compatibles, most specific first.
+        let compats: Vec<&str> = dtb.all_compatibles().collect();
+        assert_eq!(compats, ["rigol,dho900", "rockchip,rk3399"], "root compatibles");
+        assert!(dtb.machine_is("rockchip,rk3399") && !dtb.machine_is("rockchip,rk3588"), "machine_is matches whole strings");
+
+        // /chosen.
+        assert_eq!(dtb.chosen_bootargs(), Some("earlycon=uart8250,mmio32,0xff1a0000 console=ttyS2,115200n8"), "bootargs");
+        assert_eq!(dtb.chosen_stdout_path(), Some("serial2"), "stdout-path without options");
+        assert_eq!(dtb.chosen_initrd(), Some((0x04BF_0000, 0x04CF_0000)), "initrd from a 1-cell start and a 2-cell end");
+
+        // CPUs: two clusters, the A72s at Aff1 = 1.
+        let mut mpidrs = [0u64; 8];
+        assert_eq!(dtb.collect_cpu_mpidrs(&mut mpidrs), 6, "six cores");
+        assert_eq!(&mpidrs[..6], &[0x000, 0x001, 0x002, 0x003, 0x100, 0x101], "MPIDRs");
+
+        // GICv3, and interrupts decoded with the 4 cells the GIC node declares.
+        let gic = dtb.find_by_compatible("arm,gic-v3").expect("GICv3");
+        assert_eq!(gic.reg(0), Some((0xFEE0_0000, 0x1_0000)), "GICD");
+        assert_eq!(gic.reg(1), Some((0xFEF0_0000, 0xC_0000)), "GICR: six 128 KiB frames");
+        assert_eq!(gic.phandle(), Some(1), "phandle");
+        let uart = dtb.find_node(|n| n.name == "serial" && n.unit_addr == "ff1a0000").expect("uart2");
+        assert_eq!(dtb.interrupt_cells(&uart), 4, "cells from the root's interrupt-parent");
+        let irqs: Vec<DtbIrqSpec> = dtb.interrupts(&uart).collect();
+        assert_eq!(irqs.len(), 1, "one uart interrupt");
+        assert_eq!(irqs[0].gic_intid(), Some(132), "SPI 100 is GIC id 132");
+        assert_eq!(irqs[0].gic_flags(), Some(4), "level high");
+        let timer = dtb.find_by_compatible("arm,armv8-timer").expect("timer");
+        let ids: Vec<u32> = dtb.interrupts(&timer).filter_map(|s| s.gic_intid()).collect();
+        assert_eq!(ids, [29, 30, 27, 26], "secure, non-secure physical (30), virtual and hypervisor PPIs");
+        assert_eq!(timer.interrupts_with_cells(3).count(), 5, "a wrong cell count gives different specifiers");
+        assert!(uart.is_enabled(), "no status means enabled");
+        let uart1 = dtb.find_node(|n| n.name == "serial" && n.unit_addr == "ff190000").expect("uart1");
+        assert!(!uart1.is_enabled(), "status = disabled");
+        assert_eq!(dtb.interrupts(&uart1).count(), 0, "no interrupts property: no specifiers");
+
+        // reg-names.
+        let pcie = dtb.find_by_compatible("rockchip,rk3399-pcie").expect("pcie");
+        assert_eq!(pcie.reg_by_name("apb-base"), Some((0xFD00_0000, 0x0100_0000)), "apb-base");
+        assert_eq!(pcie.reg_by_name("axi-base"), Some((0xF800_0000, 0x0200_0000)), "axi-base");
+        assert_eq!(pcie.reg_by_name("missing"), None, "unknown reg name");
+        let ids: Vec<u32> = dtb.interrupts(&pcie).filter_map(|s| s.gic_intid()).collect();
+        assert_eq!(ids, [81, 82, 83], "pcie SPIs");
+
+        // A region list that overflows says so.
+        let mut list = DtbRegionList::default();
+        for i in 0..DTB_MAX_REGIONS as u64 + 3 {
+            list.push(DtbMemRegion { base: i << 20, size: 1 << 20 });
+        }
+        assert_eq!((list.len(), list.dropped), (DTB_MAX_REGIONS, 3), "overflow is counted");
+    }
+}

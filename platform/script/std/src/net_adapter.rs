@@ -1,7 +1,7 @@
 //! Caller-side adapters: the caller owns NetworkResponse and its Rust-layout
 //! storage. Every VM/std access below uses the one C-shaped operation contract.
-use crate::makepad_network::{NetworkResponse, WsMessage};
-use crate::makepad_network::runtime_handle::{NetworkResponseKind as K, NetworkResponseView};
+use crate::makepad_network_api::{NetworkResponse, WsMessage};
+use crate::makepad_network_api::runtime_handle::{NetworkResponseKind as K, NetworkResponseView};
 use crate::net::ScriptNetworkEvent;
 use crate::net_values::*;
 use crate::ScriptVmCall;
@@ -89,7 +89,7 @@ pub fn dispatch_network_response(host: &mut ScriptHostContext, response: &Networ
 #[inline(always)]
 pub fn http_server_headers_value(
     vm: &mut ScriptVm,
-    headers: &crate::makepad_network::utils::HttpServerHeaders,
+    headers: &crate::makepad_network_api::NetworkHttpServerHeaders,
 ) -> ScriptValue {
     let view = headers.view();
     let builder = ScriptHttpServerHeadersValue::begin(vm, &view);

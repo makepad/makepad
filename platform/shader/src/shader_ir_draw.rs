@@ -2368,6 +2368,407 @@ pub fn build_metal_entries(output: &ShaderOutput, ir: &mut IrModule, types: &imp
     info
 }
 
+/// The attribute addresses of a SASS stage program: the position at `SASS_ATTR_POSITION`,
+/// generic lanes from `SASS_ATTR_GENERIC` (four to an attribute), the instance id word.
+pub const SASS_ATTR_POSITION: u32 = 0x70;
+pub const SASS_ATTR_GENERIC: u32 = 0x80;
+pub const SASS_ATTR_INSTANCE_ID: u32 = 0x2f8;
+/// Vertex attributes (of four lanes) a SASS vertex program can read.
+pub const SASS_MAX_ATTRIBUTES: usize = 32;
+/// Generic lanes the vertex stage can hand to the fragment stage.
+pub const SASS_MAX_VARYING_LANES: usize = 128;
+/// Colour targets a SASS fragment program can write.
+pub const SASS_MAX_TARGETS: usize = 8;
+
+/// How a lane travels from the vertex to the fragment stage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SassInterp {
+    #[default]
+    Perspective,
+    /// Linear in window space: the position words.
+    ScreenLinear,
+    /// Uninterpolated (the provoking vertex's word): instance fields the fragment reads.
+    Flat,
+}
+
+/// One 32-bit lane of a SASS draw: flat component `comp` of IR global `global` at attribute
+/// address `addr` (a fragment output: `16 * target + 4 * lane`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SassLane {
+    pub global: GlobalId,
+    pub comp: u32,
+    pub addr: u32,
+    pub interp: SassInterp,
+}
+
+/// A uniform of `ShaderOutput::io` in constant bank 0: `words` tight 32-bit words at byte
+/// `offset`, the value's flat components in order (a matrix column by column, a struct field
+/// by field).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SassUniform {
+    pub io: usize,
+    pub global: GlobalId,
+    pub offset: u32,
+    pub words: u32,
+}
+
+/// A texture of `ShaderOutput::io`: the bank-0 word at byte `offset` holds its handle (the
+/// texture header's pool index in bits 19:0, the sampler's from bit 20); `sampler` is the
+/// one sampler of `ShaderOutput::samplers` the shader reads it with (None: never sampled).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SassTexture {
+    pub io: usize,
+    pub global: GlobalId,
+    pub offset: u32,
+    pub sampler: Option<u32>,
+}
+
+/// A field of the vertex or of the instance record: `words` 32-bit words from word `offset`,
+/// for the vertex buffer or instance field `io` of `ShaderOutput::io`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SassField {
+    pub io: usize,
+    pub offset: usize,
+    pub words: usize,
+}
+
+/// What a SASS pipeline needs beyond the IR: the two entries, where every lane of their
+/// inputs and outputs lives, and the layout of constant bank 0.
+#[derive(Clone, Debug, Default)]
+pub struct SassDrawInfo {
+    pub vertex: FuncId,
+    pub fragment: FuncId,
+    /// Words of one vertex (stream 0, stepped per vertex) and of one instance record (stream
+    /// 1, stepped per instance). Attribute `a` is words `4a..4a+4` of the vertex; the
+    /// instance record's attributes follow the vertex's.
+    pub geometry_words: usize,
+    pub instance_words: usize,
+    /// The fields of the vertex and of the instance record, in record order.
+    pub geometry: Vec<SassField>,
+    pub instance: Vec<SassField>,
+    pub vs_in: Vec<SassLane>,
+    pub varyings: Vec<SassLane>,
+    pub fs_out: Vec<SassLane>,
+    pub uniforms: Vec<SassUniform>,
+    pub textures: Vec<SassTexture>,
+    /// Textures a stage reads the size of (`tex.size()`): (index into `textures`, bank-0 byte
+    /// offset of its two f32 words, width then height).
+    pub tex_sizes: Vec<(u32, u32)>,
+    /// Bytes of constant bank 0: the uniforms, then the texture handles, then the sizes.
+    pub cbuf0_bytes: u32,
+}
+
+/// 32-bit words of a value of `ty` as the SASS lowering flattens it.
+fn sass_flat_words(ir: &IrModule, ty: TyId) -> usize {
+    match ir.get(ty) {
+        IrTy::Array(elem, n) => *n as usize * sass_flat_words(ir, *elem),
+        IrTy::Struct(s) => ir.structs[*s as usize].fields.iter().map(|f| sass_flat_words(ir, f.ty)).sum(),
+        // Column-major: word `rows * c + r` is column c, row r.
+        IrTy::Mat(cols, rows) => usize::from(*cols) * usize::from(*rows),
+        _ => ir.lanes(ty).max(1) as usize,
+    }
+}
+
+/// Appends the SASS draw entries `vertex_main` / `fragment_main` (MakepadOS's bare-metal 3D
+/// path, `makepad_os_nv_sass::compile_draw`) and says where their globals live.
+///
+/// The entries have no parameters, no entry I/O and no `return`: everything crosses a stage
+/// boundary through a global the stage compiler places by `SassDrawInfo`. The vertex is
+/// stream 0 and the instance record stream 1, both as tight words read through attribute
+/// lanes (`_mp_geom`, `_mp_inst`) and rebuilt as on Metal; the position is `vertex_pos`,
+/// written as the shader left it (the pass's viewport decides the target's orientation).
+/// Varyings travel as f32 lanes (`_mp_varyings`, perspective-correct), the instance fields
+/// the fragment stage reads as uninterpolated words (`_mp_flat`), so a fragment sees exactly
+/// the record's values. `fragment_position()` is the fragment's own position words. Uniforms
+/// (the draw's, the scope's and the uniform buffers) are read in place from constant bank 0.
+///
+/// Refused: more than 32 attributes or 128 varying lanes, a fragment depth output, a colour
+/// output that is not f32 lanes, a texture read through two samplers, and the instance index
+/// in the fragment stage.
+pub fn build_sass_entries(output: &ShaderOutput, ir: &mut IrModule, types: &impl crate::shader_types::ShaderTypes) -> Result<SassDrawInfo, String> {
+    // The single-view entries read pass matrices directly from DrawPassUniforms.
+    // Include helper functions: the stock quad reads its matrices in a vertex helper.
+    for fi in 0..ir.functions.len() {
+        let mut block_expr = None;
+        for ei in 0..ir.functions[fi].exprs.len() {
+            let ExprKind::PassMatrix(which) = ir.functions[fi].exprs[ei].kind else { continue };
+            let name = crate::shader_ir_text::pass_matrix_name(which);
+            let (global, field, ty) = uniform_field(ir, types, output, id!(draw_pass), LiveId::from_str(name))
+                .ok_or_else(|| format!("SASS pass matrix {which:?} requires draw_pass.{name}"))?;
+            let block_ty = ir.globals[global as usize].ty;
+            let f = &mut ir.functions[fi];
+            let base = *block_expr.get_or_insert_with(|| f.expr(ExprKind::Global(global), block_ty));
+            if f.exprs[ei].ty != ty {
+                return Err(format!("SASS pass matrix {which:?} differs in type from draw_pass.{name}"));
+            }
+            f.exprs[ei].kind = ExprKind::Field(base, field);
+        }
+    }
+    let mut info = SassDrawInfo::default();
+    let mut geometry = Vec::new();
+    let mut offset = 0;
+    for (i, io) in output.io.iter().enumerate() {
+        if let ShaderIoKind::VertexBuffer = io.kind {
+            let slots = field_slots(&types.type_data(io.ty).ty, true);
+            geometry.push(RecField { io: i, pod: io.ty, slots, offset });
+            offset += slots;
+        }
+    }
+    info.geometry_words = record_end(&geometry);
+    let mut instance = Vec::new();
+    let mut offset = 0;
+    for rust in [false, true] {
+        for (i, io) in output.io.iter().enumerate() {
+            let wanted = match io.kind {
+                ShaderIoKind::DynInstance => !rust,
+                ShaderIoKind::RustInstance => rust,
+                _ => false,
+            };
+            if wanted {
+                if let Some(lane) = io.instance_lane {
+                    let slots = field_slots(&types.type_data(io.ty).ty, true);
+                    instance.push(RecField { io: i, pod: io.ty, slots, offset: lane });
+                    offset = offset.max(lane + slots);
+                } else {
+                    push_field(types, &mut instance, i, io.ty, true, &mut offset);
+                }
+            }
+        }
+    }
+    info.instance_words = instance.iter().map(|f| f.offset + f.slots).max().unwrap_or(0);
+    let fields = |record: &[RecField]| record.iter().map(|f| SassField { io: f.io, offset: f.offset, words: f.slots }).collect();
+    (info.geometry, info.instance) = (fields(&geometry), fields(&instance));
+    let geometry_attrs = info.geometry_words.div_ceil(4);
+    let attrs = geometry_attrs + info.instance_words.div_ceil(4);
+    if attrs > SASS_MAX_ATTRIBUTES {
+        return Err(format!("a draw of {attrs} vertex attributes ({} vertex words, {} instance words): {SASS_MAX_ATTRIBUTES} at most", info.geometry_words, info.instance_words));
+    }
+    if output.io.iter().any(|io| io.kind.fragment_depth().is_some()) {
+        return Err("a fragment depth output is not supported on SASS".into());
+    }
+    let (frag_instance, flat_words) = fragment_instance_fields(output, ir, &instance);
+    let mut varyings = Vec::new();
+    let mut offset = 0;
+    for (i, io) in output.io.iter().enumerate() {
+        if let ShaderIoKind::Varying = io.kind {
+            push_field(types, &mut varyings, i, io.ty, false, &mut offset);
+        }
+    }
+    let varying_lanes = record_end(&varyings);
+    let flat_base = varying_lanes.div_ceil(4) * 4;
+    if flat_base + flat_words > SASS_MAX_VARYING_LANES {
+        return Err(format!("a draw of {varying_lanes} varying lanes and {flat_words} instance words for the fragment stage: {SASS_MAX_VARYING_LANES} lanes at most"));
+    }
+
+    let mut io_globals = Vec::new();
+    for i in 0..output.io.len() {
+        io_globals.push(io_global(types, output, ir, i));
+    }
+    let lane_array = |ir: &mut IrModule, kind: IrGlobalKind, name: LiveId, elem: TyId, n: usize| {
+        if n == 0 {
+            return None;
+        }
+        let ty = ir.ty(IrTy::Array(elem, n as u32));
+        Some(ir.global(kind, name, ty))
+    };
+    let geom_buffer = lane_array(ir, IrGlobalKind::InstanceBuffer, id!(_mp_geom), TY_U32, info.geometry_words);
+    let inst_buffer = lane_array(ir, IrGlobalKind::InstanceBuffer, id!(_mp_inst), TY_U32, info.instance_words);
+    let varying_buffer = lane_array(ir, IrGlobalKind::Io(IrIo::Varying), id!(_mp_varyings), TY_F32, varying_lanes);
+    let flat_buffer = lane_array(ir, IrGlobalKind::Io(IrIo::Varying), id!(_mp_flat), TY_U32, flat_words);
+    let iid = ir.global(IrGlobalKind::InstanceIndex, id!(_mp_instance_index), TY_U32);
+    let vec4 = ir.vec_ty(4, IrScalar::F32);
+    let vtx_pos = ir.global(IrGlobalKind::VertexPosition, id!(vertex_pos), vec4);
+    let vertex_fn = ir.function_by_name("io_vertex");
+    let fragment_fn = ir.function_by_name("io_fragment");
+    if let Some(f) = fragment_fn {
+        let funcs = ir.reachable(f);
+        if ir.globals_used(&funcs).get(iid as usize).copied().unwrap_or(false) {
+            return Err("the instance index in the fragment stage is not supported on SASS".into());
+        }
+    }
+    let vertex_ret_vec4 = vertex_fn.map(|f| ir.functions[f as usize].ret == vec4).unwrap_or(false);
+    // Word `k` of a lane array, as an expression of `b`.
+    fn word(b: &mut Bld, buf: GlobalId, k: usize, ty: TyId) -> ExprId {
+        let arr = b.glob(buf);
+        let kk = b.u32(k as u32);
+        b.e(ExprKind::Index(arr, kk), ty)
+    }
+
+    let mut b = Bld { f: IrFunction::new("vertex_main".to_string(), TY_VOID), m: ir };
+    let mut instance_words = Vec::new();
+    for (buf, fields, stride, per_instance) in [(geom_buffer, &geometry, info.geometry_words, false), (inst_buffer, &instance, info.instance_words, true)] {
+        let Some(buf) = buf else { continue };
+        let mut words = Vec::new();
+        for k in 0..stride {
+            words.push(word(&mut b, buf, k, TY_U32));
+        }
+        for f in fields.iter() {
+            let Some(g) = io_globals[f.io] else { continue };
+            let inline = ShaderTypeInline { id: f.pod, data: types.type_data(f.pod).clone() };
+            let mut at = f.offset;
+            let v = b.reconstruct(types, &inline, Source::Word, &words, &mut at);
+            let place = b.glob(g);
+            b.assign(place, v);
+        }
+        if per_instance {
+            instance_words = words;
+        }
+    }
+    let zero = b.f32(0.0);
+    let one = b.f32(1.0);
+    let init = b.e(ExprKind::Construct(vec![zero, zero, zero, one]), vec4);
+    let g = b.glob(vtx_pos);
+    b.assign(g, init);
+    if let Some(vf) = vertex_fn {
+        if vertex_ret_vec4 {
+            let call = b.e(ExprKind::Call(vf, Vec::new()), vec4);
+            let g = b.glob(vtx_pos);
+            b.assign(g, call);
+        } else {
+            let call = b.e(ExprKind::Call(vf, Vec::new()), TY_VOID);
+            b.f.body.push(Stmt::Expr(call));
+        }
+    }
+    if let Some(buf) = varying_buffer {
+        for f in &varyings {
+            let Some(g) = io_globals[f.io] else { continue };
+            let inline = ShaderTypeInline { id: f.pod, data: types.type_data(f.pod).clone() };
+            let v = b.glob(g);
+            let mut lanes = Vec::new();
+            b.flatten(types, &inline, v, &mut lanes);
+            for s in 0..f.slots {
+                let src = match lanes.get(s) {
+                    Some(e) => *e,
+                    None => b.f32(0.0),
+                };
+                let dst = word(&mut b, buf, f.offset + s, TY_F32);
+                b.assign(dst, src);
+            }
+        }
+    }
+    if let Some(buf) = flat_buffer {
+        for (f, record_offset) in &frag_instance {
+            for s in 0..f.slots {
+                let src = match instance_words.get(record_offset + s) {
+                    Some(e) => *e,
+                    None => b.u32(0),
+                };
+                let dst = word(&mut b, buf, f.offset + s, TY_U32);
+                b.assign(dst, src);
+            }
+        }
+    }
+    let vertex_main = b.f;
+    info.vertex = ir.functions.len() as FuncId;
+    ir.functions.push(vertex_main);
+
+    let mut b = Bld { f: IrFunction::new("fragment_main".to_string(), TY_VOID), m: ir };
+    if let Some(buf) = varying_buffer {
+        let mut lanes = Vec::new();
+        for k in 0..varying_lanes {
+            lanes.push(word(&mut b, buf, k, TY_F32));
+        }
+        for f in &varyings {
+            let Some(g) = io_globals[f.io] else { continue };
+            let inline = ShaderTypeInline { id: f.pod, data: types.type_data(f.pod).clone() };
+            let mut at = f.offset;
+            let v = b.reconstruct(types, &inline, Source::Numeric, &lanes, &mut at);
+            let place = b.glob(g);
+            b.assign(place, v);
+        }
+    }
+    if let Some(buf) = flat_buffer {
+        let mut words = Vec::new();
+        for k in 0..flat_words {
+            words.push(word(&mut b, buf, k, TY_U32));
+        }
+        for (f, _) in &frag_instance {
+            let Some(g) = io_globals[f.io] else { continue };
+            let inline = ShaderTypeInline { id: f.pod, data: types.type_data(f.pod).clone() };
+            let mut at = f.offset;
+            let v = b.reconstruct(types, &inline, Source::Word, &words, &mut at);
+            let place = b.glob(g);
+            b.assign(place, v);
+        }
+    }
+    if let Some(ff) = fragment_fn {
+        let call = b.e(ExprKind::Call(ff, Vec::new()), TY_VOID);
+        b.f.body.push(Stmt::Expr(call));
+    }
+    linear_light_output(&mut b, types, output, &io_globals);
+    let fragment_main = b.f;
+    info.fragment = ir.functions.len() as FuncId;
+    ir.functions.push(fragment_main);
+
+    // Where the lanes live.
+    let generic = |lane: usize| SASS_ATTR_GENERIC + 4 * lane as u32;
+    let lanes = |global: GlobalId, n: usize, first: u32, interp: SassInterp| (0..n as u32).map(move |c| SassLane { global, comp: c, addr: first + 4 * c, interp });
+    if let Some(g) = geom_buffer {
+        info.vs_in.extend(lanes(g, info.geometry_words, generic(0), SassInterp::Flat));
+    }
+    if let Some(g) = inst_buffer {
+        info.vs_in.extend(lanes(g, info.instance_words, generic(4 * geometry_attrs), SassInterp::Flat));
+    }
+    info.vs_in.push(SassLane { global: iid, comp: 0, addr: SASS_ATTR_INSTANCE_ID, interp: SassInterp::Flat });
+    info.varyings.extend(lanes(vtx_pos, 4, SASS_ATTR_POSITION, SassInterp::ScreenLinear));
+    if let Some(g) = varying_buffer {
+        info.varyings.extend(lanes(g, varying_lanes, generic(0), SassInterp::Perspective));
+    }
+    if let Some(g) = flat_buffer {
+        info.varyings.extend(lanes(g, flat_words, generic(flat_base), SassInterp::Flat));
+    }
+    for (i, io) in output.io.iter().enumerate() {
+        let Some(g) = io_globals[i] else { continue };
+        let ty = ir.globals[g as usize].ty;
+        match io.kind {
+            ShaderIoKind::FragmentPosition => info.varyings.extend(lanes(g, 4, SASS_ATTR_POSITION, SassInterp::ScreenLinear)),
+            ShaderIoKind::FragmentOutput(target) => {
+                let n = ir.lanes(ty) as usize;
+                if n == 0 || ir.scalar_of(ty) != Some(IrScalar::F32) || usize::from(target) >= SASS_MAX_TARGETS {
+                    return Err(format!("colour output {target} of {:?}: f32 lanes of targets 0..{SASS_MAX_TARGETS} only", ir.get(ty)));
+                }
+                info.fs_out.extend(lanes(g, n, 16 * u32::from(target), SassInterp::Flat));
+            }
+            ShaderIoKind::Uniform | ShaderIoKind::ScopeUniform | ShaderIoKind::UniformBuffer => {
+                let words = sass_flat_words(ir, ty) as u32;
+                info.uniforms.push(SassUniform { io: i, global: g, offset: info.cbuf0_bytes, words });
+                info.cbuf0_bytes += 4 * words;
+            }
+            _ => {}
+        }
+    }
+    for (i, io) in output.io.iter().enumerate() {
+        let (ShaderIoKind::Texture(_), Some(g)) = (&io.kind, io_globals[i]) else { continue };
+        let mut sampler = None;
+        for f in &ir.functions {
+            for e in &f.exprs {
+                let ExprKind::Sample(s) = &e.kind else { continue };
+                if !matches!(f.exprs[s.tex as usize].kind, ExprKind::Global(t) if t == g) {
+                    continue;
+                }
+                if sampler.is_some_and(|old| old != s.sampler) {
+                    return Err(format!("texture `{}` is read through two samplers: one a texture on SASS", io.name));
+                }
+                sampler = Some(s.sampler);
+            }
+        }
+        info.textures.push(SassTexture { io: i, global: g, offset: info.cbuf0_bytes, sampler });
+        info.cbuf0_bytes += 4;
+    }
+    // The textures either stage reads the size of: the ISA has no size query, so the sizes
+    // travel as two f32 words each after the handles.
+    for (k, t) in info.textures.iter().enumerate() {
+        let sized = ir.functions.iter().any(|f| {
+            f.exprs.iter().any(|e| matches!(e.kind, ExprKind::TexSize(x) if matches!(f.exprs[x as usize].kind, ExprKind::Global(g) if g == t.global)))
+        });
+        if sized {
+            info.tex_sizes.push((k as u32, info.cbuf0_bytes));
+            info.cbuf0_bytes += 8;
+        }
+    }
+    Ok(info)
+}
+
 impl IrModule {
     /// The draw owner's uniform block, shared by backend entry points and host packers.
     pub fn draw_uniform_block(&mut self, types: &impl crate::shader_types::ShaderTypes, output: &ShaderOutput) -> (TyId, Vec<usize>) {

@@ -1,0 +1,23 @@
+# Standalone workspace: the pure-Rust ShaderIR -> NVIDIA SASS compiler of MakepadOS (Blackwell
+# SM120 first). The library has no unsafe code and no outside crates; the live GPU tests and the
+# calibration probe load the driver's libcuda.so.1 at run time, as a test oracle only.
+[workspace]
+
+[package]
+name = "makepad-os-nv-sass"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Pure-Rust ShaderIR -> NVIDIA SASS (Blackwell SM120) compiler for MakepadOS"
+publish = false
+
+[lib]
+name = "makepad_os_nv_sass"
+path = "src/lib.rs"
+
+[dependencies]
+makepad-shader = { path = "../../../platform/shader" }
+makepad-os-core = { path = "../core" }
+
+[dev-dependencies]
+makepad-script = { path = "../../../platform/script" }

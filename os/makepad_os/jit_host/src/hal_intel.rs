@@ -1,0 +1,1856 @@
+//! Hardware Intel Gen12 / Xe-LP / Xe-HPG / Xe-LPG / Xe2 backend for `makepad-hal` on MakepadOS.
+//!
+//! Drives Intel Tiger/Rocket/Alder/Raptor Lake (`Gen12XeLp`), Arc Alchemist (`XeHpg`),
+//! Meteor/Arrow Lake (`XeLpg`), Lunar Lake / Panther Lake (`Xe2Lpg`), and Arc Battlemage (`Xe2Hpg`)
+//! directly via `makepad_os_intel::IntelDevice` (Forcewake, `GMD_ID`, BAR0 GGTT + 4-level 48-bit
+//! PPGTT with strict GPU W^X, `RCS0`/`BCS0`/`CCS0` rings + Execlists/GuC CTB, `XY_FAST_COLOR_BLT`,
+//! `3DSTATE_*` + `3DPRIMITIVE`, and Intel Display Pipe A..D atomic `PLANE_SURF` VSync flips)
+//! and `makepad_os_intel_isa` (`MKPINT1` compiled 128-bit EU/XVE draw shaders).
+//!
+//! Zero software rasterizer: every pass and draw call executes on Intel GPU hardware (or
+//! `makepad_os_intel::mock_hw::MockIntelHw` in host integration tests).
+
+use makepad_hal::buffers::{self, CmdView, PipelineBlob};
+use makepad_hal::exec::{self, Gpu, LentState, PipeStatus, SubmittedFrame};
+use makepad_hal::lease::Lease;
+use makepad_hal::ledger::Kind;
+use makepad_hal::session::{BufferObj, LentRef, Session, TextureObj, World};
+use makepad_hal::types::*;
+use makepad_hal::{Backend, BackendCtx, FastMap, Hal, Pixels};
+use makepad_os_core::abi::{
+    KernelPalTable, PciDeviceDesc, PixelFormat, VirtioInputEvent, DMA_FLAG_CACHE_WC, EV_ABS,
+    EV_KEY, EV_REL, EV_SYN,
+};
+use makepad_os_core::drv::{Clock, Mmio};
+use makepad_os_core::pci::{
+    PCI_CLASS_DISPLAY, PCI_CMD_BUS_MASTER, PCI_CMD_MEM_SPACE, PCI_COMMAND, PCI_VENDOR_INTEL,
+};
+use makepad_os_intel::dev::IntelDevice;
+use makepad_os_intel::eng3d::{
+    BlendMode, ColorTargetFormat, DrawMode, IndexType, IntelDrawCall, IntelStageCode,
+    RenderSurfaceState, RenderTarget, SamplerState, TexFormat, VertexBufferDesc, Viewport,
+    UBO_ALIGN,
+};
+use makepad_os_intel::gtt::{PteFlags, PAGE_SIZE};
+use makepad_os_intel::pci::{lookup_profile, IntelGpuGen};
+use makepad_os_intel::{GpuAlloc, GpuBuf};
+use makepad_os_intel_isa::binary::{block, BankCopy, IntelDrawBinary};
+use makepad_os_intel_isa::isa::IntelArch;
+use makepad_os_intel_isa::lower::InterpMode;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Required alignment for HAL uniform stream slices (uploaded at `UBO_ALIGN = 256`).
+const UNIFORM_ALIGN: u32 = 16;
+
+/// Target display pacing interval (~60 Hz fallback when VSync wait is disabled).
+const DISPLAY_PERIOD_NS: u64 = 16_666_667;
+
+/// Initial size of the reusable GPU uniform arena for per-frame `cbuf0` banks.
+const CBUF_ARENA_INIT: usize = 64 * 1024;
+
+// Verify HAL uniform slot ordering matches `IntelDrawBinary::block`.
+const _: () = assert!(block::PASS == 0);
+const _: () = assert!(block::DRAW_CALL == 1 + uniform_slot::DRAW_CALL as u16);
+const _: () = assert!(block::DRAW_LIST == 1 + uniform_slot::DRAW_LIST as u16);
+const _: () = assert!(block::DYN == 1 + uniform_slot::DYN as u16);
+const _: () = assert!(block::SCOPE == 1 + uniform_slot::SCOPE as u16);
+
+static FRAMES_SUBMITTED: AtomicU64 = AtomicU64::new(0);
+static DRAWS_SUBMITTED: AtomicU64 = AtomicU64::new(0);
+static FLIPS_SUBMITTED: AtomicU64 = AtomicU64::new(0);
+static SUBMIT_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IntelStats {
+    pub frames: u64,
+    pub draws: u64,
+    pub flips: u64,
+    pub errors: u64,
+}
+
+pub fn stats() -> IntelStats {
+    IntelStats {
+        frames: FRAMES_SUBMITTED.load(Ordering::Relaxed),
+        draws: DRAWS_SUBMITTED.load(Ordering::Relaxed),
+        flips: FLIPS_SUBMITTED.load(Ordering::Relaxed),
+        errors: SUBMIT_ERRORS.load(Ordering::Relaxed),
+    }
+}
+
+/// Map a detected [`IntelGpuGen`] to the target EU/XVE compiler ISA [`IntelArch`].
+pub const fn arch_for_gen(gen: IntelGpuGen) -> IntelArch {
+    match gen {
+        IntelGpuGen::Gen12XeLp => IntelArch::Gen12XeLp,
+        IntelGpuGen::XeHpg | IntelGpuGen::XeLpg => IntelArch::XeHpg,
+        IntelGpuGen::Xe2Lpg | IntelGpuGen::Xe2Hpg => IntelArch::Xe2,
+    }
+}
+
+#[inline]
+fn dma_barrier() {
+    core::sync::atomic::fence(Ordering::SeqCst);
+}
+
+/// Bounds-checked volatile MMIO window over a kernel-mapped PCIe BAR sub-range
+/// (BAR0 lower MMIO registers or BAR0 upper 64-bit GGTT PTE array).
+#[derive(Clone, Copy)]
+pub struct PalPciBarMmio {
+    base_va: u64,
+    size: u64,
+}
+
+impl PalPciBarMmio {
+    pub const fn new(base_va: u64, size: u64) -> Self {
+        Self { base_va, size }
+    }
+}
+
+impl Mmio for PalPciBarMmio {
+    fn r8(&self, off: u32) -> u8 {
+        if u64::from(off) + 1 > self.size {
+            return u8::MAX;
+        }
+        // SAFETY: `base_va..base_va + size` is a kernel-mapped PCIe BAR slice; bounds checked above.
+        unsafe { ((self.base_va + u64::from(off)) as *const u8).read_volatile() }
+    }
+
+    fn r16(&self, off: u32) -> u16 {
+        if u64::from(off) + 2 > self.size {
+            return u16::MAX;
+        }
+        // SAFETY: `base_va..base_va + size` is a kernel-mapped PCIe BAR slice; bounds checked above.
+        unsafe { ((self.base_va + u64::from(off)) as *const u16).read_volatile() }
+    }
+
+    fn r32(&self, off: u32) -> u32 {
+        if u64::from(off) + 4 > self.size {
+            return u32::MAX;
+        }
+        // SAFETY: `base_va..base_va + size` is a kernel-mapped PCIe BAR slice; bounds checked above.
+        unsafe { ((self.base_va + u64::from(off)) as *const u32).read_volatile() }
+    }
+
+    fn r64(&self, off: u32) -> u64 {
+        if u64::from(off) + 8 > self.size {
+            return u64::MAX;
+        }
+        // SAFETY: Single 64-bit QWORD read (GGTT 64-bit PTE access); bounds checked above.
+        unsafe { ((self.base_va + u64::from(off)) as *const u64).read_volatile() }
+    }
+
+    fn w8(&self, off: u32, v: u8) {
+        if u64::from(off) + 1 > self.size {
+            return;
+        }
+        // SAFETY: `base_va..base_va + size` is a kernel-mapped PCIe BAR slice; bounds checked above.
+        unsafe { ((self.base_va + u64::from(off)) as *mut u8).write_volatile(v) }
+    }
+
+    fn w16(&self, off: u32, v: u16) {
+        if u64::from(off) + 2 > self.size {
+            return;
+        }
+        // SAFETY: `base_va..base_va + size` is a kernel-mapped PCIe BAR slice; bounds checked above.
+        unsafe { ((self.base_va + u64::from(off)) as *mut u16).write_volatile(v) }
+    }
+
+    fn w32(&self, off: u32, v: u32) {
+        if u64::from(off) + 4 > self.size {
+            return;
+        }
+        // SAFETY: `base_va..base_va + size` is a kernel-mapped PCIe BAR slice; bounds checked above.
+        unsafe { ((self.base_va + u64::from(off)) as *mut u32).write_volatile(v) }
+    }
+
+    fn w64(&self, off: u32, v: u64) {
+        if u64::from(off) + 8 > self.size {
+            return;
+        }
+        // SAFETY: Single 64-bit QWORD write for Intel GGTT PTE programming; bounds checked above.
+        unsafe { ((self.base_va + u64::from(off)) as *mut u64).write_volatile(v) }
+    }
+}
+
+/// Monotonic clock adapter backed by `KernelPalTable`.
+#[derive(Clone, Copy)]
+pub struct PalClock {
+    pal: &'static KernelPalTable,
+}
+
+impl PalClock {
+    pub const fn new(pal: &'static KernelPalTable) -> Self {
+        Self { pal }
+    }
+}
+
+impl Clock for PalClock {
+    fn now_ns(&self) -> u64 {
+        (self.pal.monotonic_ns)()
+    }
+
+    fn wait(&self, ns: u64) {
+        let start = (self.pal.monotonic_ns)();
+        while (self.pal.monotonic_ns)().wrapping_sub(start) < ns {
+            if ns >= 50_000 {
+                (self.pal.thread_yield)();
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+    }
+}
+
+/// Coherent DMA allocator (`KernelPalTable::dma_alloc`/`dma_free`) + optional WC BAR2 (`GMADR`/`LMEM`).
+pub struct PalIntelAlloc {
+    pal: &'static KernelPalTable,
+    lmem_va: u64,
+    lmem_len: u64,
+}
+
+impl PalIntelAlloc {
+    pub const fn new(pal: &'static KernelPalTable, lmem_va: u64, lmem_len: u64) -> Self {
+        Self { pal, lmem_va, lmem_len }
+    }
+}
+
+impl GpuAlloc for PalIntelAlloc {
+    fn alloc_gpu(&mut self, size: usize, align: usize) -> Option<GpuBuf> {
+        let align = align.max(PAGE_SIZE);
+        let bytes = size.max(PAGE_SIZE).next_multiple_of(align);
+        let mut va = 0u64;
+        let mut pa = 0u64;
+        let rc = (self.pal.dma_alloc)(bytes, DMA_FLAG_CACHE_WC, &mut va, &mut pa);
+        if rc != 0 || va == 0 || pa == 0 {
+            return None;
+        }
+        dma_barrier();
+        Some(GpuBuf { va, pa, len: bytes })
+    }
+
+    fn free_gpu(&mut self, buf: GpuBuf) {
+        if buf.va != 0 {
+            let _ = (self.pal.dma_free)(buf.va);
+        }
+    }
+
+    fn read_buf(&self, buf: &GpuBuf, offset: usize, dst: &mut [u8]) {
+        assert!(offset.checked_add(dst.len()).is_some_and(|end| end <= buf.len));
+        if dst.is_empty() {
+            return;
+        }
+        dma_barrier();
+        // SAFETY: `buf.va` is a valid kernel DMA mapping of `buf.len` bytes; bounds checked above.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (buf.va + offset as u64) as *const u8,
+                dst.as_mut_ptr(),
+                dst.len(),
+            );
+        }
+    }
+
+    fn write_buf(&mut self, buf: &GpuBuf, offset: usize, src: &[u8]) {
+        assert!(offset.checked_add(src.len()).is_some_and(|end| end <= buf.len));
+        if src.is_empty() {
+            return;
+        }
+        // SAFETY: `buf.va` is a valid kernel DMA mapping of `buf.len` bytes; bounds checked above.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                src.as_ptr(),
+                (buf.va + offset as u64) as *mut u8,
+                src.len(),
+            );
+        }
+        dma_barrier();
+    }
+
+    fn lmem_size(&self) -> u64 {
+        self.lmem_len
+    }
+
+    fn read_lmem(&self, offset: u64, dst: &mut [u8]) -> bool {
+        if self.lmem_va == 0 || self.lmem_len == 0 {
+            return false;
+        }
+        let Some(end) = offset.checked_add(dst.len() as u64) else {
+            return false;
+        };
+        if end > self.lmem_len {
+            return false;
+        }
+        if dst.is_empty() {
+            return true;
+        }
+        dma_barrier();
+        // SAFETY: `lmem_va..lmem_va + lmem_len` is a valid WC BAR2 mapping; bounds checked above.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (self.lmem_va + offset) as *const u8,
+                dst.as_mut_ptr(),
+                dst.len(),
+            );
+        }
+        true
+    }
+
+    fn write_lmem(&mut self, offset: u64, src: &[u8]) -> bool {
+        if self.lmem_va == 0 || self.lmem_len == 0 {
+            return false;
+        }
+        let Some(end) = offset.checked_add(src.len() as u64) else {
+            return false;
+        };
+        if end > self.lmem_len {
+            return false;
+        }
+        if src.is_empty() {
+            return true;
+        }
+        // SAFETY: `lmem_va..lmem_va + lmem_len` is a valid WC BAR2 mapping; bounds checked above.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                src.as_ptr(),
+                (self.lmem_va + offset) as *mut u8,
+                src.len(),
+            );
+        }
+        dma_barrier();
+        true
+    }
+}
+
+/// Non-blocking input event poller seam (live `pal.input_poll_events` or no-op in host tests).
+pub trait InputPoller: Send {
+    fn poll_events(&mut self, out: &mut [VirtioInputEvent]) -> usize;
+}
+
+pub struct PalInput {
+    pal: &'static KernelPalTable,
+}
+
+impl PalInput {
+    pub const fn new(pal: &'static KernelPalTable) -> Self {
+        Self { pal }
+    }
+}
+
+impl InputPoller for PalInput {
+    fn poll_events(&mut self, out: &mut [VirtioInputEvent]) -> usize {
+        if out.is_empty() {
+            return 0;
+        }
+        let n = (self.pal.input_poll_events)(out.as_mut_ptr(), out.len(), 0);
+        if n > 0 { n as usize } else { 0 }
+    }
+}
+
+#[allow(dead_code)]
+pub struct NoInput;
+
+impl InputPoller for NoInput {
+    fn poll_events(&mut self, _out: &mut [VirtioInputEvent]) -> usize {
+        0
+    }
+}
+
+/// Find the first Intel display controller (`vendor_id == 0x8086`, `class == 0x03`) reported by `pal`.
+pub fn find_intel_gpu(pal: &'static KernelPalTable) -> Option<(u32, PciDeviceDesc, IntelArch)> {
+    if pal.version < 4 {
+        return None;
+    }
+    let count = (pal.pci_device_count)();
+    for idx in 0..count {
+        let mut desc = PciDeviceDesc::default();
+        if (pal.pci_device_info)(idx, &mut desc) == 0
+            && desc.vendor_id == PCI_VENDOR_INTEL
+            && desc.class == PCI_CLASS_DISPLAY
+        {
+            let arch = lookup_profile(desc.device_id)
+                .map(|p| arch_for_gen(p.gen))
+                .unwrap_or(IntelArch::XeHpg);
+            return Some((idx, desc, arch));
+        }
+    }
+    None
+}
+
+/// Returns true if an Intel display controller (`0x8086`, PCI class `0x03`) is present on this machine.
+#[allow(dead_code)]
+pub fn has_intel_gpu(pal: &'static KernelPalTable) -> bool {
+    find_intel_gpu(pal).is_some()
+}
+
+/// Scanout framebuffer descriptor owned or borrowed by `IntelBackend`.
+#[derive(Clone, Copy, Debug)]
+pub struct FbTarget {
+    pub buf: GpuBuf,
+    /// 4 KiB-aligned GGTT scanout offset programmed into `PLANE_SURF_1` (`None` if unmapped).
+    pub ggtt_offset: Option<u32>,
+    pub width: u32,
+    pub height: u32,
+    pub stride_bytes: u32,
+    pub format: ColorTargetFormat,
+    /// True if allocated from `GpuAlloc` (freed on drop); false for the kernel's UEFI GOP `pal.fb`.
+    pub owned: bool,
+}
+
+impl FbTarget {
+    pub fn as_render_target(&self) -> RenderTarget {
+        RenderTarget {
+            gpu_va: self.buf.pa,
+            width: self.width,
+            height: self.height,
+            stride_bytes: self.stride_bytes,
+            format: self.format,
+        }
+    }
+}
+
+/// Scanout buffering policy for `IntelBackend`.
+#[derive(Clone, Copy, Debug)]
+pub enum ScanoutMode {
+    /// Single target (UEFI GOP safe handoff or offscreen surface).
+    Single(FbTarget),
+    /// Double-buffered tear-free Intel Display scanout: renders into backbuffer, then atomically flips `PLANE_SURF`.
+    DoubleBuffered {
+        bufs: [FbTarget; 2],
+        front_idx: usize,
+        wait_vsync: bool,
+    },
+}
+
+impl ScanoutMode {
+    pub fn front(&self) -> FbTarget {
+        match *self {
+            Self::Single(fb) => fb,
+            Self::DoubleBuffered { bufs, front_idx, .. } => bufs[front_idx],
+        }
+    }
+
+    pub fn back(&self) -> FbTarget {
+        match *self {
+            Self::Single(fb) => fb,
+            Self::DoubleBuffered { bufs, front_idx, .. } => bufs[front_idx ^ 1],
+        }
+    }
+}
+
+struct IntelTex {
+    w: u32,
+    h: u32,
+    format: u32,
+    intel_format: TexFormat,
+    bpp: u32,
+    stride: u32,
+    buf: GpuBuf,
+}
+
+struct IntelBuf {
+    size: u64,
+    buf: Option<GpuBuf>,
+    cpu: Option<Vec<u8>>,
+}
+
+struct IntelPipe {
+    bin: IntelDrawBinary,
+    copies: Vec<BankCopy>,
+    vs_buf: GpuBuf,
+    ps_buf: GpuBuf,
+    vs_stage: IntelStageCode,
+    ps_stage: IntelStageCode,
+    varying_count: u8,
+    varying_flat_mask: u32,
+    blend_flags: u32,
+    samplers: Vec<SamplerState>,
+}
+
+struct PreparedDraw {
+    vs_stage: IntelStageCode,
+    ps_stage: IntelStageCode,
+    vertex_count: u32,
+    instance_count: u32,
+    draw_start: u32,
+    index_buf: Option<(u64, IndexType, u32)>,
+    vertex_bufs: Vec<VertexBufferDesc>,
+    cbuf_slice: Option<(usize, usize)>,
+    textures: Vec<RenderSurfaceState>,
+    samplers: Vec<SamplerState>,
+    varying_count: u8,
+    varying_flat_mask: u32,
+    blend: BlendMode,
+    viewport: Viewport,
+}
+
+#[derive(Default)]
+struct PointerState {
+    x: f64,
+    y: f64,
+    buttons: u32,
+    dirty: bool,
+}
+
+/// Real hardware Intel Gen12 / Xe-LP / Xe-HPG / Xe-LPG / Xe2 `makepad_hal::Backend` + `exec::Gpu`.
+pub struct IntelBackend<M: Mmio + Send, G: Mmio + Send, A: GpuAlloc + Send, C: Clock + Send, I: InputPoller> {
+    dev: IntelDevice<M, G, A>,
+    clock: C,
+    input: I,
+    scanout: ScanoutMode,
+    dummy_tex: IntelTex,
+    cbuf_arena: GpuBuf,
+    mmu_dirty: bool,
+    textures: FastMap<(u32, Id), IntelTex>,
+    buffers: FastMap<(u32, Id), IntelBuf>,
+    pipelines: FastMap<(u32, Id), IntelPipe>,
+    pointer: PointerState,
+    next_display_tick: u64,
+    active_session: Option<u32>,
+    local_flips: u64,
+}
+
+pub type LiveIntelBackend =
+    IntelBackend<PalPciBarMmio, PalPciBarMmio, PalIntelAlloc, PalClock, PalInput>;
+
+impl LiveIntelBackend {
+    /// Initialize Intel GPU hardware over `KernelPalTable` PCIe BAR0 (`GTTMMADR`: lower half MMIO,
+    /// upper half 64-bit GGTT PTEs), optional BAR2 (`GMADR`/`LMEM` WC), and coherent DMA.
+    pub fn open_live(pal: &'static KernelPalTable) -> Result<Self, String> {
+        let (index, desc, _) = find_intel_gpu(pal)
+            .ok_or_else(|| "no Intel PCI display controller (0x8086) found".to_string())?;
+
+        // Enable PCI memory-space decoding and bus-master DMA.
+        let mut cmd_word = 0u32;
+        if (pal.pci_config_read32)(index, PCI_COMMAND, &mut cmd_word) == 0 {
+            let wanted = (cmd_word & 0xFFFF) | u32::from(PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER);
+            let _ = (pal.pci_config_write32)(index, PCI_COMMAND, wanted);
+        }
+
+        let map_bar = |bar: u8, wc: u32| -> Result<(u64, u64), String> {
+            let (mut va, mut size) = (0u64, 0u64);
+            let rc = (pal.pci_map_bar)(index, bar, wc, &mut va, &mut size);
+            if rc < 0 || va == 0 || size == 0 {
+                return Err(format!("Intel PCI BAR{bar} map failed (rc={rc})"));
+            }
+            Ok((va, size))
+        };
+
+        // BAR0 (`GTTMMADR`): uncached mapping split evenly into lower MMIO + upper GGTT PTEs.
+        let (bar0_va, bar0_size) = map_bar(0, 0)?;
+        if bar0_size < (2 << 20) {
+            return Err(format!("Intel BAR0 GTTMMADR too small ({bar0_size:#x})"));
+        }
+        let half = bar0_size / 2;
+        // BAR2 (`GMADR` / discrete `LMEM`): optional write-combining window.
+        let (lmem_va, lmem_size) = map_bar(2, 1).unwrap_or((0, 0));
+
+        let mmio = PalPciBarMmio::new(bar0_va, half);
+        let ggtt_mmio = PalPciBarMmio::new(bar0_va + half, half);
+        let clock = PalClock::new(pal);
+        let alloc = PalIntelAlloc::new(pal, lmem_va, lmem_size);
+
+        let mut dev = IntelDevice::init(mmio, ggtt_mmio, half, &clock, alloc, desc.device_id)
+            .map_err(|e| format!("Intel GPU {:04x}:{:04x} init failed: {e:?}", desc.vendor_id, desc.device_id))?;
+
+        // Safe UEFI GOP handoff: preserve active pipe/plane. Upgrade to double-buffered `PLANE_SURF`
+        // flipping only when active `PLANE_SURF_1` translates in GGTT to `pal.fb.phys_base`.
+        let scanout = if pal.fb.present != 0 && pal.fb.phys_base != 0 && pal.fb_va != 0 {
+            let width = pal.fb.width.max(1);
+            let height = pal.fb.height.max(1);
+            let stride_bytes = pal.fb.stride_pixels.max(width) * 4;
+            let len = (stride_bytes as usize) * (height as usize);
+            let format = match PixelFormat::from_u32(pal.fb.format) {
+                PixelFormat::Rgbx8888 => ColorTargetFormat::Rgba8888Linear,
+                _ => ColorTargetFormat::Bgra8888Linear,
+            };
+            // HARDWARE VERIFY: verify UEFI GOP `PLANE_SURF_1` GGTT PTE matches `pal.fb.phys_base`.
+            let gop_ggtt = dev.display.as_ref().and_then(|d| {
+                let off = d.state.primary_ggtt_offset;
+                let pa = dev.ggtt.translate(&dev.ggtt_mmio, off)?;
+                (pa == pal.fb.phys_base).then_some(off)
+            });
+            let gop_fb = FbTarget {
+                buf: GpuBuf { va: pal.fb_va, pa: pal.fb.phys_base, len },
+                ggtt_offset: gop_ggtt,
+                width,
+                height,
+                stride_bytes,
+                format,
+                owned: false,
+            };
+            if gop_ggtt.is_some() {
+                if let Some(back_buf) = dev.alloc.alloc_gpu(len, PAGE_SIZE) {
+                    if let Ok(back_ggtt) = dev.map_ggtt_for_scanout(back_buf.pa, len) {
+                        let back_fb = FbTarget {
+                            buf: back_buf,
+                            ggtt_offset: Some(back_ggtt),
+                            width,
+                            height,
+                            stride_bytes,
+                            format,
+                            owned: true,
+                        };
+                        ScanoutMode::DoubleBuffered {
+                            bufs: [gop_fb, back_fb],
+                            front_idx: 0,
+                            wait_vsync: true,
+                        }
+                    } else {
+                        dev.alloc.free_gpu(back_buf);
+                        ScanoutMode::Single(gop_fb)
+                    }
+                } else {
+                    ScanoutMode::Single(gop_fb)
+                }
+            } else {
+                ScanoutMode::Single(gop_fb)
+            }
+        } else {
+            let (width, height) = dev
+                .display
+                .as_ref()
+                .map(|d| (d.state.width.max(64), d.state.height.max(64)))
+                .unwrap_or((1280, 720));
+            let stride_bytes = (width * 4).next_multiple_of(64);
+            let len = (stride_bytes as usize) * (height as usize);
+            let buf_a = dev
+                .alloc
+                .alloc_gpu(len, PAGE_SIZE)
+                .ok_or("failed to allocate Intel primary framebuffer")?;
+            let ggtt_a = dev.map_ggtt_for_scanout(buf_a.pa, len).ok();
+            let fb_a = FbTarget {
+                buf: buf_a,
+                ggtt_offset: ggtt_a,
+                width,
+                height,
+                stride_bytes,
+                format: ColorTargetFormat::Bgra8888Linear,
+                owned: true,
+            };
+            if dev.display.is_some() && ggtt_a.is_some() {
+                if let Some(buf_b) = dev.alloc.alloc_gpu(len, PAGE_SIZE) {
+                    if let Ok(ggtt_b) = dev.map_ggtt_for_scanout(buf_b.pa, len) {
+                        let fb_b = FbTarget { buf: buf_b, ggtt_offset: Some(ggtt_b), ..fb_a };
+                        ScanoutMode::DoubleBuffered {
+                            bufs: [fb_a, fb_b],
+                            front_idx: 0,
+                            wait_vsync: true,
+                        }
+                    } else {
+                        dev.alloc.free_gpu(buf_b);
+                        ScanoutMode::Single(fb_a)
+                    }
+                } else {
+                    ScanoutMode::Single(fb_a)
+                }
+            } else {
+                ScanoutMode::Single(fb_a)
+            }
+        };
+
+        Self::from_device_with_scanout(dev, clock, PalInput::new(pal), scanout)
+    }
+
+    /// Register `LiveIntelBackend` under `backend_id::INTEL` on `hal` if an Intel PCI GPU is present.
+    /// Returns the detected [`IntelArch`] when registered so the caller can bind `dialect::INTEL_XE`.
+    pub fn register_if_present(hal: &Hal, pal: &'static KernelPalTable) -> Option<IntelArch> {
+        let (_, desc, arch) = find_intel_gpu(pal)?;
+        println!(
+            "[hal-intel] registering Intel GPU {:04x}:{:04x} (arch={arch:?}) on backend_id::INTEL",
+            desc.vendor_id, desc.device_id
+        );
+        hal.register_backend(
+            backend_id::INTEL,
+            Box::new(move |_ctx: &BackendCtx| {
+                let backend = LiveIntelBackend::open_live(pal)?;
+                Ok(Box::new(backend) as Box<dyn Backend>)
+            }),
+        );
+        Some(arch)
+    }
+}
+
+impl<M: Mmio + Send, G: Mmio + Send, A: GpuAlloc + Send, C: Clock + Send, I: InputPoller>
+    IntelBackend<M, G, A, C, I>
+{
+    /// Construct an `IntelBackend` around an already-initialized `IntelDevice` and single framebuffer.
+    #[allow(dead_code)]
+    pub fn from_device(
+        dev: IntelDevice<M, G, A>,
+        clock: C,
+        input: I,
+        fb: FbTarget,
+    ) -> Result<Self, String> {
+        Self::from_device_with_scanout(dev, clock, input, ScanoutMode::Single(fb))
+    }
+
+    /// Construct an `IntelBackend` with explicit double-buffered Intel Display scanout buffers.
+    #[allow(dead_code)]
+    pub fn from_device_double_buffered(
+        dev: IntelDevice<M, G, A>,
+        clock: C,
+        input: I,
+        front: FbTarget,
+        back: FbTarget,
+        wait_vsync: bool,
+    ) -> Result<Self, String> {
+        Self::from_device_with_scanout(
+            dev,
+            clock,
+            input,
+            ScanoutMode::DoubleBuffered { bufs: [front, back], front_idx: 0, wait_vsync },
+        )
+    }
+
+    /// Construct an `IntelBackend` around an initialized `IntelDevice` and [`ScanoutMode`].
+    pub fn from_device_with_scanout(
+        mut dev: IntelDevice<M, G, A>,
+        clock: C,
+        input: I,
+        mut scanout: ScanoutMode,
+    ) -> Result<Self, String> {
+        // Identity-map scanout buffer(s) in primary 4-level PPGTT and ensure GGTT offsets for flips.
+        match &mut scanout {
+            ScanoutMode::Single(fb) => {
+                dev.ppgtt
+                    .map_range_identity(&mut dev.alloc, fb.buf.pa, fb.buf.len, PteFlags::DMA_RW_WC)
+                    .map_err(|e| format!("Intel PPGTT map framebuffer failed: {e:?}"))?;
+                if fb.ggtt_offset.is_none() && fb.owned {
+                    fb.ggtt_offset = dev.map_ggtt_for_scanout(fb.buf.pa, fb.buf.len).ok();
+                }
+            }
+            ScanoutMode::DoubleBuffered { bufs, .. } => {
+                for fb in bufs.iter_mut() {
+                    dev.ppgtt
+                        .map_range_identity(
+                            &mut dev.alloc,
+                            fb.buf.pa,
+                            fb.buf.len,
+                            PteFlags::DMA_RW_WC,
+                        )
+                        .map_err(|e| format!("Intel PPGTT map scanout buffer failed: {e:?}"))?;
+                    if fb.ggtt_offset.is_none() {
+                        fb.ggtt_offset = Some(
+                            dev.map_ggtt_for_scanout(fb.buf.pa, fb.buf.len)
+                                .map_err(|e| format!("Intel GGTT map scanout failed: {e:?}"))?,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Allocate a 1x1 transparent zero dummy texture for unbound slots.
+        let dummy_buf = dev
+            .alloc
+            .alloc_gpu(PAGE_SIZE, PAGE_SIZE)
+            .ok_or("Intel dummy texture OOM")?;
+        dev.ppgtt
+            .map_buf_identity(&mut dev.alloc, &dummy_buf, PteFlags::DMA_RO)
+            .map_err(|e| format!("Intel PPGTT map dummy texture failed: {e:?}"))?;
+        let dummy_tex = IntelTex {
+            w: 1,
+            h: 1,
+            format: format::RGBA8,
+            intel_format: TexFormat::Rgba8Unorm,
+            bpp: 4,
+            stride: 64,
+            buf: dummy_buf,
+        };
+
+        // Allocate reusable per-frame uniform buffer arena (256-byte aligned `cbuf0` banks).
+        let cbuf_arena = dev
+            .alloc
+            .alloc_gpu(CBUF_ARENA_INIT, PAGE_SIZE)
+            .ok_or("Intel uniform arena OOM")?;
+        dev.ppgtt
+            .map_buf_identity(&mut dev.alloc, &cbuf_arena, PteFlags::DMA_RO)
+            .map_err(|e| format!("Intel PPGTT map uniform arena failed: {e:?}"))?;
+
+        dev.ppgtt
+            .flush_tlb(&dev.mmio, &clock, dev.profile.gen)
+            .map_err(|e| format!("Intel PPGTT TLB flush failed: {e:?}"))?;
+
+        Ok(Self {
+            dev,
+            clock,
+            input,
+            scanout,
+            dummy_tex,
+            cbuf_arena,
+            mmu_dirty: false,
+            textures: FastMap::default(),
+            buffers: FastMap::default(),
+            pipelines: FastMap::default(),
+            pointer: PointerState::default(),
+            next_display_tick: 0,
+            active_session: None,
+            local_flips: 0,
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn device(&self) -> &IntelDevice<M, G, A> {
+        &self.dev
+    }
+
+    #[allow(dead_code)]
+    pub fn flip_count(&self) -> u64 {
+        self.local_flips
+    }
+
+    #[allow(dead_code)]
+    pub fn current_front_pa(&self) -> u64 {
+        self.scanout.front().buf.pa
+    }
+
+    fn flush_mmu_if_dirty(&mut self) {
+        if self.mmu_dirty {
+            let _ = self
+                .dev
+                .ppgtt
+                .flush_tlb(&self.dev.mmio, &self.clock, self.dev.profile.gen);
+            self.mmu_dirty = false;
+        }
+    }
+
+    fn ensure_cbuf_capacity(&mut self, required: usize) -> Result<(), String> {
+        if required <= self.cbuf_arena.len {
+            return Ok(());
+        }
+        let new_len = required.next_power_of_two().max(PAGE_SIZE);
+        let new_buf = self
+            .dev
+            .alloc
+            .alloc_gpu(new_len, PAGE_SIZE)
+            .ok_or("Intel uniform arena resize OOM")?;
+        self.dev
+            .ppgtt
+            .map_buf_identity(&mut self.dev.alloc, &new_buf, PteFlags::DMA_RO)
+            .map_err(|e| format!("Intel uniform arena PPGTT map failed: {e:?}"))?;
+        if self.cbuf_arena.len > 0 {
+            let mut prev = vec![0u8; self.cbuf_arena.len];
+            self.dev.alloc.read_buf(&self.cbuf_arena, 0, &mut prev);
+            self.dev.alloc.write_buf(&new_buf, 0, &prev);
+        }
+        let old = core::mem::replace(&mut self.cbuf_arena, new_buf);
+        self.dev.alloc.free_gpu(old);
+        self.mmu_dirty = true;
+        Ok(())
+    }
+
+    fn present_window_frame(&mut self) {
+        match &mut self.scanout {
+            ScanoutMode::DoubleBuffered { bufs, front_idx, wait_vsync } => {
+                let back_idx = *front_idx ^ 1;
+                if self.dev.display.is_some() {
+                    if let Some(back_ggtt) = bufs[back_idx].ggtt_offset {
+                        match self.dev.flip_scanout(&self.clock, back_ggtt, *wait_vsync) {
+                            Ok(_) => {
+                                *front_idx = back_idx;
+                                self.local_flips += 1;
+                                FLIPS_SUBMITTED.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(e) => {
+                                SUBMIT_ERRORS.fetch_add(1, Ordering::Relaxed);
+                                eprintln!("[hal-intel] Display PLANE_SURF flip error: {e:?}");
+                            }
+                        }
+                    } else {
+                        *front_idx = back_idx;
+                        self.local_flips += 1;
+                        FLIPS_SUBMITTED.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else {
+                    *front_idx = back_idx;
+                    self.local_flips += 1;
+                    FLIPS_SUBMITTED.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            ScanoutMode::Single(fb) => {
+                if self.dev.display.is_some() {
+                    if let Some(ggtt_off) = fb.ggtt_offset {
+                        if self.dev.flip_scanout(&self.clock, ggtt_off, false).is_ok() {
+                            self.local_flips += 1;
+                            FLIPS_SUBMITTED.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn read_fb_rgba(&self) -> Pixels {
+        let fb = self.scanout.front();
+        let w = fb.width;
+        let h = fb.height;
+        let stride = fb.stride_bytes as usize;
+        let mut raw = vec![0u8; stride * (h as usize)];
+        self.dev.alloc.read_buf(&fb.buf, 0, &mut raw);
+        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        for y in 0..h as usize {
+            let src_row = &raw[y * stride..y * stride + (w as usize) * 4];
+            let dst_row = &mut rgba[y * (w as usize) * 4..(y + 1) * (w as usize) * 4];
+            match fb.format {
+                ColorTargetFormat::Rgba8888Linear => dst_row.copy_from_slice(src_row),
+                ColorTargetFormat::Bgra8888Linear => {
+                    for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                        d[0] = s[2];
+                        d[1] = s[1];
+                        d[2] = s[0];
+                        d[3] = s[3];
+                    }
+                }
+                ColorTargetFormat::Xrgb8888Linear => {
+                    for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                        d[0] = s[2];
+                        d[1] = s[1];
+                        d[2] = s[0];
+                        d[3] = 255;
+                    }
+                }
+            }
+        }
+        Pixels { w, h, rgba }
+    }
+
+    fn drain_input(&mut self, world: &mut World, sid: u32) {
+        let mut evs = [VirtioInputEvent::default(); 64];
+        let count = self.input.poll_events(&mut evs);
+        if count == 0 {
+            return;
+        }
+        let target_sid = self.active_session.unwrap_or(sid);
+        let Some(s) = world.session_mut(target_sid) else { return };
+        let Some(win) = s
+            .windows
+            .keys_of(target_sid)
+            .into_iter()
+            .find(|&id| {
+                s.windows
+                    .get(target_sid, id)
+                    .is_ok_and(|w| w.val.kind & 0xff != window_kind::BADGE)
+            })
+        else {
+            return;
+        };
+
+        let fb = self.scanout.front();
+        let max_x = f64::from(fb.width.saturating_sub(1));
+        let max_y = f64::from(fb.height.saturating_sub(1));
+        let now = self.clock.now_ns();
+        s.events.set_time(now);
+
+        const REL_X: u16 = 0;
+        const REL_Y: u16 = 1;
+        const ABS_X: u16 = 0;
+        const ABS_Y: u16 = 1;
+        const BTN_LEFT: u16 = 0x110;
+        const BTN_RIGHT: u16 = 0x111;
+        const BTN_MIDDLE: u16 = 0x112;
+        const SYN_REPORT: u16 = 0;
+
+        for ev in &evs[..count] {
+            match ev.event_type {
+                EV_REL => match ev.code {
+                    REL_X => {
+                        self.pointer.x = (self.pointer.x + f64::from(ev.value)).clamp(0.0, max_x);
+                        self.pointer.dirty = true;
+                    }
+                    REL_Y => {
+                        self.pointer.y = (self.pointer.y + f64::from(ev.value)).clamp(0.0, max_y);
+                        self.pointer.dirty = true;
+                    }
+                    _ => {}
+                },
+                EV_ABS => match ev.code {
+                    ABS_X => {
+                        self.pointer.x = f64::from(ev.value.max(0)).clamp(0.0, max_x);
+                        self.pointer.dirty = true;
+                    }
+                    ABS_Y => {
+                        self.pointer.y = f64::from(ev.value.max(0)).clamp(0.0, max_y);
+                        self.pointer.dirty = true;
+                    }
+                    _ => {}
+                },
+                EV_KEY => {
+                    let btn = match ev.code {
+                        BTN_LEFT => Some(0u32),
+                        BTN_RIGHT => Some(1u32),
+                        BTN_MIDDLE => Some(2u32),
+                        _ => None,
+                    };
+                    if let Some(b) = btn {
+                        let down = ev.value != 0;
+                        if down {
+                            self.pointer.buttons |= 1 << b;
+                            s.events.mouse_down(win, self.pointer.x, self.pointer.y, b, 0);
+                        } else {
+                            self.pointer.buttons &= !(1 << b);
+                            s.events.mouse_up(win, self.pointer.x, self.pointer.y, b, 0);
+                        }
+                    }
+                }
+                EV_SYN if ev.code == SYN_REPORT => {
+                    if self.pointer.dirty {
+                        s.events.mouse_move(win, self.pointer.x, self.pointer.y, 0.0, 0.0, 0);
+                        self.pointer.dirty = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl<M: Mmio + Send, G: Mmio + Send, A: GpuAlloc + Send, C: Clock + Send, I: InputPoller> Drop
+    for IntelBackend<M, G, A, C, I>
+{
+    fn drop(&mut self) {
+        for (_, tex) in self.textures.drain() {
+            self.dev.alloc.free_gpu(tex.buf);
+        }
+        for (_, buf) in self.buffers.drain() {
+            if let Some(g) = buf.buf {
+                self.dev.alloc.free_gpu(g);
+            }
+        }
+        for (_, pipe) in self.pipelines.drain() {
+            self.dev.alloc.free_gpu(pipe.vs_buf);
+            self.dev.alloc.free_gpu(pipe.ps_buf);
+        }
+        self.dev.alloc.free_gpu(self.dummy_tex.buf);
+        self.dev.alloc.free_gpu(self.cbuf_arena);
+        match self.scanout {
+            ScanoutMode::Single(fb) => {
+                if fb.owned {
+                    self.dev.alloc.free_gpu(fb.buf);
+                }
+            }
+            ScanoutMode::DoubleBuffered { bufs, .. } => {
+                for fb in bufs {
+                    if fb.owned {
+                        self.dev.alloc.free_gpu(fb.buf);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn map_hal_format(fmt: u32) -> Option<(TexFormat, u32)> {
+    match fmt {
+        format::RGBA8 => Some((TexFormat::Rgba8Unorm, 4)),
+        format::BGRA8 => Some((TexFormat::Bgra8Unorm, 4)),
+        format::R8 => Some((TexFormat::R8Unorm, 1)),
+        format::RG8 => Some((TexFormat::Rg8Unorm, 2)),
+        format::RGBA32F => Some((TexFormat::Rgba32F, 16)),
+        format::R32F => Some((TexFormat::R32F, 4)),
+        format::R32UINT => Some((TexFormat::R32Uint, 4)),
+        _ => None,
+    }
+}
+
+fn build_viewport(pass_vp: [f32; 4], scissor: [f32; 4], rt_w: u32, rt_h: u32) -> Option<Viewport> {
+    let (vx, vy, vw, vh) = if pass_vp[2] > 0.0 && pass_vp[3] > 0.0 {
+        (pass_vp[0], pass_vp[1], pass_vp[2], pass_vp[3])
+    } else {
+        (0.0, 0.0, rt_w as f32, rt_h as f32)
+    };
+    let clip_minx = vx.max(0.0);
+    let clip_miny = vy.max(0.0);
+    let clip_maxx = (vx + vw).min(rt_w as f32);
+    let clip_maxy = (vy + vh).min(rt_h as f32);
+    if clip_maxx <= clip_minx || clip_maxy <= clip_miny {
+        return None;
+    }
+
+    let mut s_min_x = (clip_minx.floor() as u32).min(rt_w.saturating_sub(1)) as u16;
+    let mut s_min_y = (clip_miny.floor() as u32).min(rt_h.saturating_sub(1)) as u16;
+    let mut s_max_x = (clip_maxx.ceil() as u32).min(rt_w) as u16;
+    let mut s_max_y = (clip_maxy.ceil() as u32).min(rt_h) as u16;
+
+    if scissor.iter().all(|v| v.is_finite()) {
+        let sx0 = scissor[0].max(0.0).floor() as u32;
+        let sy0 = scissor[1].max(0.0).floor() as u32;
+        let sx1 = (scissor[0] + scissor[2]).max(0.0).ceil() as u32;
+        let sy1 = (scissor[1] + scissor[3]).max(0.0).ceil() as u32;
+        if sx1 <= sx0 || sy1 <= sy0 || sx0 >= rt_w || sy0 >= rt_h {
+            return None;
+        }
+        s_min_x = s_min_x.max(sx0.min(rt_w) as u16);
+        s_min_y = s_min_y.max(sy0.min(rt_h) as u16);
+        s_max_x = s_max_x.min(sx1.min(rt_w) as u16);
+        s_max_y = s_max_y.min(sy1.min(rt_h) as u16);
+        if s_min_x >= s_max_x || s_min_y >= s_max_y {
+            return None;
+        }
+    }
+
+    Some(Viewport {
+        x: clip_minx,
+        y: clip_miny,
+        width: clip_maxx - clip_minx,
+        height: clip_maxy - clip_miny,
+        min_z: 0.0,
+        max_z: 1.0,
+        scissor_min_x: s_min_x,
+        scissor_min_y: s_min_y,
+        scissor_max_x: s_max_x,
+        scissor_max_y: s_max_y,
+    })
+}
+
+impl<M: Mmio + Send, G: Mmio + Send, A: GpuAlloc + Send, C: Clock + Send, I: InputPoller> Gpu
+    for IntelBackend<M, G, A, C, I>
+{
+    fn texture_create(&mut self, s: &mut Session, id: Id, t: &mut TextureObj) -> Result<(), String> {
+        let Some((intel_format, bpp)) = map_hal_format(t.format) else {
+            return Err(format!("IntelBackend: unsupported texture format {}", format::name(t.format)));
+        };
+        let w = t.w.max(1);
+        let h = t.h.max(1);
+        if w > 16384 || h > 16384 {
+            return Err(format!("IntelBackend: texture {w}x{h} exceeds 16384 limit"));
+        }
+        let stride = (w * bpp).next_multiple_of(64);
+        let alloc_bytes = ((stride as usize) * (h as usize)).max(PAGE_SIZE);
+        let buf = self
+            .dev
+            .alloc
+            .alloc_gpu(alloc_bytes, PAGE_SIZE)
+            .ok_or("IntelBackend: texture DMA allocation failed")?;
+        if let Err(e) = self
+            .dev
+            .ppgtt
+            .map_buf_identity(&mut self.dev.alloc, &buf, PteFlags::DMA_RW)
+        {
+            self.dev.alloc.free_gpu(buf);
+            return Err(format!("IntelBackend: texture PPGTT map failed: {e:?}"));
+        }
+        self.mmu_dirty = true;
+        t.bytes = buf.len as u64;
+        if let Some(old) = self.textures.insert(
+            (s.id, id),
+            IntelTex { w, h, format: t.format, intel_format, bpp, stride, buf },
+        ) {
+            self.dev.alloc.free_gpu(old.buf);
+        }
+        Ok(())
+    }
+
+    fn texture_update(
+        &mut self,
+        s: &mut Session,
+        id: Id,
+        _t: &TextureObj,
+        mip: u16,
+        rect: [u32; 4],
+        layer: u32,
+        data: &[u8],
+    ) {
+        if mip != 0 || layer != 0 {
+            return;
+        }
+        let Some(tex) = self.textures.get(&(s.id, id)) else { return };
+        let [rx, ry, rw, rh] = rect;
+        if rw == 0 || rh == 0 || rx + rw > tex.w || ry + rh > tex.h {
+            return;
+        }
+        let row_bytes = (rw * tex.bpp) as usize;
+        if data.len() < row_bytes * (rh as usize) {
+            return;
+        }
+        let buf = tex.buf;
+        let stride = tex.stride as usize;
+        let x_off = (rx * tex.bpp) as usize;
+        if rx == 0 && rw == tex.w && row_bytes == stride {
+            self.dev
+                .alloc
+                .write_buf(&buf, (ry as usize) * stride, &data[..row_bytes * (rh as usize)]);
+        } else {
+            for y in 0..rh as usize {
+                let src = &data[y * row_bytes..(y + 1) * row_bytes];
+                let dst_off = ((ry as usize) + y) * stride + x_off;
+                self.dev.alloc.write_buf(&buf, dst_off, src);
+            }
+        }
+    }
+
+    fn texture_destroy(&mut self, sid: u32, id: Id) {
+        if let Some(tex) = self.textures.remove(&(sid, id)) {
+            self.dev.alloc.free_gpu(tex.buf);
+        }
+    }
+
+    fn texture_readback(&mut self, s: &mut Session, id: Id, req: u32, rect: [u32; 4]) {
+        let Some(tex) = self.textures.get(&(s.id, id)) else {
+            s.events.readback(req, readback::STALE, [0; 4], None);
+            return;
+        };
+        let [rx, ry, rw, rh] = rect;
+        if rw == 0 || rh == 0 || rx + rw > tex.w || ry + rh > tex.h {
+            s.events.readback(req, readback::FAILED, rect, None);
+            return;
+        }
+        let row_bytes = (rw * tex.bpp) as usize;
+        let mut out = vec![0u8; row_bytes * (rh as usize)];
+        for y in 0..rh as usize {
+            let src_off = ((ry as usize) + y) * (tex.stride as usize) + (rx * tex.bpp) as usize;
+            self.dev
+                .alloc
+                .read_buf(&tex.buf, src_off, &mut out[y * row_bytes..(y + 1) * row_bytes]);
+        }
+        if tex.format == format::BGRA8 {
+            for px in out.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+        }
+        let status = if matches!(tex.format, format::RGBA8 | format::BGRA8) {
+            readback::OK
+        } else {
+            readback::NATIVE
+        };
+        s.events.readback(req, status, rect, Some(Lease::from_vec(out, 0)));
+    }
+
+    fn texture_share(&mut self, s: &mut Session, id: Id) {
+        let handle = self.textures.get(&(s.id, id)).map_or(0, |t| t.buf.pa);
+        s.events.texture_shared(id, handle);
+    }
+
+    fn texture_import(&mut self, _s: &mut Session, _id: Id, _handle: u64, _kind: u32) -> Option<TextureObj> {
+        None
+    }
+
+    fn buffer_create(&mut self, s: &mut Session, id: Id, b: &mut BufferObj) -> Result<(), String> {
+        let kind = b.kind & buffer_kind::KIND_MASK;
+        let size = b.size;
+        let entry = if kind == buffer_kind::UNIFORM {
+            IntelBuf { size, buf: None, cpu: Some(vec![0u8; size as usize]) }
+        } else {
+            let alloc_len = (size as usize).max(PAGE_SIZE);
+            let gpu_buf = self
+                .dev
+                .alloc
+                .alloc_gpu(alloc_len, PAGE_SIZE)
+                .ok_or("IntelBackend: buffer DMA allocation failed")?;
+            let flags = if kind == buffer_kind::STORAGE {
+                PteFlags::DMA_RW
+            } else {
+                PteFlags::DMA_RO
+            };
+            if let Err(e) = self.dev.ppgtt.map_buf_identity(&mut self.dev.alloc, &gpu_buf, flags) {
+                self.dev.alloc.free_gpu(gpu_buf);
+                return Err(format!("IntelBackend: buffer PPGTT map failed: {e:?}"));
+            }
+            self.mmu_dirty = true;
+            b.bytes = gpu_buf.len as u64;
+            IntelBuf { size, buf: Some(gpu_buf), cpu: None }
+        };
+        if let Some(old) = self.buffers.insert((s.id, id), entry) {
+            if let Some(buf) = old.buf {
+                self.dev.alloc.free_gpu(buf);
+            }
+        }
+        Ok(())
+    }
+
+    fn buffer_update_parts(&mut self, s: &mut Session, id: Id, _b: &mut BufferObj, parts: BufferParts<'_>) {
+        let Some(entry) = self.buffers.get_mut(&(s.id, id)) else { return };
+        // SAFETY: `parts` borrows caller memory valid for this `hal_submit` call.
+        for (off, slice) in unsafe { parts.iter() } {
+            let off = off as usize;
+            if let Some(cpu) = entry.cpu.as_mut() {
+                if let Some(dst) = cpu.get_mut(off..off.saturating_add(slice.len())) {
+                    dst.copy_from_slice(slice);
+                }
+            }
+            if let Some(gpu_buf) = entry.buf {
+                if off.saturating_add(slice.len()) <= gpu_buf.len {
+                    self.dev.alloc.write_buf(&gpu_buf, off, slice);
+                }
+            }
+        }
+    }
+
+    fn buffer_destroy(&mut self, sid: u32, id: Id) {
+        if let Some(old) = self.buffers.remove(&(sid, id)) {
+            if let Some(buf) = old.buf {
+                self.dev.alloc.free_gpu(buf);
+            }
+        }
+    }
+
+    fn buffer_evictable(&mut self, _sid: u32, _id: Id) {}
+
+    fn pipeline_create(
+        &mut self,
+        s: &mut Session,
+        id: Id,
+        dialect: u32,
+        blob: &PipelineBlob,
+        _attr: Attr,
+    ) -> PipeStatus {
+        if dialect != dialect::INTEL_XE {
+            return PipeStatus::Failed(format!("IntelBackend expects dialect::INTEL_XE, got {dialect}"));
+        }
+        let bin = match IntelDrawBinary::decode(blob.code) {
+            Ok(b) => b,
+            Err(e) => return PipeStatus::Failed(format!("MKPINT1 decode failed: {e}")),
+        };
+        let vs_len = bin.vertex.code_bytes.len().max(PAGE_SIZE);
+        let ps_len = bin.fragment.code_bytes.len().max(PAGE_SIZE);
+        let Some(vs_buf) = self.dev.alloc.alloc_gpu(vs_len, PAGE_SIZE) else {
+            return PipeStatus::Failed("IntelBackend: vertex shader DMA OOM".into());
+        };
+        let Some(ps_buf) = self.dev.alloc.alloc_gpu(ps_len, PAGE_SIZE) else {
+            self.dev.alloc.free_gpu(vs_buf);
+            return PipeStatus::Failed("IntelBackend: fragment shader DMA OOM".into());
+        };
+        self.dev.alloc.write_buf(&vs_buf, 0, &bin.vertex.code_bytes);
+        self.dev.alloc.write_buf(&ps_buf, 0, &bin.fragment.code_bytes);
+
+        // GPU W^X: shader code pages are executable + readable, NEVER writable.
+        if let Err(e) = self.dev.ppgtt.map_buf_identity(&mut self.dev.alloc, &vs_buf, PteFlags::SHADER_RX) {
+            self.dev.alloc.free_gpu(vs_buf);
+            self.dev.alloc.free_gpu(ps_buf);
+            return PipeStatus::Failed(format!("IntelBackend: vertex shader PPGTT map failed: {e:?}"));
+        }
+        if let Err(e) = self.dev.ppgtt.map_buf_identity(&mut self.dev.alloc, &ps_buf, PteFlags::SHADER_RX) {
+            self.dev.alloc.free_gpu(vs_buf);
+            self.dev.alloc.free_gpu(ps_buf);
+            return PipeStatus::Failed(format!("IntelBackend: fragment shader PPGTT map failed: {e:?}"));
+        }
+        self.mmu_dirty = true;
+
+        let vs_stage = IntelStageCode {
+            code_va: vs_buf.pa,
+            simd_width: bin.vertex.simd_width,
+            grf_count: bin.vertex.grf_count,
+            dispatch_grf_start: bin.vertex.dispatch_grf_start,
+            slm_bytes: 0,
+            uses_discard: false,
+            reads_fragcoord: false,
+        };
+        let ps_stage = IntelStageCode {
+            code_va: ps_buf.pa,
+            simd_width: bin.fragment.simd_width,
+            grf_count: bin.fragment.grf_count,
+            dispatch_grf_start: bin.fragment.dispatch_grf_start,
+            slm_bytes: 0,
+            uses_discard: bin.fragment.uses_discard,
+            reads_fragcoord: bin.fragment.reads_fragcoord,
+        };
+        let copies = bin.bank_copies();
+        let varying_count = bin.varyings.len().min(32) as u8;
+        let mut varying_flat_mask = 0u32;
+        for v in &bin.varyings {
+            if v.interp == InterpMode::Flat && (v.param_idx as u32) < 32 {
+                varying_flat_mask |= 1u32 << v.param_idx;
+            }
+        }
+        let samplers: Vec<SamplerState> = bin
+            .textures
+            .iter()
+            .map(|t| SamplerState::new(t.filter, t.wrap, t.wrap))
+            .collect();
+
+        if let Some(old) = self.pipelines.insert(
+            (s.id, id),
+            IntelPipe {
+                bin,
+                copies,
+                vs_buf,
+                ps_buf,
+                vs_stage,
+                ps_stage,
+                varying_count,
+                varying_flat_mask,
+                blend_flags: blob.desc.blend,
+                samplers,
+            },
+        ) {
+            self.dev.alloc.free_gpu(old.vs_buf);
+            self.dev.alloc.free_gpu(old.ps_buf);
+        }
+        PipeStatus::Ready
+    }
+
+    fn pipeline_destroy(&mut self, sid: u32, id: Id) -> bool {
+        if let Some(old) = self.pipelines.remove(&(sid, id)) {
+            self.dev.alloc.free_gpu(old.vs_buf);
+            self.dev.alloc.free_gpu(old.ps_buf);
+        }
+        false
+    }
+
+    fn frame(
+        &mut self,
+        s: &mut Session,
+        sid: u32,
+        _target: Id,
+        _kind: u32,
+        packet: u32,
+        view: &CmdView,
+        now: u64,
+    ) -> Option<SubmittedFrame> {
+        let pkt = view.frames.get(packet as usize)?;
+        let passes_start = pkt.passes.off as usize;
+        let passes_end = passes_start.checked_add(pkt.passes.len as usize)?;
+        let passes = view.passes.get(passes_start..passes_end)?;
+        let uniform_stream = exec::packet_uniforms(view, pkt)?;
+
+        let frame = pkt.frame;
+        s.frame = frame;
+        let mut window_drawn = false;
+        let mut deps: Vec<LentRef> = Vec::new();
+        let mut total_draws_in_frame = 0u64;
+
+        for pass in passes {
+            if pass.kind != pass_kind::DRAW {
+                continue;
+            }
+            let rt = if pass.color.iter().all(Id::is_none) {
+                window_drawn = true;
+                self.scanout.back().as_render_target()
+            } else {
+                let cid = pass.color[0];
+                let Some(tex) = self.textures.get(&(sid, cid)) else {
+                    s.stale();
+                    continue;
+                };
+                s.ledger.touch(Kind::Texture, cid.index, cid.gen, frame, now);
+                let fmt = if tex.format == format::BGRA8 {
+                    ColorTargetFormat::Bgra8888Linear
+                } else {
+                    ColorTargetFormat::Rgba8888Linear
+                };
+                RenderTarget {
+                    gpu_va: tex.buf.pa,
+                    width: tex.w,
+                    height: tex.h,
+                    stride_bytes: tex.stride,
+                    format: fmt,
+                }
+            };
+
+            let clear_rgba = (pass.load[0] == pass_load::CLEAR).then_some(pass.clear[0]);
+            let Some(pass_uni) = exec::uniform_slice(uniform_stream, pass.uniforms, UNIFORM_ALIGN) else {
+                s.bad();
+                continue;
+            };
+
+            let draws_start = pass.draws.off as usize;
+            let Some(draws_end) = draws_start.checked_add(pass.draws.len as usize) else {
+                s.bad();
+                continue;
+            };
+            let Some(pass_draws) = view.draws.get(draws_start..draws_end) else {
+                s.bad();
+                continue;
+            };
+
+            let mut cbuf_cursor = 0usize;
+            let mut prepared: Vec<PreparedDraw> = Vec::with_capacity(pass_draws.len());
+
+            for d in pass_draws {
+                let Some(pipe) = self.pipelines.get(&(sid, d.pipeline)) else {
+                    s.stats.skipped_draws += 1;
+                    continue;
+                };
+                let Some(vb) = self.buffers.get(&(sid, d.vb)).and_then(|b| b.buf.map(|g| (b.size, g))) else {
+                    s.stats.skipped_draws += 1;
+                    continue;
+                };
+
+                let mut blocks: [&[u8]; block::COUNT] = [&[]; block::COUNT];
+                blocks[usize::from(block::PASS)] = pass_uni;
+                let mut uni_ok = true;
+                for slot in 0..4 {
+                    match exec::uniform_slice(uniform_stream, d.uniforms[slot], UNIFORM_ALIGN) {
+                        Some(slice) => blocks[1 + slot] = slice,
+                        None => {
+                            uni_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !uni_ok {
+                    s.bad();
+                    s.stats.skipped_draws += 1;
+                    continue;
+                }
+                for (i, &uid) in d.ubufs.iter().enumerate() {
+                    if !uid.is_none() {
+                        if let Some(cpu) = self.buffers.get(&(sid, uid)).and_then(|b| b.cpu.as_deref()) {
+                            blocks[usize::from(block::UBUF0) + i] = cpu;
+                        }
+                    }
+                }
+
+                // Sampled 2D textures (`RENDER_SURFACE_STATE`) and tex-size uniforms.
+                let bound_tex_ids: Vec<Id> = buffers::read_ids(view.arena, d.tex).collect();
+                let mut intel_textures: Vec<RenderSurfaceState> =
+                    Vec::with_capacity(pipe.bin.textures.len());
+                let mut tex_sizes: Vec<[f32; 2]> = Vec::with_capacity(pipe.bin.textures.len());
+                for pt in &pipe.bin.textures {
+                    let tid = bound_tex_ids.get(pt.slot as usize).copied().unwrap_or(Id::NONE);
+                    let tex = if tid.is_none() {
+                        &self.dummy_tex
+                    } else {
+                        match exec::lent_state(s, sid, tid) {
+                            LentState::Own => {
+                                s.ledger.touch(Kind::Texture, tid.index, tid.gen, frame, now);
+                                self.textures.get(&(sid, tid)).unwrap_or(&self.dummy_tex)
+                            }
+                            LentState::Lent(lref) => {
+                                deps.push(lref);
+                                self.textures
+                                    .get(&(lref.child, lref.tex))
+                                    .unwrap_or(&self.dummy_tex)
+                            }
+                            LentState::Dead => &self.dummy_tex,
+                        }
+                    };
+                    intel_textures.push(RenderSurfaceState::linear_2d(
+                        tex.buf.pa,
+                        tex.w,
+                        tex.h,
+                        tex.stride,
+                        tex.intel_format.surface_format(),
+                    ));
+                    tex_sizes.push([tex.w as f32, tex.h as f32]);
+                }
+
+                let Ok(mut bank) = pipe.bin.pack_bank(&pipe.copies, &blocks, &tex_sizes) else {
+                    s.stats.skipped_draws += 1;
+                    continue;
+                };
+                let bank_aligned_len = bank.len().next_multiple_of(16);
+                if bank.len() < bank_aligned_len {
+                    bank.resize(bank_aligned_len, 0);
+                }
+                let bank_off = cbuf_cursor.next_multiple_of(UBO_ALIGN);
+                let vs_stage = pipe.vs_stage;
+                let ps_stage = pipe.ps_stage;
+                let varying_count = pipe.varying_count;
+                let varying_flat_mask = pipe.varying_flat_mask;
+                let samplers = pipe.samplers.clone();
+                let blend_flags = pipe.blend_flags;
+                let geom_words = pipe.bin.geometry_words as u32;
+                let inst_words = pipe.bin.instance_words as u32;
+
+                let cbuf_slice = if !bank.is_empty() {
+                    let end = bank_off + bank_aligned_len;
+                    if self.ensure_cbuf_capacity(end).is_err() {
+                        s.stats.skipped_draws += 1;
+                        continue;
+                    }
+                    self.dev.alloc.write_buf(&self.cbuf_arena, bank_off, &bank);
+                    cbuf_cursor = end;
+                    Some((bank_off, bank_aligned_len))
+                } else {
+                    None
+                };
+
+                let geom_stride = (geom_words * 4).max(4);
+                let inst_stride = inst_words * 4;
+                let (vertex_count, draw_start, index_buf) = if !d.ib.is_none() {
+                    let Some(ib_gpu) = self.buffers.get(&(sid, d.ib)).and_then(|b| b.buf) else {
+                        s.stats.skipped_draws += 1;
+                        continue;
+                    };
+                    let idx_count = d.index[1];
+                    if idx_count == 0 {
+                        continue;
+                    }
+                    let (idx_ty, elem_bytes) = if d.flags & Draw::INDEX_U32 != 0 {
+                        (IndexType::Uint32, 4u64)
+                    } else {
+                        (IndexType::Uint16, 2u64)
+                    };
+                    let idx_va = ib_gpu.pa + u64::from(d.index[0]) * elem_bytes;
+                    let vcount = ((vb.0 as u32) / geom_stride).max(1);
+                    (vcount, 0u32, Some((idx_va, idx_ty, idx_count)))
+                } else {
+                    let vcount = d.index[1];
+                    if vcount == 0 {
+                        continue;
+                    }
+                    (vcount, d.index[0], None)
+                };
+
+                let Some(vp) = build_viewport(pass.viewport, d.scissor, rt.width, rt.height) else {
+                    continue;
+                };
+
+                let blend = if d.flags & Draw::BLEND == 0 || blend_flags & pipeline_blend::RAW != 0 {
+                    BlendMode::Opaque
+                } else if blend_flags & pipeline_blend::ADD != 0 {
+                    BlendMode::Additive
+                } else {
+                    BlendMode::PremultipliedAlpha
+                };
+
+                let runs: Vec<[u32; 2]> = if d.inst_ranges.len > 0 {
+                    buffers::read_pairs(view.arena, d.inst_ranges).collect()
+                } else {
+                    vec![[d.inst.off, d.inst.count]]
+                };
+
+                let inst_gpu = if inst_words > 0 {
+                    let Some(ig) = self.buffers.get(&(sid, d.inst.id)).and_then(|b| b.buf.map(|g| (b.size, g))) else {
+                        s.stats.skipped_draws += 1;
+                        continue;
+                    };
+                    Some(ig)
+                } else {
+                    None
+                };
+
+                s.ledger.touch(Kind::Pipeline, d.pipeline.index, d.pipeline.gen, frame, now);
+                for bid in [d.vb, d.ib, d.inst.id].into_iter().chain(d.ubufs) {
+                    if !bid.is_none() && self.buffers.contains_key(&(sid, bid)) {
+                        s.ledger.touch(Kind::Buffer, bid.index, bid.gen, frame, now);
+                    }
+                }
+
+                let mut emitted_any = false;
+                for [first_row, row_count] in runs {
+                    let instances = if inst_words == 0 { row_count.max(1) } else { row_count };
+                    if instances == 0 {
+                        continue;
+                    }
+                    let mut vbufs = Vec::with_capacity(2);
+                    vbufs.push(VertexBufferDesc {
+                        gpu_va: vb.1.pa,
+                        size_bytes: vb.0.min(u64::from(u32::MAX)) as u32,
+                        stride_bytes: geom_stride.min(u32::from(u16::MAX)) as u16,
+                        instanced: false,
+                    });
+                    if let Some((inst_size, inst_buf)) = inst_gpu {
+                        let byte_off = u64::from(first_row) * u64::from(inst_stride);
+                        if byte_off >= inst_size {
+                            continue;
+                        }
+                        let avail = (inst_size - byte_off).min(u64::from(u32::MAX)) as u32;
+                        vbufs.push(VertexBufferDesc {
+                            gpu_va: inst_buf.pa + byte_off,
+                            size_bytes: avail,
+                            stride_bytes: inst_stride.min(u32::from(u16::MAX)) as u16,
+                            instanced: true,
+                        });
+                    }
+                    prepared.push(PreparedDraw {
+                        vs_stage,
+                        ps_stage,
+                        vertex_count,
+                        instance_count: instances,
+                        draw_start,
+                        index_buf,
+                        vertex_bufs: vbufs,
+                        cbuf_slice,
+                        textures: intel_textures.clone(),
+                        samplers: samplers.clone(),
+                        varying_count,
+                        varying_flat_mask,
+                        blend,
+                        viewport: vp,
+                    });
+                    emitted_any = true;
+                }
+                if emitted_any {
+                    s.stats.draws += 1;
+                    total_draws_in_frame += 1;
+                }
+            }
+
+            // Flush any newly mapped shaders/buffers/textures in PPGTT before hardware submit.
+            self.flush_mmu_if_dirty();
+
+            // Submit the pass directly to Intel GPU hardware via BCS0 + RCS0 command rings!
+            let submit_res = if !prepared.is_empty() {
+                let cbuf_base = self.cbuf_arena.pa;
+                let calls: Vec<IntelDrawCall<'_>> = prepared
+                    .iter()
+                    .map(|p| IntelDrawCall {
+                        vertex_shader: p.vs_stage,
+                        fragment_shader: p.ps_stage,
+                        draw_mode: DrawMode::Triangles,
+                        vertex_count: p.vertex_count,
+                        instance_count: p.instance_count,
+                        draw_start: p.draw_start,
+                        index_buf: p.index_buf,
+                        vertex_bufs: &p.vertex_bufs,
+                        uniform_buf: p
+                            .cbuf_slice
+                            .map(|(off, len)| RenderSurfaceState::buffer(cbuf_base + off as u64, len as u32)),
+                        textures: &p.textures,
+                        samplers: &p.samplers,
+                        varying_count: p.varying_count,
+                        varying_flat_mask: p.varying_flat_mask,
+                        blend: p.blend,
+                        depth_test: false,
+                        viewport: p.viewport,
+                    })
+                    .collect();
+                self.dev.submit_frame(&self.clock, rt, clear_rgba, &calls).map(|_| ())
+            } else if let Some(clear) = clear_rgba {
+                self.dev.submit_clear(&self.clock, rt, clear).map(|_| ())
+            } else {
+                Ok(())
+            };
+
+            if let Err(err) = submit_res {
+                SUBMIT_ERRORS.fetch_add(1, Ordering::Relaxed);
+                eprintln!("[hal-intel] hardware submit error (frame {frame}): {err:?}");
+            }
+        }
+
+        if window_drawn {
+            self.present_window_frame();
+        }
+
+        s.stats.frames += 1;
+        FRAMES_SUBMITTED.fetch_add(1, Ordering::Relaxed);
+        DRAWS_SUBMITTED.fetch_add(total_draws_in_frame, Ordering::Relaxed);
+        Some(SubmittedFrame { deps, window: window_drawn })
+    }
+
+    fn completes_inline(&self) -> bool {
+        true
+    }
+
+    fn snapshot(&mut self, s: &mut Session, _window: Id, req: u32) {
+        let px = self.read_fb_rgba();
+        s.events.readback(
+            req,
+            readback::OK,
+            [0, 0, px.w, px.h],
+            Some(Lease::from_vec(px.rgba, 0)),
+        );
+    }
+
+    fn window_closed(&mut self, _sid: u32, _id: Id) {}
+}
+
+impl<M: Mmio + Send, G: Mmio + Send, A: GpuAlloc + Send, C: Clock + Send, I: InputPoller> Backend
+    for IntelBackend<M, G, A, C, I>
+{
+    fn info(&self) -> HalInfo {
+        let fb = self.scanout.front();
+        let kind = if self.dev.profile.is_integrated {
+            device_kind::INTEGRATED
+        } else {
+            device_kind::DISCRETE
+        };
+        let mut info = HalInfo {
+            backend: backend_id::INTEL,
+            dialect: dialect::INTEL_XE,
+            flags: info_flags::DIRECT_DISPLAY | info_flags::DISPLAY_CLOCK,
+            formats: (1 << format::RGBA8)
+                | (1 << format::BGRA8)
+                | (1 << format::R8)
+                | (1 << format::RG8)
+                | (1 << format::RGBA32F)
+                | (1 << format::R32F)
+                | (1 << format::R32UINT),
+            max_workgroup_size: [1024, 1024, 1024],
+            max_workgroup_invocations: 1024,
+            msaa: 1,
+            dpi: 1.0,
+            max_texture: 16384,
+            max_window: [fb.width, fb.height],
+            max_buffer: 256 << 20,
+            working_set: self.dev.lmem_size.max(256 << 20),
+            vendor_id: u32::from(PCI_VENDOR_INTEL),
+            device_kind: kind,
+            uniform_align: UNIFORM_ALIGN,
+            ..Default::default()
+        };
+        info.set_device_name(self.dev.profile.name);
+        info
+    }
+
+    fn submit(&mut self, world: &mut World, session: u32, view: &CmdView) {
+        exec::submit(self, world, session, view);
+    }
+
+    fn step(&mut self, world: &mut World, session: u32) {
+        exec::step_timers(world, session);
+        self.drain_input(world, session);
+
+        let now = world.now();
+        if self.next_display_tick == 0 {
+            self.next_display_tick = now + DISPLAY_PERIOD_NS;
+        }
+        if now >= self.next_display_tick {
+            self.next_display_tick = now + DISPLAY_PERIOD_NS;
+            if let Some(s) = world.session_mut(session) {
+                s.events.set_time(now);
+                let wins = s.windows.keys_of(session);
+                for win in wins {
+                    if s.windows
+                        .get(session, win)
+                        .is_ok_and(|w| w.val.kind & 0xff != window_kind::BADGE)
+                    {
+                        s.events.frame_ready(win, self.next_display_tick);
+                    }
+                }
+            }
+        }
+    }
+
+    fn next_due(&self, world: &World, session: u32) -> Option<u64> {
+        let timer_due = exec::next_timer(world, session);
+        let has_window = world
+            .session(session)
+            .is_some_and(|s| !s.windows.keys_of(session).is_empty());
+        let display_due = (has_window && self.next_display_tick > 0).then_some(self.next_display_tick);
+        match (timer_due, display_due) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn window_pixels(&mut self, _world: &mut World, _session: u32, _window: Option<Id>) -> Option<Pixels> {
+        Some(self.read_fb_rgba())
+    }
+
+    fn host_gpu(&mut self) -> Option<&mut dyn Gpu> {
+        Some(self)
+    }
+
+    fn session_opened(&mut self, _world: &mut World, session: u32) {
+        if session != makepad_hal::session::HOST {
+            self.active_session = Some(session);
+        }
+    }
+
+    fn session_closed(&mut self, _world: &mut World, session: u32) {
+        if self.active_session == Some(session) {
+            self.active_session = None;
+        }
+        let tex_keys: Vec<(u32, Id)> = self.textures.keys().copied().filter(|(s, _)| *s == session).collect();
+        for k in tex_keys {
+            if let Some(t) = self.textures.remove(&k) {
+                self.dev.alloc.free_gpu(t.buf);
+            }
+        }
+        let buf_keys: Vec<(u32, Id)> = self.buffers.keys().copied().filter(|(s, _)| *s == session).collect();
+        for k in buf_keys {
+            if let Some(b) = self.buffers.remove(&k) {
+                if let Some(g) = b.buf {
+                    self.dev.alloc.free_gpu(g);
+                }
+            }
+        }
+        let pipe_keys: Vec<(u32, Id)> = self.pipelines.keys().copied().filter(|(s, _)| *s == session).collect();
+        for k in pipe_keys {
+            if let Some(p) = self.pipelines.remove(&k) {
+                self.dev.alloc.free_gpu(p.vs_buf);
+                self.dev.alloc.free_gpu(p.ps_buf);
+            }
+        }
+    }
+}

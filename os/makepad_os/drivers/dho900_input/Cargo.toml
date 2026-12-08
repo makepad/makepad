@@ -1,0 +1,16 @@
+[package]
+name = "makepad-os-driver-dho900-input"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS source driver: DHO900 touch screen (FT5422) and front-panel MCU (keys, knobs, LEDs, power)"
+publish = false
+
+[lib]
+name = "dho900_input"
+path = "src/lib.rs"
+
+# Zero external crates, by rule: the same sources are shipped to the device as a source driver
+# (see driver.toml) and compiled there against MakepadOS's core only.
+[dependencies]
+makepad-os-core = { path = "../../core" }

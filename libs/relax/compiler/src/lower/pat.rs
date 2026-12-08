@@ -13,15 +13,15 @@ impl<'a> Lcx<'a> {
                     // an aggregate rvalue in memory is a fresh temporary (or a by-pointer
                     // parameter copy): the local takes it over instead of copying it
                     self.drop_local_before_rebind(li);
-                    if let (Val::M(base, off), None) = (&v, &self.locals[li as usize]) {
+                    if let (Val::M(base, off), None) = (&v, &self.scratch.locals[li as usize]) {
                         let l = self.layout(t);
                         if l.leaves.is_none() {
                             if *off == 0 {
-                                let depth = self.decl_depth[li as usize].unwrap_or(self.scopes.len() - 1);
+                                let depth = self.scratch.decl_depth[li as usize].unwrap_or(self.scope_marks.len() - 1);
                                 self.storage_lives_to(*base, depth, Some(l.size));
                             }
                             let a = self.addr_add(*base, *off);
-                            self.locals[li as usize] = Some(LocalSt::Slot(a));
+                            self.scratch.locals[li as usize] = Some(LocalSt::Slot(a));
                             self.own_local(li);
                             return;
                         }
@@ -77,7 +77,7 @@ impl<'a> Lcx<'a> {
                             Place::Regs(r) if self.unsized_ty(t) => Val::L(r.clone()),
                             _ => {
                                 let a = self.place_addr(place, t);
-                                Val::L(vec![a])
+                                Val::L(SmallVRegs::single(a))
                             }
                         }
                     } else {
@@ -308,11 +308,11 @@ impl<'a> Lcx<'a> {
         self.match_root = Some(MatchRoot::Temp(f));
         self.pat_path = Some(Vec::new());
         // the argument is a variable declared before the pattern's bindings: it drops after them
-        let pos = self.scopes.get(scope).map_or(0, |s| s.len());
+        let pos = self.scope_local_range(scope).len();
         self.bind_pat_place(p, &Place::Mem(a, 0), t);
         self.match_root = saved.0;
         self.pat_path = saved.1;
-        if scope < self.scope_temps.len() {
+        if scope < self.scope_marks.len() {
             self.push_scope_temp_at(scope, (a, t, Some(f)), pos);
         }
     }
@@ -517,7 +517,7 @@ impl<'a> Lcx<'a> {
                 let k = self.iconst((r as u64 + after) as i64);
                 let l = self.ibin(IOp::Sub, false, len, k);
                 let t = self.u.tcx.tys.intern(TyKind::Slice(sp.elem));
-                (Place::Regs(vec![a, l]), t)
+                (Place::Regs(SmallVRegs::pair(a, l)), t)
             }
         }
     }
@@ -619,32 +619,21 @@ impl<'a> Lcx<'a> {
             Pat::Range(a, b, incl) => {
                 let v = self.read_place(place, t);
                 let v = self.to_leaves(v, t);
-                let fl = matches!(self.kind_ref(t), TyKind::Float(_));
                 let signed = self.int_ty(t).signed;
-                let f64_ = self.is_f64(t);
-                if let Some(a) = &a.get() {
-                    let av = self.lower_expr(*a);
-                    let av = self.to_leaves(av, t);
-                    let c = self.f.vreg(Cls::I);
-                    if fl {
-                        self.emit(Inst::FCmp(Cond::Ge, f64_, c, v[0], av[0]));
+                let upper = if *incl { (Cond::Le, BinOp::Le) } else { (Cond::Lt, BinOp::Lt) };
+                for (bound, (cond, op)) in [(a.get(), (Cond::Ge, BinOp::Ge)), (b.get(), upper)] {
+                    let Some(bound) = bound else { continue };
+                    let rhs = self.lower_expr_coerced(bound, t);
+                    let rhs = self.to_leaves(rhs, t);
+                    let c = if self.is_wide(t) {
+                        self.wide_cmp(op, signed, (v[0], v[1]), (rhs[0], rhs[1]))
+                    } else if matches!(self.kind_ref(t), TyKind::Float(_)) {
+                        let c = self.f.vreg(Cls::I);
+                        self.emit(Inst::FCmp(cond, self.is_f64(t), c, v[0], rhs[0]));
+                        c
                     } else {
-                        self.emit(Inst::ICmp(Cond::Ge, signed, c, v[0], av[0]));
-                    }
-                    let ok = self.f.block();
-                    self.term(Term::Branch(c, ok, fail));
-                    self.switch(ok);
-                }
-                if let Some(b) = &b.get() {
-                    let bv = self.lower_expr(*b);
-                    let bv = self.to_leaves(bv, t);
-                    let c = self.f.vreg(Cls::I);
-                    let cond = if *incl { Cond::Le } else { Cond::Lt };
-                    if fl {
-                        self.emit(Inst::FCmp(cond, f64_, c, v[0], bv[0]));
-                    } else {
-                        self.emit(Inst::ICmp(cond, signed, c, v[0], bv[0]));
-                    }
+                        self.icmp(cond, signed, v[0], rhs[0])
+                    };
                     let ok = self.f.block();
                     self.term(Term::Branch(c, ok, fail));
                     self.switch(ok);
@@ -804,7 +793,7 @@ impl<'a> Lcx<'a> {
                     Some(v) => v,
                     None => return self.err(self.pos, "a scalar constant pattern has no scalar layout".to_string()),
                 };
-                let mut constant = Vec::with_capacity(leaves.len());
+                let mut constant = SmallVRegs::default();
                 for &lf in leaves {
                     let cv = if matches!(k, TyKind::Ptr(..) | TyKind::FnPtr(..)) {
                         match self.const_ptr_val(cs, lf.off) {
@@ -840,7 +829,7 @@ impl<'a> Lcx<'a> {
                             None => return self.err(self.pos, "a string constant pattern whose bytes Relax cannot name".to_string()),
                         };
                         let l = self.iconst(cl as i64);
-                        let r = self.eq_vals(v, Val::L(vec![a, l]), t);
+                        let r = self.eq_vals(v, Val::L(SmallVRegs::pair(a, l)), t);
                         branch(self, r);
                     }
                     TyKind::Slice(el) => {

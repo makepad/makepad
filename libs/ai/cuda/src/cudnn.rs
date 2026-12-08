@@ -5,6 +5,7 @@
 //! docs; renaming them to Rust style would defeat that.
 #![allow(non_camel_case_types, non_snake_case)]
 
+use crate::dynlib;
 use crate::{cudaStream_t, CUDA_SUCCESS};
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
@@ -374,6 +375,12 @@ unsafe fn load_norm_fwd_inf(lib: *mut c_void, path: &str) -> Option<FnNormFwdInf
     None
 }
 
+/// Lets the cuDNN at `path` find the libraries beside it: its own dependencies, and the
+/// parts cuDNN 9 loads by name later. Windows looks for those in `PATH` and the DLL
+/// directory. Elsewhere there is nothing to do: the loader takes a library's
+/// dependencies from the library's own run path and its configuration, and `PATH`
+/// plays no part.
+#[cfg(windows)]
 fn prepend_lib_dir(path: &str) {
     let dir = std::path::Path::new(path).parent();
     let Some(dir) = dir.filter(|d| d.is_dir()) else {
@@ -385,11 +392,13 @@ fn prepend_lib_dir(path: &str) {
         new_path.push(cur);
     }
     std::env::set_var("PATH", new_path);
-    #[cfg(windows)]
     unsafe {
         dynlib::set_dll_dir(dir);
     }
 }
+
+#[cfg(not(windows))]
+fn prepend_lib_dir(_path: &str) {}
 
 fn try_load_path(path: &str) -> Result<(Lib, CudnnApi), String> {
     prepend_lib_dir(path);
@@ -2301,80 +2310,11 @@ fn crate_f32_to_f16(v: f32) -> u16 {
     (sign | half) as u16
 }
 
-#[cfg(windows)]
-mod dynlib {
-    use std::ffi::{c_void, CString, OsStr};
-    use std::os::windows::ffi::OsStrExt;
-
-    const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
-
-    use makepad_windows_sys::Win32::System::LibraryLoader::*;
-
-    pub unsafe fn set_dll_dir(dir: &std::path::Path) {
-        use std::os::windows::ffi::OsStrExt;
-        let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
-        wide.push(0);
-        let _ = SetDllDirectoryW(Some(makepad_windows_sys::core::PCWSTR(wide.as_ptr())));
-    }
-
-    pub unsafe fn load(name: &str) -> *mut c_void {
-        let mut wide: Vec<u16> = OsStr::new(name).encode_wide().collect();
-        wide.push(0);
-        let flags = if name.contains('\\') || name.contains('/') {
-            LOAD_WITH_ALTERED_SEARCH_PATH
-        } else {
-            0
-        };
-        LoadLibraryExW(
-            makepad_windows_sys::core::PCWSTR(wide.as_ptr()),
-            None,
-            LOAD_LIBRARY_FLAGS(flags),
-        )
-        .map_or(std::ptr::null_mut(), |module| module.0)
-    }
-
-    pub unsafe fn sym(lib: *mut c_void, name: &str) -> *mut c_void {
-        let c = CString::new(name).unwrap_or_default();
-        GetProcAddress(
-            makepad_windows_sys::Win32::Foundation::HMODULE(lib),
-            makepad_windows_sys::core::PCSTR(c.as_ptr().cast()),
-        )
-        .map_or(std::ptr::null_mut(), |function| function as *mut c_void)
-    }
-}
-
-#[cfg(not(windows))]
-mod dynlib {
-    use std::ffi::{c_char, c_int, c_void, CString};
-
-    const RTLD_NOW: c_int = 2;
-
-    extern "C" {
-        fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
-        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-    }
-
-    pub unsafe fn load(name: &str) -> *mut c_void {
-        let c = CString::new(name).unwrap_or_default();
-        dlopen(c.as_ptr(), RTLD_NOW)
-    }
-
-    pub unsafe fn sym(lib: *mut c_void, name: &str) -> *mut c_void {
-        let c = CString::new(name).unwrap_or_default();
-        dlsym(lib, c.as_ptr())
-    }
-}
-
 // Keep CUDA_SUCCESS referenced so a Windows-only crate still typechecks.
 #[allow(dead_code)]
 fn _cuda_ok(status: crate::cudaError_t) -> bool {
     status == CUDA_SUCCESS
 }
 
-pub(crate) unsafe fn dynlib_load(name: &str) -> *mut std::ffi::c_void {
-    dynlib::load(name)
-}
-
-pub(crate) unsafe fn dynlib_sym(lib: *mut std::ffi::c_void, name: &str) -> *mut std::ffi::c_void {
-    dynlib::sym(lib, name)
-}
+// The loader under its earlier names here, for the cuDNN bench beside this module.
+pub(crate) use crate::dynlib::{load as dynlib_load, sym as dynlib_sym};

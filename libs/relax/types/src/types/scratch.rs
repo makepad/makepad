@@ -205,6 +205,8 @@ impl Drop for ScratchWords {
 pub(crate) struct ScratchEnv {
     pub(crate) data: ParamEnv,
     pub(crate) flags: u32,
+    pub(crate) meta_flags: u8,
+    pub(crate) trait_bloom: u64,
     pub(crate) canonical: std::sync::OnceLock<crate::next_solver::canonical::CanonicalParamEnvCacheEntry>,
 }
 
@@ -362,12 +364,17 @@ impl ScratchFrame {
         id
     }
 
-    fn intern_list(&mut self, hash: u32, w: &[u32]) -> u32 {
-        if let Some(idx) = self.list_table.find(hash, |idx| {
+    fn find_list(&self, hash: u32, w: &[u32]) -> Option<u32> {
+        let idx = self.list_table.find(hash, |idx| {
             let (ptr, len, h) = self.lists[idx];
             h == hash && len as usize == w.len() && unsafe { std::slice::from_raw_parts(ptr, len as usize) } == w
-        }) {
-            return pack(self.gen, idx);
+        })?;
+        Some(pack(self.gen, idx))
+    }
+
+    fn intern_list(&mut self, hash: u32, w: &[u32]) -> u32 {
+        if let Some(id) = self.find_list(hash, w) {
+            return id;
         }
         let ptr = self.words.push_slice(w);
         let idx = self.lists.len();
@@ -404,12 +411,12 @@ impl ScratchFrame {
         Const(pack(self.gen, idx))
     }
 
-    fn intern_env(&mut self, env: ParamEnv, flags: u32) -> ParamEnvId {
+    fn intern_env(&mut self, env: ParamEnv, flags: u32, meta_flags: u8, trait_bloom: u64) -> ParamEnvId {
         if let Some(&idx) = self.env_map.get(&env) {
             return ParamEnvId::from_raw(pack(self.gen, idx as usize));
         }
         let key = crate::zone_alloc::kept_with(|| env.clone());
-        let entry = ScratchEnv { data: env, flags, canonical: std::sync::OnceLock::new() };
+        let entry = ScratchEnv { data: env, flags, meta_flags, trait_bloom, canonical: std::sync::OnceLock::new() };
         let idx = self.envs.push(entry);
         crate::zone_alloc::kept_with(|| self.env_map.insert(key, idx as u32));
         ParamEnvId::from_raw(pack(self.gen, idx))
@@ -583,6 +590,12 @@ pub(super) fn contains_ty(owner: u64, t: TyId) -> bool {
     })
 }
 
+/// The active frame's id for a list of these words, if it holds one.
+#[inline]
+pub(crate) fn find_list(owner: u64, hash: u32, w: &[u32]) -> Option<u32> {
+    STACK.with(|s| s.borrow().top_for(owner)?.find_list(hash, w))
+}
+
 #[inline]
 pub(crate) fn intern_list(owner: u64, w: &[u32]) -> u32 {
     intern_list_hashed(owner, hash_words(w), w)
@@ -648,11 +661,11 @@ pub(crate) fn const_kind_clone(owner: u64, ct: Const) -> ConstKind {
 }
 
 #[inline]
-pub(crate) fn intern_env(owner: u64, env: ParamEnv, flags: u32) -> ParamEnvId {
+pub(crate) fn intern_env(owner: u64, env: ParamEnv, flags: u32, meta_flags: u8, trait_bloom: u64) -> ParamEnvId {
     STACK.with(|s| {
         let mut st = s.borrow_mut();
         let frame = st.top_for_mut(owner).expect("relax: scratch ParamEnv intern without active scope");
-        frame.intern_env(env, flags)
+        frame.intern_env(env, flags, meta_flags, trait_bloom)
     })
 }
 
@@ -688,7 +701,7 @@ mod tests {
         let erased_tuple = tys.intern(TyKind::Tuple(tys.mk_list(&[r_erased_ref, tys.bool_])));
         let erased_ct = tys.intern_const(ConstKind::Alias(IsRigid::No, AliasConst {
             kind: AliasConstKind::Anon { def_id: DefId(99) },
-            args: vec![GenericArg::Lifetime(RegionId::ERASED)].into(),
+            args: tys.mk_list(&[GenericArg::Lifetime(RegionId::ERASED)]),
         }));
         let erased_arr = tys.mk_array(r_erased_ref, erased_ct);
 
@@ -728,12 +741,12 @@ mod tests {
 
             let ct = tys.intern_const(ConstKind::Alias(IsRigid::No, AliasConst {
                 kind: AliasConstKind::Anon { def_id: DefId(99) },
-                args: vec![GenericArg::Lifetime(r1)].into(),
+                args: tys.mk_list(&[GenericArg::Lifetime(r1)]),
             }));
             assert!(ct.is_scratch());
             assert_eq!(ct, tys.intern_const(ConstKind::Alias(IsRigid::No, AliasConst {
                 kind: AliasConstKind::Anon { def_id: DefId(99) },
-                args: vec![GenericArg::Lifetime(r1)].into(),
+                args: tys.mk_list(&[GenericArg::Lifetime(r1)]),
             })));
             let arr = tys.mk_array(ref0, ct);
             assert!(arr.is_scratch());
@@ -993,7 +1006,7 @@ mod tests {
             // ConstKind::Alias and ValTree branches carrying Infer stay in scratch.
             let ct_alias = tys.intern_const(ConstKind::Alias(IsRigid::No, AliasConst {
                 kind: AliasConstKind::Anon { def_id: DefId(55) },
-                args: vec![GenericArg::Type(tv0), GenericArg::Const(ct_inf)].into(),
+                args: tys.mk_list(&[GenericArg::Type(tv0), GenericArg::Const(ct_inf)]),
             }));
             assert!(ct_alias.is_scratch());
             let leaf = Const::new_value(tys, ValTree::from_scalar_int(tys, ScalarInt::try_from_uint(3, 4).unwrap()), iv0);
@@ -1190,5 +1203,81 @@ mod tests {
         }
         assert_eq!(re_infer_global, 0, "global Types retained {re_infer_global} HAS_RE_INFER entries");
         assert_eq!(non_pre_infer_global, 0, "global Types retained {non_pre_infer_global} non-pre-interned HAS_NON_REGION_INFER entries");
+    }
+
+    #[test]
+    fn mk_list_no_cross_type_word_aliasing_under_scratch() {
+        let (tys, control) = (Types::new(), Types::new());
+        let re = tys.intern_region(RegionKind::ReVar(0));
+        let (w0, _) = tys.list_const_counts();
+        let (c0, _) = control.list_const_counts();
+        let _guard = tys.enter_scratch();
+        let l1 = tys.mk_list(&[GenericArg::Lifetime(re)]);
+        // A permanent list of another element type, interned while the scratch list is live.
+        let t = tys.mk_list(&[TyId(0), TyId(1)]);
+        let l2 = tys.mk_list(&[GenericArg::Lifetime(re)]);
+        assert!(l1.is_scratch(), "a ReVar argument list lives in the frame");
+        assert!(!t.is_scratch(), "a TyId list without inference variables is permanent");
+        assert_eq!(l1, l2, "re-interning finds the frame's list");
+        assert_ne!(l1.raw(), t.raw(), "lists of different element types share an id");
+        assert_eq!(tys.list(l2), &[GenericArg::Lifetime(re)]);
+        assert_eq!(tys.list(t), &[TyId(0), TyId(1)]);
+        // The permanent arena took the TyId list and nothing for the GenericArg list.
+        control.mk_list(&[TyId(0), TyId(1)]);
+        assert_eq!(tys.list_const_counts().0 - w0, control.list_const_counts().0 - c0, "permanent lists grew for a scratch argument list");
+    }
+
+    #[test]
+    fn scratch_isolates_trait_ref_alias_const_and_canonical_goal_has_no_scratch() {
+        use crate::infer::opaque_types::OpaqueTypeKey;
+        use crate::infer::InferCtxt;
+        use crate::next_solver::canonical::{canonicalize_goal, CanonicalQueryInput};
+        use crate::next_solver::{AliasTerm, ClausePolarity, Goal, ProjectionClause, Term, TraitClause, TraitRef};
+        use crate::tcx::{ParamEnvId, TypingMode};
+        use std::hash::{Hash, Hasher};
+        let hash = |x: &CanonicalQueryInput| { let mut h = crate::fxhash::FxHasher::default(); x.hash(&mut h); h.finish() };
+        let tcx = Tcx::new();
+        let tys = &tcx.tys;
+        let bound = tys.mk_anon_bound_regions(1);
+        let (inputs, hashes) = {
+            let _guard = tys.enter_scratch();
+            let infcx = InferCtxt::new(&tcx, TypingMode::PostAnalysis, Default::default());
+            let (ty, re) = (infcx.next_ty_var(), infcx.next_region_var());
+            let before = tys.list_const_counts();
+            let args = [GenericArg::Type(ty), GenericArg::Lifetime(re)];
+            let trait_ref = TraitRef::new(tys, DefId(1), &args);
+            let alias = AliasConst::new(tys, AliasConstKind::Anon { def_id: DefId(2) }, &args);
+            let ct = tys.intern_const(ConstKind::Alias(IsRigid::No, alias));
+            let key = OpaqueTypeKey::new(tys, DefId(3), &[GenericArg::Lifetime(re)]);
+            let trait_pred = Predicate { kind: PredicateKind::Clause(ClauseKind::Trait(TraitClause { trait_ref, polarity: ClausePolarity::Positive })), bound_vars: bound };
+            let proj_pred = Predicate::dummy(PredicateKind::Clause(ClauseKind::Projection(ProjectionClause { projection_term: AliasTerm::from_const(alias), term: Term::Ty(ty) })));
+            assert!(trait_ref.args.is_scratch(), "TraitRef args");
+            assert!(alias.args.is_scratch(), "AliasConst args");
+            assert!(ct.is_scratch(), "alias constant");
+            assert!(key.args.is_scratch(), "OpaqueTypeKey args");
+            assert!(trait_pred.has_scratch() && proj_pred.has_scratch(), "predicates");
+            assert_eq!(tys.list_const_counts(), before, "permanent lists or constants grew");
+            let mut inputs = Vec::new();
+            for (predicate, opaques) in [(trait_pred, vec![]), (proj_pred, vec![(key, ty)])] {
+                let goal = Goal { param_env: ParamEnvId::EMPTY, predicate };
+                assert!(goal.has_scratch());
+                let (values, input) = canonicalize_goal(&infcx, &goal, &opaques, TypingMode::PostAnalysis);
+                assert!(!input.has_scratch(), "canonical input names a scratch id: {input:?}");
+                assert_eq!(tys.list(input.canonical.var_kinds).len(), values.len());
+                inputs.push(input);
+            }
+            let hashes: Vec<u64> = inputs.iter().map(hash).collect();
+            (inputs, hashes)
+        };
+        // After the frame is gone the inputs still read and hash the same.
+        for (input, h) in inputs.iter().zip(hashes) {
+            assert_eq!(hash(input), h, "canonical input hash changed after the frame dropped");
+            let goal = input.canonical.value.goal;
+            let _ = tys.list(input.canonical.var_kinds);
+            let _ = tys.list(input.canonical.value.predefined_opaques_in_body);
+            if let PredicateKind::Clause(ClauseKind::Trait(t)) = goal.predicate.kind {
+                assert_eq!(tys.list(t.trait_ref.args).len(), 2);
+            }
+        }
     }
 }

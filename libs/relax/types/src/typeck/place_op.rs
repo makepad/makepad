@@ -28,7 +28,7 @@ impl Fcx<'_> {
         for i in 0..self.b.expr_ty.len() {
             if !self.b.expr_typed.get(i) { continue; }
             let e = self.b.expr_at(i);
-            let kind = self.ast().expr(e).kind;
+            let kind = self.ast().expr(e).kind();
             match kind {
                 ExprKind::Assign(lhs, _) => self.mutable_assignees(lhs, &mut roots),
                 ExprKind::AssignOp(_, lhs, _) | ExprKind::AddrOf(_, true, lhs) => roots.push(lhs),
@@ -115,7 +115,7 @@ impl Fcx<'_> {
     /// Destructuring assignment lowers each assignee to its own mutable-place assignment;
     /// aggregates are not mutable places merely because they contain one.
     fn mutable_assignees(&self, expr: ExprId, roots: &mut Vec<ExprId>) {
-        match self.ast().expr(expr).kind {
+        match self.ast().expr(expr).kind() {
             ExprKind::Paren(inner) => self.mutable_assignees(inner, roots),
             ExprKind::Tuple(fields) | ExprKind::Array(fields) => for &field in self.ast().list(fields) { self.mutable_assignees(field, roots); },
             ExprKind::Call(_, fields) if crate::lit::is_assignee_pattern(self.ast(), expr) => for &field in self.ast().list(fields) { self.mutable_assignees(field, roots); },
@@ -131,7 +131,7 @@ impl Fcx<'_> {
     fn convert_place_to_mutable(&mut self, expr: ExprId, _unused: bool) -> bool {
         let mut chain = vec![expr];
         loop {
-            match self.ast().expr(*chain.last().unwrap()).kind {
+            match self.ast().expr(*chain.last().unwrap()).kind() {
                 ExprKind::Field(base, _) | ExprKind::TupleField(base, _) | ExprKind::Index(base, _)
                 | ExprKind::Unary(UnOp::Deref, base) | ExprKind::Paren(base) => chain.push(base),
                 _ => break,
@@ -140,7 +140,7 @@ impl Fcx<'_> {
         let mut inside_union = false;
         for expr in chain.into_iter().rev() {
             self.last_lo = self.ast().expr(expr).lo;
-            let kind = self.ast().expr(expr).kind;
+            let kind = self.ast().expr(expr).kind();
             if matches!(kind, ExprKind::Unary(UnOp::Deref, _)) { inside_union = false; }
             let ty = self.shallow(self.b.ty(expr));
             if let TyKind::Adt(def, ..) = *self.tcx.tys.kind(ty) { inside_union |= self.tcx.adts.get(&def).is_some_and(|adt| adt.is_union()); }

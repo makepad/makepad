@@ -4,7 +4,7 @@
 use super::*;
 
 /// Compiles the selected slots, and a bounded part of what they newly reach. Nothing installs.
-pub(super) unsafe fn stage_build(up: *mut Unit, reached: &Reached, consts_hit: &[DefId], keys: &ConstKeys, tables: &Tables, rebuild: &Rebuild, found: &mut Findings) -> Staged {
+pub(super) unsafe fn stage_build(up: *mut Unit, reached: &Reached, consts_hit: &[DefId], keys: &ConstKeys, tables: &Tables, rebuild: &Rebuild, retarget: &[(u32, u32)], found: &mut Findings) -> Staged {
     let u = &mut *up;
     let Reached { body_defs, .. } = reached;
     let Tables { news, ctfe_relevant, .. } = tables;
@@ -25,7 +25,23 @@ pub(super) unsafe fn stage_build(up: *mut Unit, reached: &Reached, consts_hit: &
     // whose dropped build took no copy off the record, and the next edit of the copied fn did not
     // build it again: the host ran the old copy, 11-22.)
     let mut copies_before: Vec<(u32, Vec<u32>)> = Vec::new();
+    let mut aliases_before: Vec<(u32, u32)> = Vec::new();
+    let mut evicted_exemplars: Vec<u32> = Vec::new();
     if errs.is_empty() {
+        // the callee summaries made from the old text go before any build of this batch reads
+        // one: a summary may stand, through other summaries, on a body that changes here
+        u.ip_summaries.clear_all();
+        // SPCS: a rebuilt alias keeps running its exemplar's code until its own installs (its
+        // frames run that code: pause_for_layout); a rebuilt exemplar lends its old code to no
+        // new alias from here on
+        for &id in slots.iter().chain(fresh.iter()).chain(retarget.iter().map(|(id, _)| id)) {
+            if let Some(p) = u.fns[id as usize].alias_of {
+                aliases_before.push((id, p));
+            }
+            if u.shape_pool.evict_phys(id) {
+                evicted_exemplars.push(id);
+            }
+        }
         for &id in slots.iter().chain(fresh.iter()) {
             // SPEC-V: the edited bodies have no verdict for their new text yet: flagged before any
             // caller of this batch looks at them (unverified code is not inlined)
@@ -149,7 +165,7 @@ pub(super) unsafe fn stage_build(up: *mut Unit, reached: &Reached, consts_hit: &
             Err(e) => errs.extend(e),
         }
     }
-    Staged { staged, pre, pending_ahead, pre_n, copies_before, rebind: Vec::new(), kept_closures: Vec::new(), retarget: Vec::new(), homes: Vec::new(), rebuilt_hosts: Vec::new() }
+    Staged { staged, pre, pending_ahead, pre_n, copies_before, rebind: Vec::new(), kept_closures: Vec::new(), retarget: Vec::new(), homes: Vec::new(), rebuilt_hosts: Vec::new(), aliases_before, evicted_exemplars }
 }
 
 /// closures stored by the running version (handlers, callbacks): an old closure whose parent
@@ -458,7 +474,7 @@ pub(super) unsafe fn rebind_suspended(up: *mut Unit, tables: &Tables, rebuild: &
 /// Builds again the code holding a copy of a version this patch rebinds.
 pub(super) unsafe fn rebuild_rebound_hosts(up: *mut Unit, rebuild: &mut Rebuild, staged: &mut Staged, found: &mut Findings) {
     let Rebuild { slots, fresh, .. } = rebuild;
-    let Staged { staged, rebind, copies_before, rebuilt_hosts, .. } = staged;
+    let Staged { staged, rebind, copies_before, rebuilt_hosts, aliases_before, evicted_exemplars, .. } = staged;
     let errs = &mut found.errs;
     let rebuilt: Vec<u32> = slots.iter().chain(fresh.iter()).copied().collect();
     let hosts = rebound_hosts(&*up, &rebind, &rebuilt);
@@ -469,7 +485,11 @@ pub(super) unsafe fn rebuild_rebound_hosts(up: *mut Unit, rebuild: &mut Rebuild,
     }
     let u = &mut *up;
     let mut targets: Vec<u32> = Vec::new();
+    // (the hosts' bodies change too: no summary made since the batch began outlives them)
+    u.ip_summaries.clear_all();
     for &id in &hosts {
+        if let Some(p) = u.fns[id as usize].alias_of { aliases_before.push((id, p)); }
+        if u.shape_pool.evict_phys(id) { evicted_exemplars.push(id); }
         let unverified = !u.verdict_clean(id);
         if unverified { crate::jit::note_unverified(u, id); }
         let f = &mut u.fns[id as usize];
@@ -534,7 +554,7 @@ pub(super) unsafe fn pause_for_layout(up: *mut Unit, reached: &Reached, tables: 
     let LayoutReach { fresh_structs, .. } = &reached.layout;
     let Tables { saved_adts, .. } = tables;
     let Rebuild { slots, .. } = rebuild;
-    let Staged { rebind, kept_closures, .. } = staged;
+    let Staged { rebind, kept_closures, aliases_before, .. } = staged;
     let Findings { errs, as_restart, .. } = found;
     let staged_gen = u.patch_gen + 1;
     let staged_keeps: Vec<u32> = {
@@ -570,8 +590,9 @@ pub(super) unsafe fn pause_for_layout(up: *mut Unit, reached: &Reached, tables: 
             pre_paused = crate::inspect::instrument::pause_for_patch();
         }
         // (the closures this patch rebinds or keeps are code it stops vouching for, as the slots
-        // it rebuilds are: I2)
-        let rebuilt: crate::fxhash::HashSet<u32> = slots.iter().copied().chain(rebind.iter().map(|x| x.0)).chain(kept_closures.iter().map(|x| x.0)).collect();
+        // it rebuilds are: I2; and a rebuilt alias's frame is in its exemplar's code -- SPCS: the
+        // exemplar's frames are counted with it, for the code tables name no alias)
+        let rebuilt: crate::fxhash::HashSet<u32> = slots.iter().copied().chain(rebind.iter().map(|x| x.0)).chain(kept_closures.iter().map(|x| x.0)).chain(aliases_before.iter().map(|x| x.1)).collect();
         let why = if let Some(stored) = stored {
             Some(format!("{pos}{what} `{}` changed its layout, and {stored}: what that text holds is not known -- restart the app", names.join("`, `")))
         } else { match crate::invalid::frame_in(u, &rebuilt) {

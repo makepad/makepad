@@ -82,8 +82,8 @@ impl InherentOverlapChecker<'_> {
 pub fn crate_inherent_impls_overlap_check(tcx:&Tcx,prog:&Program,krate:u32)->bool {
     let mut buckets:HashMap<SimplifiedType,Vec<DefId>>=HashMap::default(); let mut order=Vec::new();
     for im in &prog.impls {
-        if prog.def(im.def).krate!=krate || tcx.impl_trait.contains_key(&im.def) { continue; }
-        let Some(&ty)=tcx.impl_self.get(&im.def) else { continue; };
+        if prog.def(im.def).krate!=krate || tcx.impl_trait(prog, im.def).is_some() { continue; }
+        let Some(ty)=tcx.impl_self(prog, im.def) else { continue; };
         let Some(key)=simplify_type(&tcx.tys,ty) else { continue; };
         // check_item visits nominal type declarations; invalid inherent headers
         // are diagnosed by orphan checking. Primitive impls live in skipped std.

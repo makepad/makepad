@@ -1,5 +1,6 @@
 // ported from N:rustc_infer/src/infer/region_constraints/mod.rs @8d1a764
 // ported from N:rustc_infer/src/infer/unify_key.rs @8d1a764
+use crate::next_solver::scratch::{recycle_map, recycle_vec};
 use crate::types::{RegionId, RegionKind, Types, UniverseIndex};
 
 mod leak_check;
@@ -82,7 +83,7 @@ pub struct RegionConstraintStorage {
     pub(crate) var_infos: Vec<RegionVariableInfo>,
     pub constraints: Vec<Constraint>,
     pub verifys: Vec<crate::infer::outlives::verify::Verify>,
-    combinations: std::collections::HashMap<(bool, RegionId, RegionId), RegionId>,
+    combinations: crate::fxhash::HashMap<(bool, RegionId, RegionId), RegionId>,
     any_unifications: bool,
 }
 
@@ -99,6 +100,18 @@ pub struct RegionConstraintCollector<'a> {
 pub struct RegionSnapshot { any_unifications: bool }
 
 impl RegionConstraintStorage {
+    pub(crate) fn new_kept() -> Self {
+        Self { var_infos: Vec::with_capacity(32), constraints: Vec::with_capacity(32), ..Default::default() }
+    }
+
+    pub(crate) fn reset_for_pool(&mut self) {
+        self.any_unifications = false;
+        recycle_vec(&mut self.var_infos, 256);
+        recycle_vec(&mut self.constraints, 256);
+        recycle_vec(&mut self.verifys, 64);
+        recycle_map(&mut self.combinations, 0);
+    }
+
     pub(crate) fn with_log<'a>(&'a mut self, undo_log: &'a mut super::snapshot::undo_log::InferCtxtUndoLogs) -> RegionConstraintCollector<'a> {
         RegionConstraintCollector { storage: self, undo_log }
     }
@@ -138,6 +151,29 @@ impl RegionConstraintCollector<'_> {
         region
     }
     pub fn num_region_vars(&self) -> usize { self.storage.var_infos.len() }
+
+    pub fn is_clean_for_rollback(&self) -> bool {
+        !self.undo_log.in_snapshot() && !self.storage.any_unifications
+            && self.storage.constraints.is_empty() && self.storage.verifys.is_empty() && self.storage.combinations.is_empty()
+    }
+
+    pub fn truncate_vars(&mut self, prev_len: usize) {
+        assert!(self.is_clean_for_rollback(), "cannot truncate region vars with active snapshot/unifications/constraints");
+        assert!(prev_len <= self.storage.var_infos.len());
+        self.storage.var_infos.truncate(prev_len);
+    }
+
+    pub fn all_var_infos(&mut self, tys: &Types) -> Vec<(RegionVariableOrigin, UniverseIndex)> {
+        if !self.storage.any_unifications {
+            self.storage.var_infos.iter().map(|i| (i.origin, i.universe)).collect()
+        } else {
+            (0..self.storage.var_infos.len()).map(|vid| {
+                let origin = self.storage.var_infos[vid].origin;
+                let region = tys.intern_region(RegionKind::ReVar(vid as u32));
+                (origin, self.universe(tys, region))
+            }).collect()
+        }
+    }
 
     pub fn new_region_var(&mut self, tys: &Types, universe: UniverseIndex, span: u32) -> RegionId {
         self.new_region_var_with_origin(tys, universe, RegionVariableOrigin::Misc, span)
@@ -277,4 +313,38 @@ impl RegionConstraintCollector<'_> {
         RegionConstraintData { constraints, verifys }
     }
     fn log(&mut self, undo: UndoLog) { self.undo_log.push(super::snapshot::undo_log::UndoLog::RegionConstraintCollector(undo)); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{infer::InferCtxt, tcx::{Tcx, TypingMode}};
+
+    #[test]
+    fn region_combinations_fxhashmap_cache_and_snapshot_rollback() {
+        let tcx = Tcx::new();
+        let infcx = InferCtxt::new(&tcx, TypingMode::PostAnalysis, Default::default());
+        let a = infcx.next_region_var();
+        let b = infcx.next_region_var();
+        let tys = &tcx.tys;
+        let origin = SubregionOrigin::Misc;
+        let lub = infcx.inner.borrow_mut().unwrap_region_constraints().lub_regions(tys, origin, a, b);
+        infcx.probe(|_| {
+            let mut inner = infcx.inner.borrow_mut();
+            let mut regions = inner.unwrap_region_constraints();
+            assert_eq!(regions.lub_regions(tys, origin, a, b), lub);
+            let glb = regions.glb_regions(tys, origin, a, b);
+            assert_ne!(lub, glb);
+            assert_eq!(regions.glb_regions(tys, origin, a, b), glb);
+            assert_eq!(regions.constraints().len(), 4);
+        });
+        let mut inner = infcx.inner.borrow_mut();
+        let mut regions = inner.unwrap_region_constraints();
+        assert_eq!(regions.num_region_vars(), 3);
+        assert!(!regions.storage.combinations.contains_key(&(false, a, b)));
+        assert_eq!(regions.lub_regions(tys, origin, a, b), lub);
+        assert_eq!(regions.take_and_reset_data().constraints.len(), 2);
+        assert!(regions.storage.combinations.is_empty());
+        assert_ne!(regions.lub_regions(tys, origin, a, b), lub);
+    }
 }

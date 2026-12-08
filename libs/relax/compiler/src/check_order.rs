@@ -165,10 +165,12 @@ struct Places<'p> {
 impl<'p> Places<'p> {
     fn new(prog: &'p Program) -> Self {
         let mut by_path = HashMap::new();
-        for (i, p) in prog.file_paths.iter().enumerate() { by_path.entry(p.as_str()).or_insert(i as u32); }
+        for (i, p) in prog.file_paths.iter().enumerate() {
+            if prog.is_current_version(i as u32) { by_path.entry(p.as_str()).or_insert(i as u32); }
+        }
         let mut decl = HashMap::new();
-        for m in prog.mods.iter() {
-            if m.parent_mod.is_none() || m.lexical_parent.is_some() || m.def == NO_DEF { continue; }
+        for (mi, m) in prog.mods.iter().enumerate() {
+            if m.parent_mod.is_none() || m.lexical_parent.is_some() || m.def == NO_DEF || !prog.is_live_mod(mi as u32) { continue; }
             let d = prog.def(m.def);
             if d.file == m.file { continue; }
             let lo = prog.files[d.file as usize].ast.item(d.item).lo;
@@ -263,6 +265,7 @@ impl<'p> Places<'p> {
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum Out {
     /// an error line of the check (`path:l:c: E0425: msg`, a lint error)
     Error(String),
@@ -280,6 +283,7 @@ pub(crate) enum GroupAt { Zero, At, Path(String, u32, u32) }
 /// `seq`: the order its analysis reported it in, where that is rustc's (the liveness lints of a
 /// body owner: lint_liveness.rs); 0 elsewhere, the place decides. `group_at`: a replayed entry's
 /// group (check_reuse.rs); None: the stage's.
+#[derive(Clone)]
 pub(crate) struct Entry { pub stage: Stage, pub seq: u32, pub out: Out, pub group_at: Option<GroupAt> }
 
 impl Entry {
@@ -337,6 +341,8 @@ struct Key { krate: u32, phase: Phase, owner: Place, step: u8, group: Place, seq
 /// The entries in rustc's order, one of each error and lint text (a body checked twice reports
 /// once); the borrow errors as the borrow checker reported them.
 pub(crate) fn sort(prog: &Program, entries: Vec<Entry>) -> Vec<Entry> {
+    // (nothing to order or to fold: no place table is built)
+    if entries.len() <= 1 { return entries; }
     let mut places = Places::new(prog);
     let mut keyed: Vec<(Key, Entry)> = entries.into_iter().map(|e| {
         let text = match &e.out { Out::Error(s) | Out::Warning(s) => s.clone(), Out::Borrow(ev) => ev.error.render() };
@@ -368,8 +374,7 @@ pub(crate) fn sort(prog: &Program, entries: Vec<Entry>) -> Vec<Entry> {
     keyed.into_iter().filter(|(k, e)| matches!(e.out, Out::Borrow(_)) || seen.insert(k.text.clone())).map(|(_, e)| e).collect()
 }
 
-/// Prints the sorted entries: errors and borrow errors when `emit` (JSON lines too under
-/// `json`), warnings when `warnings`; everything on stderr, as rustc prints.
+/// Prints sorted diagnostics as JSON lines on stdout or as human-readable output on stderr.
 pub(crate) fn print(entries: &[Entry], emit: bool, warnings: bool, json: bool) {
     if !emit { return; }
     for e in entries {
@@ -377,7 +382,10 @@ pub(crate) fn print(entries: &[Entry], emit: bool, warnings: bool, json: bool) {
             Out::Error(s) => {
                 if json { crate::diag::emit(&crate::diag::from_legacy(s, "typeck")); } else { stderr_line!("{}", s); }
             }
-            Out::Warning(s) => if warnings && !json { stderr_line!("{}", s); },
+            Out::Warning(s) => if warnings {
+                if json { crate::diag::emit(&crate::diag::warning_from_legacy(s)); }
+                else { stderr_line!("{}", s); }
+            },
             Out::Borrow(ev) => {
                 if ev.origin == Origin::Gate { continue; }
                 if ev.origin != Origin::Run {

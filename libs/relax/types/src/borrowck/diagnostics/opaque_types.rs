@@ -12,7 +12,7 @@ use crate::mir::Span;
 use crate::types::{AliasTyKind, TyKind};
 
 fn opaque_string(cx: &DiagCx<'_>, key: &OpaqueTypeKey) -> String {
-    cx.ty_string(cx.tcx.alias_ty_with_args(AliasTyKind::Opaque { def_id: key.def_id }, &key.args))
+    cx.ty_string(cx.tcx.alias_ty_with_args(AliasTyKind::Opaque { def_id: key.def_id }, cx.tcx.tys.list(key.args)))
 }
 
 fn arg_string(cx: &DiagCx<'_>, arg: GenericArg) -> String {
@@ -33,7 +33,7 @@ pub fn report_opaque_type_errors(cx: &DiagCx<'_>, errors: &[DeferredOpaqueTypeEr
             DeferredOpaqueTypeError::InvalidOpaqueTypeArgs(NonDefiningUseReason::Tainted, _) => {}
             DeferredOpaqueTypeError::InvalidOpaqueTypeArgs(NonDefiningUseReason::NotAParam { opaque_type_key, param_index }, span) => {
                 let span = at(*span);
-                let arg = opaque_type_key.args[*param_index];
+                let arg = cx.tcx.tys.list(opaque_type_key.args)[*param_index];
                 let kind = match arg { GenericArg::Type(_) => "type", GenericArg::Lifetime(_) => "lifetime", GenericArg::Const(_) => "constant" };
                 let found = match arg { GenericArg::Lifetime(r) if cx.tcx.tys.region_kind(r) == crate::types::RegionKind::ReStatic => "'static".to_string(),
                     GenericArg::Lifetime(_) => "'_".to_string(), _ => arg_string(cx, arg) };

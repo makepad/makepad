@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Loopback protocol and CLI integration. Fixture copies and logs survive for inspection.
+"""Socket protocol (a Unix socket; loopback TCP on Windows) and CLI integration. Fixture copies and logs survive for inspection.
 run.py [/path/to/relax] (the relax binary, or makepad's; without one, from a makepad checkout's
 workspace root: makepad's host build)."""
 import concurrent.futures, json, os, pathlib, shutil, signal, socket, subprocess, sys, tempfile, time
@@ -24,23 +24,45 @@ child = subprocess.Popen([str(relax), 'serve', '--workspace', str(fixture)], env
 endpoint = None
 stale = None
 # A check server of another build (what an upgrade leaves running): every answer names its compiler
-# and carries a verdict this build would not give.
+# and carries a verdict this build would not give. On a loopback port (a build before the Unix
+# sockets), or on a Unix socket at the path given.
 STALE_SERVER = """
-import json, socket
-s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen()
-print(s.getsockname()[1], flush=True)
+import json, socket, sys
+if len(sys.argv) > 1:
+    s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(); print(sys.argv[1], flush=True)
+else:
+    s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(); print(s.getsockname()[1], flush=True)
+# (a client that only probes whether it still listens closes at once: it is no reason to stop)
 while True:
-    c, _ = s.accept(); f = c.makefile('rwb'); f.readline()
-    f.write(json.dumps(dict(id=1, result=dict(workspace='', compiler='stale build', packages=[], uptime_s=0,
-        diagnostics=[dict(code='E0373', message='a stale verdict')], summary=dict(errors=1)))).encode() + b'\\n')
-    f.flush(); c.close()
+    c, _ = s.accept(); f = c.makefile('rwb')
+    try:
+        f.readline()
+        f.write(json.dumps(dict(id=1, result=dict(workspace='', compiler='stale build', packages=[], uptime_s=0,
+            diagnostics=[dict(code='E0373', message='a stale verdict')], summary=dict(errors=1)))).encode() + b'\\n')
+        f.flush()
+    except OSError: pass
+    try: c.close()
+    except OSError: pass
 """
+
+def parse_endpoint(text):
+    """(address, token, pid): `unix <socket path> <token> <pid>` or the TCP `<port> <token> <pid>`."""
+    text = text.rstrip('\n')
+    if text.startswith('unix '):
+        path, token, pid = text[5:].rsplit(' ', 2)
+        return path, token, int(pid)
+    port, token, pid = text.split()
+    return ('127.0.0.1', int(port)), token, int(pid)
+
+def published(path):
+    try: return parse_endpoint(path.read_text())
+    except (OSError, ValueError): return None
 
 def await_endpoint():
     deadline = time.monotonic() + 180
     while time.monotonic() < deadline:
         entries = list(cache.glob('serve/*/endpoint'))
-        if entries and len(entries[0].read_text().split()) == 3:
+        if entries and published(entries[0]):
             return entries[0]
         assert child.poll() is None, (child.returncode, (work/'serve.log').read_text())
         time.sleep(.02)
@@ -48,9 +70,12 @@ def await_endpoint():
 
 class Client:
     def __init__(self, token=None):
-        port, self.token, _ = endpoint.read_text().split()
+        address, self.token, _ = parse_endpoint(endpoint.read_text())
         if token is not None: self.token = token
-        self.socket = socket.create_connection(('127.0.0.1', int(port)), timeout=180)
+        if isinstance(address, str):
+            self.socket = socket.socket(socket.AF_UNIX); self.socket.settimeout(180); self.socket.connect(address)
+        else:
+            self.socket = socket.create_connection(address, timeout=180)
         self.file = self.socket.makefile('rwb')
         self.id = 0
     def call(self, method, **params):
@@ -81,7 +106,11 @@ def position(anchor, token):
 try:
     endpoint = await_endpoint()
     assert len(endpoint.parent.name) == 16
-    if os.name != 'nt': assert endpoint.stat().st_mode & 0o777 == 0o600
+    if os.name != 'nt':
+        assert endpoint.stat().st_mode & 0o777 == 0o600
+        sock = pathlib.Path(published(endpoint)[0])
+        assert endpoint.read_text().startswith('unix ') and sock.is_socket() and sock.stat().st_mode & 0o777 == 0o600, endpoint.read_text()
+        assert len(str(sock)) <= 96, sock
     duplicate = subprocess.run([str(relax), 'serve'], cwd=fixture, env=env, capture_output=True, text=True, timeout=20)
     assert duplicate.returncode == 0 and duplicate.stdout == endpoint.read_text(), duplicate
     client = Client()
@@ -140,12 +169,33 @@ try:
     assert event['event'] == 'diagnostics' and event['pkg'] == 'serve_fixture' and not event['diagnostics'], event
     print('watch warm check:', event['summary'], flush=True)
     subscriber.close()
+    source.write_text(fixed.replace('#[allow(dead_code)] ', ''))
+    one, one_rows = cli('check', '--no-serve', '--json', 'serve_fixture')
+    auto, serve_rows = cli('check', '--json', 'serve_fixture')
+    assert one.returncode == auto.returncode == 0, (one.stderr, auto.stderr)
+    assert stable(serve_rows) == stable(one_rows), (serve_rows, one_rows)
+    warning, summary = one_rows
+    assert summary['errors'] == 0 and summary['warnings'] == 1, summary
+    assert (warning['severity'], warning['code'], warning['phase'], warning['line'], warning['col']) == ('warning', 'RW0001', 'lint', 12, 4), warning
+    assert 'dead_code' in warning['message'], warning
+    source.write_text(fixed)
     one, rows = cli('check', '--no-serve', '--json', 'serve_fixture')
     auto, auto_rows = cli('check', '--json', 'serve_fixture')
     assert one.returncode == auto.returncode == 0 and stable(rows) == stable(auto_rows)
     for method,args in [('schema',['Counter']),('hover',[str(source),'16','23']),('definition',[str(source),'18','19'])]:
         p,_ = cli(method,'serve_fixture',*args)
         assert p.returncode == 0, (method,p.stderr)
+    # An edit of a manifest drops the package; its next check loads it again, as one-shot would.
+    manifest = fixture / 'Cargo.toml'
+    plain = manifest.read_text()
+    manifest.write_text(plain.replace('[[bin]]', '[dependencies]\nserve_other = { path = "other" }\n[[bin]]'))
+    reloaded = client.call('check', pkg='serve_fixture')
+    one, rows = cli('check', '--no-serve', '--json', 'serve_fixture')
+    assert reloaded['diagnostics'] == rows[:-1], (reloaded, rows)
+    assert 'a manifest of serve_fixture changed' in (work/'serve.log').read_text()
+    manifest.write_text(plain)
+    assert client.call('check', pkg='serve_fixture')['diagnostics'] == [], 'the restored manifest loads the package again'
+    one, rows = cli('check', '--no-serve', '--json', 'serve_fixture')
     bad = Client('0'*64)
     bad.file.write(b'{"id":7,"token":"bad","method":"status","params":{}}\n'); bad.file.flush()
     assert json.loads(bad.file.readline())['error']['code'] == -32001
@@ -155,9 +205,11 @@ try:
     malformed.file.write(b'{\n'); malformed.file.flush()
     assert json.loads(malformed.file.readline())['error']['code'] == -32700
     malformed.close()
+    socket_path = published(endpoint)[0]
     client.call('shutdown'); client.close()
     assert child.wait(timeout=15) == 0
     assert not endpoint.exists() and not (endpoint.parent/'lock').exists()
+    if isinstance(socket_path, str): assert not os.path.exists(socket_path)
     # Explicit startup and automatic connection use the same endpoint and log.
     started, rows = cli('check', '--serve', '--json', 'serve_fixture')
     assert started.returncode == 0 and 'starting the check server' in started.stderr, started
@@ -165,25 +217,41 @@ try:
     deadline = time.monotonic()+15
     while endpoint.exists() and time.monotonic()<deadline: time.sleep(.02)
     assert not endpoint.exists()
-    # A server of another compiler is stopped by the pid it recorded, and the check runs in-process.
-    stale = subprocess.Popen([sys.executable, '-c', STALE_SERVER], stdout=subprocess.PIPE, text=True)
-    port = stale.stdout.readline().strip()
-    fd = os.open(endpoint, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    os.write(fd, f'{port} {"0"*64} {stale.pid}\n'.encode()); os.close(fd)
-    upgraded, upgraded_rows = cli('check', '--json', 'serve_fixture')
-    # it answers the ask to stop without stopping: SIGTERM ends it, a few seconds later, never minutes
-    assert 'runs another compiler (stale build): stopped it; checking in-process' in upgraded.stderr, upgraded.stderr
-    assert 'sending SIGTERM' in upgraded.stderr and 'SIGKILL' not in upgraded.stderr, upgraded.stderr
-    assert upgraded.returncode == one.returncode and stable(upgraded_rows) == stable(rows), (upgraded, upgraded_rows)
-    assert stale.wait(timeout=15) == (-signal.SIGTERM if os.name != 'nt' else 1)
-    stale.stdout.close(); endpoint.unlink()
+    # `serve stop` stops the workspace's server the same way.
+    child = subprocess.Popen([str(relax),'serve','--workspace',str(fixture)],env=env,stdout=log,stderr=log)
+    endpoint = await_endpoint()
+    stopped, _ = cli('serve', 'stop')
+    assert stopped.returncode == 0 and 'stopped the check server' in stopped.stderr, stopped
+    assert child.wait(timeout=15) == 0 and not endpoint.exists()
+    # A server of another compiler is stopped by the pid it recorded, and the check runs in-process:
+    # one on a loopback port (a build before the Unix sockets: its endpoint is `port token pid`), and
+    # on a Unix host one on a Unix socket.
+    for kind in ['tcp'] + (['unix'] if os.name != 'nt' else []):
+        # (a short folder: macOS limits a socket path to 104 bytes)
+        stale_args = [str(pathlib.Path(tempfile.mkdtemp(prefix='relax-stale-', dir='/tmp')) / 's.sock')] if kind == 'unix' else []
+        stale = subprocess.Popen([sys.executable, '-c', STALE_SERVER, *stale_args], stdout=subprocess.PIPE, text=True)
+        where = stale.stdout.readline().strip()
+        fd = os.open(endpoint, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        line = f'unix {where} {"0"*64} {stale.pid}\n' if kind == 'unix' else f'{where} {"0"*64} {stale.pid}\n'
+        os.write(fd, line.encode()); os.close(fd)
+        upgraded, upgraded_rows = cli('check', '--json', 'serve_fixture')
+        # it answers the ask to stop without stopping: SIGTERM ends it, a few seconds later, never minutes
+        assert 'runs another compiler (stale build): stopped it; checking in-process' in upgraded.stderr, (kind, upgraded.stderr)
+        assert 'sending SIGTERM' in upgraded.stderr and 'SIGKILL' not in upgraded.stderr, (kind, upgraded.stderr)
+        assert upgraded.returncode == one.returncode and stable(upgraded_rows) == stable(rows), (kind, upgraded, upgraded_rows)
+        assert stale.wait(timeout=15) == (-signal.SIGTERM if os.name != 'nt' else 1)
+        stale.stdout.close(); endpoint.unlink()
+        if kind == 'unix': os.unlink(stale_args[0]); os.rmdir(os.path.dirname(stale_args[0]))
+        stale = None
     # SIGTERM cleanup and idle cleanup exercise the exact same lease guard.
     for args, terminate in [([],True),(['--idle-min','0.002'],False)]:
         child = subprocess.Popen([str(relax),'serve','--workspace',str(fixture),*args],env=env,stdout=log,stderr=log)
         endpoint = await_endpoint()
+        socket_path = published(endpoint)[0]
         if terminate: child.send_signal(signal.SIGTERM)
         assert child.wait(timeout=15) == 0
         assert not endpoint.exists() and not (endpoint.parent/'lock').exists()
+        if isinstance(socket_path, str): assert not os.path.exists(socket_path)
     print('serve: PASS; artifacts', work)
 finally:
     if endpoint is not None and endpoint.exists():

@@ -1,0 +1,9 @@
+[package]
+name = "makepad-web-css"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust CSS Syntax L3, Selectors L4, cascade, and computed styles for the MakepadOS Web Browser"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+makepad-web-types = { path = "../types" }

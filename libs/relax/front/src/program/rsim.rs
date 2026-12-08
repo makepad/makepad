@@ -134,7 +134,12 @@ struct Sim<'a> {
     p: &'a Program,
     own: &'a [bool],
     decls: Vec<Decl>,
-    res: crate::fxhash::HashMap<(u32, Sym, usize), NameRes>,
+    res: crate::fxhash::HashMap<(u32, Sym, usize), usize>,
+    resolutions: Vec<NameRes>,
+    local_mods: Vec<u32>,
+    local_imports: Vec<usize>,
+    macro_rules_by_file: Option<crate::fxhash::HashMap<(u32, Sym), Vec<DefId>>>,
+    prim_syms: [Option<Sym>; PRIMS.len()],
     order: crate::fxhash::HashMap<u32, Vec<(Sym, usize)>>,
     imps: Vec<SImp>,
     /// every glob import of a module (resolved or not), in order
@@ -142,13 +147,14 @@ struct Sim<'a> {
     glob_importers: crate::fxhash::HashMap<u32, Vec<u32>>,
     propagating: crate::fxhash::HashSet<u32>,
     busy: crate::fxhash::HashSet<(u32, Sym, usize)>,
-    ext_names: crate::fxhash::HashMap<u32, std::rc::Rc<Vec<(Sym, usize)>>>,
+    // Synthetic macros and DeclIds are identities of this replay only.
+    glob_decls: crate::fxhash::HashMap<u32, std::rc::Rc<Vec<(Sym, usize, DeclId)>>>,
     ext_decls: crate::fxhash::HashMap<(u32, Sym, usize), Option<DeclId>>,
     /// the flattened type and value bindings of the unchecked modules a glob of a checked crate read
-    ext_tables: crate::fxhash::HashMap<u32, std::rc::Rc<ExtTable>>,
+    ext_tables: HashMap<u32, std::sync::Arc<ExtTable>>,
     /// the registered proc macro names (None: not read yet), and per unchecked module the ones a
     /// walk of its imports can find (`MacroScope::proc_macro_reach`)
-    proc_names: Option<crate::fxhash::HashSet<String>>,
+    proc_names: std::cell::OnceCell<ProcNames>,
     ext_procs: crate::fxhash::HashMap<u32, std::rc::Rc<crate::fxhash::HashSet<String>>>,
     proc_memo: crate::macros::ProcReach,
     amb: Vec<AmbErr>,
@@ -170,33 +176,55 @@ struct Sim<'a> {
     proc_macros: Vec<(usize, String)>,
 }
 
+struct ProcNames {
+    registered: crate::fxhash::HashSet<String>,
+    // proc_macro_names returns these in deterministic order; only names in the
+    // current program can bind. Share them between all its external glob targets.
+    symbols: Vec<Sym>,
+}
+
+impl ProcNames {
+    fn new(p: &Program, names: Vec<String>) -> Self {
+        Self { symbols: names.iter().filter_map(|s| p.syms.get(s)).collect(), registered: names.into_iter().collect() }
+    }
+}
+
 fn ns_type(ns: usize) -> bool { ns == 0 }
 
-/// An unchecked module's bindings in the type (true) and value namespaces, flattened through its
-/// globs, as rustc reads an extern module's names from metadata: per name, what
-/// `Program::lookup_in_module_vis` answers for it (precise visibilities), computed for the whole
-/// module at once. Inside a glob cycle such a lookup can depend on the module it enters the cycle
-/// at -- when two definitions, or two visibilities neither of which is the wider, reach a name
-/// there --; those names are `contested` and are looked up one at a time, and every name of a
-/// cycle that did not settle is (`unsettled`). `ambiguous`: the names two of the module's globs give
-/// different definitions, or a glob gives from a module where they are ambiguous (privacy.rs
-/// `glob_ambiguity_in`): rustc stores them in metadata as ambiguous children (imports.rs
-/// `finalize_resolutions_in`, `AmbigModChild`), and a crate that uses one gets the lint
-/// `ambiguous_glob_imports` (build_reduced_graph.rs `define_extern`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ExtEntry {
+    name: Sym,
+    ns_type: bool,
+    def: DefId,
+    vis: BindVis,
+    amb: bool,
+}
+
+/// A finished external module. Single imports read the point index. Globs replay the
+/// sorted entries, with cycle-dependent names already resolved at this module's entry.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ExtTable {
+    types: HashMap<Sym, (DefId, BindVis, bool)>,
+    values: HashMap<Sym, (DefId, BindVis, bool)>,
+    flat_items: Vec<ExtEntry>,
+    flat_macros: Vec<(Sym, DefId)>,
+    macro_candidates: Vec<Sym>,
+    std_candidates: u8,
+}
+
 #[derive(Default)]
-struct ExtTable {
+struct ExtBuild {
     names: crate::fxhash::HashMap<(Sym, bool), (DefId, BindVis)>,
     contested: crate::fxhash::HashSet<(Sym, bool)>,
     ambiguous: crate::fxhash::HashSet<(Sym, bool)>,
-    unsettled: bool,
+    macro_candidates: crate::fxhash::HashSet<Sym>,
+    std_candidates: u8,
 }
 
 impl ExtTable {
-    /// The table's answer for a name (with whether it is ambiguous), or None when the name is
-    /// looked up one at a time.
-    fn answer(&self, key: (Sym, bool)) -> Option<(Option<(DefId, BindVis)>, bool)> {
-        if self.unsettled || self.contested.contains(&key) { return None; }
-        Some((self.names.get(&key).copied(), self.ambiguous.contains(&key)))
+    fn answer(&self, name: Sym, ty: bool) -> (Option<(DefId, BindVis)>, bool) {
+        let map = if ty { &self.types } else { &self.values };
+        map.get(&name).map_or((None, false), |&(d, vis, amb)| (Some((d, vis)), amb))
     }
 }
 
@@ -237,8 +265,12 @@ impl Program {
     /// found become the answer of `glob_ambiguity` for the checked modules.
     pub fn run_import_sim(&mut self, own: &[bool]) {
         let prev = super::pause_import_uses();
-        let (out, amb, macros) = {
+        self.sim_ambiguity = None; // External lookup reads the current module graph.
+        let mut cached = std::mem::take(&mut self.rsim_ext_cache);
+        cached.retain(|&m, _| !own.get(self.mods[m as usize].krate as usize).copied().unwrap_or(false));
+        let (out, amb, macros, cached) = {
             let mut sim = Sim::new(self, own);
+            sim.ext_tables = cached;
             sim.init(false);
             sim.resolve_imports();
             sim.unexpanded.clear();
@@ -246,8 +278,10 @@ impl Program {
             sim.resolve_imports();
             let out = sim.finalize_imports();
             let chains = sim.chain_summaries();
-            (out, sim.ambiguity_table(&chains), sim.macro_table(&chains))
+            (out, sim.ambiguity_table(&chains), sim.macro_table(&chains), sim.ext_tables)
         };
+        self.rsim_ext_cache = cached;
+        self.rsim_ext_cache.retain(|&m, _| !own.get(self.mods[m as usize].krate as usize).copied().unwrap_or(false));
         self.sim_macros = Some(macros);
         super::resume_import_uses(prev);
         self.sim_own = own.to_vec();
@@ -278,7 +312,9 @@ impl Program {
         if globbed.is_empty() { return out; }
         // (each path's first file, as a search of the paths finds it)
         let mut by_path: crate::fxhash::HashMap<&str, u32> = Default::default();
-        for (i, p) in self.file_paths.iter().enumerate() { by_path.entry(p.as_str()).or_insert(i as u32); }
+        for (i, p) in self.file_paths.iter().enumerate() {
+            if self.is_current_version(i as u32) { by_path.entry(p.as_str()).or_insert(i as u32); }
+        }
         let mut seen = crate::fxhash::HashSet::default();
         let mut todo: Vec<(u32, u32, Sym, u32)> = Vec::new();
         for (path, pos, name) in calls {
@@ -347,13 +383,19 @@ impl Program {
 
 impl<'a> Sim<'a> {
     fn new(p: &'a Program, own: &'a [bool]) -> Self {
+        let local_mods: Vec<_> = (0..p.mods.len() as u32).filter(|&m| own.get(p.mods[m as usize].krate as usize).copied().unwrap_or(false)).collect();
+        let mut local_imports: Vec<_> = local_mods.iter().filter_map(|m| p.imports_of_module.get(m))
+            .flatten().map(|&i| i as usize).collect();
+        // Preserve the original cross-module import order, including nested block imports.
+        local_imports.sort_unstable();
         let mut s = Sim {
-            p, own,
+            p, own, local_mods, local_imports, macro_rules_by_file: None, resolutions: Vec::new(),
+            prim_syms: PRIMS.map(|(name, _)| p.syms.get(name)),
             decls: Vec::new(),
             res: Default::default(), order: Default::default(), imps: Vec::new(),
             all_globs: Default::default(), glob_importers: Default::default(), propagating: Default::default(),
-            busy: Default::default(), ext_names: Default::default(), ext_decls: Default::default(),
-            ext_tables: Default::default(), proc_names: None, ext_procs: Default::default(), proc_memo: Default::default(),
+            busy: Default::default(), glob_decls: Default::default(), ext_decls: Default::default(),
+            ext_tables: Default::default(), proc_names: Default::default(), ext_procs: Default::default(), proc_memo: Default::default(),
             amb: Vec::new(), cannot_determine: Vec::new(), unresolved: Vec::new(), privacy_errors: 0, priv_list: Vec::new(), hack_applied: false, cur_imp: 0,
             no_prelude: Default::default(), extern_items: Default::default(), dummy: 0, unexpanded: Default::default(),
             indeterminate: Vec::new(), determined: Vec::new(), synthetic_macros: Vec::new(), proc_macros: Vec::new(),
@@ -441,7 +483,7 @@ impl<'a> Sim<'a> {
             let p = self.p;
             let lookup = || p.lookup_in_module_vis(m, name, ns_type(ns), &mut GlobQuery { precise: true, ..Default::default() });
             let ambiguous = || p.glob_ambiguity(m, name, ns_type(ns), m, false) != 0;
-            let (found, amb) = match self.ext_tables.get(&m).and_then(|t| t.answer((name, ns_type(ns)))) {
+            let (found, amb) = match self.ext_tables.get(&m).map(|t| t.answer(name, ns_type(ns))) {
                 Some(a) => {
                     debug_assert_eq!(a.0, lookup(), "the flattened table of module {m} for `{}`", p.syms.str(name));
                     debug_assert!(a.0.is_none() || a.1 == ambiguous(), "the flattened table's ambiguity of module {m} for `{}`", p.syms.str(name));
@@ -464,7 +506,7 @@ impl<'a> Sim<'a> {
         if self.ext_tables.contains_key(&t) { return; }
         let p = self.p;
         let targets = |m: u32| -> Vec<u32> {
-            p.mods[m as usize].globs.iter().filter_map(|&(g, _)| { let gd = p.def(g); (gd.kind == DefKind::Mod).then_some(gd.sub) }).collect()
+            p.mods[m as usize].globs().iter().filter_map(|&(g, _)| { let gd = p.def(g); (gd.kind == DefKind::Mod).then_some(gd.sub) }).collect()
         };
         let mut index: crate::fxhash::HashMap<u32, u32> = Default::default();
         let mut low: crate::fxhash::HashMap<u32, u32> = Default::default();
@@ -516,11 +558,11 @@ impl<'a> Sim<'a> {
     /// folded again until they hold; then one more fold finds its contested names.
     fn table_component(&mut self, comp: &[u32]) {
         let p = self.p;
-        let cyclic = comp.len() > 1 || p.mods[comp[0] as usize].globs.iter().any(|&(g, _)| { let gd = p.def(g); gd.kind == DefKind::Mod && gd.sub == comp[0] });
-        let mut work: crate::fxhash::HashMap<u32, ExtTable> = comp.iter().map(|&m| (m, ExtTable::default())).collect();
+        let cyclic = comp.len() > 1 || p.mods[comp[0] as usize].globs().iter().any(|&(g, _)| { let gd = p.def(g); gd.kind == DefKind::Mod && gd.sub == comp[0] });
+        let mut work: crate::fxhash::HashMap<u32, ExtBuild> = comp.iter().map(|&m| (m, ExtBuild::default())).collect();
         if !cyclic {
             let t = self.fold_ext(comp[0], &work, None);
-            self.ext_tables.insert(comp[0], std::rc::Rc::new(t));
+            self.finish_ext_table(comp[0], t);
             return;
         }
         let mut settled = false;
@@ -528,7 +570,7 @@ impl<'a> Sim<'a> {
             let mut changed = false;
             for &m in comp {
                 let t = self.fold_ext(m, &work, None);
-                changed |= t.names != work[&m].names || t.ambiguous != work[&m].ambiguous || t.unsettled != work[&m].unsettled;
+                changed |= t.macro_candidates != work[&m].macro_candidates || t.std_candidates != work[&m].std_candidates || t.names != work[&m].names || t.ambiguous != work[&m].ambiguous;
                 work.insert(m, t);
             }
             if !changed { settled = true; break; }
@@ -536,14 +578,67 @@ impl<'a> Sim<'a> {
         let mut contest = crate::fxhash::HashSet::default();
         if settled {
             for &m in comp { self.fold_ext(m, &work, Some(&mut contest)); }
+        } else {
+            // Precise DFS may choose a different entry to an unsettled cycle. Consider
+            // every candidate reachable from this component, even if its last fold lost it.
+            for &m in comp {
+                let md = &p.mods[m as usize];
+                contest.extend(md.types.keys().map(|&n| (n, true)));
+                contest.extend(md.values.keys().map(|&n| (n, false)));
+                for &(g, _) in md.globs() {
+                    let d = p.def(g);
+                    match d.kind {
+                        DefKind::Mod => if let Some(t) = self.ext_tables.get(&d.sub) {
+                            contest.extend(t.flat_items.iter().map(|e| (e.name, e.ns_type)));
+                        },
+                        DefKind::Enum => for &v in &p.variants[d.sub as usize] {
+                            contest.insert((p.def(v).name, true));
+                            if !p.variant_is_struct(v) { contest.insert((p.def(v).name, false)); }
+                        },
+                        _ => {}
+                    }
+                }
+            }
         }
         for &m in comp {
             let mut t = work.remove(&m).unwrap_or_default();
-            t.unsettled |= !settled;
             let md = &p.mods[m as usize];
             t.contested.extend(contest.iter().filter(|k| !(if k.1 { md.types.contains_key(&k.0) } else { md.values.contains_key(&k.0) })));
-            self.ext_tables.insert(m, std::rc::Rc::new(t));
+            self.finish_ext_table(m, t);
         }
+    }
+
+    fn finish_ext_table(&mut self, m: u32, mut t: ExtBuild) {
+        let p = self.p;
+        // A contested name depends on the entry to the cycle. Use the same point lookup
+        // as a single import, once for this table, before publishing it to later replays.
+        for (name, ty) in t.contested {
+            let key = (name, ty);
+            if let Some(binding) = p.lookup_in_module_vis(m, name, ty, &mut GlobQuery { precise: true, ..Default::default() }) {
+                t.names.insert(key, binding);
+                if p.glob_ambiguity(m, name, ty, m, false) != 0 { t.ambiguous.insert(key); } else { t.ambiguous.remove(&key); }
+            } else {
+                t.names.remove(&key);
+                t.ambiguous.remove(&key);
+            }
+        }
+        let mut table = ExtTable {
+            flat_items: Vec::with_capacity(t.names.len()),
+            flat_macros: p.mods[m as usize].macros().iter().map(|(&n, &d)| (n, d)).collect(),
+            macro_candidates: t.macro_candidates.into_iter().collect(),
+            std_candidates: t.std_candidates,
+            ..Default::default()
+        };
+        for ((name, ns_type), (def, vis)) in t.names {
+            let amb = t.ambiguous.contains(&(name, ns_type));
+            let map = if ns_type { &mut table.types } else { &mut table.values };
+            map.insert(name, (def, vis, amb));
+            table.flat_items.push(ExtEntry { name, ns_type, def, vis, amb });
+        }
+        table.flat_items.sort_unstable_by_key(|e| (e.name, !e.ns_type));
+        table.flat_macros.sort_unstable();
+        table.macro_candidates.sort_unstable();
+        self.ext_tables.insert(m, std::sync::Arc::new(table));
     }
 
     /// Module `m`'s table from the tables of its glob targets (`work`: a cycle's tables so far; the
@@ -556,21 +651,23 @@ impl<'a> Sim<'a> {
     /// or a later one's of the same definition at the first one's visibility. A binding the glob's
     /// module holds that `m` cannot see is no import of `m`, nor its ambiguity (a private module's
     /// two globs of `shader` under the crate root's `pub use that::*`, beside a visible `shader`).
-    fn fold_ext(&self, m: u32, work: &crate::fxhash::HashMap<u32, ExtTable>, mut contest: Option<&mut crate::fxhash::HashSet<(Sym, bool)>>) -> ExtTable {
+    fn fold_ext(&self, m: u32, work: &crate::fxhash::HashMap<u32, ExtBuild>, mut contest: Option<&mut crate::fxhash::HashSet<(Sym, bool)>>) -> ExtBuild {
         use std::collections::hash_map::Entry;
         let p = self.p;
         let md = &p.mods[m as usize];
         let own = |k: &(Sym, bool)| if k.1 { md.types.contains_key(&k.0) } else { md.values.contains_key(&k.0) };
-        let mut t = ExtTable::default();
+        let mut t = ExtBuild::default();
+        t.macro_candidates.extend(md.macros().keys().copied());
+        if let Some(set) = self.std_macro_module(m) { t.std_candidates |= 1 << (set as u8); }
         for (&n, &d) in &md.types { t.names.insert((n, true), (d, p.precise_vis(m, n, true, d))); }
         for (&n, &d) in &md.values { t.names.insert((n, false), (d, p.precise_vis(m, n, false, d))); }
         // the visibility of each name's first glob binding (rustc's `old_glob_decl.vis()`: a later
         // binding of the same definition at another visibility changes no ambiguity)
         let mut first_vis: crate::fxhash::HashMap<(Sym, bool), BindVis> = Default::default();
-        for &(g, gv) in &md.globs {
+        for &(g, gv) in md.globs() {
             let gd = p.def(g);
             // `amb`: the glob's module has the name ambiguous
-            let mut take = |t: &mut ExtTable, k: (Sym, bool), d: DefId, v: BindVis, amb: bool| {
+            let mut take = |t: &mut ExtBuild, k: (Sym, bool), d: DefId, v: BindVis, amb: bool| {
                 if own(&k) || !p.vis_visible(v, m) { return; }
                 let v = p.vis_min(gv, v);
                 match t.names.entry(k) {
@@ -592,11 +689,16 @@ impl<'a> Sim<'a> {
             };
             match gd.kind {
                 DefKind::Mod => {
-                    let src = work.get(&gd.sub).or_else(|| self.ext_tables.get(&gd.sub).map(|x| &**x)).expect("a glob target's table is built before its importer's");
-                    // (what privacy.rs `glob_ambiguity_in` judges the same way)
-                    for (&k, &(d, v)) in &src.names { take(&mut t, k, d, v, src.ambiguous.contains(&k)); }
-                    t.contested.extend(src.contested.iter().filter(|k| !own(k)));
-                    t.unsettled |= src.unsettled;
+                    if let Some(src) = work.get(&gd.sub) {
+                        for (&k, &(d, v)) in &src.names { take(&mut t, k, d, v, src.ambiguous.contains(&k)); }
+                        t.macro_candidates.extend(&src.macro_candidates);
+                        t.std_candidates |= src.std_candidates;
+                    } else {
+                        let src = &self.ext_tables[&gd.sub];
+                        for e in &src.flat_items { take(&mut t, (e.name, e.ns_type), e.def, e.vis, e.amb); }
+                        t.macro_candidates.extend(&src.macro_candidates);
+                        t.std_candidates |= src.std_candidates;
+                    }
                 }
                 DefKind::Enum => {
                     for &v in &p.variants[gd.sub as usize] {
@@ -655,7 +757,7 @@ impl<'a> Sim<'a> {
     /// The macro `name` of an unchecked module: a `#[macro_export]` macro_rules! of a crate root, or a
     /// built-in of the std family, or a registered proc macro through its public re-exports.
     fn ext_macro(&mut self, m: u32, name: Sym) -> Option<DefId> {
-        if let Some(&d) = self.p.mods[m as usize].macros.get(&name) { return Some(d); }
+        if let Some(&d) = self.p.mods[m as usize].macros().get(&name) { return Some(d); }
         let n = self.p.syms.str(name);
         if let Some(set) = self.std_macro_module(m) {
             if set.names().contains(&n) { return Some(self.builtin_macro(name, set == StdMacros::Std && n == "panic")); }
@@ -664,7 +766,7 @@ impl<'a> Sim<'a> {
         // way: a registered name no import of the module's reach binds has no walk to find it, nor
         // has a name that is neither registered nor renamed to (most imported names: types,
         // functions, modules)
-        let registered = self.proc_names.get_or_insert_with(|| crate::macro_reg::proc_macro_names().into_iter().collect()).contains(n);
+        let registered = self.proc_names.get_or_init(|| ProcNames::new(self.p, crate::macro_reg::proc_macro_names())).registered.contains(n);
         if if registered { !self.ext_procs(m).contains(n) } else { !self.p.macros.renames.contains(n) } {
             #[cfg(debug_assertions)]
             assert_eq!(self.ext_macro_walk(m, n), None, "the proc macro reach of module {m} for `{n}`");
@@ -692,7 +794,7 @@ impl<'a> Sim<'a> {
         let krate = self.p.syms.str(self.p.crates[md.krate as usize].name);
         let module = self.p.def_path(md.def);
         let scope = crate::macros::MacroScope::new(self.p.macros.clone());
-        let names = self.proc_names.get_or_insert_with(|| crate::macro_reg::proc_macro_names().into_iter().collect());
+        let names = &self.proc_names.get_or_init(|| ProcNames::new(self.p, crate::macro_reg::proc_macro_names())).registered;
         let r = scope.proc_macro_reach(krate, &module, names, &mut self.proc_memo);
         self.ext_procs.insert(m, r.clone());
         r
@@ -720,11 +822,19 @@ impl<'a> Sim<'a> {
         let mut m = Some(self.imps[i as usize].module);
         while let Some(x) = m { chain.push(self.p.mods[x as usize].def); m = self.p.mods[x as usize].lexical_parent.or(self.p.mods[x as usize].parent_mod); }
         let f = self.p.files.get(file as usize)?;
+        let index = self.macro_rules_by_file.get_or_insert_with(|| {
+            let mut index: crate::fxhash::HashMap<_, Vec<_>> = Default::default();
+            for (i, d) in self.p.defs.iter().enumerate() {
+                if d.kind == DefKind::MacroRules { index.entry((d.file, d.name)).or_default().push(DefId(i as u32)); }
+            }
+            index
+        });
         let mut best: Option<(u32, DefId)> = None;
-        for (k, d) in self.p.defs.iter().enumerate() {
-            if d.kind != DefKind::MacroRules || d.name != name || d.file != file || !chain.contains(&d.parent) { continue; }
+        for &id in index.get(&(file, name))? {
+            let d = self.p.def(id);
+            if !chain.contains(&d.parent) { continue; }
             let lo = f.ast.item(d.item).lo;
-            if lo < pos && best.map_or(true, |(b, _)| lo > b) { best = Some((lo, DefId(k as u32))); }
+            if lo < pos && best.map_or(true, |(b, _)| lo > b) { best = Some((lo, id)); }
         }
         let (_, d) = best?;
         Some(self.alloc(Decl { def: Some(d), import: None, ambiguity: None, vis: None, vis_max: None, vis_min: None, exp: 0 }))
@@ -800,13 +910,21 @@ impl<'a> Sim<'a> {
         }
     }
 
-    fn resolution_mut(&mut self, key: (u32, Sym, usize)) -> &mut NameRes {
-        match self.res.entry(key) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => {
-                self.order.entry(key.0).or_default().push((key.1, key.2));
-                e.insert(NameRes::default())
-            }
+    fn resolution_index(&mut self, key: (u32, Sym, usize)) -> usize {
+        *self.res.entry(key).or_insert_with(|| {
+            self.order.entry(key.0).or_default().push((key.1, key.2));
+            self.resolutions.push(NameRes::default());
+            self.resolutions.len() - 1
+        })
+    }
+
+    fn plant_initial(&mut self, m: u32, name: Sym, ns: usize, decl: DeclId, expanded: bool) {
+        if expanded {
+            let _ = self.try_plant(m, name, ns, decl);
+        } else {
+            // Initial declarations are non-globs and propagation starts after init(false).
+            let idx = self.resolution_index((m, name, ns));
+            self.resolutions[idx].non_glob.get_or_insert(decl);
         }
     }
 
@@ -815,18 +933,20 @@ impl<'a> Sim<'a> {
     fn update_local_resolution<T>(&mut self, module: u32, name: Sym, ns: usize, f: impl FnOnce(&mut Self, &mut NameRes) -> T) -> T {
         let key = (module, name, ns);
         // (taken out while `f` runs: none of them reads the resolutions)
-        let mut r = std::mem::take(self.resolution_mut(key));
+        let idx = self.resolution_index(key);
+        let mut r = std::mem::take(&mut self.resolutions[idx]);
         let old_decl = r.determined_decl();
         let old_vis = old_decl.map(|d| self.dvis(d));
         let t = f(self, &mut r);
         let new_decl = r.determined_decl();
-        *self.res.get_mut(&key).expect("the resolution taken out above") = r;
+        self.resolutions[idx] = r;
+        let Some(importers) = self.glob_importers.get(&module) else { return t };
         let binding = match new_decl {
             Some(b) if old_decl != Some(b) || old_vis != Some(self.dvis(b)) => b,
             _ => return t,
         };
         if !self.propagating.insert(module) { return t; }
-        let importers = self.glob_importers.get(&module).cloned().unwrap_or_default();
+        let importers = importers.clone();
         for imp in importers {
             let scope = self.imps[imp as usize].module;
             if self.accessible(self.dvis(binding), scope) {
@@ -888,22 +1008,22 @@ impl<'a> Sim<'a> {
     /// invocations" until then.
     fn init(&mut self, expanded: bool) {
         let p = self.p;
-        let nmods = p.mods.len() as u32;
         // (a resolution per item name of the checked modules at least: room for them up front)
         if !expanded {
-            let names: usize = (0..nmods).filter(|&m| self.local(m)).map(|m| { let md = &p.mods[m as usize]; md.types.len() + md.values.len() + md.macros.len() }).sum();
+            let names: usize = self.local_mods.iter().map(|&m| { let md = &p.mods[m as usize]; md.types.len() + md.values.len() + md.macros().len() }).sum();
             self.res.reserve(names);
+            self.resolutions.reserve(names);
         }
         // items
-        for m in 0..nmods {
-            if !self.local(m) { continue; }
+        for mi in 0..self.local_mods.len() {
+            let m = self.local_mods[mi];
             let md = &p.mods[m as usize];
             for ns in 0..2 {
                 let tbl = if ns == 0 { &md.types } else { &md.values };
                 let mut names: Vec<(Sym, DefId)> = tbl.iter().map(|(n, d)| (*n, *d)).collect();
                 names.sort_unstable();
                 for (name, d) in names {
-                    if md.import_pub.contains_key(&(name, ns_type(ns))) { continue; }
+                    if md.has_import_pub(&(name, ns_type(ns))) { continue; }
                     let vis = p.precise_vis(m, name, ns_type(ns), d);
                     let exp = self.exp_of(d);
                     if (exp != 0) != expanded {
@@ -911,11 +1031,11 @@ impl<'a> Sim<'a> {
                         continue;
                     }
                     let decl = self.alloc(Decl { def: Some(d), import: None, ambiguity: None, vis, vis_max: None, vis_min: None, exp });
-                    let _ = self.try_plant(m, name, ns, decl);
+                    self.plant_initial(m, name, ns, decl, expanded);
                 }
             }
             // the macro namespace: a `#[macro_export]` macro_rules! is a binding of its crate root
-            let mut names: Vec<(Sym, DefId)> = md.macros.iter().map(|(n, d)| (*n, *d)).collect();
+            let mut names: Vec<(Sym, DefId)> = md.macros().iter().map(|(n, d)| (*n, *d)).collect();
             names.sort_unstable();
             for (name, d) in names {
                 let exp = self.exp_of(d);
@@ -924,13 +1044,14 @@ impl<'a> Sim<'a> {
                     continue;
                 }
                 let decl = self.alloc(Decl { def: Some(d), import: None, ambiguity: None, vis: None, vis_max: None, vis_min: None, exp });
-                let _ = self.try_plant(m, name, 2, decl);
+                self.plant_initial(m, name, 2, decl, expanded);
             }
         }
         // imports
-        for pi in 0..p.imports.len() {
+        for j in 0..self.local_imports.len() {
+            let pi = self.local_imports[j];
             let im = &p.imports[pi];
-            if !self.local(im.module) || im.bound & BOUND_PREFIX_ONLY != 0 { continue; }
+            if im.bound & BOUND_PREFIX_ONLY != 0 { continue; }
             let module = im.module;
             let edition = self.edition_of(module);
             let (vis, exp) = self.import_vis_exp(im);
@@ -956,7 +1077,7 @@ impl<'a> Sim<'a> {
                 let idx = self.imps.len() as u32;
                 self.imps.push(SImp { pi, module, vis, exp, kind: IK::Single { source: name, target: bind, decls: [Pend::Ready(None), Pend::Ready(None), Pend::Ready(None)] }, path: Vec::new(), global: false, imported: None, edition });
                 let d = self.new_import_decl(src, idx);
-                let _ = self.try_plant(module, bind, 0, d);
+                self.plant_initial(module, bind, 0, d, expanded);
                 if let IK::Single { decls, .. } = &mut self.imps[idx as usize].kind { decls[0] = Pend::Ready(Some(d)); }
                 if module == p.crates[p.mods[module as usize].krate as usize].root_mod {
                     self.extern_items.entry((p.mods[module as usize].krate, bind)).or_insert(d);
@@ -985,7 +1106,7 @@ impl<'a> Sim<'a> {
                         let idx = self.imps.len() as u32;
                         self.imps.push(SImp { pi, module, vis, exp, kind: IK::Single { source: last, target, decls: [Pend::Ready(None), Pend::Ready(None), Pend::Ready(None)] }, path: Vec::new(), global: false, imported: None, edition });
                         let d = self.new_import_decl(src, idx);
-                        if p.syms.str(target) != "_" { let _ = self.try_plant(module, target, 0, d); }
+                        if p.syms.str(target) != "_" { self.plant_initial(module, target, 0, d, expanded); }
                         if let IK::Single { decls, .. } = &mut self.imps[idx as usize].kind { decls[0] = Pend::Ready(Some(d)); }
                     }
                 }
@@ -1012,7 +1133,8 @@ impl<'a> Sim<'a> {
                 for ns in 0..3 {
                     if type_only && ns != 0 { continue; }
                     let key = (module, target, ns);
-                    self.resolution_mut(key).single_imports.push(idx);
+                    let ri = self.resolution_index(key);
+                    self.resolutions[ri].single_imports.push(idx);
                 }
             }
             self.indeterminate.push(idx);
@@ -1027,50 +1149,49 @@ impl<'a> Sim<'a> {
 
     // ------------------------------------------------------------------ globs of unchecked modules
 
-    /// Every (name, namespace) an unchecked module provides, through its own bindings and its globs.
-    fn ext_names(&mut self, t: u32) -> std::rc::Rc<Vec<(Sym, usize)>> {
-        if let Some(r) = self.ext_names.get(&t) { return r.clone(); }
+    fn external_glob_decls(&mut self, m: u32) -> std::rc::Rc<Vec<(Sym, usize, DeclId)>> {
+        if let Some(decls) = self.glob_decls.get(&m) { return decls.clone(); }
+        self.build_ext_table(m);
+        let table = self.ext_tables[&m].clone();
+        let mut decls = Vec::with_capacity(table.flat_items.len() + table.flat_macros.len());
+        for entry in &table.flat_items {
+            let ns = usize::from(!entry.ns_type);
+            let d = self.external_binding(m, entry.name, ns, entry.def, entry.vis, entry.amb);
+            decls.push((entry.name, ns, d));
+        }
+        for &(name, def) in &table.flat_macros {
+            let d = self.external_binding(m, name, 2, def, None, false);
+            decls.push((name, 2, d));
+        }
+        // The registry and synthetic identities belong to the current macro world. Resolve
+        // its candidates once per replay; the immutable table contains only program identities.
+        let mut candidates = table.macro_candidates.clone();
+        for set in [StdMacros::Core, StdMacros::Std, StdMacros::Alloc] {
+            if table.std_candidates & (1 << (set as u8)) != 0 {
+                candidates.extend(set.names().iter().filter_map(|s| self.p.syms.get(s)));
+            }
+        }
+        let procs = self.proc_names.get_or_init(|| ProcNames::new(self.p, crate::macro_reg::proc_macro_names()));
+        if !procs.symbols.is_empty() {
+            let reach = self.ext_procs(m);
+            candidates.extend(self.proc_names.get().unwrap().symbols.iter().copied().filter(|&s| reach.contains(self.p.syms.str(s))));
+        }
         let mut seen = crate::fxhash::HashSet::default();
-        let mut stack = vec![t];
-        let mut names: Vec<(Sym, usize)> = Vec::new();
-        let mut have = crate::fxhash::HashSet::default();
-        while let Some(m) = stack.pop() {
-            if !seen.insert(m) { continue; }
-            let md = &self.p.mods[m as usize];
-            let mut ks: Vec<(Sym, usize)> = md.types.keys().map(|&n| (n, 0)).chain(md.values.keys().map(|&n| (n, 1))).chain(md.macros.keys().map(|&n| (n, 2))).collect();
-            if let Some(set) = self.std_macro_module(m) {
-                ks.extend(set.names().iter().filter_map(|n| self.p.syms.get(n)).map(|n| (n, 2)));
-            }
-            ks.sort_unstable();
-            for k in ks { if have.insert(k) { names.push(k); } }
-            for &(g, _) in &md.globs {
-                let gd = self.p.def(g);
-                match gd.kind {
-                    DefKind::Mod => stack.push(gd.sub),
-                    DefKind::Enum => {
-                        for &v in &self.p.variants[gd.sub as usize] {
-                            let n = self.p.def(v).name;
-                            if have.insert((n, 0)) { names.push((n, 0)); }
-                            if !self.p.variant_is_struct(v) && have.insert((n, 1)) { names.push((n, 1)); }
-                        }
-                    }
-                    _ => {}
-                }
-            }
+        for name in candidates {
+            if self.p.mods[m as usize].macros().contains_key(&name) || !seen.insert(name) { continue; }
+            if let Some(d) = self.ext_decl(m, name, 2) { decls.push((name, 2, d)); }
         }
-        // the proc macros the module exports (its crate's own, or re-exported): `ext_macro` answers
-        // them, so a glob of the module binds them -- unlisted, a glob lookup of the name would find
-        // a binding the glob never planted and stay undetermined
-        for n in crate::macro_reg::proc_macro_names() {
-            let Some(name) = self.p.syms.get(&n) else { continue };
-            if !have.contains(&(name, 2)) && self.ext_macro(t, name).is_some() {
-                have.insert((name, 2));
-                names.push((name, 2));
-            }
-        }
-        let r = std::rc::Rc::new(names);
-        self.ext_names.insert(t, r.clone());
-        r
+        let decls = std::rc::Rc::new(decls);
+        self.glob_decls.insert(m, decls.clone());
+        decls
+    }
+
+    fn external_binding(&mut self, m: u32, name: Sym, ns: usize, def: DefId, vis: BindVis, amb: bool) -> DeclId {
+        if let Some(Some(id)) = self.ext_decls.get(&(m, name, ns)) { return *id; }
+        let id = self.alloc(Decl { def: Some(def), import: None, ambiguity: amb.then_some((self.dummy, true)),
+            vis, vis_max: None, vis_min: None, exp: 0 });
+        self.ext_decls.insert((m, name, ns), Some(id));
+        id
     }
 
     // ------------------------------------------------------------------ scopes
@@ -1231,7 +1352,7 @@ impl<'a> Sim<'a> {
             }
             Scope::Builtin => {
                 for i in 0..PRIMS.len() {
-                    if self.p.syms.get(PRIMS[i].0) == Some(name) {
+                    if self.prim_syms[i] == Some(name) {
                         let d = self.alloc(Decl { def: Some(self.p.prim_defs[i]), import: None, ambiguity: None, vis: None, vis_max: None, vis_min: None, exp: 0 });
                         return Ok(d);
                     }
@@ -1244,7 +1365,7 @@ impl<'a> Sim<'a> {
     fn lookup_non_globs(&mut self, m: u32, name: Sym, ns: usize, ps: Ps, shadowing: Shadowing, fin: Option<Fin>, ign_decl: Option<DeclId>, ign_imp: Option<u32>) -> Result<DeclId, Ctl> {
         let key = (m, name, ns);
         if self.busy.contains(&key) { return Err(Ctl::Continue(Determined)); }
-        let r = self.res.get(&key).cloned().unwrap_or_default();
+        let r = self.res.get(&key).map(|&i| self.resolutions[i].clone()).unwrap_or_default();
         let binding = r.non_glob.filter(|b| Some(*b) != ign_decl);
         if let Some(f) = fin {
             return self.finalize_module_binding(name, binding, ps, f, shadowing);
@@ -1264,7 +1385,7 @@ impl<'a> Sim<'a> {
     fn lookup_globs(&mut self, m: u32, name: Sym, ns: usize, ps: Ps, shadowing: Shadowing, fin: Option<Fin>, ign_decl: Option<DeclId>, ign_imp: Option<u32>) -> Result<DeclId, Ctl> {
         let key = (m, name, ns);
         if self.busy.contains(&key) { return Err(Ctl::Continue(Determined)); }
-        let r = self.res.get(&key).cloned().unwrap_or_default();
+        let r = self.res.get(&key).map(|&i| self.resolutions[i].clone()).unwrap_or_default();
         let binding = r.glob.filter(|b| Some(*b) != ign_decl);
         if let Some(f) = fin {
             return self.finalize_module_binding(name, binding, ps, f, shadowing);
@@ -1631,13 +1752,12 @@ impl<'a> Sim<'a> {
                     self.glob_importers.entry(module).or_default().push(i);
                     let keys = self.order.get(&module).cloned().unwrap_or_default();
                     for (name, ns) in keys {
-                        let Some(binding) = self.res.get(&(module, name, ns)).and_then(|r| r.determined_decl()) else { continue };
+                        let Some(binding) = self.res.get(&(module, name, ns)).and_then(|&idx| self.resolutions[idx].determined_decl()) else { continue };
                         self.plant_glob(i, here, name, ns, binding);
                     }
                 } else {
-                    self.build_ext_table(module);
-                    for &(name, ns) in self.ext_names(module).iter() {
-                        if let Some(binding) = self.ext_decl(module, name, ns) { self.plant_glob(i, here, name, ns, binding); }
+                    for &(name, ns, binding) in self.external_glob_decls(module).iter() {
+                        self.plant_glob(i, here, name, ns, binding);
                     }
                 }
             }
@@ -1686,8 +1806,9 @@ impl<'a> Sim<'a> {
     }
 
     fn ambiguity_table(&self, chains: &[u8]) -> HashMap<(u32, Sym, bool), u8> {
-        let mut t = HashMap::with_capacity_and_hasher(self.res.len(), Default::default());
-        for (&(m, name, ns), r) in &self.res {
+        let mut t = HashMap::default();
+        for (&(m, name, ns), &idx) in &self.res {
+            let r = &self.resolutions[idx];
             if ns == 2 { continue; }
             // bits 0-1: what a use of the name finds (its own declaration's, an item's or a single
             // import's, when the module binds it so: a use goes down an import's chain to an
@@ -1695,7 +1816,9 @@ impl<'a> Sim<'a> {
             let glob = r.glob.map_or(0, |g| chains[g as usize]);
             if r.non_glob.is_none() && r.glob.is_none() { continue; }
             let found = r.non_glob.map_or(glob, |d| chains[d as usize]);
-            t.insert((m, name, ns_type(ns)), found | (glob << 2) | if r.non_glob.is_some() { 16 } else { 0 });
+            if found != 0 || glob != 0 {
+                t.insert((m, name, ns_type(ns)), found | (glob << 2) | if r.non_glob.is_some() { 16 } else { 0 });
+            }
         }
         t
     }
@@ -1711,7 +1834,8 @@ impl<'a> Sim<'a> {
     /// The macro namespace of the checked modules for the macro-call check (lint.rs `macro_call_ambiguities`).
     fn macro_table(&self, chains: &[u8]) -> HashMap<(u32, Sym), MacBinding> {
         let mut t = HashMap::default();
-        for (&(m, name, ns), r) in &self.res {
+        for (&(m, name, ns), &idx) in &self.res {
+            let r = &self.resolutions[idx];
             if ns != 2 { continue; }
             let glob_amb = r.glob.map_or(0, |g| chains[g as usize]);
             let b = MacBinding { non_glob: r.non_glob.and_then(|d| self.mac_res(d)), glob: r.glob.and_then(|d| self.mac_res(d)), glob_amb,
@@ -1930,6 +2054,125 @@ mod tests {
     }
 
     fn has(v: &[(String, usize)], text: &str, line: usize) -> bool { v.iter().any(|(m, l)| m.contains(text) && *l == line) }
+
+    #[test]
+    fn chk2_rsim_ext_table_cache_invalidation_on_dep_edit() {
+        let (mut p, root, d) = replayed_with_dep("use dep::*; pub fn local() {}", 2021, Some("pub fn before() {}"));
+        assert!(d.is_empty(), "{d:?}");
+        let dep = p.crates[0].root_mod;
+        let cached = p.rsim_ext_cache[&dep].clone();
+        let own = p.own_crates.clone();
+        let local = p.mods[root as usize].values[&p.syms.get("local").unwrap()];
+        p.unbind_defs(&[local]);
+        p.run_import_sim(&own);
+        assert!(std::sync::Arc::ptr_eq(&cached, &p.rsim_ext_cache[&dep]), "leaf edit rebuilt the dependency");
+        let before = p.syms.get("before").unwrap();
+        let old = p.mods[dep as usize].values[&before];
+        p.unbind_defs(&[old]);
+        assert!(!p.rsim_ext_cache.contains_key(&dep));
+        let pf = crate::parser::parse_owned(&p.session, b"pub fn after() {}".to_vec(), 2021).unwrap();
+        p.add_generated_file("after.rs", pf, 0, dep).unwrap();
+        p.run_import_sim(&own);
+        let fresh = &p.rsim_ext_cache[&dep];
+        assert!(!std::sync::Arc::ptr_eq(&cached, fresh));
+        let after = p.syms.get("after").unwrap();
+        assert!(fresh.values.contains_key(&after) && !fresh.values.contains_key(&before));
+        assert!(p.lookup_in_module(root, after, false, &mut Vec::new()).is_some());
+        assert!(p.lookup_in_module(root, before, false, &mut Vec::new()).is_none());
+    }
+
+    #[test]
+    fn chk2_rsim_flat_ext_table_glob_ambiguity_parity() {
+        let dep = "pub mod base { pub struct Same; pub(crate) struct Hidden; }
+            pub mod left { pub use crate::base::*; pub fn clash() {} }
+            pub mod right { pub(crate) use crate::base::*; pub fn clash() {} }
+            pub mod a { pub use crate::left::*; pub use crate::b::*; }
+            pub mod b { pub use crate::right::*; pub use crate::a::*; }
+            #[macro_export] macro_rules! exported { () => {} }";
+        let (mut p, root, _) = replayed_with_dep("use dep::a::*; use dep::*;", 2021, Some(dep));
+        let own = p.own_crates.clone();
+        p.crates[1].validate = true;
+        let clash = p.syms.get("clash").unwrap();
+        let same = p.syms.get("Same").unwrap();
+        assert!(p.name_ambiguity(root, clash, false, false).unwrap().lint);
+        assert!(p.lookup_in_module(root, same, true, &mut Vec::new()).is_some());
+        assert!(p.name_ambiguity(root, same, true, false).is_none());
+        for (&m, table) in &p.rsim_ext_cache {
+            for e in &table.flat_items {
+                let precise = p.lookup_in_module_vis(m, e.name, e.ns_type, &mut GlobQuery { precise: true, ..Default::default() });
+                assert_eq!(precise, Some((e.def, e.vis)));
+                assert_eq!(e.amb, p.glob_ambiguity(m, e.name, e.ns_type, m, false) != 0);
+            }
+        }
+        let hidden = p.syms.get("Hidden").unwrap();
+        assert!(p.lookup_in_module(root, hidden, true, &mut Vec::new()).is_none());
+        let dep = p.crates[0].root_mod;
+        let name = p.syms.intern("hosted_macro");
+        let exported = p.syms.get("exported").unwrap();
+        let mut sim = Sim::new(&p, &own);
+        // Supply the host's resolved point binding and its module reach. A proc macro
+        // has no AST definition in this module and must still be planted by the glob.
+        sim.proc_names = ProcNames::new(&p, vec!["hosted_macro".into()]).into();
+        sim.ext_procs.insert(dep, std::rc::Rc::new(["hosted_macro".to_string()].into_iter().collect()));
+        let def = sim.synthetic_macro(MacRes::ProcMacro(0));
+        sim.external_binding(dep, name, 2, def, None, false);
+        sim.init(false);
+        sim.resolve_imports();
+        let macros = sim.macro_table(&sim.chain_summaries());
+        assert_eq!(macros[&(root, name)].glob, Some(MacRes::ProcMacro(0)));
+        assert!(matches!(macros[&(root, exported)].glob, Some(MacRes::Def(_))));
+    }
+
+    #[test]
+    fn chk2_sparse_ambiguity_table_lexical_shadowing() {
+        let (mut p, root, _) = replayed("mod a { pub fn f() {} } mod b { pub fn f() {} }
+            use a::*; use b::*; fn run() { use crate::a::*; f(); }", 2021);
+        p.crates[0].validate = true;
+        let name = p.syms.get("f").unwrap();
+        let block = *p.block_mods.values().next().unwrap();
+        assert_eq!(p.mods[block as usize].lexical_parent, Some(root));
+        for skip_direct in [false, true] {
+            assert!(p.name_ambiguity(root, name, false, skip_direct).is_some());
+            assert!(p.name_ambiguity(block, name, false, skip_direct).is_none());
+        }
+        let table = p.sim_ambiguity.as_ref().unwrap();
+        assert!(!table.contains_key(&(block, name, false)));
+        assert!(table.values().all(|v| v & 15 != 0));
+    }
+
+    #[test]
+    fn chk2_rsim_textual_macro_rules_index_parity() {
+        let (p, _, _) = replayed("mod a {} use a as first;
+            macro_rules! pick { () => { 1 } } use a as middle;
+            mod other { macro_rules! pick { () => { 2 } } use crate::a as nested; }
+            macro_rules! pick { () => { 3 } } use a as last;", 2021);
+        let name = p.syms.get("pick").unwrap();
+        let own = p.own_crates.clone();
+        let mut sim = Sim::new(&p, &own);
+        sim.init(false);
+        let mut answers = Vec::new();
+        for i in 0..sim.imps.len() {
+            let im = &p.imports[sim.imps[i].pi];
+            let mut chain = Vec::new();
+            let mut m = Some(im.module);
+            while let Some(module) = m {
+                let md = &p.mods[module as usize];
+                chain.push(md.def);
+                m = md.lexical_parent.or(md.parent_mod);
+            }
+            let expected = p.defs.iter().enumerate().filter(|(_, d)| d.kind == DefKind::MacroRules && d.name == name
+                && d.file == im.file && chain.contains(&d.parent)).filter_map(|(id, d)| {
+                    let pos = p.files[im.file as usize].ast.item(d.item).lo;
+                    (pos < im.pos).then_some((pos, DefId(id as u32)))
+                }).max_by_key(|e| e.0).map(|e| e.1);
+            let actual = sim.textual_macro_rules(i as u32, name).and_then(|d| sim.dres(d));
+            assert_eq!(actual, expected);
+            answers.push(actual);
+        }
+        assert_eq!(answers.len(), 4);
+        assert!(answers[0].is_none());
+        assert_eq!(answers.iter().flatten().collect::<crate::fxhash::HashSet<_>>().len(), 3);
+    }
 
     #[test]
     fn braced_variant_lives_only_in_type_namespace() {

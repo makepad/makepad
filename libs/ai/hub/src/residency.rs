@@ -43,8 +43,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// Default admission safety reserve on top of a model's estimated peak.
-pub const DEFAULT_RESERVE_MB: u64 = 2048;
+pub use crate::protocol::DEFAULT_RESERVE_MB;
 /// How long to wait for freed VRAM to become visible after one unload.
 pub const EVICT_VERIFY_TIMEOUT: Duration = Duration::from_secs(15);
 const POLL_INTERVAL: Duration = Duration::from_millis(250);

@@ -5,7 +5,7 @@
 //! Inputs and responses are interned IDs owned by the caller: equal canonical
 //! inputs/responses must have equal IDs, including across fixpoint iterations.
 use crate::fxhash::HashMap;
-use std::collections::BTreeMap;
+use crate::next_solver::scratch::{can_keep_buffer, push_pooled, recycle_map, recycle_vec, SearchGraphGuard};
 use super::SolverDelegate;
 use crate::query::DepNodeIndex;
 
@@ -69,10 +69,11 @@ impl HeadUsages {
     fn add_usage(&mut self, path: PathKind) {
         self.0[path as usize] += 1;
     }
+    fn nested(self) -> Self {
+        Self(self.0.map(|n| u32::from(n != 0)))
+    }
     fn add_nested(&mut self, usages: Self) {
-        for i in 0..4 {
-            self.0[i] += u32::from(usages.0[i] != 0);
-        }
+        self.add(usages.nested());
     }
     fn add(&mut self, usages: Self) {
         for i in 0..4 {
@@ -97,15 +98,95 @@ impl HeadUsages {
     }
 }
 
+/// Cycle head indices in ascending stack order. Most goals never acquire a head.
+#[derive(Debug, Clone, Default)]
+enum SmallHeadMap<V: Copy> {
+    #[default]
+    Empty,
+    One((u32, V)),
+    Two([(u32, V); 2]),
+    Many(Vec<(u32, V)>),
+}
+
+impl<V: Copy> SmallHeadMap<V> {
+    fn is_empty(&self) -> bool { matches!(self, Self::Empty) }
+
+    fn as_slice(&self) -> &[(u32, V)] {
+        match self {
+            Self::Empty => &[],
+            Self::One(entry) => std::slice::from_ref(entry),
+            Self::Two(entries) => entries,
+            Self::Many(entries) => entries,
+        }
+    }
+
+    fn first(&self) -> Option<&(u32, V)> { self.as_slice().first() }
+    fn last(&self) -> Option<&(u32, V)> { self.as_slice().last() }
+
+    fn pop_last(&mut self) -> Option<(u32, V)> {
+        let (remaining, last) = match self {
+            Self::Empty => return None,
+            Self::One(a) => (Self::Empty, *a),
+            Self::Two([a, b]) => (Self::One(*a), *b),
+            Self::Many(entries) => {
+                let last = entries.pop()?;
+                if entries.len() != 2 { return Some(last); }
+                (Self::Two([entries[0], entries[1]]), last)
+            }
+        };
+        *self = remaining;
+        Some(last)
+    }
+
+    fn get_mut(&mut self, key: u32) -> Option<&mut V> {
+        match self {
+            Self::One((k, v)) if *k == key => Some(v),
+            Self::Two(entries) => entries.iter_mut().find(|e| e.0 == key).map(|e| &mut e.1),
+            Self::Many(entries) => {
+                let i = entries.binary_search_by_key(&key, |e| e.0).ok()?;
+                Some(&mut entries[i].1)
+            }
+            _ => None,
+        }
+    }
+
+    fn upsert(&mut self, key: u32, init: V, merge: impl FnOnce(&mut V)) {
+        let new = (key, init);
+        match self {
+            Self::Empty => *self = Self::One(new),
+            Self::One(a) => match key.cmp(&a.0) {
+                std::cmp::Ordering::Equal => merge(&mut a.1),
+                std::cmp::Ordering::Less => *self = Self::Two([new, *a]),
+                std::cmp::Ordering::Greater => *self = Self::Two([*a, new]),
+            },
+            Self::Two(entries) => match entries.binary_search_by_key(&key, |e| e.0) {
+                Ok(i) => merge(&mut entries[i].1),
+                Err(i) => {
+                    let mut spill = Vec::with_capacity(4);
+                    spill.extend_from_slice(&entries[..i]);
+                    spill.push(new);
+                    spill.extend_from_slice(&entries[i..]);
+                    *self = Self::Many(spill);
+                }
+            },
+            Self::Many(entries) => match entries.binary_search_by_key(&key, |e| e.0) {
+                Ok(i) => merge(&mut entries[i].1),
+                Err(i) => entries.insert(i, new),
+            },
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct CandidateHeadUsages {
-    usages: BTreeMap<usize, HeadUsages>,
+    usages: SmallHeadMap<HeadUsages>,
 }
 
 impl CandidateHeadUsages {
     pub fn merge_usages(&mut self, other: Self) {
-        for (head, usages) in other.usages {
-            self.usages.entry(head).or_default().add(usages);
+        if other.usages.is_empty() { return; }
+        for &(head, usages) in other.usages.as_slice() {
+            self.usages.upsert(head, usages, |old| old.add(usages));
         }
     }
 }
@@ -153,55 +234,97 @@ struct CycleHead {
 }
 
 #[derive(Debug, Default, Clone)]
-struct CycleHeads(BTreeMap<usize, CycleHead>);
+struct CycleHeads(SmallHeadMap<CycleHead>);
 
 impl CycleHeads {
-    fn highest(&self) -> Option<usize> {
-        self.0.last_key_value().map(|(i, _)| *i)
-    }
-    fn lowest(&self) -> Option<usize> {
-        self.0.first_key_value().map(|(i, _)| *i)
-    }
-    fn insert(&mut self, index: usize, paths: PathsToNested, usages: HeadUsages) {
-        match self.0.get_mut(&index) {
-            Some(head) => {
-                head.paths.union(paths);
-                head.usages.add_nested(usages);
-            }
-            None => {
-                self.0.insert(index, CycleHead { paths, usages });
-            }
-        }
+    fn highest(&self) -> Option<usize> { self.0.last().map(|e| e.0 as usize) }
+    fn lowest(&self) -> Option<usize> { self.0.first().map(|e| e.0 as usize) }
+    fn insert(&mut self, index: u32, paths: PathsToNested, usages: HeadUsages) {
+        self.0.upsert(index, CycleHead { paths, usages }, |head| {
+            head.paths.union(paths);
+            head.usages.add_nested(usages);
+        });
     }
 }
 
-#[derive(Debug, Default, Clone)]
-struct NestedGoals(HashMap<u32, PathsToNested>);
+type NestedMap = HashMap<u32, PathsToNested>;
+
+#[derive(Debug, Default)]
+enum NestedGoals {
+    #[default]
+    Empty,
+    Inline { len: u8, entries: [(u32, PathsToNested); 4] },
+    Map(NestedMap),
+}
 
 impl NestedGoals {
-    fn insert(&mut self, input: u32, paths: PathsToNested) {
-        self.0
-            .entry(input)
-            .and_modify(|p| p.union(paths))
-            .or_insert(paths);
-    }
-    fn extend_child(&mut self, step: PathKind, nested: NestedRef<'_>) {
-        match nested {
-            NestedRef::Map(n) => for (&input, &paths) in &n.0 { self.insert(input, paths.extend(step)); },
-            NestedRef::Slice(n) => for &(input, paths) in n { self.insert(input, paths.extend(step)); },
+    fn insert(&mut self, input: u32, paths: PathsToNested, free: &mut Vec<NestedMap>) {
+        match self {
+            Self::Empty => *self = Self::Inline { len: 1, entries: [(input, paths); 4] },
+            Self::Inline { len, entries } => {
+                let n = *len as usize;
+                match entries[..n].binary_search_by_key(&input, |e| e.0) {
+                    Ok(i) => entries[i].1.union(paths),
+                    Err(i) if n < entries.len() => {
+                        entries.copy_within(i..n, i + 1);
+                        entries[i] = (input, paths);
+                        *len += 1;
+                    }
+                    Err(_) => {
+                        let mut map = free.pop().unwrap_or_else(|| crate::zone_alloc::kept_with(||
+                            HashMap::with_capacity_and_hasher(5, Default::default())));
+                        map.extend(entries.iter().copied());
+                        map.insert(input, paths);
+                        *self = Self::Map(map);
+                    }
+                }
+            }
+            Self::Map(map) => { map.entry(input).and_modify(|p| p.union(paths)).or_insert(paths); }
         }
     }
+
+    fn as_ref(&self) -> NestedRef<'_> {
+        match self {
+            Self::Empty => NestedRef::Slice(&[]),
+            Self::Inline { len, entries } => NestedRef::Slice(&entries[..*len as usize]),
+            Self::Map(map) => NestedRef::Map(map),
+        }
+    }
+
+    fn extend_child(&mut self, step: PathKind, nested: NestedRef<'_>, free: &mut Vec<NestedMap>) {
+        match nested {
+            NestedRef::Map(n) => for (&input, &paths) in n { self.insert(input, paths.extend(step), free); },
+            NestedRef::Slice(n) => for &(input, paths) in n { self.insert(input, paths.extend(step), free); },
+        }
+    }
+
     fn compact(&self) -> Box<[(u32, PathsToNested)]> {
-        let mut v: Vec<(u32, PathsToNested)> = self.0.iter().map(|(&k, &p)| (k, p)).collect();
-        v.sort_unstable_by_key(|e| e.0);
-        v.into_boxed_slice()
+        match self.as_ref() {
+            NestedRef::Slice(entries) => Box::from(entries),
+            NestedRef::Map(map) => {
+                let mut entries: Vec<_> = map.iter().map(|(&k, &p)| (k, p)).collect();
+                entries.sort_unstable_by_key(|e| e.0);
+                entries.into_boxed_slice()
+            }
+        }
+    }
+
+    fn recycle(self, free: &mut Vec<NestedMap>) {
+        if let Self::Map(mut map) = self {
+            if free.len() >= 16 { return; }
+            // A spill has at least five entries. Its inline u32 key lies in the bucket allocation.
+            let ptr = std::ptr::from_ref(map.keys().next().unwrap()).cast();
+            if !can_keep_buffer(ptr, map.capacity(), 64) { return; }
+            map.clear();
+            push_pooled(free, map, 16);
+        }
     }
 }
 
 #[derive(Clone, Copy)]
-enum NestedRef<'a> { Map(&'a NestedGoals), Slice(&'a [(u32, PathsToNested)]) }
+enum NestedRef<'a> { Map(&'a NestedMap), Slice(&'a [(u32, PathsToNested)]) }
 impl NestedRef<'_> {
-    fn is_empty(&self) -> bool { match self { NestedRef::Map(n) => n.0.is_empty(), NestedRef::Slice(n) => n.is_empty() } }
+    fn is_empty(self) -> bool { matches!(self, Self::Slice([])) }
 }
 
 /// rustc_type_ir/src/search_graph/stack.rs:19: only the top entry is mutated;
@@ -308,6 +431,8 @@ pub struct SearchGraph {
     config: SearchGraphConfig,
     stack: Vec<StackEntry>,
     provisional_cache: HashMap<u32, Vec<ProvisionalCacheEntry>>,
+    prov_kept_cap: usize,
+    free_nested: Vec<NestedMap>,
 }
 
 enum UpdateParent<'a> {
@@ -325,6 +450,24 @@ enum RebaseReason {
 
 impl SearchGraph {
     pub fn recursion_limit(&self) -> usize { self.config.recursion_limit }
+    #[inline]
+    pub(crate) fn fast_path_depth_budget(&self) -> Option<usize> {
+        match self.stack.last() {
+            None => Some(self.config.recursion_limit),
+            Some(parent) if parent.encountered_overflow => None,
+            Some(parent) => parent.available_depth.checked_sub(1),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn note_fast_path_depth(&mut self, needed_depth: usize) {
+        if let Some(parent) = self.stack.last_mut() {
+            debug_assert!(!parent.encountered_overflow && parent.available_depth > needed_depth);
+            parent.min_reached_available_depth = parent.min_reached_available_depth
+                .min(parent.available_depth - 1 - needed_depth);
+        }
+    }
+
     pub fn new(config: SearchGraphConfig) -> Self {
         assert!(config.fixpoint_step_limit > 0);
         assert!(config.divide_depth_on_overflow > 0);
@@ -332,7 +475,30 @@ impl SearchGraph {
             config,
             stack: Vec::new(),
             provisional_cache: HashMap::default(),
+            prov_kept_cap: 0,
+            free_nested: Vec::new(),
         }
+    }
+
+    pub(crate) fn new_kept(config: SearchGraphConfig) -> Self {
+        let mut graph = Self::new(config);
+        graph.stack.reserve_exact(32);
+        graph.provisional_cache.reserve(16);
+        graph.prov_kept_cap = graph.provisional_cache.capacity();
+        graph.free_nested.reserve_exact(8);
+        graph
+    }
+
+    pub(crate) fn reset_for_pool(&mut self) {
+        if !std::thread::panicking() { assert!(self.is_empty()); }
+        recycle_vec(&mut self.stack, 256);
+        recycle_map(&mut self.provisional_cache, self.prov_kept_cap);
+        self.prov_kept_cap = self.provisional_cache.capacity();
+    }
+
+    pub(crate) fn set_config(&mut self, config: SearchGraphConfig) {
+        assert!(config.fixpoint_step_limit > 0 && config.divide_depth_on_overflow > 0);
+        self.config = config;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -348,6 +514,21 @@ impl SearchGraph {
         self.stack.len()
     }
 
+    pub(in crate::next_solver) fn push_goal(&mut self, input: u32, step: PathKind, available_depth: usize) {
+        self.stack.push(StackEntry {
+            input,
+            step,
+            available_depth,
+            min_reached_available_depth: available_depth,
+            provisional_result: None,
+            heads: CycleHeads::default(),
+            encountered_overflow: false,
+            usages: None,
+            candidate_usages: None,
+            nested_goals: NestedGoals::default(),
+        });
+    }
+
     fn cycle_path_kind(stack: &[StackEntry], step: PathKind, head: usize) -> PathKind {
         let mut path = step;
         for entry in &stack[head + 1..] {
@@ -360,6 +541,7 @@ impl SearchGraph {
     /// carries no nested goals: its applicability is already deterministic.
     fn update_parent_goal(
         stack: &mut [StackEntry],
+        free_nested: &mut Vec<NestedMap>,
         step: PathKind,
         min_reachable_available_depth: usize,
         heads: &CycleHeads,
@@ -373,30 +555,31 @@ impl SearchGraph {
         let parent = &mut stack[parent_index];
         parent.min_reached_available_depth = parent.min_reached_available_depth.min(min_reachable_available_depth);
         parent.encountered_overflow |= overflow;
-        for (&index, head) in &heads.0 {
+        for &(index, head) in heads.0.as_slice() {
             if let Some(candidate) = &mut parent.candidate_usages {
-                candidate.usages.entry(index).or_default().add_nested(head.usages);
+                let nested = head.usages.nested();
+                candidate.usages.upsert(index, nested, |old| old.add(nested));
             }
-            if index < parent_index {
+            if (index as usize) < parent_index {
                 parent.heads.insert(index, head.paths.extend(step), head.usages);
             } else {
-                assert_eq!(index, parent_index);
+                assert_eq!(index as usize, parent_index);
                 parent.usages.get_or_insert_default().add_nested(head.usages);
             }
         }
         let depends_on_cycle = match context {
             UpdateParent::Ordinary(nested) => {
-                parent.nested_goals.extend_child(step, nested);
+                parent.nested_goals.extend_child(step, nested, free_nested);
                 !nested.is_empty()
             }
             UpdateParent::CycleOnStack(head) => {
-                parent.nested_goals.insert(head, PathsToNested::from_path(step));
+                parent.nested_goals.insert(head, PathsToNested::from_path(step), free_nested);
                 true
             }
             UpdateParent::ProvisionalCacheHit => true,
         };
         if depends_on_cycle {
-            parent.nested_goals.insert(parent.input, PathsToNested::EMPTY);
+            parent.nested_goals.insert(parent.input, PathsToNested::EMPTY, free_nested);
         }
     }
 
@@ -425,13 +608,14 @@ impl SearchGraph {
     /// Deliberately mirror rustc_type_ir/src/search_graph/mod.rs:721's copy
     /// semantics: self-head usages are kept; ancestor usages are removed.
     pub fn ignore_candidate_head_usages(&mut self, candidate: CandidateHeadUsages) {
+        if candidate.usages.is_empty() { return; }
         let index = self.stack.len() - 1;
         let entry = &mut self.stack[index];
-        for (head_index, usages) in candidate.usages {
-            if head_index == index {
+        for &(head_index, usages) in candidate.usages.as_slice() {
+            if head_index as usize == index {
                 entry.usages.unwrap().ignore(usages);
             } else {
-                entry.heads.0.get_mut(&head_index).unwrap().usages.ignore(usages);
+                entry.heads.0.get_mut(head_index).unwrap().usages.ignore(usages);
             }
         }
     }
@@ -440,12 +624,11 @@ impl SearchGraph {
     /// search_graph/mod.rs:774: inspect the root directly; nested goals use the
     /// ordinary search graph, while the root has its own dependency-tracked cache.
     pub(crate) fn evaluate_root_goal_for_proof_tree(delegate: &mut SolverDelegate<'_>, root_depth: usize, input: u32, inspect: &mut crate::next_solver::inspect::ProofTreeBuilder) -> (u32, RequiredDepth) {
-        let mut graph = Self::new(SearchGraphConfig { recursion_limit: root_depth, ..Default::default() });
-        graph.stack.push(StackEntry { input, step: PathKind::Inductive, available_depth: root_depth,
-            min_reached_available_depth: root_depth, provisional_result: None, heads: Default::default(),
-            encountered_overflow: false, usages: None, candidate_usages: None, nested_goals: Default::default() });
+        let mut graph = SearchGraphGuard::new(SearchGraphConfig { recursion_limit: root_depth, ..Default::default() });
+        graph.push_goal(input, PathKind::Inductive, root_depth);
         let evaluation = graph.evaluate_goal_in_task(delegate, input, inspect);
-        assert!(graph.is_empty()); (evaluation.result, evaluation.required_depth)
+        evaluation.nested_goals.recycle(&mut graph.free_nested);
+        (evaluation.result, evaluation.required_depth)
     }
 
     /// rustc_type_ir/src/search_graph/mod.rs:759: depth, provisional cache,
@@ -486,7 +669,7 @@ impl SearchGraph {
             Some(parent) if parent.available_depth == 0 => {
                 let parent = self.stack.last_mut().unwrap();
                 parent.encountered_overflow = true;
-                parent.nested_goals.insert(parent.input, PathsToNested::EMPTY);
+                parent.nested_goals.insert(parent.input, PathsToNested::EMPTY, &mut self.free_nested);
                 return delegate.stack_overflow_result(input);
             }
             Some(parent) if parent.encountered_overflow => {
@@ -495,38 +678,28 @@ impl SearchGraph {
             Some(parent) => parent.available_depth - 1,
         };
         if let Some(result) = self.lookup_provisional_cache(input, step, available_depth) { crate::solver_work::count(crate::solver_work::PROVISIONAL_HITS); return result; }
-        if inspect.is_noop() {
+        if inspect.is_noop() && !super::super::adt_summary::in_verifier() {
             if let Some(result) = self.lookup_global_cache(delegate, input, step, available_depth) { crate::solver_work::count(crate::solver_work::GLOBAL_HITS); return result; }
         }
         if let Some(result) = self.check_cycle_on_stack(delegate, input, step, available_depth) {
             return result;
         }
         debug_assert!(!self.stack.iter().any(|entry| entry.input == input));
-        self.stack.push(StackEntry {
-            input,
-            step,
-            available_depth,
-            min_reached_available_depth: available_depth,
-            provisional_result: None,
-            heads: CycleHeads::default(),
-            encountered_overflow: false,
-            usages: None,
-            candidate_usages: None,
-            nested_goals: NestedGoals::default(),
-        });
+        self.push_goal(input, step, available_depth);
         let engine = &delegate.tcx.queries.engine;
         let ((evaluation, misses), dep_node) = engine.with_anon_task(&mut || crate::type_queries::with_misses(|| self.evaluate_goal_in_task(delegate, input, inspect)));
         Self::update_parent_goal(
             &mut self.stack,
+            &mut self.free_nested,
             step,
             available_depth.checked_sub(evaluation.required_depth.0).unwrap(),
             &evaluation.heads,
             evaluation.encountered_overflow,
-            UpdateParent::Ordinary(NestedRef::Map(&evaluation.nested_goals)),
+            UpdateParent::Ordinary(evaluation.nested_goals.as_ref()),
         );
         let result = evaluation.result;
         if evaluation.heads.0.is_empty() {
-            if inspect.is_noop() {
+            if inspect.is_noop() && !super::super::adt_summary::in_verifier() {
             let mut cache = delegate.tcx.queries.solver.global(input);
             let entry = cache.entries.entry(input).or_default();
             let cached = CachedResult {
@@ -568,7 +741,13 @@ impl SearchGraph {
                     path_from_head,
                     result,
                 });
+            // Retain can leave tombstones when it removes the last entries.
+            // Remember a resize now, before the effective capacity can fall.
+            if self.provisional_cache.capacity() > self.prov_kept_cap {
+                self.prov_kept_cap = 0;
+            }
         }
+        evaluation.nested_goals.recycle(&mut self.free_nested);
         result
     }
 
@@ -591,9 +770,10 @@ impl SearchGraph {
         let mut usages = HeadUsages::default();
         usages.add_usage(path);
         let mut heads = CycleHeads::default();
-        heads.insert(index, PathsToNested::from_path(step), usages);
+        heads.insert(u32::try_from(index).expect("cycle head index exceeds u32"), PathsToNested::from_path(step), usages);
         Self::update_parent_goal(
             &mut self.stack,
+            &mut self.free_nested,
             step,
             available_depth,
             &heads,
@@ -619,6 +799,7 @@ impl SearchGraph {
             if entry.path_from_head == Self::cycle_path_kind(&self.stack, step, head_index) {
                 Self::update_parent_goal(
                     &mut self.stack,
+                    &mut self.free_nested,
                     step,
                     available_depth,
                     &entry.heads,
@@ -678,6 +859,7 @@ impl SearchGraph {
         crate::program::note_misses(&cached.misses);
         Self::update_parent_goal(
             &mut self.stack,
+            &mut self.free_nested,
             step,
             depth.checked_sub(cached.required_depth.0).unwrap(),
             &CycleHeads::default(),
@@ -691,8 +873,8 @@ impl SearchGraph {
         let rerun_index = self.stack.len();
         self.provisional_cache.retain(|_, entries| {
             entries.retain(|entry| {
-                let (&head, data) = entry.heads.0.last_key_value().unwrap();
-                head != rerun_index || data.usages.is_empty()
+                let &(head, data) = entry.heads.0.last().unwrap();
+                head as usize != rerun_index || data.usages.is_empty()
             });
             !entries.is_empty()
         });
@@ -713,16 +895,16 @@ impl SearchGraph {
                 }
                 let (_, popped_head) = entry.heads.0.pop_last().unwrap();
                 if popped_head.usages.is_empty() {
-                    for &index in popped.heads.0.keys() {
+                    for &(index, _) in popped.heads.0.as_slice() {
                         entry
                             .heads
                             .insert(index, PathsToNested::EMPTY, HeadUsages::default());
                     }
                 } else {
                     let ep = popped_head.paths;
-                    for (&index, head) in &popped.heads.0 {
+                    for &(index, head) in popped.heads.0.as_slice() {
                         let ph = head.paths;
-                        let hp = Self::cycle_path_kind(stack, popped.step, index);
+                        let hp = Self::cycle_path_kind(stack, popped.step, index as usize);
                         let he = hp.extend(entry.path_from_head);
                         for ph_path in PATHS {
                             if !ph.contains(ph_path) {
@@ -803,7 +985,7 @@ impl SearchGraph {
             iteration += 1;
             crate::solver_work::count(crate::solver_work::RERUNS);
             if crate::solver_work::enabled() {
-                let kind = match &delegate.result(result).0 { Ok(r) => { let ec = &r.value.external_constraints; let rc: String = format!("{:?}", ec.region_constraints).chars().take(160).collect(); format!("{:?} id={} rc={} op={} ng={} vars={:?}", r.value.certainty, crate::next_solver::response_values_are_identity(&delegate.tcx.tys, r, false), rc, ec.opaque_types.len(), ec.normalization_nested_goals.len(), r.var_kinds.len()) } Err(_) => "NoSolution".to_string() };
+                let kind = match &delegate.result(result).0 { Ok(r) => { let ec = &r.value.external_constraints; let rc: String = format!("{:?}", ec.region_constraints).chars().take(160).collect(); format!("{:?} id={} rc={} op={} ng={} vars={:?}", r.value.certainty, crate::next_solver::response_values_are_identity(&delegate.tcx.tys, r, false), rc, ec.opaque_types.len(), ec.normalization_nested_goals.len(), delegate.tcx.tys.list(r.var_kinds).len()) } Err(_) => "NoSolution".to_string() };
                 let prev = entry.provisional_result.map_or("initial".to_string(), |p| if p == result { "same".into() } else { "changed".into() });
                 let (_, l) = super::goal_label(delegate.prog, delegate.tcx, &delegate.query_input(input).canonical.value.goal.predicate);
                 super::goal_hist_add(5, String::new(), format!("{} -> {} usages {:?}: {}", prev, kind, usages.0, l), 1);
@@ -836,4 +1018,74 @@ impl SolverDelegate<'_> {
 #[cfg(test)]
 thread_local! {
     pub(crate) static CANDIDATE_PAIRS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn small_head_map_empty_one_two_many_sorted_and_pop_last() {
+        fn check(map: &SmallHeadMap<u32>, reference: &BTreeMap<u32, u32>) {
+            let sorted: Vec<_> = reference.iter().map(|(&k, &v)| (k, v)).collect();
+            assert_eq!(map.as_slice(), sorted);
+            assert_eq!(map.first(), sorted.first());
+            assert_eq!(map.last(), sorted.last());
+            assert_eq!(map.is_empty(), sorted.is_empty());
+            assert!(match map {
+                SmallHeadMap::Empty => sorted.is_empty(),
+                SmallHeadMap::One(_) => sorted.len() == 1,
+                SmallHeadMap::Two(_) => sorted.len() == 2,
+                SmallHeadMap::Many(_) => sorted.len() >= 3,
+            });
+        }
+        for third in [1, 3, 5] {
+            let mut map = SmallHeadMap::default();
+            let mut reference = BTreeMap::new();
+            check(&map, &reference);
+            for k in [4, 4, 2, 4, 2, third, third, 0, u32::MAX] {
+                map.upsert(k, 1, |v| *v += 1);
+                *reference.entry(k).or_default() += 1;
+                *map.get_mut(k).unwrap() += 10;
+                *reference.get_mut(&k).unwrap() += 10;
+                assert!(map.get_mut(999).is_none());
+                check(&map, &reference);
+            }
+            while !reference.is_empty() {
+                assert_eq!(map.pop_last(), reference.pop_last());
+                check(&map, &reference);
+            }
+            assert_eq!(map.pop_last(), None);
+        }
+    }
+
+    #[test]
+    fn nested_goals_inline_to_map_spill_and_compact_deterministic() {
+        let mut free = Vec::new();
+        for n in [0, 1, 4, 5, 16, 5, 65] {
+            let mut goals = NestedGoals::Empty;
+            let mut reference = BTreeMap::<u32, u8>::new();
+            let had_spill = !free.is_empty();
+            for key in (0..n).rev() {
+                for step in [PathKind::Inductive, PathKind::Coinductive] {
+                    let paths = PathsToNested::from_path(step);
+                    goals.insert(key, paths, &mut free);
+                    *reference.entry(key).or_default() |= paths.0;
+                }
+            }
+            assert!(matches!((&goals, n), (NestedGoals::Empty, 0) |
+                (NestedGoals::Inline { .. }, 1..=4) | (NestedGoals::Map(_), 5..)));
+            if n > 4 && had_spill { assert!(free.is_empty(), "spill must take the idle map"); }
+            let expected: Vec<_> = reference.into_iter().collect();
+            let compact = goals.compact();
+            assert_eq!(compact.iter().map(|&(k, p)| (k, p.0)).collect::<Vec<_>>(), expected);
+            let mut replay = NestedGoals::Empty;
+            replay.extend_child(PathKind::Inductive, NestedRef::Slice(&compact), &mut free);
+            assert_eq!(replay.compact().iter().map(|&(k, p)| (k, p.0)).collect::<Vec<_>>(), expected);
+            goals.recycle(&mut free);
+            if n == 5 { assert_eq!(free.len(), 1, "small spill must be returned"); }
+            if n == 65 { assert!(free.is_empty(), "oversized spill must be dropped"); }
+        }
+    }
 }

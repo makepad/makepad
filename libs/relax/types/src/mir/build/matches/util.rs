@@ -100,7 +100,7 @@ pub(super) fn collect_fake_borrows(
         // Fake borrows are only used when there is a guard.
         return Ok(Vec::new());
     }
-    let mut collector = FakeBorrowCollector { scrutinee_base, fake_borrows: OrderedMap::new() };
+    let mut collector = FakeBorrowCollector { projs: &cx.projs, scrutinee_base, fake_borrows: OrderedMap::new() };
     for candidate in candidates.iter() {
         collector.visit_candidate(candidate);
     }
@@ -114,7 +114,8 @@ pub(super) fn collect_fake_borrows(
     Ok(out)
 }
 
-pub(super) struct FakeBorrowCollector {
+pub(super) struct FakeBorrowCollector<'p> {
+    projs: &'p crate::mir::ProjTable,
     /// Base of the scrutinee place. Used to distinguish bindings inside the scrutinee place from
     /// bindings inside deref patterns.
     scrutinee_base: PlaceBase,
@@ -125,7 +126,7 @@ pub(super) struct FakeBorrowCollector {
     fake_borrows: OrderedMap<Place, FakeBorrowKind>,
 }
 
-impl FakeBorrowCollector {
+impl FakeBorrowCollector<'_> {
     fn covers(&self, place: &Place, kind: FakeBorrowKind) -> bool {
         self.fake_borrows.get(place).is_some_and(|k| borrow_rank(*k) >= borrow_rank(kind))
     }
@@ -142,11 +143,11 @@ impl FakeBorrowCollector {
 
     // Fake borrow the prefixes of this place that are dereferences.
     fn fake_borrow_deref_prefixes(&mut self, place: &Place, kind: FakeBorrowKind) {
-        for i in (0..place.projection.len()).rev() {
-            if let PlaceElem::Deref = place.projection[i] {
+        for i in (0..self.projs.len(place.proj)).rev() {
+            if let PlaceElem::Deref = self.projs.elems(place.proj)[i] {
                 // Insert a shallow borrow after a deref. For other projections the borrow of
                 // `place_ref` will conflict with any mutation of `place.base`.
-                let prefix = Place { local: place.local, projection: place.projection[..i].to_vec() };
+                let prefix = place.prefix(self.projs, i);
                 if self.covers(&prefix, kind) {
                     return;
                 }

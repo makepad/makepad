@@ -61,11 +61,11 @@ pub(crate) fn loop_reps(clip_secs: f64) -> u64 {
     if clip_secs.is_finite() && clip_secs > 0.0 { 1024 } else { 0 }
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[cfg(any(target_vendor = "apple", all(target_os = "linux", not(makepad_os))))]
 use std::time::Instant;
 
 /// `MAKEPAD_TRACE=videoloop` measures the seam between a looping video's end and start.
-#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[cfg(any(target_vendor = "apple", all(target_os = "linux", not(makepad_os))))]
 pub(crate) struct LoopSeam {
     #[cfg(target_vendor = "apple")]
     created: Option<Instant>,
@@ -80,7 +80,7 @@ pub(crate) struct LoopSeam {
     last_clock_secs: Option<f64>,
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[cfg(any(target_vendor = "apple", all(target_os = "linux", not(makepad_os))))]
 impl LoopSeam {
     pub(crate) fn new() -> Option<Self> {
         use std::sync::OnceLock;
@@ -107,7 +107,7 @@ impl LoopSeam {
         self.frame_secs = secs.filter(|s| s.is_finite() && *s > 0.0);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
     pub(crate) fn needs_frame_secs(&self) -> bool {
         self.frame_secs.is_none()
     }
@@ -288,12 +288,14 @@ pub type AudioFn = extern "C" fn(ctx: *mut std::ffi::c_void, block: *mut AudioBl
 /// (`call_scope`: under a host that runs several apps in one process, the app that registered
 /// it, on whatever thread the device calls it).
 #[derive(Clone, Copy)]
+#[cfg_attr(makepad_os, allow(dead_code))]
 pub struct AudioEntry {
     f: AudioFn,
     ctx: usize,
     scope: crate::call_scope::Scope,
 }
 
+#[cfg_attr(makepad_os, allow(dead_code))]
 impl AudioEntry {
     /// The entry of an `AudioEntry` command, on the app's thread that submitted it (None: `entry`
     /// 0, the slot is cleared).

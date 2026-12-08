@@ -16,11 +16,19 @@ use makepad_font_core::raster::{
     plan_color, plan_outline_msdf, plan_outline_sdf, AtlasPlane, AtlasSlot, MultiPlaneAllocator,
     SdfPlan, COLOR_PADDING,
 };
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
+use super::web_fallback::{
+    classify_rgba_is_color, extract_alpha_coverage, quantize_web_dpxs_per_em,
+    web_fallback_glyph_image_key, write_color_rgba_to_bgra_padded, WebFallbackGlyphId,
+    WebFallbackRasterKey, WebFallbackTable, WebRasterizeResult,
+};
 //use std::{fs::File, io::BufWriter, path::Path, slice};
 
 #[derive(Debug)]
 pub struct Rasterizer {
+    web_fallback: Rc<RefCell<WebFallbackTable>>,
+    web_fallback_cache: FxHashMap<WebFallbackRasterKey, Option<RasterizedGlyph>>,
+    web_rgba: Vec<u8>,
     sdfer: Sdfer,
     msdfer: Msdfer,
     settings: Settings,
@@ -113,8 +121,15 @@ impl Rasterizer {
     }
 
     pub fn new(settings: Settings) -> Self {
+        Self::new_with_web_fallback(settings, Rc::new(RefCell::new(WebFallbackTable::new_platform())))
+    }
+
+    pub fn new_with_web_fallback(settings: Settings, web_fallback: Rc<RefCell<WebFallbackTable>>) -> Self {
         let atlas_size = settings.atlas_size;
         Self {
+            web_fallback,
+            web_fallback_cache: FxHashMap::default(),
+            web_rgba: Vec::new(),
             sdfer: Sdfer::new(settings.sdfer),
             msdfer: Msdfer::new(settings.msdfer),
             settings,
@@ -164,6 +179,7 @@ impl Rasterizer {
     pub fn on_atlas_reset(&mut self) {
         self.allocator.reset(self.atlas.size());
         self.cached_slots.clear();
+        self.web_fallback_cache.clear();
         self.outline_msdf_ready.clear();
         self.outline_msdf_pending.clear();
         self.outline_msdf_failed.clear();
@@ -358,6 +374,62 @@ impl Rasterizer {
                 dst[Point::new(x, y)] = Bgra::new(v, v, v, v);
             }
         }
+    }
+
+    pub(super) fn web_fallback_is_empty(&self, id: WebFallbackGlyphId, requested: f32) -> bool {
+        let (dpxs_bucket, _) = quantize_web_dpxs_per_em(requested);
+        matches!(self.web_fallback_cache.get(&WebFallbackRasterKey { id, dpxs_bucket }), Some(None))
+    }
+
+    pub fn rasterize_web_fallback(&mut self, id: WebFallbackGlyphId, requested: f32) -> Option<RasterizedGlyph> {
+        let (dpxs_bucket, em) = quantize_web_dpxs_per_em(requested);
+        let key = WebFallbackRasterKey { id, dpxs_bucket };
+        if let Some(glyph) = self.web_fallback_cache.get(&key) { return *glyph; }
+        let bitmap = match self.web_fallback.borrow().rasterize(id, em, &mut self.web_rgba) {
+            WebRasterizeResult::Ready(bitmap) => bitmap,
+            WebRasterizeResult::Empty => {
+                self.web_fallback_cache.insert(key, None);
+                return None;
+            }
+            WebRasterizeResult::Unavailable => return None,
+        };
+        let ink = Size::new(bitmap.width as usize, bitmap.height as usize);
+        let is_color = classify_rgba_is_color(&self.web_rgba);
+        let (kind, padding, atlas_kind) = if is_color {
+            (GlyphImageKind::Color, COLOR_PADDING, AtlasKind::Color)
+        } else {
+            (GlyphImageKind::OutlineSdf, self.sdfer.settings().padding, AtlasKind::Grayscale)
+        };
+        let size = ink + Size::from(padding * 2);
+        let image_key = web_fallback_glyph_image_key(id, dpxs_bucket, size, kind);
+        // Both allocators register the slot for the allocator's rebuild on growth.
+        // On overflow leave the cache cold so a refill can try again.
+        let (slot, fresh) = if is_color {
+            self.allocate_shared_slot(image_key)?
+        } else {
+            self.allocate_sdf_slot(image_key)?
+        };
+        if fresh {
+            if is_color {
+                write_color_rgba_to_bgra_padded(&self.web_rgba, ink, padding, &mut self.atlas.get_cached_glyph_image_mut(slot.rect));
+            } else {
+                let coverage = extract_alpha_coverage(&self.web_rgba, ink);
+                let mut sdf = Image::new(size);
+                self.sdfer.coverage_to_sdf(&coverage.subimage(ink.into()), &mut sdf.subimage_mut(size.into()));
+                self.write_sdf_image(slot, &sdf);
+            }
+        }
+        let glyph = RasterizedGlyph {
+            source: Default::default(),
+            atlas_kind,
+            atlas_image_bounds: slot.rect,
+            atlas_image_padding: padding,
+            atlas_plane: slot.plane.index(),
+            origin_in_dpxs: Point::new(bitmap.origin_x_in_dpxs, bitmap.origin_y_in_dpxs),
+            dpxs_per_em: em,
+        };
+        self.web_fallback_cache.insert(key, Some(glyph));
+        Some(glyph)
     }
 
     pub fn rasterize_glyph(

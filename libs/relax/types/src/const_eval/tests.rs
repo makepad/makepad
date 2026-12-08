@@ -88,7 +88,7 @@ fn aliased_const_normalization_respects_typing_mode() {
 
     fn feed_anon(prog: &Program, tcx: &Tcx, ty: TyId) -> AliasConst {
         let owner = named(prog, "owner");
-        let (file, expr) = prog.node_id_to_def_id.iter().find_map(|(&(file, node), &def)| match node {
+        let (file, expr) = prog.def_nodes().find_map(|(def, (file, node))| match node {
             NodeId::AnonConst(expr) if crate::borrowck::body::root_owner(prog, def) == owner => Some((file, expr)),
             _ => None,
         }).expect("owner's anonymous constant");
@@ -101,7 +101,7 @@ fn aliased_const_normalization_respects_typing_mode() {
         let mut infcx = InferCtxt::new(tcx, mode, Default::default());
         if mode.is_coherence() { infcx.coherence_crate = Some(0); }
         let result = infcx.next_const_var();
-        let projection = ProjectionClause { projection_term: AliasTerm::Const(alias), term: Term::Const(result) };
+        let projection = ProjectionClause { projection_term: AliasTerm::from_const(alias), term: Term::Const(result) };
         let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: Predicate::dummy(PredicateKind::Clause(ClauseKind::Projection(projection))) };
         let evaluation = infcx.evaluate_root_goal(prog, goal, None).expect("evaluate the constant projection");
         (evaluation.certainty, tcx.tys.const_kind(infcx.shallow_resolve_const(result)))
@@ -249,7 +249,7 @@ fn round8_unused_generic_argument_does_not_make_value_ambiguous() {
     "#);
     let TyKind::Array(_, len) = tcx.tys.kind(tcx.adts[&named(&prog, "S")].variants[0].fields[0].ty) else { panic!() };
     let ConstKind::Alias(_, alias) = tcx.tys.const_kind(*len) else { panic!() };
-    assert_eq!(leaf(tcx.const_eval_resolve(&prog, TypingEnv::fully_monomorphized(&prog), alias.kind.def_id(), &alias.args), 8), Ok(8));
+    assert_eq!(leaf(tcx.const_eval_resolve(&prog, TypingEnv::fully_monomorphized(&prog), alias.kind.def_id(), tcx.tys.list(alias.args)), 8), Ok(8));
 }
 
 #[test]
@@ -261,7 +261,7 @@ fn round31_array_length_uses_const_query() {
     "#);
     let TyKind::Array(_, len) = tcx.tys.kind(tcx.adts[&named(&prog, "Big")].variants[0].fields[0].ty) else { panic!() };
     let ConstKind::Alias(_, alias) = tcx.tys.const_kind(*len) else { panic!() };
-    assert_eq!(leaf(tcx.const_eval_resolve(&prog, TypingEnv::fully_monomorphized(&prog), alias.kind.def_id(), &alias.args), 8), Ok(40));
+    assert_eq!(leaf(tcx.const_eval_resolve(&prog, TypingEnv::fully_monomorphized(&prog), alias.kind.def_id(), tcx.tys.list(alias.args)), 8), Ok(40));
 }
 
 #[test]
@@ -271,15 +271,15 @@ fn round15_anon_const_expected_type_reaches_evaluation_and_solver() {
     use crate::next_solver::{AliasTerm, Goal, ParamEnvId, Predicate, PredicateKind, ClauseKind, ProjectionClause, Term};
     let (prog,tcx) = program(b"struct S<const B: bool>; fn owner() { let _: S<{true}>; }");
     let def = named(&prog,"owner");
-    let (file,expr) = prog.node_id_to_def_id.iter().find_map(|(&(file,node),_)| match node { NodeId::AnonConst(e) => Some((file,e)), _ => None }).unwrap();
+    let (file,expr) = prog.def_nodes().find_map(|(_, (file,node))| match node { NodeId::AnonConst(e) => Some((file,e)), _ => None }).unwrap();
     let env = tcx.item_env(&prog,def);
     let ct = tcx.lower_const_arg(&prog,file,&env,expr,tcx.tys.bool_);
     let ConstKind::Alias(IsRigid::No,alias) = tcx.tys.const_kind(ct) else { panic!("anonymous body must remain unevaluated") };
     assert_eq!(tcx.type_of(&prog,alias.kind.def_id()).unwrap(),tcx.tys.bool_);
-    assert_eq!(leaf(tcx.const_eval_resolve(&prog,TypingEnv::fully_monomorphized(&prog),alias.kind.def_id(),&alias.args),1),Ok(1));
+    assert_eq!(leaf(tcx.const_eval_resolve(&prog,TypingEnv::fully_monomorphized(&prog),alias.kind.def_id(),tcx.tys.list(alias.args)),1),Ok(1));
     let infcx = crate::infer::InferCtxt::new(&tcx,crate::tcx::TypingMode::PostAnalysis, Default::default());
     let result = infcx.next_const_var();
-    assert!(infcx.evaluate_root_goal(&prog,Goal { param_env: ParamEnvId::EMPTY, predicate: Predicate::dummy(PredicateKind::Clause(ClauseKind::Projection(ProjectionClause { projection_term: AliasTerm::Const(alias),term: Term::Const(result) }))) },None).unwrap().certainty.is_yes());
+    assert!(infcx.evaluate_root_goal(&prog,Goal { param_env: ParamEnvId::EMPTY, predicate: Predicate::dummy(PredicateKind::Clause(ClauseKind::Projection(ProjectionClause { projection_term: AliasTerm::from_const(alias),term: Term::Const(result) }))) },None).unwrap().certainty.is_yes());
     let ConstKind::Value(value) = tcx.tys.const_kind(infcx.shallow_resolve_const(result)) else { panic!() };
     assert_eq!(value.ty,tcx.tys.bool_);
 }
@@ -396,10 +396,10 @@ fn an_anonymous_constant_typed_before_its_holder_is_lowered() {
         let (prog, tcx) = program(src);
         let owner = named(&prog, holder);
         // its constant that calls `len` (the repeat counts are literals of the bodies)
-        let consts: Vec<DefId> = prog.def_id_to_node_id.iter()
-            .filter(|(d, (_, n))| matches!(n, NodeId::AnonConst(_)) && prog.def(**d).kind == DefKind::AnonConst
-                && !prog.repeat_expr_counts.contains(*d) && crate::borrowck::body::root_owner(&prog, **d) == owner)
-            .map(|(d, _)| *d).collect();
+        let consts: Vec<DefId> = prog.def_nodes()
+            .filter(|(d, (_, n))| matches!(n, NodeId::AnonConst(_)) && prog.def(*d).kind == DefKind::AnonConst
+                && !prog.is_repeat_expr_count(*d) && crate::borrowck::body::root_owner(&prog, *d) == owner)
+            .map(|(d, _)| d).collect();
         assert_eq!(consts.len(), 1, "{holder}: {consts:?}");
         let body = tcx.typeck(&prog, consts[0]);
         assert!(body.errors.is_empty(), "{holder}: {:?}", body.errors);

@@ -240,8 +240,12 @@ script_mod! {
             }
 
             let sample = self.pos
-            let px_x = max(abs(dFdx(sample.x)) + abs(dFdy(sample.x)), 0.00001)
-            let px_y = max(abs(dFdx(sample.y)) + abs(dFdy(sample.y)), 0.00001)
+            // The pixel's footprint in glyph space, from both screen axes (Euclidean, so a
+            // rotated glyph is not blurred), and its sub-pixel taps stepped along the screen axes.
+            let dsdx = dFdx(sample)
+            let dsdy = dFdy(sample)
+            let px_x = max(length(vec2(dsdx.x, dsdy.x)), 0.00001)
+            let px_y = max(length(vec2(dsdx.y, dsdy.y)), 0.00001)
             // One loop over the supersample grid (4x4, 2x2, or the pixel centre),
             // so alpha_at and its four curve-scan loops are inlined once. Unrolled
             // into 21 calls they made Adreno 630's compiler spend ~3.5 s on each
@@ -251,14 +255,19 @@ script_mod! {
             // exactly as the unrolled sums did, and the row index is exact
             // (no division, which some GPUs approximate).
             let inv_grid = if self.aa_4x4 > 0.5 {0.25} else if self.aa_2x2 > 0.5 {0.5} else {1.0}
+            // Each tap integrates its own 1/grid of the pixel, so the taps tile the pixel box.
+            let sub_px_x = max(px_x * inv_grid, 0.00001)
+            let sub_px_y = max(px_y * inv_grid, 0.00001)
             var alpha_sum = 0.0
             var sample_index = 0.0
             loop {
                 if sample_index >= grid * grid { break }
                 let row = floor(sample_index * inv_grid)
                 let col = sample_index - row * grid
-                let offset = (vec2(col, row) + 0.5 - grid * 0.5) * inv_grid * vec2(px_x, px_y)
-                alpha_sum = alpha_sum + self.alpha_at(sample + offset, px_x, px_y)
+                let u_off = (col + 0.5) * inv_grid - 0.5
+                let v_off = (row + 0.5) * inv_grid - 0.5
+                let offset = dsdx * u_off + dsdy * v_off
+                alpha_sum = alpha_sum + self.alpha_at(sample + offset, sub_px_x, sub_px_y)
                 sample_index = sample_index + 1.0
             }
             let alpha_base = clamp(alpha_sum * inv_grid * inv_grid, 0.0, 1.0)
@@ -433,6 +442,11 @@ pub struct DrawText {
     #[live]
     pub extend_area: bool,
 
+    /// When true, outline glyphs always draw as slug curves whatever the global
+    /// `GlyphRendering` policy (colour/bitmap glyphs still use the colour atlas).
+    #[live(false)]
+    pub force_slug: bool,
+
     // Align the instance payload, not just the whole struct. Otherwise
     // DrawText can have trailing padding that derived shaders read as their
     // first instance fields (for example a dropdown's focus and hover).
@@ -529,9 +543,23 @@ fn note_glyph_uses(cx: &mut Cx2d) {
 /// cannot hold. A glyph without an outline or image (a space) is nothing: it never asks the host
 /// for an atlas image. Also answers the slug generation a draw must upload (web), or 0.
 fn prepare_glyph(cx: &mut Cx2d, glyph: &LaidoutGlyph, dpxs_per_em: f32) -> (Option<PreparedGlyph>, u64) {
+    prepare_glyph_with(cx, glyph, dpxs_per_em, false)
+}
+
+/// [`prepare_glyph`]; `force_slug` draws outline glyphs as slug curves whatever the policy.
+fn prepare_glyph_with(
+    cx: &mut Cx2d,
+    glyph: &LaidoutGlyph,
+    dpxs_per_em: f32,
+    force_slug: bool,
+) -> (Option<PreparedGlyph>, u64) {
+    #[cfg(any(target_arch = "wasm32", test))]
+    if glyph.is_web_fallback() {
+        return (glyph.rasterize(dpxs_per_em).map(PreparedGlyph::Raster), 0);
+    }
     let raster_image = glyph.font.has_glyph_raster_image(glyph.id, dpxs_per_em);
     // `GlyphRendering::Hybrid`: a missing SDF doesn't hold the frame, its slug curves draw meanwhile
-    let sdf = if !raster_image && cx.fonts.borrow().should_use_hybrid_glyph(dpxs_per_em) {
+    let sdf = if !force_slug && !raster_image && cx.fonts.borrow().should_use_hybrid_glyph(dpxs_per_em) {
         Some(cx.fonts.borrow().rasterizer().borrow_mut().get_or_queue_glyph_outline_sdf(&glyph.font, glyph.id, dpxs_per_em))
     } else {
         None
@@ -539,7 +567,7 @@ fn prepare_glyph(cx: &mut Cx2d, glyph: &LaidoutGlyph, dpxs_per_em: f32) -> (Opti
     if let Some(OutlineSdf::Ready(sdf_glyph)) = sdf {
         return (Some(PreparedGlyph::Raster(sdf_glyph)), 0);
     }
-    if !raster_image && (sdf.is_some() || cx.fonts.borrow().should_use_slug_glyph(dpxs_per_em)) {
+    if !raster_image && (force_slug || sdf.is_some() || cx.fonts.borrow().should_use_slug_glyph(dpxs_per_em)) {
         let lookup = cx.fonts.borrow_mut().get_or_cache_slug_glyph(glyph.font.as_ref(), glyph.id);
         match lookup {
             SlugGlyphCacheResult::Ready(info) => {
@@ -1609,7 +1637,7 @@ impl DrawText {
                     .flat_map(|row| {
                         row.glyphs
                             .iter()
-                            .filter(|glyph| glyph.id == 0)
+                            .filter(|glyph| glyph.is_missing())
                             .filter_map(|glyph| row.text.get(glyph.cluster..).and_then(|rest| rest.chars().next()))
                     })
                     .collect();
@@ -1880,6 +1908,7 @@ impl DrawText {
             for glyph in group {
                 let origin = origin_in_lpxs + Size::from(glyph.origin_in_lpxs) * self.font_scale;
                 let (face, embeddable) = capture.face(&glyph.font);
+                let embeddable = embeddable && !glyph.is_web_fallback();
                 let skipped = plain && embeddable;
                 let color = glyph.color.map_or(self.color, |color| {
                     vec4(color.r as f32, color.g as f32, color.b as f32, color.a as f32) / 255.0
@@ -1910,8 +1939,11 @@ impl DrawText {
     }
 
     fn resolve_glyph(&mut self, cx: &mut Cx2d, glyph: &LaidoutGlyph) -> Option<PreparedGlyph> {
-        let font_size_in_dpxs = glyph.font_size_in_lpxs * cx.current_dpi_factor() as f32;
-        let (prepared, upload_generation) = prepare_glyph(cx, glyph, font_size_in_dpxs);
+        // The size the glyph lands at on screen, so a scaled draw picks the right bitmap strike.
+        let font_size_in_dpxs =
+            glyph.font_size_in_lpxs * cx.current_dpi_factor() as f32 * self.font_scale.max(0.01);
+        let (prepared, upload_generation) =
+            prepare_glyph_with(cx, glyph, font_size_in_dpxs, self.force_slug);
         self.pending_slug_flush_generation = self.pending_slug_flush_generation.max(upload_generation);
         prepared
     }
@@ -2188,6 +2220,7 @@ impl PartialEq for FontFamily {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FontMemberDef {
+    preloaded: Option<FontId>,
     // The family can outlive the script object it was read from. Keep its
     // resource rooted until deferred loading and every later draw are done.
     handle: Option<ScriptHandleRef>,
@@ -2226,6 +2259,19 @@ pub fn parse_font_axes(text: &str) -> Vec<(u32, f32)> {
 }
 
 impl FontFamily {
+    pub fn with_prepended_fonts(&self, ids: &[FontId]) -> FontFamily {
+        if ids.is_empty() { return self.clone(); }
+        let mut members: Vec<_> = ids.iter().map(|&id| FontMemberDef {
+            preloaded: Some(id), id: format!("web:{id:?}"), ..Default::default()
+        }).collect();
+        members.extend_from_slice(&self.members);
+        let mut out = self.clone();
+        out.id = family_id_of(&members);
+        out.members = members.into();
+        out.loaded_fonts_generation = Default::default();
+        out
+    }
+
     fn to_font_family_id(&self) -> FontFamilyId {
         (self.id.0).into()
     }
@@ -2298,6 +2344,13 @@ impl FontFamily {
                 continue;
             }
 
+            if let Some(id) = member.preloaded {
+                if fonts.is_font_known(id) {
+                    expected_member_count += 1;
+                    font_ids.push(id);
+                }
+                continue;
+            }
             if let Some(key) = &member.system {
                 if !fonts.is_font_known(font_id) {
                     match system_faces::lookup(cx, key) {
@@ -2371,7 +2424,8 @@ impl FontFamily {
                     // is said once, loudly, with the fix. A bundled CJK or
                     // emoji face a `System` font set leaves out is no fault:
                     // the OS draws those.
-                    let expected_absent = member.lazy.is_some() && cx.font_set().prefers_system_fonts();
+                    let expected_absent = member.lazy.is_some()
+                        && (cfg!(target_arch = "wasm32") || cx.font_set().prefers_system_fonts());
                     if fonts.note_font_unavailable(font_id)
                         && !expected_absent
                         && fonts.note_missing_font(&member.resource_path)
@@ -2449,6 +2503,7 @@ impl FontFamily {
                         .lazy
                         .map_or(true, |lazy| fonts_ref.lazy_font_is_requested(family_id, lazy))
                         && !fonts_ref.is_font_unavailable(font_member_font_id(member))
+                        && !member.preloaded.is_some_and(|id| !fonts_ref.is_font_known(id))
                 })
                 .count()
         };
@@ -2463,7 +2518,7 @@ impl FontFamily {
             self.members
                 .iter()
                 .filter(|member| {
-                    member.system.is_none()
+                    member.preloaded.is_none() && member.system.is_none()
                         && member
                             .lazy
                             .map_or(true, |lazy| fonts_ref.lazy_font_is_requested(family_id, lazy))
@@ -2577,6 +2632,7 @@ fn append_lazy_fallbacks(vm: &mut ScriptVm, members: &mut Vec<FontMemberDef>) {
             continue;
         };
         members.push(FontMemberDef {
+            preloaded: None,
             handle: None,
             resource_path,
             id: fallback.asset.id.to_string(),
@@ -2611,6 +2667,7 @@ fn family_id_of(members: &[FontMemberDef]) -> LiveId {
 }
 
 fn font_member_font_id(member: &FontMemberDef) -> FontId {
+    if let Some(id) = member.preloaded { return id; }
     let mut hasher = DefaultHasher::new();
     member.resource_path.hash(&mut hasher);
     member.asc.to_bits().hash(&mut hasher);
@@ -2705,6 +2762,7 @@ impl ScriptHook for FontFamily {
                     continue;
                 };
                 members.push(FontMemberDef {
+                    preloaded: None,
                     handle: Some(handle_ref.clone()),
                     resource_path,
                     id: kv
@@ -2733,6 +2791,7 @@ impl ScriptHook for FontFamily {
                 // frame the answer is usually in (and taken in there).
                 system_faces::start_lookup(vm.cx_mut(), &key);
                 members.push(FontMemberDef {
+                    preloaded: None,
                     handle: None,
                     resource_path: format!("system:{}", key.name),
                     id: kv
@@ -2984,6 +3043,37 @@ mod tests {
         });
     }
 
+}
+
+pub fn register_font_bytes(cx: &mut Cx, id: FontId, bytes: Vec<u8>) -> bool {
+    register_font_bytes_with_variations(cx, id, HostBuf::from_vec(bytes), None, Vec::new())
+}
+
+/// [`register_font_bytes`] for an instance of a variable font: `weight` sets its `wght` axis
+/// (`None` keeps the default) and `variations` its other axes, as `(tag, value)`; axes the font
+/// lacks are ignored. `data` is shared, so several instances of one font hold one copy.
+pub fn register_font_bytes_with_variations(
+    cx: &mut Cx,
+    id: FontId,
+    data: HostBuf,
+    weight: Option<f32>,
+    variations: Vec<(u32, f32)>,
+) -> bool {
+    CxDraw::lazy_construct_fonts(cx);
+    let fonts = cx.get_global::<Rc<RefCell<Fonts>>>().clone();
+    let def = FontDefinition {
+        data,
+        index: 0,
+        ascender_fudge_in_ems: 0.0,
+        descender_fudge_in_ems: 0.0,
+        weight,
+        variations,
+    };
+    let registered = fonts.borrow_mut().try_define_font(id, def);
+    registered
+}
+pub fn unregister_font(cx: &mut Cx, id: FontId) -> bool {
+    cx.get_global_ref::<Rc<RefCell<Fonts>>>().cloned().is_some_and(|fonts| fonts.borrow_mut().undefine_font(id))
 }
 
 /// Reads a font member's resource unless `get_resource_font_bytes_by_path` can map it.

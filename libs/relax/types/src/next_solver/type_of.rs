@@ -36,12 +36,12 @@ impl Tcx {
         let imp = prog.def(method).parent; let trait_def = prog.def(trait_method).parent;
         let impl_sig = self.fn_item_sig(prog, method).ok_or(NoSolution)?;
         let trait_sig = self.fn_item_sig(prog, trait_method).ok_or(NoSolution)?;
-        if impl_sig.params.len() != trait_sig.params.len() || impl_sig.self_kind != trait_sig.self_kind || impl_sig.n_generics - impl_sig.n_parent_generics != trait_sig.n_generics - trait_sig.n_parent_generics { return Err(NoSolution); }
+        if impl_sig.params(&self.tys).len() != trait_sig.params(&self.tys).len() || impl_sig.self_kind() != trait_sig.self_kind() || impl_sig.n_generics - impl_sig.n_parent_generics != trait_sig.n_generics - trait_sig.n_parent_generics { return Err(NoSolution); }
         let impl_parent = self.generic_indices_of(prog, imp);
         let parent_count = impl_parent.types_consts.len() + impl_parent.lifetimes.len();
         let trait_parent = self.generic_indices_of(prog, trait_def);
-        let trait_own = &trait_sig.generic_indices;
-        let impl_own = &impl_sig.generic_indices;
+        let trait_own = trait_sig.generic_indices();
+        let impl_own = impl_sig.generic_indices();
         if trait_own.lifetimes.len() - trait_parent.lifetimes.len() != impl_own.lifetimes.len() - impl_parent.lifetimes.len() { return Err(NoSolution); }
         let trait_parent_len = trait_parent.types_consts.len() + trait_parent.lifetimes.len();
         let impl_args_identity = impl_own.identity_args(&self.tys);
@@ -50,7 +50,7 @@ impl Tcx {
             if std::mem::discriminant(a) != std::mem::discriminant(b) { return Err(NoSolution); }
         }
 
-        let mut trait_to_impl_args = self.impl_trait_ref(prog, imp, &impl_parent.identity_args(&self.tys)).args;
+        let mut trait_to_impl_args = self.tys.list(self.impl_trait_ref(prog, imp, &impl_parent.identity_args(&self.tys)).args).to_vec();
         let trait_parent_count = trait_to_impl_args.len();
         let method_args = self.generic_indices_of(prog, method).identity_args(&self.tys);
         trait_to_impl_args.extend_from_slice(&method_args[parent_count..]);
@@ -73,10 +73,10 @@ impl Tcx {
         }
         let mut ocx = ObligationCtxt::new(&infcx, prog);
         for p in self.own_clauses_of(prog, method) { let p = ocx.normalize_predicate(&env, &p); ocx.register_obligation(Goal { param_env: env.clone(), predicate: p }); }
-        let impl_fn = self.tys.intern(TyKind::FnPtr(self.tys.mk_list(&impl_sig.params), impl_sig.ret, impl_sig.header, impl_sig.bound_regions));
+        let impl_fn = self.tys.intern(TyKind::FnPtr(impl_sig.params, impl_sig.ret, impl_sig.header, impl_sig.bound_regions));
         let impl_fn = infcx.instantiate_binder_with_infer(impl_fn);
         let impl_fn = ocx.normalize_ty(&env, impl_fn);
-        let mut trait_types = trait_sig.params.clone(); trait_types.push(trait_sig.ret);
+        let mut trait_types = trait_sig.params(&self.tys).to_vec(); trait_types.push(trait_sig.ret);
         let trait_types = self.instantiate_ty(prog, trait_method, &trait_to_impl_args, self.tys.intern(TyKind::Tuple(self.tys.mk_list(&trait_types))));
         let trait_types = super::dyn_compatibility::liberate_late_bound_regions(self, method, trait_types);
         let mut collector = ImplTraitInTraitCollector { ocx: &mut ocx, env: &env, types: Vec::new() };

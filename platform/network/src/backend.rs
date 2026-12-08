@@ -17,8 +17,9 @@ pub use self::android::{
 };
 #[cfg(any(target_os = "ios", target_os = "macos", target_os = "tvos"))]
 pub mod apple;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-// Linux socket workers are native-only and never compiled into a web app.
+// Linux socket workers are native-only and never compiled into a web app. MakepadOS links no
+// OpenSSL: it takes the unsupported backend.
+#[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
 #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
 pub mod linux;
 #[cfg(target_arch = "wasm32")]
@@ -230,7 +231,7 @@ pub fn default_backend() -> Arc<dyn NetworkBackend> {
     not(target_arch = "wasm32"),
     not(target_os = "windows"),
     not(any(target_os = "ios", target_os = "macos", target_os = "tvos")),
-    any(target_os = "linux", target_os = "android")
+    any(all(target_os = "linux", not(makepad_os)), target_os = "android")
 ))]
 pub fn default_backend() -> Arc<dyn NetworkBackend> {
     linux::create_backend()
@@ -240,7 +241,7 @@ pub fn default_backend() -> Arc<dyn NetworkBackend> {
     target_arch = "wasm32",
     target_os = "android",
     target_os = "windows",
-    target_os = "linux",
+    all(target_os = "linux", not(makepad_os)),
     target_os = "ios",
     target_os = "macos",
     target_os = "tvos"

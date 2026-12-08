@@ -18,7 +18,7 @@ impl<'r, 'a> ResultsCursor<'r, 'a> {
         &self.state
     }
     fn reset(&mut self, block: BasicBlock) {
-        self.state.clone_from(self.results.entry_state(block));
+        self.results.copy_entry_state_into(block, &mut self.state);
         self.block = Some(block);
         self.next_step = 0;
     }

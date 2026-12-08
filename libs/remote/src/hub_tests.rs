@@ -524,6 +524,7 @@ fn closed_clients_are_let_go() {
 /// where the system serves one anyone may connect to: macOS's mDNSResponder, Linux's D-Bus).
 #[test]
 fn the_hubs_files_are_this_users_and_a_client_refuses_another_users_socket() {
+    crate::carrier::unix::use_test_root();
     let own = crate::carrier::unix::socket_dir();
     for p in [crate::hub::socket_path(), crate::hub::pid_path(), crate::hub::log_path()] {
         assert_eq!(p.parent(), Some(own.as_path()), "{} is not in this user's own socket dir", p.display());

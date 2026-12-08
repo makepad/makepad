@@ -3,7 +3,9 @@
 pub mod writer;
 pub use writer::{Packed, ZipMethod, ZipWriteError, ZipWriter};
 
-use makepad_fast_inflate::inflate::decompress_to_vec;
+use makepad_fast_inflate::{
+    crc32, deflate_decompress, inflate::decompress_to_vec, DecompressError,
+};
 use std::io::{Read, Seek, SeekFrom};
 
 pub const COMPRESS_METHOD_UNCOMPRESSED: u16 = 0;
@@ -178,52 +180,35 @@ impl EndOfCentralDirectory {
 }
 
 fn read_u16(zip_data: &mut impl Read) -> Result<u16, ZipError> {
-    let mut bytes = [0u8; 2];
-    if let Ok(size) = zip_data.read(&mut bytes) {
-        if size != 2 {
-            return Err(ZipError::DataReadError);
-        }
-        return Ok(u16::from_le_bytes(bytes));
-    }
-    Err(ZipError::DataReadError)
+    let mut bytes = [0; 2];
+    zip_data
+        .read_exact(&mut bytes)
+        .map_err(|_| ZipError::DataReadError)?;
+    Ok(u16::from_le_bytes(bytes))
 }
 
 fn read_u32(zip_data: &mut impl Read) -> Result<u32, ZipError> {
-    let mut bytes = [0u8; 4];
-    if let Ok(size) = zip_data.read(&mut bytes) {
-        if size != 4 {
-            return Err(ZipError::DataReadError);
-        }
-        return Ok(u32::from_le_bytes(bytes));
-    }
-    Err(ZipError::DataReadError)
+    let mut bytes = [0; 4];
+    zip_data
+        .read_exact(&mut bytes)
+        .map_err(|_| ZipError::DataReadError)?;
+    Ok(u32::from_le_bytes(bytes))
 }
 
 fn read_string(zip_data: &mut impl Read, len: usize) -> Result<String, ZipError> {
-    let mut data = Vec::new();
-    data.resize(len, 0u8);
-    if let Ok(size) = zip_data.read(&mut data) {
-        if size != data.len() {
-            return Err(ZipError::DataReadError);
-        }
-        if let Ok(s) = String::from_utf8(data) {
-            return Ok(s);
-        }
-        return Err(ZipError::ReadStringError);
-    }
-    Err(ZipError::DataReadError)
+    String::from_utf8(read_binary(zip_data, len)?).map_err(|_| ZipError::ReadStringError)
 }
 
 fn read_binary(zip_data: &mut impl Read, len: usize) -> Result<Vec<u8>, ZipError> {
-    let mut data = Vec::new();
-    data.resize(len, 0u8);
-    if let Ok(size) = zip_data.read(&mut data) {
-        if size != data.len() {
-            return Err(ZipError::DataReadError);
-        }
-        return Ok(data);
+    let mut bytes = Vec::new();
+    zip_data
+        .take(len as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ZipError::DataReadError)?;
+    if bytes.len() != len {
+        return Err(ZipError::DataReadError);
     }
-    Err(ZipError::DataReadError)
+    Ok(bytes)
 }
 
 pub struct ZipCentralDirectory {
@@ -251,9 +236,95 @@ impl CentralDirectoryFileHeader {
         }
         Err(ZipError::UnsupportedCompressionMethod)
     }
+
+    /// Extract into at most the declared output size, checking both the caller's
+    /// budget and the actual stream extent before allocating payload buffers.
+    pub fn extract_bounded(
+        &self,
+        zip_data: &mut (impl Seek + Read),
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, ZipError> {
+        if self.general_purpose_bit_flag & 1 != 0 {
+            return Err(ZipError::EncryptedEntry);
+        }
+        let declared =
+            usize::try_from(self.uncompressed_size).map_err(|_| ZipError::OutputLimitExceeded)?;
+        if declared > max_bytes {
+            return Err(ZipError::OutputLimitExceeded);
+        }
+        match self.compression_method {
+            COMPRESS_METHOD_UNCOMPRESSED => {
+                if self.compressed_size != self.uncompressed_size {
+                    return Err(ZipError::SizeMismatch);
+                }
+            }
+            COMPRESS_METHOD_DEFLATED => {
+                if self.compressed_size == 0 {
+                    return Err(ZipError::DecompressionError);
+                }
+                let compressed_limit = (max_bytes as u64).saturating_mul(2).saturating_add(65_536);
+                if u64::from(self.compressed_size) > compressed_limit {
+                    return Err(ZipError::OutputLimitExceeded);
+                }
+            }
+            _ => return Err(ZipError::UnsupportedCompressionMethod),
+        }
+        let len = zip_data
+            .seek(SeekFrom::End(0))
+            .map_err(|_| ZipError::CantSeekToFileHeader)?;
+        let offset = u64::from(self.relative_offset_of_local_header);
+        if offset >= len {
+            return Err(ZipError::CantSeekToFileHeader);
+        }
+        zip_data
+            .seek(SeekFrom::Start(offset))
+            .map_err(|_| ZipError::CantSeekToFileHeader)?;
+        let local = LocalFileHeader::from_stream(zip_data)?;
+        if local.general_purpose_bit_flag & 1 != 0 {
+            return Err(ZipError::EncryptedEntry);
+        }
+        if local.compression_method != self.compression_method {
+            return Err(ZipError::HeaderMismatch);
+        }
+        // Data-descriptor writers leave local sizes and checksums unset.
+        let start = zip_data
+            .stream_position()
+            .map_err(|_| ZipError::CantSeekToFileHeader)?;
+        let end = start
+            .checked_add(u64::from(self.compressed_size))
+            .ok_or(ZipError::DataReadError)?;
+        if end > len {
+            return Err(ZipError::DataReadError);
+        }
+        let mut out = vec![0; declared];
+        if self.compression_method == COMPRESS_METHOD_UNCOMPRESSED {
+            zip_data
+                .read_exact(&mut out)
+                .map_err(|_| ZipError::DataReadError)?;
+        } else {
+            let size =
+                usize::try_from(self.compressed_size).map_err(|_| ZipError::OutputLimitExceeded)?;
+            let mut compressed = vec![0; size];
+            zip_data
+                .read_exact(&mut compressed)
+                .map_err(|_| ZipError::DataReadError)?;
+            match deflate_decompress(&compressed, &mut out) {
+                Ok((_, written)) if written == declared => {}
+                Ok(_) => return Err(ZipError::SizeMismatch),
+                Err(DecompressError::InsufficientSpace) => {
+                    return Err(ZipError::OutputLimitExceeded)
+                }
+                Err(_) => return Err(ZipError::DecompressionError),
+            }
+        }
+        if crc32(&out) != self.crc32 {
+            return Err(ZipError::CrcMismatch);
+        }
+        Ok(out)
+    }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ZipError {
     LocalFileHeaderInvalid,
     CentralDirectoryFileHeaderInvalid,
@@ -267,6 +338,11 @@ pub enum ZipError {
     UnsupportedCompressionMethod,
     DecompressionError,
     DataReadError,
+    OutputLimitExceeded,
+    SizeMismatch,
+    CrcMismatch,
+    EncryptedEntry,
+    HeaderMismatch,
 }
 
 pub fn zip_read_central_directory(
@@ -309,4 +385,134 @@ pub fn zip_read_central_directory(
         file_headers.push(CentralDirectoryFileHeader::from_stream(zip_data)?);
     }
     Ok(ZipCentralDirectory { eocd, file_headers })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    // A seekable reader may return short reads even with more input available.
+    struct ShortReads(Cursor<Vec<u8>>);
+    impl Read for ShortReads {
+        fn read(&mut self, dest: &mut [u8]) -> std::io::Result<usize> {
+            let count = dest.len().min(2);
+            self.0.read(&mut dest[..count])
+        }
+    }
+    impl Seek for ShortReads {
+        fn seek(&mut self, at: SeekFrom) -> std::io::Result<u64> {
+            self.0.seek(at)
+        }
+    }
+
+    fn member(text: &[u8], method: ZipMethod) -> (CentralDirectoryFileHeader, Cursor<Vec<u8>>) {
+        let mut writer = ZipWriter::new();
+        if method == ZipMethod::Deflate {
+            writer
+                .add_deflated(
+                    "sheet",
+                    text.len() as u64,
+                    &Packed::new(text),
+                    &[1, 0, 0, 0],
+                )
+                .unwrap();
+        } else {
+            writer.add("sheet", text, method).unwrap();
+        }
+        let mut source = Cursor::new(writer.finish().unwrap());
+        let header = zip_read_central_directory(&mut source)
+            .unwrap()
+            .file_headers
+            .remove(0);
+        (header, source)
+    }
+
+    #[test]
+    fn extract_bounded_handles_store_deflate_empty_local_extra_and_data_descriptor() {
+        for method in [ZipMethod::Deflate, ZipMethod::Store] {
+            for payload in [&b"invoice"[..], &[]] {
+                let (mut h, mut src) = member(payload, method);
+                h.general_purpose_bit_flag |= 8;
+                let local = src.get_mut();
+                local[6] |= 8;
+                local[14..26].fill(0);
+                let mut stream = ShortReads(src);
+                assert_eq!(
+                    zip_read_central_directory(&mut stream)
+                        .unwrap()
+                        .file_headers
+                        .len(),
+                    1
+                );
+                assert_eq!(
+                    h.extract_bounded(&mut stream, payload.len()).unwrap(),
+                    payload
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn extract_bounded_rejects_declared_oversize_and_lying_deflate_bomb() {
+        // The archive is valid. Vary only the decoded directory entry passed
+        // to the bounded extractor to exercise its output-buffer contract.
+        let payload = b"invoice ".repeat(100 * 1024 / 8);
+        let (mut h, mut src) = member(&payload, ZipMethod::Deflate);
+        assert_eq!(
+            h.extract_bounded(&mut src, 2),
+            Err(ZipError::OutputLimitExceeded)
+        );
+        h.uncompressed_size = 100;
+        assert_eq!(
+            h.extract_bounded(&mut src, 100),
+            Err(ZipError::OutputLimitExceeded)
+        );
+    }
+
+    #[test]
+    fn extract_bounded_rejects_crc_mismatch_short_output_encrypted_header_mismatch_and_truncated_payload(
+    ) {
+        let (h, mut src) = member(b"invoice", ZipMethod::Deflate);
+        let check = |header: CentralDirectoryFileHeader, source: &mut Cursor<Vec<u8>>, error| {
+            assert_eq!(header.extract_bounded(source, usize::MAX), Err(error));
+        };
+        check(
+            CentralDirectoryFileHeader {
+                crc32: 0,
+                ..h.clone()
+            },
+            &mut src,
+            ZipError::CrcMismatch,
+        );
+        check(
+            CentralDirectoryFileHeader {
+                uncompressed_size: 8,
+                ..h.clone()
+            },
+            &mut src,
+            ZipError::SizeMismatch,
+        );
+        check(
+            CentralDirectoryFileHeader {
+                general_purpose_bit_flag: 1,
+                ..h.clone()
+            },
+            &mut src,
+            ZipError::EncryptedEntry,
+        );
+        check(
+            CentralDirectoryFileHeader {
+                compressed_size: u32::MAX,
+                ..h.clone()
+            },
+            &mut src,
+            ZipError::DataReadError,
+        );
+        src.get_mut()[8] = 0;
+        check(h, &mut src, ZipError::HeaderMismatch);
+        let (h, mut src) = member(b"", ZipMethod::Store);
+        src.get_mut()[28..30].copy_from_slice(&u16::MAX.to_le_bytes());
+        check(h, &mut src, ZipError::DataReadError);
+    }
 }

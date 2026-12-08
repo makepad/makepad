@@ -20,13 +20,17 @@ is the one it loads. It never picks a model you did not install.
 - Rust via rustup (`rustup default stable`). Check: `cargo --version`.
 - Disk: ~25 GB free for the 27B (17 GB of weights on disk, measured, plus about 1 GB of build output), the 9B is UNVERIFIED (not measured).
   Check: `df -h ~`.
-- Linux/Windows with NVIDIA: the CUDA toolkit, and its root in
-  `MAKEPAD_CUDA_ROOT` (for example `export MAKEPAD_CUDA_ROOT=/opt/cuda`).
-  Without it the build succeeds with no CUDA kernels, and says nothing; add
-  `MAKEPAD_GGML_REQUIRE_CUDA=1` to make that an error instead. A
-  `MAKEPAD_CUDA_ROOT` that does not hold a toolkit (no `bin/nvcc`, no
-  libcudart) fails the build, and so does a toolkit whose kernels fail to compile.
-  Only the hub builds the kernels: they are makepad-ai-cuda's `cuda` feature, on in
+- Linux/Windows with NVIDIA: the NVIDIA driver, and NVIDIA's cuBLAS libraries
+  (`libcublas` and `libcublasLt`, on Windows `cublas64_*.dll` and
+  `cublasLt64_*.dll`; major 13 or 12) where the hub finds them when it runs:
+  beside its executable, under `MAKEPAD_CUDA_ROOT`, `CUDA_PATH` or `CUDA_HOME`
+  (for example `export MAKEPAD_CUDA_ROOT=/opt/cuda`), on the system loader's
+  path, or in `/usr/local/cuda/lib64` or `/opt/cuda/lib64`. The build needs no
+  CUDA file and runs no CUDA compiler: the kernels are compiled for the device
+  by the driver when they load, and cuBLAS is loaded on its first use. A hub
+  that finds no cuBLAS says why on stderr (`makepad-ai-cuda: <reason>`), and
+  the calls that need cuBLAS fail with that reason.
+  Only the hub enables the kernels: they are makepad-ai-cuda's `cuda` feature, on in
   `makepad-app-ai-hub` (default) and the AI Hub app's `node`. Every other app is CPU-only;
   a model crate's own bin or test gets CUDA with `--features makepad-ai-cuda/cuda`.
 - macOS: nothing extra (Metal).
@@ -41,10 +45,11 @@ export PATH="$PWD/target/release:$PATH"
 ```
 
 Success: `target/release/makepad-app-ai-hub`, `makepad-code` and
-`hub-install` exist (about 2.5 min on a 32-core Linux box with the CUDA kernels; the 23 kernels build twice, about 1 min each).
-On an NVIDIA machine the build log shows
-`makepad-ai-cuda: building 23 CUDA kernels for sm_<arch>`; if it does not,
-set `MAKEPAD_CUDA_ROOT` (step 0) and build again.
+`hub-install` exist. The build log says nothing about CUDA: nothing of it is
+compiled or linked. On an NVIDIA machine the hub prints
+`makepad-ai-cuda: loaded <the two libraries> in <n> ms` on stderr at its first
+cuBLAS call; if it prints a reason instead, put cuBLAS where step 0 says and
+start the hub again (no rebuild).
 
 ## 2. Install the model
 

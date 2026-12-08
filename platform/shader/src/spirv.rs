@@ -23,6 +23,7 @@ pub const OP_COOPERATIVE_MATRIX_MUL_ADD_KHR: u32 = 4459;
 pub const CAP_COOPERATIVE_MATRIX_KHR: u32 = 6022;
 pub const CAP_VULKAN_MEMORY_MODEL: u32 = 5345;
 pub const CAP_VULKAN_MEMORY_MODEL_DEVICE_SCOPE: u32 = 5346;
+pub const CAP_INT16: u32 = 22;
 pub const CAP_INT8: u32 = 39;
 pub const OP_U_CONVERT: u32 = 113;
 pub const OP_S_CONVERT: u32 = 114;
@@ -265,6 +266,32 @@ pub const CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES: u32 = 5347;
 pub const CAP_DOT_PRODUCT_INPUT_4X8_BIT_PACKED: u32 = 6018;
 pub const CAP_DOT_PRODUCT: u32 = 6019;
 
+// ML compute instructions and capabilities.
+pub const CAP_GROUP_NON_UNIFORM_VOTE: u32 = 62;
+pub const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
+pub const CAP_GROUP_NON_UNIFORM_SHUFFLE_RELATIVE: u32 = 66;
+pub const CAP_STORAGE_BUFFER_8BIT_ACCESS: u32 = 4448;
+pub const CAP_ATOMIC_FLOAT32_ADD_EXT: u32 = 6033;
+pub const OP_ATOMIC_F_ADD_EXT: u32 = 6035;
+pub const OP_ATOMIC_EXCHANGE: u32 = 229;
+pub const OP_ATOMIC_LOAD: u32 = 227;
+pub const CAP_BFLOAT16_TYPE_KHR: u32 = 5116;
+pub const CAP_BFLOAT16_COOPERATIVE_MATRIX_KHR: u32 = 5118;
+pub const FP_ENCODING_BFLOAT16_KHR: u32 = 0;
+pub const OP_ATOMIC_COMPARE_EXCHANGE: u32 = 230;
+pub const OP_S_DOT: u32 = 4450;
+pub const OP_SU_DOT: u32 = 4452;
+pub const OP_U_MUL_EXTENDED: u32 = 151;
+pub const OP_S_MUL_EXTENDED: u32 = 152;
+pub const OP_GROUP_NON_UNIFORM_ALL: u32 = 334;
+pub const OP_GROUP_NON_UNIFORM_ANY: u32 = 335;
+pub const OP_GROUP_NON_UNIFORM_BALLOT: u32 = 339;
+pub const OP_GROUP_NON_UNIFORM_SHUFFLE_UP: u32 = 347;
+pub const OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN: u32 = 348;
+pub const OP_F_UNORD_NOT_EQUAL: u32 = 183;
+pub const OP_CONVERT_PTR_TO_U: u32 = 117;
+pub const OP_CONVERT_U_TO_PTR: u32 = 120;
+
 // Addressing models.
 pub const ADDRESSING_LOGICAL: u32 = 0;
 pub const ADDRESSING_PHYSICAL_STORAGE_BUFFER_64: u32 = 5348;
@@ -475,6 +502,11 @@ impl SpvBuilder {
     pub fn type_f16(&mut self) -> u32 {
         self.capability(CAP_FLOAT16);
         self.intern_type(OP_TYPE_FLOAT, &[16])
+    }
+    pub fn type_bf16(&mut self) -> u32 {
+        self.capability(CAP_BFLOAT16_TYPE_KHR);
+        self.extension("SPV_KHR_bfloat16");
+        self.intern_type(OP_TYPE_FLOAT, &[16, FP_ENCODING_BFLOAT16_KHR])
     }
     pub fn type_i32(&mut self) -> u32 {
         self.intern_type(OP_TYPE_INT, &[32, 1])

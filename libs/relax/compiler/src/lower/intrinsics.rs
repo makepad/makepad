@@ -9,10 +9,10 @@ impl<'a> Lcx<'a> {
     /// 2 Acquire, 3 AcqRel, 4 SeqCst); one that is not a constant here becomes SeqCst.
     pub(super) fn atomic_intrinsic(&mut self, name: &str, gargs: &[TyId], vals: &[(Val, TyId)]) -> Val {
         use relax_backend::rir::{AtomOrd, RmwOp};
-        let mut a: Vec<VReg> = Vec::new();
+        let mut a = SmallVRegs::default();
         for (v, ty) in vals {
             let r = self.to_leaves(v.clone(), *ty);
-            a.extend(r);
+            a.extend(r.iter().copied());
         }
         let ord_at = |s: &Self, k: usize| -> AtomOrd {
             let v = match a.get(k) {
@@ -67,7 +67,7 @@ impl<'a> Lcx<'a> {
                 let o = ord_at(self, 1);
                 let d = self.f.vreg(Cls::I);
                 self.emit(Inst::AtomicLoad(m, o, d, a[0]));
-                Val::L(vec![d])
+                Val::L(SmallVRegs::single(d))
             }
             "atomic_store" => {
                 let o = ord_at(self, 2);
@@ -81,7 +81,7 @@ impl<'a> Lcx<'a> {
                 self.emit(Inst::AtomicCas(m, ok, fail, d, a[0], a[1], a[2]));
                 let b = self.f.vreg(Cls::I);
                 self.emit(Inst::ICmp(Cond::Eq, false, b, d, a[1]));
-                Val::L(vec![d, b])
+                Val::L(SmallVRegs::pair(d, b))
             }
             "atomic_fence" | "atomic_compiler_fence" => {
                 let o = ord_at(self, 0);
@@ -107,7 +107,7 @@ impl<'a> Lcx<'a> {
                 let o = ord_at(self, 2);
                 let d = self.f.vreg(Cls::I);
                 self.emit(Inst::AtomicRmw(op, m, o, d, a[0], a[1]));
-                Val::L(vec![d])
+                Val::L(SmallVRegs::single(d))
             }
         }
     }
@@ -123,25 +123,25 @@ impl<'a> Lcx<'a> {
                 None => (0, 1),
             }
         };
-        let leaf = |s: &mut Self, k: usize| -> Vec<VReg> {
+        let leaf = |s: &mut Self, k: usize| -> SmallVRegs {
             let (v, ty) = vals[k].clone();
             s.to_leaves(v, ty)
         };
         Some(match name {
             // (a type of 4 GiB or more has its exact size; its values cannot be lowered yet)
             "size_of" | "align_of" if g0.is_some_and(|g| self.u.is_too_big(g)) => match g0.and_then(|g| self.u.saturated_size(g)) {
-                Some(size) if name == "size_of" => Val::L(vec![self.iconst(size as i64)]),
-                Some(_) => { let g = self.u.tcx.tys.erase_regions(g0.unwrap()); Val::L(vec![self.iconst(self.u.layout_of(g).align as i64)]) }
+                Some(size) if name == "size_of" => Val::L(SmallVRegs::single(self.iconst(size as i64))),
+                Some(_) => { let g = self.u.tcx.tys.erase_regions(g0.unwrap()); Val::L(SmallVRegs::single(self.iconst(self.u.layout_of(g).align as i64))) }
                 // a SizeOverflow: the layout's error
-                None => { let _ = elem(self); Val::L(vec![self.iconst(0)]) }
+                None => { let _ = elem(self); Val::L(SmallVRegs::single(self.iconst(0))) }
             },
             "size_of" => {
                 let (sz, al) = elem(self);
-                Val::L(vec![self.iconst(crate::layout::round_up(sz, al) as i64)])
+                Val::L(SmallVRegs::single(self.iconst(crate::layout::round_up(sz, al) as i64)))
             }
             "align_of" => {
                 let (_, al) = elem(self);
-                Val::L(vec![self.iconst(al as i64)])
+                Val::L(SmallVRegs::single(self.iconst(al as i64)))
             }
             // `T: Copy` of this instance (std's Copy specializations: memcpy paths)
             "is_copy" => {
@@ -149,44 +149,44 @@ impl<'a> Lcx<'a> {
                     Some(g) => self.u.is_copy(g),
                     None => false,
                 };
-                Val::L(vec![self.iconst(c as i64)])
+                Val::L(SmallVRegs::single(self.iconst(c as i64)))
             }
             // `T: TrustedLen` of this instance (real alloc specializes Vec's extend on it)
             "is_trusted_len" => {
                 let c = match (g0, self.u.core_path(&["iter", "TrustedLen"])) {
-                    (Some(g), Some(td)) => self.u.tcx.type_implements_trait(&self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), TraitRef { def_id: td, args: vec![GenericArg::Type(g)] }).must_apply_modulo_regions(),
+                    (Some(g), Some(td)) => self.u.tcx.type_implements_trait(&self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), TraitRef::new(&self.u.tcx.tys, td, &[GenericArg::Type(g)])).must_apply_modulo_regions(),
                     _ => false,
                 };
-                Val::L(vec![self.iconst(c as i64)])
+                Val::L(SmallVRegs::single(self.iconst(c as i64)))
             }
             // `T: TrustedRandomAccess(NoCoerce)` of this instance (real core specializes Zip on them)
             "is_trusted_random_access" | "is_trusted_random_access_no_coerce" => {
                 let tr = if name == "is_trusted_random_access" { "TrustedRandomAccess" } else { "TrustedRandomAccessNoCoerce" };
                 let c = match (g0, self.u.core_path(&["iter", tr])) {
-                    (Some(g), Some(td)) => self.u.tcx.type_implements_trait(&self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), TraitRef { def_id: td, args: vec![GenericArg::Type(g)] }).must_apply_modulo_regions(),
+                    (Some(g), Some(td)) => self.u.tcx.type_implements_trait(&self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), TraitRef::new(&self.u.tcx.tys, td, &[GenericArg::Type(g)])).must_apply_modulo_regions(),
                     _ => false,
                 };
-                Val::L(vec![self.iconst(c as i64)])
+                Val::L(SmallVRegs::single(self.iconst(c as i64)))
             }
             // `<T as TrustedRandomAccessNoCoerce>::MAY_HAVE_SIDE_EFFECT` of this instance; false
             // when T is not one (Zip reads it only on its indexed path)
             "may_have_side_effect" => {
                 let td = self.u.core_path(&["iter", "TrustedRandomAccessNoCoerce"]);
                 let c = match (g0, td) {
-                    (Some(g), Some(td)) if self.u.tcx.type_implements_trait(&self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), TraitRef { def_id: td, args: vec![GenericArg::Type(g)] }).must_apply_modulo_regions() => {
+                    (Some(g), Some(td)) if self.u.tcx.type_implements_trait(&self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), TraitRef::new(&self.u.tcx.tys, td, &[GenericArg::Type(g)])).must_apply_modulo_regions() => {
                         self.u.prog.traits[self.u.prog.def(td).sub as usize].iter().copied().find(|it| self.u.prog.name(*it) == "MAY_HAVE_SIDE_EFFECT").map(|c| (c, g))
                     }
                     _ => None,
                 };
                 match c {
                     Some((c, g)) => self.const_val(c, vec![g], t),
-                    None => Val::L(vec![self.iconst(0)]),
+                    None => Val::L(SmallVRegs::single(self.iconst(0))),
                 }
             }
             // Primitive scalar values have no padding or inactive enum storage.
             "is_primitive_scalar" => {
                 let c = g0.is_some_and(|g| matches!(self.kind_ref(g), TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char));
-                Val::L(vec![self.iconst(c as i64)])
+                Val::L(SmallVRegs::single(self.iconst(c as i64)))
             }
             // `T: Freeze` of this instance (no UnsafeCell inline: std's sort keeps copies)
             "is_freeze" => {
@@ -194,14 +194,14 @@ impl<'a> Lcx<'a> {
                     Some(g) => self.u.tcx.is_freeze(&self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), g),
                     None => false,
                 };
-                Val::L(vec![self.iconst(c as i64)])
+                Val::L(SmallVRegs::single(self.iconst(c as i64)))
             }
             "needs_drop" => {
                 let nd = match g0 {
                     Some(g) => self.u.tcx.needs_drop(&self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), g),
                     None => false,
                 };
-                Val::L(vec![self.iconst(nd as i64)])
+                Val::L(SmallVRegs::single(self.iconst(nd as i64)))
             }
             "drop_in_place" => {
                 let p = leaf(self, 0);
@@ -396,7 +396,7 @@ impl<'a> Lcx<'a> {
                         self.iconst(if size { crate::layout::round_up(l.size, l.align) } else { l.align } as i64)
                     }
                 };
-                Val::L(vec![r])
+                Val::L(SmallVRegs::single(r))
             }
             "ptr_read" => {
                 let p = leaf(self, 0);
@@ -435,9 +435,9 @@ impl<'a> Lcx<'a> {
                                 Some(f64_) => {
                                     let x = self.f.vreg(if f64_ { Cls::F64 } else { Cls::F32 });
                                     self.emit(Inst::Conv(Conv::BitsToF(f64_), x, d));
-                                    Val::L(vec![x])
+                                    Val::L(SmallVRegs::single(x))
                                 }
-                                None => Val::L(vec![d]),
+                                None => Val::L(SmallVRegs::single(d)),
                             }
                         }
                         None => {
@@ -488,7 +488,7 @@ impl<'a> Lcx<'a> {
                 // in bounds (core's `add` / `offset`): non-null when `p` is (fold_nonnull).
                 // `arith_offset` below wraps and is never marked
                 self.f.nonnull.push(d);
-                Val::L(vec![d])
+                Val::L(SmallVRegs::single(d))
             }
             // `p - n * stride` (core's in-bounds `sub`)
             "ptr_sub" => {
@@ -503,7 +503,7 @@ impl<'a> Lcx<'a> {
                 let d = self.f.vreg(Cls::I);
                 self.emit(Inst::IBin(IOp::Sub, pt, d, p[0], off));
                 self.f.nonnull.push(d);
-                Val::L(vec![d])
+                Val::L(SmallVRegs::single(d))
             }
             // wrapping element offset (two's complement: the same instructions as ptr_add)
             "arith_offset" => {
@@ -516,7 +516,7 @@ impl<'a> Lcx<'a> {
                 self.emit(Inst::IBinI(IOp::Mul, pt, off, n[0], stride));
                 let d = self.f.vreg(Cls::I);
                 self.emit(Inst::IBin(IOp::Add, pt, d, p[0], off));
-                Val::L(vec![d])
+                Val::L(SmallVRegs::single(d))
             }
             // (p - origin) / stride, exact by contract (signed)
             "ptr_offset_from" => {
@@ -526,29 +526,29 @@ impl<'a> Lcx<'a> {
                 let stride = crate::layout::round_up(sz, al).max(1) as i64;
                 let diff = self.f.vreg(Cls::I);
                 self.emit(Inst::IBin(IOp::Sub, U64, diff, p[0], o[0]));
-                if stride == 1 { Val::L(vec![diff]) } else {
+                if stride == 1 { Val::L(SmallVRegs::single(diff)) } else {
                     let k = self.iconst(stride);
                     let d = self.f.vreg(Cls::I);
                     self.emit(Inst::IBin(IOp::Div, I64, d, diff, k));
-                    Val::L(vec![d])
+                    Val::L(SmallVRegs::single(d))
                 }
             }
             "ptr_is_null" => {
                 let p = leaf(self, 0);
                 let d = self.f.vreg(Cls::I);
                 self.emit(Inst::ICmpI(Cond::Eq, false, d, p[0], 0));
-                Val::L(vec![d])
+                Val::L(SmallVRegs::single(d))
             }
             "slice_from_raw" | "slice_from_raw_mut" | "str_from_raw" => {
                 let p = leaf(self, 0);
                 let n = leaf(self, 1);
-                Val::L(vec![p[0], n[0]])
+                Val::L(SmallVRegs::pair(p[0], n[0]))
             }
             "slice_ptr" => {
                 let s2 = leaf(self, 0);
-                Val::L(vec![s2[0]])
+                Val::L(SmallVRegs::single(s2[0]))
             }
-            "null_mut" => Val::L(vec![self.iconst(0)]),
+            "null_mut" => Val::L(SmallVRegs::single(self.iconst(0))),
             "forget" => self.unit(),
             "copy_nonoverlapping" => {
                 // byte copy loop: n * size bytes
@@ -621,14 +621,14 @@ impl<'a> Lcx<'a> {
                 let p = self.f.vreg(Cls::I);
                 self.emit(Inst::Addr(p, addr));
                 let l = self.iconst(s.len() as i64);
-                Val::L(vec![p, l])
+                Val::L(SmallVRegs::pair(p, l))
             }
             "type_id" | "type_id_hi" => {
                 // a stable 128-bit hash of the canonical type (stable.rs), independent of TyId
                 // numbering, so cached code and parallel interning agree (relax-cache.md C0)
                 let h = g0.map_or(0, |g| crate::stable::type_hash(&self.u.prog, &self.u.tcx, g));
                 let v = if name == "type_id" { h as u64 } else { (h >> 64) as u64 };
-                Val::L(vec![self.iconst(v as i64)])
+                Val::L(SmallVRegs::single(self.iconst(v as i64)))
             }
             "discriminant_value" => {
                 let p = leaf(self, 0);
@@ -638,7 +638,7 @@ impl<'a> Lcx<'a> {
                 let _ = &l;
                 match self.load_disc(p[0], 0, g, true) {
                     Some(d) if matches!(self.kind(g), TyKind::Adt(..)) => Val::L(d),
-                    _ => Val::L(vec![self.iconst(0)]),
+                    _ => Val::L(SmallVRegs::single(self.iconst(0))),
                 }
             }
             _ => {
@@ -736,7 +736,7 @@ impl<'a> Lcx<'a> {
                 (_, true) => IOp::Crc32CX,
             };
             self.emit(Inst::IBin(op, IntTy { bits: 64, signed: false }, r, crc, data));
-            return Val::L(vec![r]);
+            return Val::L(SmallVRegs::single(r));
         } else if name == "vx_sha1h" {
             let x = scalar(self, 0);
             let a = self.f.vreg(Cls::V128);
@@ -744,7 +744,7 @@ impl<'a> Lcx<'a> {
             self.emit(Inst::VX(VX::FromLo64, a, x, x));
             self.emit(Inst::VX(VX::ArmSha1H, d, a, a));
             self.emit(Inst::VX(VX::Extract(VW::S, 0), r, d, d));
-            return Val::L(vec![r]);
+            return Val::L(SmallVRegs::single(r));
         } else if name == "vx_ternary" {
             let selector = constant(self, 3);
             if selector == 10 {
@@ -811,7 +811,7 @@ impl<'a> Lcx<'a> {
             let p = scalar(self, 0);
             let a = vector(self, 1);
             self.emit(Inst::VStore(p, 0, a));
-            return Val::L(vec![]);
+            return Val::L(SmallVRegs::default());
         } else if name == "vx_narrow" {
             let mut a = vector(self, 0);
             let op = constant(self, 1);
@@ -866,7 +866,7 @@ impl<'a> Lcx<'a> {
             let a = vector(self, 0);
             let r = self.f.vreg(Cls::I);
             self.emit(Inst::VX(op, r, a, a));
-            return Val::L(vec![r]);
+            return Val::L(SmallVRegs::single(r));
         } else if name == "vx_blend" {
             let a = vector(self, 0);
             let b = vector(self, 1);
@@ -1103,7 +1103,7 @@ impl<'a> Lcx<'a> {
                 let p = self.f.vreg(Cls::I);
                 self.emit(Inst::Addr(p, sym));
                 let r = self.u.tcx.tys.intern(TyKind::Ref(false, a, crate::types::RegionId::ERASED));
-                args.insert(0, (Val::L(vec![p]), r));
+                args.insert(0, (Val::L(SmallVRegs::single(p)), r));
                 self.u.fn_id(FnKey::Inst(shim, vec![a]))
             }
             None => {
@@ -1139,10 +1139,10 @@ impl<'a> Lcx<'a> {
         if let Some(op) = name.strip_prefix("rust_").filter(|op| matches!(*op, "alloc" | "alloc_zeroed" | "dealloc" | "realloc" | "loader_alloc" | "loader_alloc_zeroed" | "loader_dealloc")) {
             return Some(self.allocator_shim(op, vals, t));
         }
-        let mut a = Vec::new();
+        let mut a = SmallVRegs::default();
         for (v, ty) in vals {
             let r = self.to_leaves(v.clone(), *ty);
-            a.extend(r);
+            a.extend(r.iter().copied());
         }
         let f64_ = name.ends_with("f64");
         let cls = if f64_ { Cls::F64 } else { Cls::F32 };
@@ -1164,7 +1164,7 @@ impl<'a> Lcx<'a> {
         if let Some(op) = un(base) {
             let d = self.f.vreg(cls);
             self.emit(Inst::FUnary(op, f64_, d, a[0]));
-            return Some(Val::L(vec![d]));
+            return Some(Val::L(SmallVRegs::single(d)));
         }
         match base {
             "fma" => {
@@ -1172,28 +1172,28 @@ impl<'a> Lcx<'a> {
                 // std calls it only under `fma_native()`
                 let d = self.f.vreg(cls);
                 self.emit(Inst::FMulAdd(false, false, f64_, d, a[0], a[1], a[2]));
-                Some(Val::L(vec![d]))
+                Some(Val::L(SmallVRegs::single(d)))
             }
             "fma_native" => {
                 let opts = &self.u.prog.session.options;
                 let on = opts.target.starts_with("aarch64") || opts.cpu.fma;
-                Some(Val::L(vec![self.iconst(on as i64)]))
+                Some(Val::L(SmallVRegs::single(self.iconst(on as i64))))
             }
             "fmin" | "fmax" => {
                 let d = self.f.vreg(cls);
                 let op = if base == "fmin" { FOp::Min } else { FOp::Max };
                 self.emit(Inst::FBin(op, f64_, d, a[0], a[1]));
-                Some(Val::L(vec![d]))
+                Some(Val::L(SmallVRegs::single(d)))
             }
             "to_bits" => {
                 let d = self.f.vreg(Cls::I);
                 self.emit(Inst::Conv(Conv::FToBits(f64_), d, a[0]));
-                Some(Val::L(vec![d]))
+                Some(Val::L(SmallVRegs::single(d)))
             }
             "from_bits" => {
                 let d = self.f.vreg(cls);
                 self.emit(Inst::Conv(Conv::BitsToF(f64_), d, a[0]));
-                Some(Val::L(vec![d]))
+                Some(Val::L(SmallVRegs::single(d)))
             }
             "tls_block" => {
                 // intrinsics_rt::tls_block() -> *mut usize: this thread's thread-local block (word 0
@@ -1201,7 +1201,7 @@ impl<'a> Lcx<'a> {
                 let d = self.f.vreg(Cls::I);
                 let sym = self.u.rs.tls_base;
                 self.emit(Inst::TlsAddr(d, sym));
-                Some(Val::L(vec![d]))
+                Some(Val::L(SmallVRegs::single(d)))
             }
             "str_as_bytes" => Some(Val::L(a)),
             "web_memory_ptr" => {
@@ -1211,10 +1211,10 @@ impl<'a> Lcx<'a> {
                     let base = self.u.syms.intern(crate::syms::SymKind::Rt("web_memory_base"), crate::web::BASE);
                     let base = self.sym_val(base);
                     let ptr = self.ibin(IOp::Add, false, base, a[0]);
-                    Some(Val::L(vec![ptr]))
+                    Some(Val::L(SmallVRegs::single(ptr)))
                 }
             }
-            "slice_len" => Some(Val::L(vec![a[1]])),
+            "slice_len" => Some(Val::L(SmallVRegs::single(a[1]))),
             "unreachable" => {
                 self.term(Term::Unreachable);
                 self.dead();
@@ -1239,7 +1239,7 @@ impl<'a> Lcx<'a> {
                     self.emit(Inst::Addr(fp, f));
                     vec![mp, self.iconst(5), fp, self.iconst(path.len() as i64), self.iconst(l as i64), self.iconst(c as i64)]
                 } else {
-                    a
+                    a.into_vec()
                 };
                 if args.len() != 6 {
                     self.err(self.pos, format!("intrinsic `{}` takes 6 arguments -- (msg, len, file, file_len, line, col)", name));
@@ -1265,7 +1265,7 @@ impl<'a> Lcx<'a> {
                 }
                 let d = self.f.vreg(Cls::I);
                 self.emit(Inst::IBin(IOp::MulHi, it, d, a[0], a[1]));
-                Some(Val::L(vec![d]))
+                Some(Val::L(SmallVRegs::single(d)))
             }
             "ctpop" | "ctlz" | "cttz" | "bswap" | "bitreverse" => {
                 // RIR's 64-bit bit operations (IBit); 128-bit values are (lo, hi)
@@ -1284,7 +1284,7 @@ impl<'a> Lcx<'a> {
                         "ctpop" => {
                             let x = self.popcount64(lo);
                             let y = self.popcount64(hi);
-                            vec![self.ibin(IOp::Add, false, x, y)]
+                            SmallVRegs::single(self.ibin(IOp::Add, false, x, y))
                         }
                         "ctlz" => {
                             // clz(hi) + (hi == 0) * clz(lo)
@@ -1293,7 +1293,7 @@ impl<'a> Lcx<'a> {
                             let z = self.f.vreg(Cls::I);
                             self.emit(Inst::ICmpI(Cond::Eq, false, z, hi, 0));
                             let m = self.ibin(IOp::Mul, false, z, cl);
-                            vec![self.ibin(IOp::Add, false, ch, m)]
+                            SmallVRegs::single(self.ibin(IOp::Add, false, ch, m))
                         }
                         "cttz" => {
                             let cl = self.ctz64(lo);
@@ -1301,17 +1301,17 @@ impl<'a> Lcx<'a> {
                             let z = self.f.vreg(Cls::I);
                             self.emit(Inst::ICmpI(Cond::Eq, false, z, lo, 0));
                             let m = self.ibin(IOp::Mul, false, z, ch);
-                            vec![self.ibin(IOp::Add, false, cl, m)]
+                            SmallVRegs::single(self.ibin(IOp::Add, false, cl, m))
                         }
                         "bswap" => {
                             let nl = self.bswap64(hi);
                             let nh = self.bswap64(lo);
-                            vec![nl, nh]
+                            SmallVRegs::pair(nl, nh)
                         }
                         _ => {
                             let nl = self.rev64(hi);
                             let nh = self.rev64(lo);
-                            vec![nl, nh]
+                            SmallVRegs::pair(nl, nh)
                         }
                     };
                     return Some(Val::L(r));
@@ -1361,7 +1361,7 @@ impl<'a> Lcx<'a> {
                 } else {
                     r
                 };
-                Some(Val::L(vec![r]))
+                Some(Val::L(SmallVRegs::single(r)))
             }
             "catch_panic" => {
                 // intrinsics_rt::catch_panic(f, data, caught) -> bool: Rt::catch_panic runs f(data)
@@ -1373,10 +1373,10 @@ impl<'a> Lcx<'a> {
                 }
                 let r = self.f.vreg(Cls::I);
                 let rt = self.u.rs.catch_panic;
-                self.emit(Inst::Call(Callee::Host(rt), a, vec![r]));
+                self.emit(Inst::Call(Callee::Host(rt), a.into_vec(), vec![r]));
                 let z = self.f.vreg(Cls::I);
                 self.emit(Inst::ICmpI(Cond::Ne, false, z, r, 0));
-                Some(Val::L(vec![z]))
+                Some(Val::L(SmallVRegs::single(z)))
             }
             "cpuid" => {
                 if a.len() != 2 {
@@ -1400,13 +1400,13 @@ impl<'a> Lcx<'a> {
                 }
                 let r = self.f.vreg(Cls::I);
                 self.emit(Inst::Xgetbv(r, a[0]));
-                Some(Val::L(vec![r]))
+                Some(Val::L(SmallVRegs::single(r)))
             }
             "fp_env_get" => {
                 // intrinsics_rt::fp_env_get() -> u64: stmxcsr (x64) / mrs fpcr (arm64)
                 let r = self.f.vreg(Cls::I);
                 self.emit(Inst::FpEnv(false, r));
-                Some(Val::L(vec![r]))
+                Some(Val::L(SmallVRegs::single(r)))
             }
             "fp_env_set" => {
                 // intrinsics_rt::fp_env_set(x): ldmxcsr (x64) / msr fpcr (arm64)
@@ -1422,13 +1422,13 @@ impl<'a> Lcx<'a> {
                 let r = self.f.vreg(Cls::I);
                 let rt = self.u.rs.panicking;
                 self.emit(Inst::Call(Callee::Host(rt), Vec::new(), vec![r]));
-                Some(Val::L(vec![r]))
+                Some(Val::L(SmallVRegs::single(r)))
             }
             "overflow_checks" => {
                 // intrinsics::overflow_checks() -> bool: true in constant evaluation, as rustc's (one
                 // value there for every crate); in code, the checks its crate inherits
                 let on = self.const_init || self.inherited_checks();
-                Some(Val::L(vec![self.iconst(on as i64)]))
+                Some(Val::L(SmallVRegs::single(self.iconst(on as i64))))
             }
             "rethrow" => {
                 // intrinsics_rt::rethrow(): Rt::rethrow (the next panic continues a reported one)
@@ -1441,14 +1441,14 @@ impl<'a> Lcx<'a> {
                 let (c, v) = (self.f.vreg(Cls::I), self.f.vreg(Cls::I));
                 let rt = self.u.rs.args;
                 self.emit(Inst::Call(Callee::Host(rt), Vec::new(), vec![c, v]));
-                Some(Val::L(vec![c, v]))
+                Some(Val::L(SmallVRegs::pair(c, v)))
             }
             "caller_location" => {
                 // inside a #[track_caller] fn: the location its caller passed (the outermost
                 // non-tracking call site of the chain); elsewhere this call site (Reference
                 // attributes.codegen.track_caller)
                 let r = self.caller_location_val();
-                Some(Val::L(vec![r]))
+                Some(Val::L(SmallVRegs::single(r)))
             }
             _ => {
                 let _ = t;

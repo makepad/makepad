@@ -1,15 +1,18 @@
 //! Parallel decode/token preparation, one durable writer, bounded UI messages.
 use crate::{
     apple_mail::AppleMailSource,
-    mail_index::{CachePartition, MailIndex, PreparedMessage, SearchPage},
+    gmail::{client::GmailClient, source::GmailSource},
+    mail_index::{CachePartition, MailIndex, MessageSummary, PreparedMessage, SearchPage},
+    contacts::ContactObservation,
     source::*,
 };
+use makepad_network::blocking_http::CancelToken;
 use makepad_widgets::makepad_platform::thread::{
     Class, TaskHandle, TaskPool, ThreadOptions,
 };
 use makepad_widgets::*;
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender, TrySendError},
@@ -31,6 +34,20 @@ pub enum Request {
         index: usize,
     },
     Refresh,
+    /// Change a message on the server. The list shows the change at once
+    /// and takes it back if the server refuses.
+    Modify {
+        id: u64,
+        op: MailMutation,
+    },
+    /// Send a message. `draft_id` names the local draft it was written
+    /// in, and comes back with the answer.
+    Send {
+        draft_id: Option<String>,
+        message: Box<OutgoingMessage>,
+    },
+    /// List one more step of older messages.
+    LoadOlder,
 }
 pub enum Reply {
     Status(String),
@@ -58,6 +75,31 @@ pub enum Reply {
         id: u64,
         text: Arc<String>,
     },
+    /// The account needs a new sign-in; syncing has stopped.
+    AuthRequired(String),
+    /// A cached message changed: its flags, its place or its full text.
+    MessageUpdated(Arc<MessageSummary>),
+    /// The server confirmed a `Modify`.
+    ActionOk,
+    /// The server refused a `Modify`; the list shows the message as it was.
+    ActionError(String),
+    /// The server accepted a `Send` as message `key`.
+    Sent {
+        draft_id: Option<String>,
+        key: String,
+    },
+    /// A `Send` failed. Its own reply, so that no other refusal is taken
+    /// for it while a message is on its way.
+    SendError {
+        draft_id: Option<String>,
+        message: String,
+    },
+    /// The addresses of cached and newly synced messages, for the contact
+    /// index of a mailbox that can send. Each message is reported at least
+    /// once per run; the index counts it once.
+    ContactsObserved(Vec<ContactObservation>),
+    /// Whether the server holds older messages than were listed so far.
+    OlderAvailable(bool),
 }
 pub struct MailWorker {
     tx: SyncSender<Request>,
@@ -66,8 +108,17 @@ pub struct MailWorker {
     stop: Arc<AtomicBool>,
     /// Set once the index thread has returned and released the cache database.
     finished: Arc<AtomicBool>,
+    /// Stops the source's requests in flight when the worker goes.
+    cancel: Option<CancelToken>,
 }
 impl MailWorker {
+    /// Gmail through the shared index and worker pool.
+    pub fn spawn_gmail(cx: &mut Cx, client: Arc<GmailClient>, cache: std::path::PathBuf) -> Result<Self, String> {
+        let cancel = client.cancel_token().clone();
+        let mut worker = Self::spawn_source(cx, Box::new(GmailSource::new(client)), cache)?;
+        worker.cancel = Some(cancel);
+        Ok(worker)
+    }
     pub fn spawn(cx: &mut Cx, config: LocalConfig) -> Result<Self, String> {
         Self::spawn_source(
             cx,
@@ -130,6 +181,7 @@ impl MailWorker {
             generation,
             stop,
             finished,
+            cancel: None,
         })
     }
     pub fn send(&self, request: Request) -> Result<(), Request> {
@@ -147,40 +199,173 @@ impl MailWorker {
 impl Drop for MailWorker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Some(cancel) = &self.cancel {
+            cancel.cancel();
+        }
     }
+}
+/// How many messages one `Reply::ContactsObserved` reports.
+const CONTACT_CHUNK: usize = 250;
+/// A reply the UI has to see. False once the UI is gone.
+fn deliver(out: &SyncSender<Reply>, reply: Reply) -> bool {
+    let sent = out.send(reply).is_ok();
+    if sent {
+        SignalToUI::set_ui_signal();
+    }
+    sent
 }
 fn emit(out: &SyncSender<Reply>, reply: Reply) {
     if out.try_send(reply).is_ok() {
         SignalToUI::set_ui_signal();
     }
 }
-/// Write one attachment under the user's temporary directory so the system
-/// opens it with its default application. The name is reduced to a single
-/// path component; the message id keeps same-named files of different
-/// messages apart.
-fn save_attachment(id: u64, attachment: &MailAttachment) -> Result<std::path::PathBuf, String> {
-    let name: String = attachment
-        .name
-        .chars()
-        .map(|c| if c.is_control() || matches!(c, '/' | '\\' | ':') { '_' } else { c })
-        .take(120)
+/// Gmail cache paths are account-specific and live in Mail's private data directory.
+pub(crate) fn attachment_dir(cache: &std::path::Path) -> std::path::PathBuf {
+    cache.with_extension("attachments")
+}
+
+pub(crate) fn may_open_attachment(path: &std::path::Path) -> bool {
+    let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("").to_ascii_lowercase();
+    matches!(ext.as_str(), "pdf" | "txt" | "csv" | "rtf" | "doc" | "docx" | "xls" | "xlsx" |
+        "ppt" | "pptx" | "odt" | "ods" | "odp" | "jpg" | "jpeg" | "png" | "gif" | "webp" |
+        "tif" | "tiff" | "bmp" | "heic" | "mp3" | "wav" | "m4a" | "mp4" | "mov" | "webm")
+}
+
+#[cfg(target_os = "macos")]
+fn quarantine(path: &std::path::Path) -> std::io::Result<()> {
+    use std::{ffi::{c_char, c_void, CString}, os::unix::ffi::OsStrExt};
+    extern "C" {
+        fn setxattr(path: *const c_char, name: *const c_char, value: *const c_void,
+                    size: usize, position: u32, options: i32) -> i32;
+    }
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    let value = format!("0083;{timestamp:x};Makepad Mail;");
+    // Both strings are NUL-terminated and the value buffer lives through the call.
+    let rc = unsafe { setxattr(path.as_ptr(), c"com.apple.quarantine".as_ptr(), value.as_ptr().cast(), value.len(), 0, 0) };
+    if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+#[cfg(windows)]
+fn quarantine(path: &std::path::Path) -> std::io::Result<()> {
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    std::fs::write(stream, b"[ZoneTransfer]\r\nZoneId=3\r\n")
+}
+
+fn save_attachment(root: &std::path::Path, id: u64, attachment: &MailAttachment) -> Result<std::path::PathBuf, String> {
+    use std::{fs, io::Write};
+    let name: String = attachment.name.chars()
+        .map(|c| if c.is_control() || r#"/\:<>"|?*"#.contains(c) { '_' } else { c })
         .collect();
-    let name = name.trim().trim_start_matches('.').to_owned();
-    let name = if name.is_empty() { "attachment".to_owned() } else { name };
-    let root = std::env::temp_dir().join("makepad-mail");
-    let dir = root.join(id.to_string());
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let name = name.trim().trim_matches('.');
+    let name = if name.is_empty() { "attachment" } else { name };
+    // Windows resolves device names even when they have a document extension.
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|n| n.chars().count() == 1 && "0123456789¹²³".contains(n));
+    let mut name = if device { format!("_{name}") } else { name.to_owned() };
+    // Fit a filesystem component without truncating an unsafe suffix into a safe one.
+    if name.len() > 255 {
+        name = match name.rsplit_once('.') {
+            Some((_, ext)) if ext.len() <= 244 => format!("attachment.{ext}"),
+            _ => "attachment".to_owned(),
+        };
+    }
+    crate::credentials::private_dir(root)?;
+    let parent = root.join(id.to_string());
+    crate::credentials::private_dir(&parent)?;
+    // Each extraction owns its file, including simultaneous clicks on like-named parts.
+    let mut random = [0; 16];
+    makepad_network::os_random(&mut random).map_err(|e| e.to_string())?;
+    let dir = parent.join(crate::gmail::encoding::base64url_encode_nopad(&random));
+    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| e.to_string())?;
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
     }
+    builder.create(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(name);
-    std::fs::write(&path, &attachment.bytes).map_err(|e| e.to_string())?;
-    Ok(path)
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let saved = (|| {
+        let mut file = options.open(&path)?;
+        #[cfg(any(target_os = "macos", windows))]
+        quarantine(&path)?;
+        file.write_all(&attachment.bytes)?;
+        std::path::absolute(&path)
+    })();
+    if saved.is_err() {
+        let _ = fs::remove_dir_all(&dir);
+    }
+    saved.map_err(|e: std::io::Error| e.to_string())
 }
 type DecodeJob = (SourceEntry, TaskHandle<(Duration, Result<PreparedMessage, String>)>);
+type Task<T> = TaskHandle<Result<T, String>>;
+
+/// Retiring the index worker must also retire every file writer before the
+/// account directory can be removed. This guard only joins on that worker.
+#[derive(Default)]
+struct Downloads {
+    jobs: Vec<(u64, usize, Task<std::path::PathBuf>)>,
+}
+impl Drop for Downloads {
+    fn drop(&mut self) {
+        for (_, _, task) in self.jobs.drain(..) {
+            if !task.is_finished() { let _ = task.join(); }
+        }
+    }
+}
+
+/// The fresh listing after a history gap. Only cached entries need label
+/// reads. Missing entries are candidates only within the dates we covered.
+#[derive(Default)]
+pub(crate) struct ResyncWindow {
+    listed: HashSet<String>,
+    cached: Vec<String>,
+    end: Option<ResyncPage>,
+}
+
+impl ResyncWindow {
+    pub(crate) fn page(&mut self, index: &MailIndex, entries: &[SourceEntry], page: ResyncPage) {
+        for entry in entries {
+            if self.listed.insert(entry.key.clone()) && index.keys.contains_key(&entry.key) {
+                self.cached.push(entry.key.clone());
+            }
+        }
+        if page != ResyncPage::More { self.end = Some(page); }
+    }
+
+    pub(crate) fn probes(self, index: &MailIndex) -> VecDeque<String> {
+        let oldest = if self.end == Some(ResyncPage::Exhausted) {
+            i64::MIN
+        } else {
+            self.listed.iter().filter_map(|key| index.keys.get(key))
+                .filter_map(|(id, _)| index.records.get(id)).map(|row| row.date).min().unwrap_or(i64::MAX)
+        };
+        let mut keys = VecDeque::from(self.cached);
+        keys.extend(index.keys.iter().filter_map(|(key, (id, _))| {
+            let row = index.records.get(id)?;
+            (row.date >= oldest && !self.listed.contains(key)
+                && !row.label_ids.iter().any(|id| matches!(id.as_str(), "TRASH" | "SPAM")))
+                .then(|| key.clone())
+        }));
+        keys
+    }
+}
+
+#[derive(Default)]
+struct Modifications {
+    queue: VecDeque<MailMutation>,
+    active: Option<(LabelDelta, Task<()>)>,
+}
 
 #[derive(Default)]
 struct ScanTiming {
@@ -293,6 +478,16 @@ fn run(
     let mut jobs: Vec<DecodeJob> = Vec::new();
     let mut pending = VecDeque::<SourceEntry>::new();
     let mut completed = Vec::<(SourceEntry, PreparedMessage)>::new();
+    let mut removed_in_scan = HashSet::new();
+    let mut window = ResyncWindow::default();
+    let mut probe_keys = VecDeque::<String>::new();
+    let mut probes: Vec<(String, Task<Option<LabelDelta>>)> = Vec::new();
+    // Upgrade old snippet-only rows once without fetching or replacing full bodies.
+    if let Some(revision) = source.metadata_revision() {
+        pending.extend(index.keys.iter().filter(|(_, (id, rev))| rev != revision && !index.is_body_fetched(*id))
+            .map(|(key, _)| SourceEntry { key: key.clone(), revision: revision.to_owned() }));
+    }
+    let mut before_history = !pending.is_empty();
     let mut completed_bytes = 0usize;
     let mut commit_at = Instant::now();
     let mut seen = HashSet::new();
@@ -309,7 +504,39 @@ fn run(
     let mut last_results = Instant::now() - Duration::from_secs(2);
     let mut status_at = Instant::now() - Duration::from_secs(2);
     let mut refresh_at = Instant::now();
+    let mut refresh_now = false;
     let mut prepared_dirty = false;
+    let poll = source.poll_interval();
+    let read_lanes = source.max_concurrent_reads(workers).max(1);
+    let mutator = source.mutator();
+    // Sync continues from where the last complete one ended.
+    let mut cursor = index.load_cursor()?;
+    if cursor.is_some() {
+        source.begin_sync(cursor.as_deref())?;
+    }
+    let mut pending_cursor: Option<String> = None;
+    let mut sync_notice: Option<String> = None;
+    let mut auth_reported = false;
+    let mut older_reported = false;
+    // Network work asked for by the person. Each runs on the pool, so
+    // searches stay live while a server is slow.
+    let mut full_jobs: Vec<(u64, Task<MailMessage>)> = Vec::new();
+    let mut downloads = Downloads::default();
+    let mut modifications = HashMap::<String, Modifications>::new();
+    let mut send_jobs: Vec<(Option<String>, Task<String>)> = Vec::new();
+    // Messages whose addresses the contact index has yet to hear of: the
+    // whole cache at the start, then what each sync brings in.
+    let mut contact_pending: VecDeque<String> =
+        if mutator.is_some() { index.keys.keys().cloned().collect() } else { VecDeque::new() };
+    let mut contact_chunk: Option<Reply> = None;
+    macro_rules! reply {
+        ($reply:expr) => {
+            if !deliver(out, $reply) {
+                return Ok(());
+            }
+        };
+    }
+    let submit_error = |error: makepad_widgets::makepad_platform::thread::SubmitError| error.to_string();
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
@@ -326,42 +553,197 @@ fn run(
                     query_at = Instant::now();
                 }
                 Request::Read(id) => {
-                    let text = index.body(id)?;
-                    let preview = crate::presentation::preview(&text);
-                    if out
-                        .send(Reply::Body {
-                            id,
-                            text: Arc::new(preview),
-                        })
-                        .is_err()
-                    {
-                        return Ok(());
+                    // Gone since the list was drawn: the next results drop the row.
+                    let Ok(text) = index.body(id) else { continue };
+                    reply!(Reply::Body { id, text: Arc::new(crate::presentation::preview(&text)) });
+                    // Known by its snippet only: the cached text shows at
+                    // once and the whole message follows.
+                    if !index.is_body_fetched(id) && !full_jobs.iter().any(|job| job.0 == id) {
+                        if let Ok(key) = index.item_key(id) {
+                            let reader = reader.clone();
+                            let entry = SourceEntry { key, revision: String::new() };
+                            let task = pool
+                                .submit_named(Class::Interactive, "mail-read-full", move || reader.fetch_full(&entry))
+                                .map_err(submit_error)?;
+                            full_jobs.push((id, task));
+                        }
                     }
-                    SignalToUI::set_ui_signal();
                 }
                 Request::Attachment { id, index: which } => {
-                    let saved = index.item_key(id).and_then(|key| {
-                        let entry = SourceEntry { key, revision: String::new() };
-                        reader.attachment(&entry, which)
-                    }).and_then(|attachment| save_attachment(id, &attachment));
-                    let reply = match saved {
-                        Ok(path) => Reply::Attachment { id, index: which, path },
-                        Err(message) => Reply::AttachmentError { id, index: which, message },
-                    };
-                    if out.send(reply).is_err() {
-                        return Ok(());
+                    let by_ref = index.records.get(&id).and_then(|row| row.attachment_refs.get(which).cloned());
+                    match index.item_key(id) {
+                        Ok(key) => {
+                            let reader = reader.clone();
+                            let root = if mutator.is_some() {
+                                Some(attachment_dir(cache))
+                            } else {
+                                makepad_widgets::makepad_platform::home::app_data_dir("mail")
+                                    .map(|dir| dir.join("attachments"))
+                            };
+                            let task = pool
+                                .submit_named(Class::Interactive, "mail-attachment", move || {
+                                    let entry = SourceEntry { key, revision: String::new() };
+                                    let root = root.ok_or("No private mail folder is available")?;
+                                    let attachment = match &by_ref {
+                                        Some(att) => reader.attachment_by_ref(&entry, att, which),
+                                        None => reader.attachment(&entry, which),
+                                    }?;
+                                    save_attachment(&root, id, &attachment)
+                                })
+                                .map_err(submit_error)?;
+                            downloads.jobs.push((id, which, task));
+                        }
+                        Err(message) => reply!(Reply::AttachmentError { id, index: which, message }),
                     }
-                    SignalToUI::set_ui_signal();
                 }
-                Request::Refresh => refresh_at = Instant::now() - Duration::from_secs(60),
+                Request::Refresh => refresh_now |= !scan_active,
+                Request::Modify { id, op } => {
+                    if let (Some(_), Ok(key)) = (&mutator, index.item_key(id)) {
+                        modifications.entry(key).or_default().queue.push_back(op);
+                    } else {
+                        reply!(Reply::ActionError("This message cannot be changed here".into()));
+                    }
+                }
+                Request::Send { draft_id, message } => {
+                    let Some(mutator) = mutator.clone() else {
+                        reply!(Reply::SendError { draft_id, message: "This mailbox cannot send mail".into() });
+                        continue;
+                    };
+                    let task = pool
+                        .submit_named(Class::Interactive, "mail-send", move || mutator.send(&message))
+                        .map_err(submit_error)?;
+                    send_jobs.push((draft_id, task));
+                }
+                Request::LoadOlder => {
+                    if let Some(mutator) = &mutator {
+                        mutator.request_load_older();
+                        refresh_now = true;
+                    }
+                }
             }
         }
-        if !scan_active && refresh_at.elapsed() >= Duration::from_secs(30) {
-            source.begin_sync(None)?;
+        if !auth_reported {
+            if let Some(reason) = source.is_auth_required() {
+                auth_reported = true;
+                reply!(Reply::AuthRequired(reason));
+            }
+        }
+        for i in (0..full_jobs.len()).rev() {
+            let Some(result) = full_jobs[i].1.try_take() else { continue };
+            let (id, _) = full_jobs.swap_remove(i);
+            match result.unwrap_or_else(|_| Err("The read stopped".into())) {
+                Ok(message) => {
+                    index.begin()?;
+                    let updated = index.update_full_body(id, message);
+                    index.commit()?;
+                    // An error here means a sync removed the message meanwhile.
+                    if let Ok(row) = updated {
+                        prepared_dirty = true;
+                        reply!(Reply::MessageUpdated(row));
+                        if let Ok(text) = index.body(id) {
+                            reply!(Reply::Body { id, text: Arc::new(crate::presentation::preview(&text)) });
+                        }
+                    }
+                }
+                Err(error) if error == READ_GONE => {
+                    if let Ok(key) = index.item_key(id) {
+                        index.remove(&key)?;
+                        prepared_dirty = true;
+                    }
+                }
+                Err(error) => reply!(Reply::ActionError(format!("The whole message could not be loaded. {error}"))),
+            }
+        }
+        for i in (0..downloads.jobs.len()).rev() {
+            let Some(result) = downloads.jobs[i].2.try_take() else { continue };
+            let (id, which, _) = downloads.jobs.swap_remove(i);
+            reply!(match result.unwrap_or_else(|_| Err("The download stopped".into())) {
+                Ok(path) => Reply::Attachment { id, index: which, path },
+                Err(message) => Reply::AttachmentError { id, index: which, message },
+            });
+        }
+        for (key, changes) in &mut modifications {
+            if let Some((undo, task)) = &mut changes.active {
+                let Some(result) = task.try_take() else { continue };
+                match result.unwrap_or_else(|_| Err("The change stopped".into())) {
+                    Ok(()) => reply!(Reply::ActionOk),
+                    Err(error) => {
+                        index.update_labels(undo)?;
+                        prepared_dirty = true;
+                        if let Some(row) = index.keys.get(key).and_then(|entry| index.records.get(&entry.0)) {
+                            reply!(Reply::MessageUpdated(row.clone()));
+                        }
+                        reply!(Reply::ActionError(error));
+                    }
+                }
+                changes.active = None;
+            }
+            if let Some(op) = changes.queue.pop_front() {
+                let Some(undo) = index.update_labels(&op.delta(key))? else {
+                    reply!(Reply::ActionError(READ_GONE.into()));
+                    continue;
+                };
+                reply!(Reply::MessageUpdated(index.records[&index.keys[key].0].clone()));
+                prepared_dirty = true;
+                let sender = mutator.as_ref().unwrap().clone();
+                let key = key.clone();
+                let task = pool.submit_named(Class::Interactive, "mail-modify", move || sender.modify(&key, op))
+                    .map_err(submit_error)?;
+                changes.active = Some((undo, task));
+            }
+        }
+        modifications.retain(|_, changes| changes.active.is_some() || !changes.queue.is_empty());
+        for i in (0..send_jobs.len()).rev() {
+            let Some(result) = send_jobs[i].1.try_take() else { continue };
+            let (draft_id, _) = send_jobs.swap_remove(i);
+            match result.unwrap_or_else(|_| Err("Sending stopped".into())) {
+                Ok(key) => {
+                    // The sent copy arrives with the next sync.
+                    refresh_now = true;
+                    reply!(Reply::Sent { draft_id, key });
+                }
+                Err(message) => reply!(Reply::SendError { draft_id, message }),
+            }
+        }
+        // One chunk of addresses a turn, and only when the UI has room for
+        // it: this never holds up a search or an answer.
+        if contact_chunk.is_none() {
+            let mut observed = Vec::new();
+            while observed.len() < CONTACT_CHUNK {
+                let Some(key) = contact_pending.pop_front() else { break };
+                let Some(row) = index.keys.get(&key).and_then(|entry| index.records.get(&entry.0)) else { continue };
+                observed.push(ContactObservation {
+                    is_sent: row.label_ids.iter().any(|label| label == "SENT"),
+                    date_unix: row.date,
+                    from: row.from.clone(),
+                    reply_to: row.reply_to.clone(),
+                    to: row.to.clone(),
+                    cc: row.cc.clone(),
+                    msg_key: key,
+                });
+            }
+            if !observed.is_empty() {
+                contact_chunk = Some(Reply::ContactsObserved(observed));
+            }
+        }
+        if let Some(chunk) = contact_chunk.take() {
+            match out.try_send(chunk) {
+                Ok(()) => SignalToUI::set_ui_signal(),
+                Err(TrySendError::Full(chunk)) => contact_chunk = Some(chunk),
+                Err(TrySendError::Disconnected(_)) => return Ok(()),
+            }
+        }
+        if !scan_active && !auth_reported && (refresh_now || refresh_at.elapsed() >= poll) {
+            refresh_now = false;
+            pending_cursor = None;
+            sync_notice = None;
+            source.begin_sync(cursor.as_deref())?;
             reader = source.reader();
             scan_active = true;
             discovery_done = false;
             seen.clear();
+            removed_in_scan.clear();
+            window = ResyncWindow::default();
             failed = 0;
             unreadable = 0;
             processed = 0;
@@ -369,23 +751,68 @@ fn run(
             scan_began = Instant::now();
             timing = ScanTiming::default();
         }
-        if scan_active && !discovery_done && pending.len() < workers * 2 {
+        // Probes share the four reader lanes. The baseline's history is applied
+        // after their results, so an older snapshot cannot undo a later event.
+        for i in (0..probes.len()).rev() {
+            let Some(result) = probes[i].1.try_take() else { continue };
+            let (key, _) = probes.swap_remove(i);
+            match result {
+                Ok(Ok(Some(delta))) => { index.update_labels(&delta)?; }
+                Ok(Ok(None)) => { index.remove(&key)?; }
+                _ => failed += 1,
+            }
+            prepared_dirty = true;
+        }
+        while probes.len() + jobs.len() < read_lanes {
+            let Some(key) = probe_keys.pop_front() else { break };
+            let reader = reader.clone();
+            let id = key.clone();
+            let task = pool.submit_named(Class::Visible, "mail-labels", move || reader.read_labels(&id))
+                .map_err(submit_error)?;
+            probes.push((key, task));
+        }
+        if scan_active && !discovery_done && !before_history && probes.is_empty() && probe_keys.is_empty()
+            && pending.len() < read_lanes {
             let phase = Instant::now();
             let batch = source.next_batch(workers * 16)?;
             timing.discovery += phase.elapsed();
+            if let Some(page) = batch.resync_page {
+                window.page(&index, &batch.entries, page);
+            }
+            before_history = batch.before_history;
             discovery_done = batch.complete;
             unreadable = batch.unreadable;
             full_inventory = batch.full_inventory;
-            for key in batch.removed {
-                index.remove(&key)?;
+            if batch.cursor.is_some() {
+                pending_cursor = batch.cursor;
+            }
+            if let Some(notice) = batch.notice {
+                emit(out, Reply::Status(notice.clone()));
+                sync_notice = Some(notice);
+            }
+            if !batch.removed.is_empty() || !batch.label_updates.is_empty() {
+                index.begin()?;
+                if !batch.removed.is_empty() {
+                    removed_in_scan.extend(batch.removed.iter().cloned());
+                    pending.retain(|entry| !removed_in_scan.contains(&entry.key));
+                    completed.retain(|(entry, _)| !removed_in_scan.contains(&entry.key));
+                    completed_bytes = completed.iter().map(|(_, msg)| msg.staging_bytes()).sum();
+                    for key in &batch.removed { index.remove(key)?; }
+                }
+                for delta in &batch.label_updates {
+                    index.update_labels(delta)?;
+                }
+                index.commit()?;
                 prepared_dirty = true;
             }
             for entry in batch.entries {
+                if removed_in_scan.contains(&entry.key) { continue; }
                 seen.insert(entry.key.clone());
                 if index
                     .keys
                     .get(&entry.key)
-                    .is_some_and(|(_, revision)| *revision == entry.revision)
+                    .is_some_and(|(id, revision)| *revision == entry.revision ||
+                        (source.metadata_revision() == Some(entry.revision.as_str()) && index.is_body_fetched(*id)))
                 {
                     reused += 1;
                 } else {
@@ -398,6 +825,7 @@ fn run(
             if completed.len() >= 128 || completed_bytes >= 32 * 1024 * 1024 { break; }
             if let Some(result) = jobs[i].1.try_take() {
                 let (entry, _) = jobs.swap_remove(i);
+                if removed_in_scan.contains(&entry.key) { continue; }
                 match result {
                     Ok((duration, result)) => {
                         timing.decode += duration;
@@ -406,6 +834,11 @@ fn run(
                             Ok(message) => {
                                 completed_bytes = completed_bytes.saturating_add(message.staging_bytes());
                                 completed.push((entry, message));
+                            }
+                            // Deleted between its listing and this read.
+                            Err(error) if error == READ_GONE => {
+                                index.remove(&entry.key)?;
+                                prepared_dirty = true;
                             }
                             Err(_) => failed += 1,
                         }
@@ -416,7 +849,7 @@ fn run(
         }
         // Refill the decoder lanes before writing, so preparation overlaps
         // the durable writer instead of stopping between every tiny batch.
-        while jobs.len() < workers * 2 {
+        while jobs.len() < read_lanes {
             let Some(entry) = pending.pop_front() else {
                 break;
             };
@@ -437,16 +870,27 @@ fn run(
             }
         }
         timing.peak_jobs = timing.peak_jobs.max(jobs.len());
-        let drained = discovery_done && pending.is_empty() && jobs.is_empty();
+        let reads_done = pending.is_empty() && jobs.is_empty();
+        let drained = discovery_done && reads_done;
         // Bound staging by count, approximate bytes, and latency. Never open
         // a transaction while waiting for a decoder or a user command.
         if !completed.is_empty() && (completed.len() >= 128
             || completed_bytes >= 32 * 1024 * 1024
-            || commit_at.elapsed() >= Duration::from_millis(100) || drained) {
+            || commit_at.elapsed() >= Duration::from_millis(100) || drained || (before_history && reads_done)) {
             let phase = Instant::now();
             index.begin()?;
-            for (entry, message) in completed.drain(..) {
+            for (entry, mut message) in completed.drain(..) {
+                if source.metadata_revision().is_some() {
+                    if let Some(old) = index.keys.get(&entry.key).and_then(|(id, _)| index.records.get(id)) {
+                        // A read or label change may have overtaken the metadata upgrade.
+                        if old.body_fetched { continue; }
+                        message.keep_labels(old);
+                    }
+                }
                 index.upsert(&entry.key, &entry.revision, message)?;
+                if mutator.is_some() {
+                    contact_pending.push_back(entry.key);
+                }
                 processed += 1;
             }
             index.commit()?;
@@ -455,6 +899,12 @@ fn run(
             completed_bytes = 0;
             commit_at = Instant::now();
             prepared_dirty = true;
+        }
+        if before_history && reads_done && completed.is_empty() {
+            before_history = false;
+            if window.end.is_some() {
+                probe_keys = std::mem::take(&mut window).probes(&index);
+            }
         }
         if scan_active && drained && completed.is_empty() {
             if full_inventory && unreadable == 0 && failed == 0 {
@@ -472,16 +922,24 @@ fn run(
                     index.commit()?;
                 }
             }
+            // The position moves only past a sync that took everything in;
+            // after a failed read the next sync covers the same ground.
+            if let Some(next) = pending_cursor.take().filter(|_| failed == 0) {
+                index.save_cursor(&next)?;
+                cursor = Some(next);
+            }
             scan_active = false;
             refresh_at = Instant::now();
             prepared_dirty = true;
             let summary = format!("{} indexed · {processed} updated · {reused} cached · {} unreadable · {workers} workers · {:.2}s", index.records.len(), failed + unreadable, began.elapsed().as_secs_f64());
             eprintln!("mail-index: {summary}");
             eprintln!("mail-index: scan timing · {:.3}s wall · {:.3}s discovery · {:.3}s database/index · {:.3}s searches · {:.3}s combined decoder time · {:.1}ms slowest decode · {} batches · {} peak jobs", scan_began.elapsed().as_secs_f64(), timing.discovery.as_secs_f64(), timing.store.as_secs_f64(), timing.search.as_secs_f64(), timing.decode.as_secs_f64(), timing.decode_max.as_secs_f64()*1000.0, timing.batches, timing.peak_jobs);
-            if out.send(Reply::ScanDone(summary)).is_err() {
-                return Ok(());
+            reply!(Reply::ScanDone(sync_notice.take().unwrap_or(summary)));
+            let older = source.has_more_older();
+            if older != older_reported {
+                older_reported = older;
+                reply!(Reply::OlderAvailable(older));
             }
-            SignalToUI::set_ui_signal();
         }
         if scan_active && benchmark_at.elapsed() > Duration::from_secs(2) {
             eprintln!("mail-index: progress · {processed} updated · {reused} reused · {} discovered · {} in flight · {:.1}s wall · {:.1}s store · {:.1}s decode", seen.len(), jobs.len(), scan_began.elapsed().as_secs_f64(), timing.store.as_secs_f64(), timing.decode.as_secs_f64());

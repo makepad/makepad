@@ -4,10 +4,10 @@ use crate::infer::InferCtxt;
 use crate::program::Program;
 use crate::types::TyKind;
 
-fn trait_self(goal: &Goal) -> Option<(DefId, TyId)> {
+fn trait_self(tys: &crate::types::Types, goal: &Goal) -> Option<(DefId, TyId)> {
     let PredicateKind::Clause(ClauseKind::Trait(p)) = &goal.predicate.kind else { return None };
     if p.polarity != ClausePolarity::Positive { return None; }
-    let GenericArg::Type(ty) = *p.trait_ref.args.first()? else { return None };
+    let GenericArg::Type(ty) = *tys.list(p.trait_ref.args).first()? else { return None };
     Some((p.trait_ref.def_id, ty))
 }
 
@@ -17,11 +17,11 @@ fn failure_chain(infcx: &InferCtxt<'_>, prog: &Program, goal: Goal, depth: usize
     crate::stack::ensure_sufficient_stack(|| {
         let goal = fold::fold_goal(infcx.tcx, &goal, &mut crate::infer::resolve::DeepVariableResolver::new(infcx));
         if depth >= infcx.recursion_limit(prog) { return vec![goal]; }
-        if let Some((_, ty)) = trait_self(&goal) {
+        if let Some((_, ty)) = trait_self(&infcx.tcx.tys, &goal) {
             if let Ok((normalized, nested)) = infcx.normalize_ty_with_universes(prog, &goal.param_env, ty) {
                 if normalized != ty && nested.into_iter().all(|g| infcx.evaluate_root_goal(prog, g, None).is_ok_and(|r| r.certainty.is_yes())) {
                     let mut next = goal.clone();
-                    if let PredicateKind::Clause(ClauseKind::Trait(p)) = &mut next.predicate.kind { p.trait_ref.args[0] = GenericArg::Type(normalized); }
+                    if let PredicateKind::Clause(ClauseKind::Trait(p)) = &mut next.predicate.kind { p.trait_ref.args = super::with_first_arg(&infcx.tcx.tys, p.trait_ref.args, GenericArg::Type(normalized)); }
                     let mut chain = vec![goal];
                     chain.extend(failure_chain(infcx, prog, next, depth + 1));
                     return chain;
@@ -49,12 +49,12 @@ fn failure_chain(infcx: &InferCtxt<'_>, prog: &Program, goal: Goal, depth: usize
 /// rustc_trait_selection/src/error_reporting/traits/suggestions.rs::{maybe_note_obligation_cause_for_async_await,
 /// note_obligation_cause_for_async_await}: retain the leaf, its containing types, and the innermost coroutine's source.
 pub(crate) fn auto_trait_failure_notes(infcx: &InferCtxt<'_>, prog: &Program, goal: &Goal, body: Option<&crate::typeck::Body>) -> String {
-    let Some((trait_def, _)) = trait_self(goal) else { return String::new() };
-    if !super::eval_ctxt::trait_is_auto(prog, trait_def) { return String::new(); }
+    let Some((trait_def, _)) = trait_self(&infcx.tcx.tys, goal) else { return String::new() };
+    if !infcx.tcx.trait_is_auto(prog, trait_def) { return String::new(); }
     infcx.probe(|_| {
         let tcx = infcx.tcx;
         let chain = failure_chain(infcx, prog, goal.clone(), 0);
-        let types: Vec<_> = chain.iter().filter_map(trait_self).collect();
+        let types: Vec<_> = chain.iter().filter_map(|g| trait_self(&tcx.tys, g)).collect();
         let Some(&(leaf_trait, leaf)) = types.last() else { return String::new() };
         let describe = |ty| {
             if tcx.is_coroutine(ty) {

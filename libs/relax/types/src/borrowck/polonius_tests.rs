@@ -7,7 +7,7 @@ use crate::types::RegionKind;
 fn rty(tcx: &Tcx, r: u32) -> TyId {
     tcx.tys.intern(TyKind::Ref(true, tcx.tys.i32_, tcx.tys.intern_region(RegionKind::ReVar(r))))
 }
-fn deref(i: u32) -> Place { Place { local: Local(i), projection: vec![PlaceElem::Deref] } }
+fn deref(i: u32) -> Place { crate::mir::place_table::fixture::place(Local(i), &[PlaceElem::Deref]) }
 fn branch(tcx: &Tcx, yes: u32, no: u32) -> TerminatorKind {
     TerminatorKind::SwitchInt { discr: val(tcx.tys.bool_), targets: SwitchTargets { values: vec![1], targets: vec![BasicBlock(yes)], otherwise: BasicBlock(no) } }
 }
@@ -17,7 +17,7 @@ fn typed_input(b: &Body, n: usize) -> RegionInput {
     i.relations = UniversalRegionRelations::create(UniversalRegions::new(0, None, vec![(0, Class::Global), (1, Class::External)]), n, &[]);
     i
 }
-fn edge(i: &mut RegionInput, b: &Body, sup: usize, sub: usize, at: Option<Location>) {
+fn edge(i: &mut RegionInput, b: &Body, sup: crate::borrowck::constraints::RegionVid, sub: crate::borrowck::constraints::RegionVid, at: Option<Location>) {
     i.outlives.push(OutlivesConstraint { sup, sub, location: at.map(|p| LocationMap::new(b).point(p)),
         span: Default::default(), category: ConstraintCategory::Assignment, from_closure: false });
 }
@@ -42,7 +42,7 @@ impl crate::borrowck::type_check::liveness::LivenessOps for DropOps<'_> {
 fn generate(tcx: &Tcx, b: &Body, moves: &MoveData, i: &mut RegionInput, drops: &[Vec<usize>]) {
     use crate::borrowck::type_check::{liveness, MirTypeckRegionConstraints};
     let locations = LocationMap::new(b);
-    let mut ops = DropOps { tcx, dropck: b.local_decls.iter().zip(drops).map(|(d, v)| (d.ty, v.clone())).collect() };
+    let mut ops = DropOps { tcx, dropck: b.local_decls.tys().iter().zip(drops).map(|(&ty, v)| (ty, v.clone())).collect() };
     let mut constraints = MirTypeckRegionConstraints::new(locations.num_points());
     constraints.outlives_constraints = std::mem::take(&mut i.outlives);
     constraints.liveness_constraints = std::mem::replace(&mut i.liveness, LivenessValues::new(0, locations.num_points()));
@@ -83,7 +83,7 @@ fn get_default_and_filtering_lending_iterator_use_final_polonius_verdict() {
         let run = |prog: &crate::program::Program, owner: Option<crate::program::DefId>| {
             let (mut b, mut i) = conditional_return(&tcx, filtering);
             if let Some(o) = owner { b.source.owner = o; }
-            let moves = gather(&tcx, &b);
+            let moves = gather(&tcx, &mut b);
             generate(&tcx, &b, &moves, &mut i, &vec![vec![]; b.local_decls.len()]);
             let mut regions = compute_regions(&tcx, &test_prog(), &b, i, false);
             let nll = check_with_scopes(&test_prog(), &tcx, &b, &regions, &moves);
@@ -133,7 +133,7 @@ fn lending_items_still_reject_overlapping_use_and_drop_liveness() {
     // and drop_live; normalized dropck regions are provided by the fixture.
     for drop_live in [false, true] {
         let tcx = Tcx::new();
-        let b = body(&[tcx.tys.unit, rty(&tcx, 1), rty(&tcx, 3), rty(&tcx, 5), tcx.tys.i32_], vec![
+        let mut b = body(&[tcx.tys.unit, rty(&tcx, 1), rty(&tcx, 3), rty(&tcx, 5), tcx.tys.i32_], vec![
             block(vec![borrow(2, deref(1), 2, mutable()), borrow(3, deref(1), 4, mutable())],
                 if drop_live { TerminatorKind::Drop { place: p(2), target: BasicBlock(1), unwind: UnwindAction::Continue, replace: false } }
                 else { goto(1) }),
@@ -141,7 +141,7 @@ fn lending_items_still_reject_overlapping_use_and_drop_liveness() {
         ]);
         let mut i = typed_input(&b, 6);
         edge(&mut i, &b, 2, 3, Some(at(0, 0))); edge(&mut i, &b, 4, 5, Some(at(0, 1)));
-        let moves = gather(&tcx, &b);
+        let moves = gather(&tcx, &mut b);
         let mut drops = vec![vec![]; b.local_decls.len()];
         if drop_live { drops[2] = vec![3]; }
         generate(&tcx, &b, &moves, &mut i, &drops);
@@ -154,18 +154,19 @@ fn lending_items_still_reject_overlapping_use_and_drop_liveness() {
 fn conditional_return_does_not_hide_move_mutability_or_region_errors() {
     let tcx = Tcx::new();
     let (mut b, mut i) = conditional_return(&tcx, false);
-    b.local_decls[1].ty = tcx.tys.intern(TyKind::Ref(false, tcx.tys.i32_, tcx.tys.intern_region(RegionKind::ReVar(1))));
-    let moves = gather(&tcx, &b);
+    *b.local_decls.ty_mut(Local(1)) = tcx.tys.intern(TyKind::Ref(false, tcx.tys.i32_, tcx.tys.intern_region(RegionKind::ReVar(1))));
+    let moves = gather(&tcx, &mut b);
     generate(&tcx, &b, &moves, &mut i, &vec![vec![]; b.local_decls.len()]);
     let mut regions = compute_regions(&tcx, &test_prog(), &b, i, false);
     assert!(mir_borrowck(&tcx, &test_prog(), &b, &mut regions, &moves).errors.iter().any(|e| e.code() == "E0596"));
 
     // flow-sensitive-invariance.polonius.stderr retains universal region errors.
-    let b = body(&[tcx.tys.unit, tcx.tys.i32_], vec![block(vec![], TerminatorKind::Return)]);
+    let mut b = body(&[tcx.tys.unit, tcx.tys.i32_], vec![block(vec![], TerminatorKind::Return)]);
     let mut i = external_input(&b);
     edge(&mut i, &b, 1, 2, Some(at(0, 0))); edge(&mut i, &b, 2, 1, Some(at(0, 0)));
     let mut regions = compute_regions(&tcx, &test_prog(), &b, i, false);
-    let result = mir_borrowck(&tcx, &test_prog(), &b, &mut regions, &gather(&tcx, &b));
+    let moves = gather(&tcx, &mut b);
+    let result = mir_borrowck(&tcx, &test_prog(), &b, &mut regions, &moves);
     assert!(!result.accepted()); assert_eq!(result.region_errors.len(), 2);
 }
 #[test]
@@ -191,7 +192,7 @@ fn a_borrow_used_on_the_other_branch_still_conflicts() {
     // Keep the first result alive on None as well, after the mutation.
     b.basic_blocks[2].statements[2].kind = assign(0, Operand::Move(p(2)));
     edge(&mut i, &b, 3, 1, Some(at(2, 2)));
-    let moves = gather(&tcx, &b);
+    let moves = gather(&tcx, &mut b);
     generate(&tcx, &b, &moves, &mut i, &vec![vec![]; b.local_decls.len()]);
     let mut regions = compute_regions(&tcx, &test_prog(), &b, i, false);
     let result = mir_borrowck(&tcx, &test_prog(), &b, &mut regions, &moves);
@@ -201,7 +202,7 @@ fn a_borrow_used_on_the_other_branch_still_conflicts() {
 #[test]
 fn backward_edges_reach_earlier_constraints_without_requiring_predecessor_liveness() {
     let tcx = Tcx::new(); let t = tcx.tys.i32_; let r = reference(&tcx, t, false);
-    let b = body(&[tcx.tys.unit, t, r, t], vec![block(vec![assign(3, val(t)), assign(3, val(t)),
+    let mut b = body(&[tcx.tys.unit, t, r, t], vec![block(vec![assign(3, val(t)), assign(3, val(t)),
         borrow(2, p(1), 1, BorrowKind::Shared), assign(1, val(t))], TerminatorKind::Return)]);
     for (direction, rejects) in [(Some(D::Forward), false), (Some(D::Backward), true), (Some(D::Bidirectional), true), (None, true)] {
         let mut i = input(&b, &[vec![at(0, 2)], vec![at(0, 1), at(0, 2)], vec![at(0, 1), at(0, 2), at(0, 3)]]);
@@ -209,7 +210,8 @@ fn backward_edges_reach_earlier_constraints_without_requiring_predecessor_livene
         edge(&mut i, &b, 2, 3, Some(at(0, 0)));
         i.polonius.live_region_variances = vec![None, Some(D::Forward), direction, Some(D::Forward)];
         let regions = compute_regions(&tcx, &test_prog(), &b, i, false);
-        let result = check_polonius(&tcx, &test_prog(), &b, &regions, &gather(&tcx, &b));
+        let moves = gather(&tcx, &mut b);
+        let result = check_polonius(&tcx, &test_prog(), &b, &regions, &moves);
         assert_eq!(result.errors.iter().any(|e| e.code() == "E0506"), rejects, "{direction:?}: {result:?}");
     }
 }
@@ -217,35 +219,39 @@ fn backward_edges_reach_earlier_constraints_without_requiring_predecessor_livene
 #[test]
 fn logical_edges_apply_at_every_point_and_universals_only_flow_forward() {
     let tcx = Tcx::new(); let t = tcx.tys.i32_; let r = reference(&tcx, t, false);
-    let b = body(&[tcx.tys.unit, t, r], vec![block(vec![borrow(2, p(1), 1, BorrowKind::Shared), assign(1, val(t))], TerminatorKind::Return)]);
+    let mut b = body(&[tcx.tys.unit, t, r], vec![block(vec![borrow(2, p(1), 1, BorrowKind::Shared), assign(1, val(t))], TerminatorKind::Return)]);
     let mut i = input(&b, &[vec![at(0, 0)], vec![at(0, 1)]]);
     edge(&mut i, &b, 1, 2, None);
     let regions = compute_regions(&tcx, &test_prog(), &b, i, false);
-    assert_eq!(codes(&check_polonius(&tcx, &test_prog(), &b, &regions, &gather(&tcx, &b))), ["E0506"]);
+    let moves = gather(&tcx, &mut b);
+    assert_eq!(codes(&check_polonius(&tcx, &test_prog(), &b, &regions, &moves)), ["E0506"]);
 
     // Even an explicitly invariant universal must never time-travel from a
     // loan's later issue point to an earlier localized outlives edge.
-    let b = body(&[tcx.tys.unit, t, r, t], vec![block(vec![assign(3, val(t)), borrow(2, p(1), 1, BorrowKind::Shared), assign(1, val(t))], TerminatorKind::Return)]);
+    let mut b = body(&[tcx.tys.unit, t, r, t], vec![block(vec![assign(3, val(t)), borrow(2, p(1), 1, BorrowKind::Shared), assign(1, val(t))], TerminatorKind::Return)]);
     let mut i = input(&b, &[vec![at(0, 1)], vec![at(0, 1), at(0, 2)]]);
     edge(&mut i, &b, 1, 0, Some(at(0, 1)));
     edge(&mut i, &b, 0, 2, Some(at(0, 0)));
     i.polonius.live_region_variances = vec![Some(D::Bidirectional), Some(D::Forward), Some(D::Forward)];
     let regions = compute_regions(&tcx, &test_prog(), &b, i, false);
-    let borrows = crate::borrowck::borrow_set::BorrowSet::build(&tcx, &b, true, &gather(&tcx, &b));
-    let live = regions.polonius.compute_loan_liveness(&tcx, &test_prog(), &b, &gather(&tcx, &b), &regions.locations, &borrows, &regions.regioncx);
+    let moves = gather(&tcx, &mut b);
+    let borrows = crate::borrowck::borrow_set::BorrowSet::build(&tcx, &b, true, &moves);
+    let moves = gather(&tcx, &mut b);
+    let live = regions.polonius.compute_loan_liveness(&tcx, &test_prog(), &b, &moves, &regions.locations, &borrows, &regions.regioncx);
     assert!(!live.live_loans().unwrap().contains(0, 0));
 }
 
 #[test]
 fn issuance_exception_keeps_scanning_until_the_first_dead_successor() {
     let tcx = Tcx::new(); let t = tcx.tys.i32_; let r = reference(&tcx, t, false);
-    let b = body(&[tcx.tys.unit, t, r], vec![block(vec![borrow(2, p(1), 1, BorrowKind::Shared), assign(1, val(t))], TerminatorKind::Return)]);
+    let mut b = body(&[tcx.tys.unit, t, r], vec![block(vec![borrow(2, p(1), 1, BorrowKind::Shared), assign(1, val(t))], TerminatorKind::Return)]);
     let mut i = input(&b, &[vec![]]);
     i.liveness.record_live_loans(crate::borrowck::polonius::LiveLoans::new(LocationMap::new(&b).num_points(), 1));
     let regions = compute_regions(&tcx, &test_prog(), &b, i, false);
     // Killing at issuance would terminate scope precomputation too early:
     // generation then resurrects the loan, leaving no kill for statement 1.
-    assert!(check_with_scopes(&test_prog(), &tcx, &b, &regions, &gather(&tcx, &b)).accepted());
+    let moves = gather(&tcx, &mut b);
+    assert!(check_with_scopes(&test_prog(), &tcx, &b, &regions, &moves).accepted());
 }
 
 #[test]
@@ -256,7 +262,7 @@ fn assignment_and_storage_dead_kills_prevent_live_loans_from_resurrecting() {
         if storage { statements.push(StatementKind::StorageDead(Local(1))); }
         statements.push(assign(1, val(r)));
         statements.push(borrow(3, deref(1), 3, mutable()));
-        let b = body(&[tcx.tys.unit, r, r, r], vec![block(statements, TerminatorKind::Return)]);
+        let mut b = body(&[tcx.tys.unit, r, r, r], vec![block(statements, TerminatorKind::Return)]);
         let mut i = input(&b, &[vec![], vec![], vec![]]);
         // Scope membership alone says live everywhere; overwrites/storage
         // deaths in the existing Borrows analysis must still kill the loan.
@@ -265,7 +271,8 @@ fn assignment_and_storage_dead_kills_prevent_live_loans_from_resurrecting() {
         i.liveness = LivenessValues::new(4, map.num_points());
         for r in 0..4 { i.liveness.add_all_points(r); }
         let regions = compute_regions(&tcx, &test_prog(), &b, i, false);
-        let result = check_polonius(&tcx, &test_prog(), &b, &regions, &gather(&tcx, &b));
+        let moves = gather(&tcx, &mut b);
+        let result = check_polonius(&tcx, &test_prog(), &b, &regions, &moves);
         assert!(!result.errors.iter().any(|e| e.code() == "E0499"), "{result:?}");
     }
 }
@@ -274,7 +281,7 @@ fn assignment_and_storage_dead_kills_prevent_live_loans_from_resurrecting() {
 fn deferred_drop_liveness_is_computed_and_uninitialized_drops_are_skipped() {
     let tcx = Tcx::new();
     for initialized in [false, true] {
-        let b = body(&[tcx.tys.unit, rty(&tcx, 1), rty(&tcx, 3), rty(&tcx, 5)], vec![
+        let mut b = body(&[tcx.tys.unit, rty(&tcx, 1), rty(&tcx, 3), rty(&tcx, 5)], vec![
             block(if initialized { vec![borrow(2, deref(1), 2, mutable())] } else { vec![] }, goto(1)),
             block(vec![borrow(3, deref(1), 4, mutable())], TerminatorKind::Drop {
                 place: p(2), target: BasicBlock(2), unwind: UnwindAction::Continue, replace: false }),
@@ -285,7 +292,7 @@ fn deferred_drop_liveness_is_computed_and_uninitialized_drops_are_skipped() {
         // NLL-boring but Polonius-relevant: force the deferred drop path.
         edge(&mut i, &b, 3, 1, Some(at(2, 0)));
         edge(&mut i, &b, 4, 5, Some(at(1, 0)));
-        let moves = gather(&tcx, &b);
+        let moves = gather(&tcx, &mut b);
         generate(&tcx, &b, &moves, &mut i, &[vec![], vec![], vec![3], vec![]]);
         assert!(i.liveness.point_liveness(3).is_none());
         let regions = compute_regions(&tcx, &test_prog(), &b, i, false);
@@ -300,19 +307,19 @@ fn deferred_drop_liveness_is_computed_and_uninitialized_drops_are_skipped() {
 #[test]
 fn regular_generic_args_are_invariant_and_drop_variance_uses_the_whole_type() {
     let tcx = Tcx::new();
-    let b = body(&[tcx.tys.unit, tcx.tys.i32_, rty(&tcx, 1)], vec![block(vec![assign(2,
+    let mut b = body(&[tcx.tys.unit, tcx.tys.i32_, rty(&tcx, 1)], vec![block(vec![assign(2,
         Operand::Constant(Box::new(ConstOperand { span: Span::default(), user_ty: None,
             const_: Const::Unevaluated { def: DefId(100), args: vec![crate::consts::GenericArg::Type(rty(&tcx, 1))], promoted: None, ty: tcx.tys.i32_ } })))], TerminatorKind::Return)]);
-    let mut i = input(&b, &[vec![]]); let moves = gather(&tcx, &b);
+    let mut i = input(&b, &[vec![]]); let moves = gather(&tcx, &mut b);
     generate(&tcx, &b, &moves, &mut i, &[vec![], vec![], vec![]]);
     assert_eq!(i.polonius.live_region_variances[1], Some(D::Bidirectional));
 
     // #160670: the outer mutable reference makes its inner region invariant,
     // even though dropck's sole live component is just that inner region.
     let nested = tcx.tys.intern(TyKind::Ref(true, rty(&tcx, 2), tcx.tys.intern_region(RegionKind::ReVar(1))));
-    let b = body(&[tcx.tys.unit, nested], vec![block(vec![], TerminatorKind::Drop {
+    let mut b = body(&[tcx.tys.unit, nested], vec![block(vec![], TerminatorKind::Drop {
         place: p(1), target: BasicBlock(1), unwind: UnwindAction::Continue, replace: false }), block(vec![], TerminatorKind::Return)]);
-    let mut i = input(&b, &[vec![], vec![]]); let moves = gather(&tcx, &b);
+    let mut i = input(&b, &[vec![], vec![]]); let moves = gather(&tcx, &mut b);
     generate(&tcx, &b, &moves, &mut i, &[vec![], vec![2]]);
     assert_eq!(i.polonius.live_region_variances[2], Some(D::Bidirectional));
     assert!(i.liveness.is_live_at_point(2, 0));

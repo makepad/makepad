@@ -968,7 +968,7 @@ impl Layouts {
                     }
                     if adt.no_niche {
                         l.niche = None;
-                    } else if adt.valid_start.is_some() || adt.valid_end.is_some() {
+                    } else if adt.valid_start().is_some() || adt.valid_end().is_some() {
                         // `rustc_layout_scalar_valid_range_*`: the range of the struct's scalar
                         if let Some(first) = l.leaves.as_ref().and_then(|v| v.first().copied()) {
                             if first.off == 0 && matches!(first.mem, Mem::Int(..)) {
@@ -981,7 +981,7 @@ impl Layouts {
                                     _ => 8,
                                 };
                                 let m = if bytes >= 16 { u128::MAX } else { (1u128 << (bytes * 8)) - 1 };
-                                l.niche = Niche { off: 0, bytes, start: adt.valid_start.unwrap_or(0) & m, end: adt.valid_end.unwrap_or(m) & m }.some();
+                                l.niche = Niche { off: 0, bytes, start: adt.valid_start().unwrap_or(0) & m, end: adt.valid_end().unwrap_or(m) & m }.some();
                             }
                         }
                     }
@@ -1269,7 +1269,7 @@ impl Layouts {
         let (min, max) = (ds.first().copied().unwrap_or(0), ds.last().copied().unwrap_or(0));
         // rustc_middle discr_range_of_repr; tags an in-place edit pinned keep the integer the
         // running values hold them in
-        let (min_bytes, signed) = match (&adt.tag_pin, adt.repr_int) {
+        let (min_bytes, signed) = match (adt.tag_pin(), adt.repr_int) {
             (Some(pin), _) => (pin.bytes, pin.signed),
             (None, Some(p)) => tcx.tys.int_info(p),
             (None, None) => discr_int(min, max, if adt.repr_c { 4 } else { 1 }),
@@ -1354,13 +1354,13 @@ impl Layouts {
             Some(f) => f.ty,
             None => return false,
         };
-        self.ty_maybe_unsized(lcx, tcx, last, &adt.param_maybe_unsized, depth)
+        self.ty_maybe_unsized(lcx, tcx, last, &adt, depth)
     }
 
-    fn ty_maybe_unsized(&self, lcx: &LayoutCx<'_>, tcx: &Tcx, t: TyId, params: &[bool], depth: u32) -> bool {
+    fn ty_maybe_unsized(&self, lcx: &LayoutCx<'_>, tcx: &Tcx, t: TyId, params: &crate::tcx::AdtT, depth: u32) -> bool {
         match tcx.tys.kind(t).clone() {
             TyKind::Foreign(_) | TyKind::Str | TyKind::Slice(_) | TyKind::Dyn(..) => true,
-            TyKind::Param(i) => params.get(i as usize).copied().unwrap_or(false),
+            TyKind::Param(i) => params.param_is_maybe_unsized(i as usize),
             TyKind::Tuple(v) => match tcx.tys.list(v).last() {
                 Some(l) => self.ty_maybe_unsized(lcx, tcx, *l, params, depth + 1),
                 None => false,
@@ -1376,7 +1376,7 @@ impl Layouts {
                 };
                 match tcx.tys.kind(lt).clone() {
                     TyKind::Param(j) => {
-                        adt2.param_maybe_unsized.get(j as usize).copied().unwrap_or(false)
+                        adt2.param_is_maybe_unsized(j as usize)
                             && tcx.tys.list(a2).get(j as usize).map_or(false, |x| self.ty_maybe_unsized(lcx, tcx, *x, params, depth + 1))
                     }
                     _ => {

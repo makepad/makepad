@@ -2,9 +2,10 @@
 //! builds use, the install, and the environment such a build runs in.
 //!
 //! Windows has two toolchains: Rust's GNU one, which the application already has, and Microsoft's
-//! (the MSVC Rust, the Build Tools and the Windows SDK), which CUDA's compiler needs. A build with
-//! MSVC and the toolkit gets the GPU kernels. On Linux an NVIDIA driver and a toolkit already on the
-//! machine give a build CUDA, with nothing to choose; on macOS there is no CUDA.
+//! (the MSVC Rust, the Build Tools and the Windows SDK), which a build with CUDA uses here. A build
+//! with MSVC and NVIDIA's cuBLAS installed gets the GPU kernels: no compiler of NVIDIA's takes
+//! part, and the app loads cuBLAS when it runs. On Linux an NVIDIA driver alone gives a build CUDA,
+//! with nothing to choose; on macOS there is no CUDA.
 use crate::{cuda, exe, jobs, msvc, plain_paths, remove_inside, remove_marker, rustc};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -63,30 +64,10 @@ pub struct Build {
     pub target: &'static str,
     /// The build asks for the GPU kernels: apps get `LOCAL_AI_FEATURES`.
     pub local_ai: bool,
-    /// The kernels failing is an error the build recovers from (`without_cuda`).
-    pub require_cuda: bool,
-    /// The toolkit's runtime DLLs, which belong beside the built executable.
+    /// The folder of cuBLAS's two DLLs, which belong beside the built executable.
     pub cuda_runtime: Option<PathBuf>,
     /// Names the compiler and CUDA on or off: part of a build's identity.
     pub stamp: String,
-}
-impl Build {
-    /// This build with the GPU kernels off: what is left when they do not compile here.
-    pub fn without_cuda(&self) -> Build {
-        let mut build = self.clone();
-        for (key, value) in &mut build.vars {
-            match key.as_str() {
-                "MAKEPAD_GGML_NO_CUDA" => *value = "1".into(),
-                "MAKEPAD_GGML_REQUIRE_CUDA" => *value = "0".into(),
-                _ => {}
-            }
-        }
-        build.local_ai = false;
-        build.require_cuda = false;
-        build.cuda_runtime = None;
-        build.stamp = build.stamp.replace(" cuda", " cpu");
-        build
-    }
 }
 
 /// What a failed check asks to install again.
@@ -146,15 +127,6 @@ impl Folder {
             rust: field("rust", self.rust(&version).join("bin").join(exe("rustc")).is_file()),
             cuda: field("cuda", cuda::ready(&self.cuda())),
         }
-    }
-
-    /// Why the GPU kernels were given up on here, when they were: builds in this folder then stay
-    /// CPU-only, so their flags and target stay the same. Installing again tries them again.
-    pub fn kernels_failed(&self) -> Option<String> {
-        cuda::kernels_failed(&self.root)
-    }
-    pub fn record_kernels_failed(&self, reason: &str) -> Result<(), String> {
-        write_replacing(&self.root.join(cuda::KERNELS_FAILED_FILE), &format!("{reason}\nDelete this file to try CUDA again"))
     }
 
     /// The licenses accepted in this folder, by id.
@@ -239,7 +211,6 @@ impl Folder {
         };
         write_replacing(&self.root.join("verified"), &verified)?;
         crate::progress::deliver(jobs::finished(CHECK, jobs::DONE, ""));
-        let _ = fs::remove_file(self.root.join(cuda::KERNELS_FAILED_FILE));
         Ok(())
     }
 
@@ -261,10 +232,10 @@ impl Folder {
     }
 
     /// Runs what was installed the way a build will, in `check/`: Rust links a program against the
-    /// SDK's libraries and it runs, the C++ compiler compiles against the SDK's headers, and nvcc
-    /// compiles a kernel through that compiler. Returns the record of what was proved. `suspects`
-    /// says as it goes what a failure of the step at hand shows to be broken: nothing while it only
-    /// prepares its own folder.
+    /// SDK's libraries and it runs, the C++ compiler compiles against the SDK's headers, and both
+    /// of cuBLAS's libraries are where an app's build takes them from. Returns the record of what
+    /// was proved. `suspects` says as it goes what a failure of the step at hand shows to be
+    /// broken: nothing while it only prepares its own folder.
     fn verify(&self, rust_version: &str, with_cuda: bool, stopped: &dyn Fn() -> bool, suspects: &mut &'static [Part]) -> Result<String, String> {
         let dir = self.root.join("check");
         remove_inside(&self.root, &dir)?;
@@ -272,7 +243,6 @@ impl Folder {
         let write = |name: &str, text: &str| fs::write(dir.join(name), text).map_err(|e| e.to_string());
         write("check.rs", "fn main() { println!(\"linked and running\"); }\n")?;
         write("check.c", "#include <windows.h>\n#include <stdio.h>\nint main(void) { printf(\"%lu\", GetCurrentProcessId()); return 0; }\n")?;
-        write("check.cu", "__global__ void check(int* a) { a[0] = 1; }\n")?;
         *suspects = &[Part::Rust];
         let linker = self.rust_linker(rust_version)?;
         *suspects = &[Part::Msvc];
@@ -315,10 +285,10 @@ impl Folder {
             latest_dir(&msvc.join("Windows Kits/10/Include"))?.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or("The Windows SDK has no version")?,
         );
         if with_cuda {
-            step(2, "nvcc with the C++ compiler");
-            // The C++ compiler it goes through has just been proved.
+            step(2, "NVIDIA's cuBLAS libraries");
+            // Nothing of NVIDIA's runs in a build: the two libraries being there is all it needs.
             *suspects = &[Part::Cuda];
-            run("nvcc", Command::new(self.cuda().join("bin").join(exe("nvcc"))).args(["-std=c++17", "-Xcompiler", "/EHsc", "-Xcompiler", "/MD", "-c", "check.cu", "-o", "check.obj", "-ccbin"]).arg(plain_paths(&bin.to_string_lossy())))?;
+            cuda::runtime_dir(&self.cuda()).ok_or("NVIDIA CUDA is missing cuBLAS (cublas64 and cublasLt64)")?;
             record.push_str(&format!("cuda {}\n", cuda::CUDA_VERSION));
         }
         Ok(record)
@@ -329,7 +299,7 @@ impl Folder {
         if cfg!(windows) {
             return match self.chain() {
                 Chain::Gnu => Ok(Build {
-                    vars: vec![("MAKEPAD_GGML_NO_CUDA".into(), "1".into()), ("MAKEPAD_GGML_REQUIRE_CUDA".into(), "0".into())],
+                    vars: vec![("MAKEPAD_GGML_NO_CUDA".into(), "1".into())],
                     target: "install-target",
                     stamp: "gnu cpu".into(),
                     ..Build::default()
@@ -342,7 +312,7 @@ impl Folder {
                     if installed.rust.as_deref() != Some(rust_version) {
                         return Err(format!("MSVC here has Rust {}, and apps now need Rust {rust_version}. Install it again in Settings, or choose GNU there.", installed.rust.unwrap_or_default()));
                     }
-                    let kernels = installed.cuda.is_some() && cuda::gpu_present() && self.kernels_failed().is_none();
+                    let kernels = installed.cuda.is_some() && cuda::gpu_present();
                     let rust = self.rust(rust_version);
                     Ok(Build {
                         rust_bin: Some(rust.join("bin")),
@@ -351,52 +321,22 @@ impl Folder {
                         rustflags: "-C linker-flavor=lld-link -C target-feature=+crt-static".into(),
                         target: "install-target-msvc",
                         local_ai: kernels,
-                        require_cuda: kernels,
-                        cuda_runtime: kernels.then(|| self.cuda().join("bin").join("x64")),
+                        cuda_runtime: if kernels { cuda::runtime_dir(&self.cuda()) } else { None },
                         stamp: format!("msvc {}", if kernels { "cuda" } else { "cpu" }),
                     })
                 }
             };
         }
         if cfg!(target_os = "linux") {
-            return Ok(match linux_cuda() {
-                Some(toolkit) => {
-                    let root = toolkit.root.to_string_lossy().into_owned();
-                    let mut library = toolkit.lib.as_os_str().to_owned();
-                    if let Some(inherited) = std::env::var_os("LD_LIBRARY_PATH").filter(|v| !v.is_empty()) {
-                        library.push(":");
-                        library.push(inherited);
-                    }
-                    Build {
-                        vars: vec![
-                            ("CUDA_PATH".into(), root.clone()),
-                            ("CUDA_HOME".into(), root.clone()),
-                            ("MAKEPAD_CUDA_ROOT".into(), root.clone()),
-                            ("CUDACXX".into(), format!("{root}/bin/nvcc")),
-                            ("MAKEPAD_GGML_NO_CUDA".into(), "0".into()),
-                            ("MAKEPAD_GGML_REQUIRE_CUDA".into(), "0".into()),
-                            ("LD_LIBRARY_PATH".into(), library.to_string_lossy().into_owned()),
-                        ],
-                        path: vec![toolkit.root.join("bin")],
-                        target: "install-target",
-                        local_ai: true,
-                        stamp: "linux cuda".into(),
-                        ..Build::default()
-                    }
-                }
-                None => Build {
-                    vars: vec![
-                        ("CUDA_PATH".into(), String::new()),
-                        ("CUDA_HOME".into(), String::new()),
-                        ("CUDACXX".into(), String::new()),
-                        ("MAKEPAD_CUDA_ROOT".into(), String::new()),
-                        ("MAKEPAD_GGML_NO_CUDA".into(), "1".into()),
-                        ("MAKEPAD_GGML_REQUIRE_CUDA".into(), "0".into()),
-                    ],
-                    target: "install-target",
-                    stamp: "linux cpu".into(),
-                    ..Build::default()
-                },
+            // A driver alone turns CUDA on: the build reads no CUDA file, and the app looks for
+            // cuBLAS when it runs (`linux_cuda` only says whether it will find it).
+            let cuda = linux_driver();
+            return Ok(Build {
+                vars: vec![("MAKEPAD_GGML_NO_CUDA".into(), if cuda { "0" } else { "1" }.into())],
+                target: "install-target",
+                local_ai: cuda,
+                stamp: format!("linux {}", if cuda { "cuda" } else { "cpu" }),
+                ..Build::default()
             });
         }
         Ok(Build { target: "install-target", stamp: "macos".into(), ..Build::default() })
@@ -409,8 +349,8 @@ impl Folder {
         let system = system_root();
         let mut path = vec![self.rust(rust_version).join("bin")];
         if with_cuda {
-            // CUDA 13 keeps its runtime DLLs (cudart, cuBLAS, cuBLASLt) in bin\x64: without it on
-            // PATH a program stops with "cublas64_13.dll was not found".
+            // cuBLAS and cuBLASLt are in bin\x64 (CUDA 13) or bin: on PATH, a program the build
+            // runs finds them by name.
             path.extend([self.cuda().join("bin"), self.cuda().join("bin").join("x64")]);
         }
         path.extend([bin, system.join("System32"), system]);
@@ -421,14 +361,13 @@ impl Folder {
         let linker = self.rust(rust_version).join("lib/rustlib").join(MSVC_TRIPLE).join("bin").join(exe("rust-lld"));
         if linker.is_file() { Ok(linker) } else { Err("The MSVC Rust is missing its bundled linker".into()) }
     }
-    /// The environment of a build with Microsoft's tools and this folder's Rust, and the toolkit
-    /// when `with_cuda`. Its paths are plain: cl.exe does not take the verbatim `\\?\` prefix (with
-    /// it in INCLUDE, nvcc's host compiler cannot open crtdefs.h and every kernel fails).
+    /// The environment of a build with Microsoft's tools and this folder's Rust, and cuBLAS's
+    /// folder when `with_cuda`. Its paths are plain: cl.exe does not take the verbatim `\\?\` prefix
+    /// (with it in INCLUDE it cannot open crtdefs.h).
     fn msvc_vars(&self, rust_version: &str, with_cuda: bool) -> Result<Vec<(String, String)>, String> {
         let rust = self.rust(rust_version);
         let linker = self.rust_linker(rust_version)?;
         let msvc = self.msvc();
-        let bin = msvc::msvc_bin_dir(&msvc).ok_or("Install Microsoft's Build Tools and the Windows SDK first")?;
         let tools = msvc::msvc_root_tools(&msvc).ok_or("Microsoft's Build Tools are incomplete")?;
         let kits = msvc.join("Windows Kits/10");
         let (include, lib) = (latest_dir(&kits.join("Include"))?, latest_dir(&kits.join("Lib"))?);
@@ -439,14 +378,14 @@ impl Folder {
             ("RUSTC".to_owned(), rust.join("bin").join(exe("rustc"))),
             ("CARGO".to_owned(), rust.join("bin").join(exe("cargo"))),
             ("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER".to_owned(), linker),
-            ("NVCC_CCBIN".to_owned(), bin),
             ("SystemRoot".to_owned(), system_root()),
         ];
-        let toolkit = self.cuda();
+        let cuda_dir = self.cuda();
         if with_cuda {
-            // The only toolkit a build may link: this folder's own.
-            vars.push(("CUDA_PATH".to_owned(), toolkit.clone()));
-            vars.push(("MAKEPAD_CUDA_ROOT".to_owned(), toolkit.clone()));
+            // A program the build runs looks for cuBLAS in this folder's install, not in another
+            // one on the machine.
+            vars.push(("CUDA_PATH".to_owned(), cuda_dir.clone()));
+            vars.push(("MAKEPAD_CUDA_ROOT".to_owned(), cuda_dir.clone()));
         }
         let joined = |paths: Vec<PathBuf>| -> Result<String, String> {
             Ok(std::env::join_paths(paths).map_err(|e| e.to_string())?.to_string_lossy().into_owned())
@@ -456,9 +395,7 @@ impl Folder {
             ("INCLUDE".to_owned(), joined(includes)?),
             ("LIB".to_owned(), joined(libs)?),
             ("MAKEPAD_GGML_NO_CUDA".to_owned(), if with_cuda { "0" } else { "1" }.to_owned()),
-            ("MAKEPAD_GGML_REQUIRE_CUDA".to_owned(), if with_cuda { "1" } else { "0" }.to_owned()),
             ("CUDA_HOME".to_owned(), String::new()),
-            ("CUDACXX".to_owned(), String::new()),
         ]);
         if !with_cuda {
             out.push(("CUDA_PATH".to_owned(), String::new()));
@@ -514,18 +451,6 @@ fn latest_dir(parent: &Path) -> Result<PathBuf, String> {
     dirs.pop().ok_or_else(|| format!("Nothing in {}", parent.display()))
 }
 
-/// Why a build failed, when the reason is the CUDA kernels: nvcc's own words, from its log.
-pub fn cuda_kernels_failure(log: &Path) -> Option<String> {
-    let text = fs::read(log).ok()?;
-    let text = String::from_utf8_lossy(&text);
-    text.lines().find(|line| line.contains("MAKEPAD_GGML_REQUIRE_CUDA=1, but the CUDA backend build failed"))?;
-    let diagnostic = text
-        .lines()
-        .find(|line| line.contains("nvcc:") && (line.contains("error") || line.contains("fatal")))
-        .map(|line| line.split("nvcc:").nth(1).unwrap_or(line).trim().to_owned());
-    Some(plain_paths(&diagnostic.unwrap_or_else(|| "nvcc failed".into())).chars().take(200).collect())
-}
-
 /// Whether a Cargo manifest's `[features]` table declares `feature` (a `feature = ...` line in it).
 pub fn declares_feature(manifest: &str, feature: &str) -> bool {
     let mut in_features = false;
@@ -539,14 +464,14 @@ pub fn declares_feature(manifest: &str, feature: &str) -> bool {
     false
 }
 
-/// Puts the toolkit's runtime DLLs beside a built executable: Windows looks for DLLs there and on
-/// PATH, not in this folder. Hard links (no second copy of the 435 MB cuBLASLt), copies where a
-/// link is refused.
+/// Puts cuBLAS's two DLLs beside a built executable, the first place the app looks for them when
+/// it runs. Nothing else in `runtime` goes along. Hard links (no second copy of the 435 MB
+/// cuBLASLt), copies where a link is refused.
 pub fn publish_cuda_runtime(runtime: &Path, beside: &Path) -> Result<(), String> {
     let entries = fs::read_dir(runtime).map_err(|e| format!("{}: {e}", runtime.display()))?;
     for entry in entries.flatten() {
         let from = entry.path();
-        if from.extension().is_none_or(|e| !e.eq_ignore_ascii_case("dll")) {
+        if !cuda::runtime_dll(&entry.file_name().to_string_lossy()) {
             continue;
         }
         let to = beside.join(entry.file_name());
@@ -567,7 +492,7 @@ pub fn linux_driver() -> bool {
     Path::new("/proc/driver/nvidia/version").exists() || on_path("nvidia-smi").is_some()
 }
 
-/// A CUDA toolkit on a Linux machine.
+/// NVIDIA's cuBLAS on a Linux machine: the root it is under and the folder of its two libraries.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LinuxCuda {
     pub root: PathBuf,
@@ -575,9 +500,10 @@ pub struct LinuxCuda {
     pub version: Option<String>,
 }
 
-/// An NVIDIA driver and a toolkit with nvcc and libcudart (the test libs/ai/cuda/build.rs makes of
-/// MAKEPAD_CUDA_ROOT), from CUDA_HOME, CUDA_PATH, /usr/local/cuda, /usr/local/cuda-*, /opt/cuda or
-/// the nvcc on PATH. Nothing is installed: a Linux machine gets its toolkit from its distribution.
+/// An NVIDIA driver, and cuBLAS under CUDA_HOME, CUDA_PATH, /usr/local/cuda, /usr/local/cuda-* or
+/// /opt/cuda. It only says what the person reads: a build has CUDA with the driver alone, and the
+/// app looks for cuBLAS itself when it runs. Nothing is installed: a Linux machine gets cuBLAS
+/// from its distribution.
 pub fn linux_cuda() -> Option<LinuxCuda> {
     if !linux_driver() {
         return None;
@@ -588,26 +514,20 @@ pub fn linux_cuda() -> Option<LinuxCuda> {
     versioned.sort();
     roots.extend(versioned);
     roots.push(PathBuf::from("/opt/cuda"));
-    if let Some(nvcc) = on_path("nvcc") {
-        if let Some(root) = nvcc.parent().and_then(Path::parent) {
-            roots.push(root.to_path_buf());
-        }
-    }
-    roots.into_iter().find_map(|root| linux_toolkit(root))
+    roots.into_iter().find_map(linux_cublas)
 }
 
-fn linux_toolkit(root: PathBuf) -> Option<LinuxCuda> {
-    if !root.join("bin/nvcc").is_file() {
-        return None;
-    }
+/// `root` when one of its library folders holds both `libcublas.so*` and `libcublasLt.so*`.
+fn linux_cublas(root: PathBuf) -> Option<LinuxCuda> {
     let lib = ["lib64", "targets/x86_64-linux/lib", "lib"].iter().map(|l| root.join(l)).find(|dir| {
-        fs::read_dir(dir).into_iter().flatten().flatten().any(|e| e.file_name().to_string_lossy().starts_with("libcudart.so"))
+        let names: Vec<String> = fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        ["libcublas.so", "libcublasLt.so"].iter().all(|library| names.iter().any(|n| n.starts_with(library)))
     })?;
     let version = fs::read_to_string(root.join("version.json")).ok().and_then(|text| cuda_version_of(&text));
     Some(LinuxCuda { root, lib, version })
 }
 
-/// The toolkit's version in its `version.json`: `{"cuda": {"version": "13.2.2"}, ...}`.
+/// CUDA's version in the root's `version.json`: `{"cuda": {"version": "13.2.2"}, ...}`.
 fn cuda_version_of(text: &str) -> Option<String> {
     let value = makepad_strict_json::parse(text.as_bytes()).ok()?;
     value.get("cuda")?.get("version")?.as_str().map(str::to_owned)
@@ -722,9 +642,9 @@ mod tests {
         let msvc = temp.0.join("msvc/VC/Tools/MSVC/14.44/bin/Hostx64/x64");
         fs::create_dir_all(&msvc).unwrap();
         fs::write(msvc.join("cl.exe"), "").unwrap();
-        let nvcc = temp.0.join("cuda/bin");
-        fs::create_dir_all(&nvcc).unwrap();
-        fs::write(nvcc.join(exe("nvcc")), "").unwrap();
+        let cublas = temp.0.join("cuda/bin/x64");
+        fs::create_dir_all(&cublas).unwrap();
+        fs::write(cublas.join("cublas64_13.dll"), "").unwrap();
         assert_eq!(folder.installed(), Installed::default(), "the files of a stopped install");
         assert!(!msvc::ready(&temp.0.join("msvc")) && !cuda::ready(&temp.0.join("cuda")));
         // everything unpacked, the check not passed
@@ -802,31 +722,30 @@ mod tests {
     }
 
     #[test]
-    fn a_build_without_cuda_names_itself_so_and_asks_for_no_kernels() {
-        let build = Build {
-            vars: vec![("MAKEPAD_GGML_NO_CUDA".into(), "0".into()), ("MAKEPAD_GGML_REQUIRE_CUDA".into(), "1".into()), ("LIB".into(), "x".into())],
-            local_ai: true,
-            require_cuda: true,
-            cuda_runtime: Some(PathBuf::from("x")),
-            stamp: "msvc cuda".into(),
-            ..Build::default()
-        };
-        let cpu = build.without_cuda();
-        assert_eq!(cpu.stamp, "msvc cpu");
-        assert!(!cpu.local_ai && !cpu.require_cuda && cpu.cuda_runtime.is_none());
-        assert_eq!(cpu.vars, vec![("MAKEPAD_GGML_NO_CUDA".to_owned(), "1".to_owned()), ("MAKEPAD_GGML_REQUIRE_CUDA".to_owned(), "0".to_owned()), ("LIB".to_owned(), "x".to_owned())]);
-    }
-
-    #[test]
-    fn the_kernel_failure_reason_comes_from_nvcc() {
-        let temp = Temp::new("kernels");
-        let log = temp.0.join("log");
-        fs::write(&log, "  Compiling x\nnothing about kernels\n").unwrap();
-        assert_eq!(cuda_kernels_failure(&log), None, "another failure");
-        fs::write(&log, "MAKEPAD_GGML_REQUIRE_CUDA=1, but the CUDA backend build failed: x\nkernels: nvcc: fatal error: no input\n").unwrap();
-        assert_eq!(cuda_kernels_failure(&log).as_deref(), Some("fatal error: no input"));
-        fs::write(&log, "MAKEPAD_GGML_REQUIRE_CUDA=1, but the CUDA backend build failed: x\n").unwrap();
-        assert_eq!(cuda_kernels_failure(&log).as_deref(), Some("nvcc failed"));
+    fn the_cuda_runtime_is_both_cublas_libraries_and_only_they_go_beside_an_app() {
+        let temp = Temp::new("runtime");
+        let (cuda_dir, beside) = (temp.0.join("cuda"), temp.0.join("app"));
+        let x64 = cuda_dir.join("bin/x64");
+        fs::create_dir_all(&x64).unwrap();
+        fs::create_dir_all(&beside).unwrap();
+        fs::write(x64.join("cublas64_13.dll"), "blas").unwrap();
+        assert_eq!(cuda::runtime_dir(&cuda_dir), None, "one library of the two");
+        fs::write(x64.join("cublasLt64_13.dll"), "lt").unwrap();
+        assert_eq!(cuda::runtime_dir(&cuda_dir), Some(x64.clone()), "CUDA 13's layout");
+        // What an install made before this one also left there is not an app's to carry.
+        fs::write(x64.join("cudart64_13.dll"), "rt").unwrap();
+        fs::write(x64.join("nvblas64_13.dll"), "nv").unwrap();
+        publish_cuda_runtime(&x64, &beside).unwrap();
+        let mut published: Vec<String> = fs::read_dir(&beside).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        published.sort();
+        assert_eq!(published, ["cublas64_13.dll", "cublasLt64_13.dll"], "only cuBLAS and cuBLASLt are published");
+        // The layout without x64: both libraries straight in bin.
+        let flat = temp.0.join("flat");
+        fs::create_dir_all(flat.join("bin")).unwrap();
+        fs::write(flat.join("bin/cublasLt64_12.dll"), "").unwrap();
+        assert_eq!(cuda::runtime_dir(&flat), None, "one library of the two, in bin");
+        fs::write(flat.join("bin/cublas64_12.dll"), "").unwrap();
+        assert_eq!(cuda::runtime_dir(&flat), Some(flat.join("bin")), "the flat layout");
     }
 
     #[test]
@@ -838,16 +757,18 @@ mod tests {
     }
 
     #[test]
-    fn a_toolkit_needs_nvcc_and_its_runtime_and_says_its_version() {
+    fn a_linux_cublas_needs_both_libraries_and_says_its_version() {
+        // No compiler and no CUDA runtime in it: cuBLAS's two libraries are all that counts.
         let temp = Temp::new("linux");
         let root = temp.0.join("cuda");
-        fs::create_dir_all(root.join("bin")).unwrap();
-        fs::write(root.join("bin/nvcc"), "").unwrap();
-        assert_eq!(linux_toolkit(root.clone()), None, "no runtime");
         fs::create_dir_all(root.join("lib64")).unwrap();
-        fs::write(root.join("lib64/libcudart.so.13"), "").unwrap();
+        assert_eq!(linux_cublas(root.clone()), None, "no library");
+        fs::write(root.join("lib64/libcublas.so.13"), "").unwrap();
+        assert_eq!(linux_cublas(root.clone()), None, "cuBLAS without cuBLASLt");
+        fs::write(root.join("lib64/libcublasLt.so.13"), "").unwrap();
+        let found = linux_cublas(root.clone()).unwrap();
+        assert_eq!((found.lib, found.version.as_deref()), (root.join("lib64"), None), "both, and no version file");
         fs::write(root.join("version.json"), "{\"cuda\":{\"name\":\"CUDA SDK\",\"version\":\"13.2.2\"}}").unwrap();
-        let found = linux_toolkit(root.clone()).unwrap();
-        assert_eq!((found.lib, found.version.as_deref()), (root.join("lib64"), Some("13.2.2")));
+        assert_eq!(linux_cublas(root.clone()).unwrap().version.as_deref(), Some("13.2.2"));
     }
 }

@@ -1,0 +1,257 @@
+// Each 64-value NVFP4 block is four E4M3 scales and eight packed words.
+let Helpers = {
+    // PRMT's top selector bit requests sign replication. Strip it for
+    // table lookup, then select the positive or negative table separately.
+    decode: fn(q: u32) -> vec2u {
+        let select = 839922192u | ((q & 2290649224u) >> 1)
+        let idx = q & 2004318071u
+        let lo = byte_perm(byte_perm(50462976u, 201852420u, idx),
+                           byte_perm(4261347072u, 4109957884u, idx), select)
+        let hi = byte_perm(byte_perm(50462976u, 201852420u, idx >> 16),
+                           byte_perm(4261347072u, 4109957884u, idx >> 16), select >> 16)
+        return vec2u(byte_perm(lo, hi, 25632u), byte_perm(lo, hi, 30001u))
+    }
+    scale: fn(byte) {
+        let v = unpack_f8e4m3x2(byte).x
+        if isnan(v) { return 0.0 }
+        return v
+    }
+}
+let Gather = Helpers{
+    workgroup_size: 32
+    weights: shader.buffer(u32)
+    indices: shader.buffer(u32)
+    output: shader.buffer_rw(f32)
+    row_index: shader.uniform(u32)
+    blocks_per_row: shader.uniform(u32)
+    out_stride: shader.uniform(u32)
+    main: fn() {
+        var row = self.row_index
+        var slot = u32(0)
+        if self.batched == 1 { slot = group_id().y }
+        if self.device_index == 1 { row = self.indices[slot] }
+        let block = (u64(row)*u64(self.blocks_per_row) + u64(group_id().x))*u64(9)
+        let lane = local_id().x
+        let sub = lane >> 3
+        let j = lane & 7
+        let d = self.scale((self.weights[block] >> (8*sub)) & 255)
+        let w = self.weights[block + u64(1 + 2*sub + (j >> 2))] >> (8*(j & 3))
+        var v = unpack_f4e2m1x2(w)
+        // The signed-int codebook represents both zero nibbles by integer zero.
+        if (w & 7) == 0 { v.x = 0.0 }
+        if (w & 112) == 0 { v.y = 0.0 }
+        let at = u64(slot)*u64(self.out_stride) + u64(group_id().x)*u64(64) + u64(16*sub+j)
+        self.output[at] = d*v.x
+        self.output[at + u64(8)] = d*v.y
+    }
+}
+let Dot = Helpers{
+    workgroup_size: 32
+    workgroup_size_y: 4
+    min_blocks_per_sm: 1
+    batched: 0
+    input: shader.buffer(u32)
+    weights: shader.buffer(u32)
+    output: shader.buffer_rw(f32)
+    blocks: shader.uniform(u32)
+    out_rows: shader.uniform(u32)
+    input_scale: shader.uniform(f32)
+    input_row: fn() {
+        if self.batched == 1 { return group_id().y }
+        return u32(0)
+    }
+    finish: fn(sum, plane, row, scale) {
+        let lane = local_id().x
+        var v = sum
+        if local_id().y > 0 { self.partial[plane*96 + (local_id().y-1)*32 + lane] = sum }
+        barrier()
+        if local_id().y == 0 {
+            v += self.partial[plane*96 + lane]
+            v += self.partial[plane*96 + lane + 32]
+            v += self.partial[plane*96 + lane + 64]
+            v += subgroup_shuffle_xor(v, 16)
+            v += subgroup_shuffle_xor(v, 8)
+            v += subgroup_shuffle_xor(v, 4)
+            v += subgroup_shuffle_xor(v, 2)
+            v += subgroup_shuffle_xor(v, 1)
+            if lane == 0 && row < self.out_rows {
+                self.output[u64(self.input_row())*u64(self.out_rows) + u64(row)] = v*scale
+            }
+        }
+    }
+    scales2: fn(w, half_block) {
+        let v = unpack_f8e4m3x2(w >> (16*half_block))
+        var x = v.x
+        var y = v.y
+        if isnan(x) { x = 0.0 }
+        if isnan(y) { y = 0.0 }
+        return vec2f(x,y)*0.5
+    }
+    decode_words: fn(lo, hi) {
+        let a = self.decode(lo)
+        let b = self.decode(hi)
+        return vec4u(a.x, b.x, a.y, b.y)
+    }
+    dot: fn(x, y) {
+        var sum = dot4_i8(x.x, y.x)
+        sum += dot4_i8(x.z, y.z)
+        sum += dot4_i8(x.y, y.y)
+        sum += dot4_i8(x.w, y.w)
+        return float(sum)
+    }
+    weight_dot: fn(base, half_block, y0, y1, dy) {
+        let at = base+u64(1+4*half_block)
+        let sw = self.weights[base]
+        let q0 = self.weights[at]
+        let q1 = self.weights[at+u64(1)]
+        let q2 = self.weights[at+u64(2)]
+        let q3 = self.weights[at+u64(3)]
+        let ds = self.scales2(sw, half_block)*dy
+        let a = self.decode_words(q0,q1)
+        let b = self.decode_words(q2,q3)
+        return self.dot(a,y0)*ds.x + self.dot(b,y1)*ds.y
+    }
+}
+let FpDot = Dot{
+    main: fn() {
+        let row = group_id().x*u32(self.rpb)
+        let stride = u64(self.blocks)*u64(9)
+        let xb = u64(row)*stride
+        let yb = u64(self.input_row())*stride
+        let tid = local_id().y*32+local_id().x
+        let half_block = tid & 1
+        var b = tid >> 1
+        var sums = self.initial()
+        while b < self.blocks {
+            let at = yb+u64(b)*u64(9)
+            let offset = at+u64(1+4*half_block)
+            let sw = self.input[at]
+            let q0 = self.input[offset]
+            let q1 = self.input[offset+u64(1)]
+            let q2 = self.input[offset+u64(2)]
+            let q3 = self.input[offset+u64(3)]
+            let dy = self.scales2(sw,half_block)
+            let y0 = self.decode_words(q0,q1)
+            let y1 = self.decode_words(q2,q3)
+            sums += self.products(xb+u64(b)*u64(9),stride,row,half_block,y0,y1,dy)
+            b += 64
+        }
+        self.write_rows(sums,row)
+    }
+}
+let OneRow = FpDot{
+    rpb: 1
+    partial: shader.workgroup(f32, 96)
+    initial: fn() { return 0.0 }
+    products: fn(at,stride,row,h,y0,y1,dy) { return self.weight_dot(at,h,y0,y1,dy) }
+    write_rows: fn(sum,row) { self.finish(sum,0u,row,self.input_scale) }
+}
+let FourRows = FpDot{
+    rpb: 4
+    partial4: shader.workgroup(vec4f, 96)
+    initial: fn() { return vec4f(0.0) }
+    products: fn(at,stride,row,h,y0,y1,dy) {
+        var v = vec4f(0.0)
+        v.x = self.weight_dot(at,h,y0,y1,dy)
+        if row+1 < self.out_rows { v.y = self.weight_dot(at+stride,h,y0,y1,dy) }
+        if row+2 < self.out_rows { v.z = self.weight_dot(at+stride*u64(2),h,y0,y1,dy) }
+        if row+3 < self.out_rows { v.w = self.weight_dot(at+stride*u64(3),h,y0,y1,dy) }
+        return v
+    }
+    write_rows: fn(sums,row) {
+        let warp = local_id().y
+        let lane = local_id().x
+        if warp != 0 { self.partial4[(warp-1)*32+lane] = sums }
+        barrier()
+        if warp == 0 {
+            var v = sums + self.partial4[lane] + self.partial4[lane+32] + self.partial4[lane+64]
+            v += subgroup_shuffle_xor(v, 16)
+            v += subgroup_shuffle_xor(v, 8)
+            v += subgroup_shuffle_xor(v, 4)
+            v += subgroup_shuffle_xor(v, 2)
+            v += subgroup_shuffle_xor(v, 1)
+            if lane == 0 {
+                v *= self.input_scale
+                self.output[row] = v.x
+                if row+1 < self.out_rows { self.output[row+1] = v.y }
+                if row+2 < self.out_rows { self.output[row+2] = v.z }
+                if row+3 < self.out_rows { self.output[row+3] = v.w }
+            }
+        }
+    }
+}
+{
+    quantize_nvfp4_f32: Helpers{
+        workgroup_size: 256
+        input: shader.buffer(f32)
+        input4: shader.buffer(vec4f)
+        output: shader.buffer_rw(u32)
+        input_scale: shader.uniform(f32)
+        aligned: shader.uniform(u32)
+        blocks: shader.uniform(u32)
+        main: fn() {
+            let tid = local_id().x
+            let lane = tid & 15
+            let block = group_id().x*16 + (tid >> 4)
+            let i = u64(block)*u64(16)+u64(lane)
+            var x = vec4f(0.0)
+            if block < self.blocks {
+                if self.aligned != 0 { x = self.input4[i] }
+                else {
+                    let at = i*u64(4)
+                    x = vec4f(self.input[at],self.input[at+u64(1)],self.input[at+u64(2)],self.input[at+u64(3)])
+                }
+            }
+            var m = max(max(abs(x.x),abs(x.y)),max(abs(x.z),abs(x.w)))
+            m = max(m, subgroup_shuffle_xor(m, 2))
+            m = max(m, subgroup_shuffle_xor(m, 1))
+            var scale = self.input_scale
+            if scale == 0.0 { scale = 1.0 }
+            let e = pack_f8e4m3x2(vec2f((m/6.0)*(1.0/scale),0.0)) & 255u
+            let d = self.scale(e)*scale
+            var inv = 0.0
+            if d != 0.0 { inv = 1.0/d }
+            let v = abs(x)*inv
+            let lo = pack_f4e2m1x2(v.xy)
+            let hi = pack_f4e2m1x2(v.zw)
+            var q = (lo & 7) | ((lo & 112) << 4) | ((hi & 7) << 16) | ((hi & 112) << 20)
+            if x.x < 0.0 { q |= 8u }
+            if x.y < 0.0 { q |= 2048u }
+            if x.z < 0.0 { q |= 524288u }
+            if x.w < 0.0 { q |= 134217728u }
+            let word = q | (subgroup_shuffle_xor(q,2) << 4)
+            let pair = e | (subgroup_shuffle_xor(e,4) << 8)
+            let scales = pair | (subgroup_shuffle_xor(pair,8) << 16)
+            if block >= self.blocks { return }
+            let base = u64(block)*u64(9)
+            if (lane & 2) == 0 { self.output[base+u64(1+(lane >> 2)*2+(lane & 1))] = word }
+            if lane == 0 { self.output[base] = scales }
+        }
+    }
+    nvfp4_get_row_host: Gather{device_index: 0 batched: 0}
+    nvfp4_get_row_device: Gather{device_index: 1 batched: 0}
+    nvfp4_get_row_batched: Gather{device_index: 1 batched: 1}
+    nvfp4_q8_1_matvec: Dot{
+        partial: shader.workgroup(f32, 96)
+        main: fn() {
+            let row = group_id().x
+            let xbase = u64(row)*u64(self.blocks)*u64(9)
+            let ybase = u64(self.input_row())*u64(self.blocks)*u64(18)
+            let tid = local_id().y*32 + local_id().x
+            var b = tid >> 1
+            var sum = 0.0
+            while b < self.blocks {
+                let x = xbase + u64(b)*u64(9)
+                let y = ybase + u64(b)*u64(18) + u64(9*(tid & 1))
+                let d = unpack_half2(self.input[y]).x
+                let a = vec4u(self.input[y+u64(1)],self.input[y+u64(2)],self.input[y+u64(3)],self.input[y+u64(4)])
+                let c = vec4u(self.input[y+u64(5)],self.input[y+u64(6)],self.input[y+u64(7)],self.input[y+u64(8)])
+                sum += self.weight_dot(x,tid & 1,a,c,vec2f(d,d))
+                b += 64
+            }
+            self.finish(sum, u32(0), row, 1.0)
+        }
+    }
+    nvfp4_nvfp4_matvec_r1: OneRow{}
+    nvfp4_nvfp4_matvec_r4: FourRows{}
+}

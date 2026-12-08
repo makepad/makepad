@@ -18,6 +18,14 @@ pub struct FromWasmA11yActionDone {
     pub result: u32,
 }
 
+/// Bytes for the page that hosts this app, on `channel` (`CxOsOp::SendWebHostBytes`): the
+/// browser host posts them to its `hostBridge`.
+#[derive(FromWasm)]
+pub struct FromWasmHostBytes {
+    pub channel: u32,
+    pub bytes: WasmDataU8,
+}
+
 #[derive(FromWasm)]
 pub struct FromWasmStartTimer {
     pub repeats: bool,
@@ -226,6 +234,11 @@ pub struct FromWasmShowTextIME {
 
 #[derive(FromWasm)]
 pub struct FromWasmHideTextIME {}
+
+#[derive(FromWasm)]
+pub struct FromWasmKeyFocusTakesText {
+    pub takes_text: bool,
+}
 
 #[derive(FromWasm)]
 pub struct FromWasmSetVirtualFileLimits {
@@ -702,6 +715,20 @@ pub struct FromWasmPrepareVideoPlayback {
     pub should_loop: bool,
 }
 
+/// A video (or audio clip) in memory (`VideoSource::InMemory`): the page plays it from a
+/// `blob:` URL of these bytes, revoked when the player is cleaned up. `mime` may be empty
+/// (the browser sniffs the container).
+#[derive(FromWasm)]
+pub struct FromWasmPrepareVideoBytes {
+    pub video_id_lo: u32,
+    pub video_id_hi: u32,
+    pub texture_id: u32,
+    pub mime: String,
+    pub bytes: WasmDataU8,
+    pub autoplay: bool,
+    pub should_loop: bool,
+}
+
 #[derive(FromWasm)]
 pub struct FromWasmBeginVideoPlayback {
     pub video_id_lo: u32,
@@ -744,4 +771,23 @@ pub struct FromWasmSeekVideoPlayback {
 pub struct FromWasmCleanupVideoPlaybackResources {
     pub video_id_lo: u32,
     pub video_id_hi: u32,
+}
+
+// External video frames
+
+/// A picture the page that hosts this app decoded and holds for `slot` (a `VideoFrame` or an
+/// `ImageBitmap`, handed to the WebGL host with `set_external_video_frame`) goes into the
+/// texture, without its pixels passing through the wasm memory. The host closes the picture
+/// and acknowledges it to the page whether the upload worked or not. Nothing is held: nothing
+/// happens.
+#[derive(FromWasm)]
+pub struct FromWasmBindExternalVideoFrame {
+    pub slot: u32,
+    pub texture_id: usize,
+}
+
+/// The picture held for `slot`, if any, is closed and acknowledged without being shown.
+#[derive(FromWasm)]
+pub struct FromWasmReleaseExternalVideoSlot {
+    pub slot: u32,
 }

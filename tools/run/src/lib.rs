@@ -274,50 +274,46 @@ fn provided() {
     ];
     // A type may be spelled in several provided crates. Keep one binary-wide
     // table, including Options mentioned outside the crate that defines X.
+    // One pass over the entries fills every crate's tables (each crate's in entry order).
     let entries = relax_api::entries();
     let mut options = HashMap::new();
-    for e in entries.iter().filter(|e| e.kind == relax_api::OPTION) {
-        let layout: [u64; 6] = e.enum_layout.try_into().expect("an Option layout has six words");
-        options.insert(relax_compiler::provided::norm((e.key)()), layout);
+    // per crate: shims, types, layouts, per-side and shared statics, its entries
+    let mut buckets: Vec<_> = CRATES.iter().map(|_| (HashMap::new(), HashMap::new(), HashMap::new(), std::collections::HashSet::new(), HashMap::new(), Vec::new())).collect();
+    for e in entries {
+        if e.kind == relax_api::OPTION {
+            let layout: [u64; 6] = e.enum_layout.try_into().expect("an Option layout has six words");
+            options.insert(relax_compiler::provided::norm((e.key)()), layout);
+        }
+        let Some(b) = e.module.split("::").next().and_then(|k| CRATES.iter().position(|&c| c == k)) else { continue };
+        let b = &mut buckets[b];
+        b.5.push(e);
+        if e.kind == 0 || e.kind > relax_api::OPTION {
+            continue;
+        }
+        match e.kind {
+            relax_api::OP => {
+                if let Some(f) = e.shim {
+                    b.0.insert(relax_compiler::provided::norm((e.key)()), relax_compiler::provided::Shim { sig: (e.sig)(), slots: e.slots, f });
+                }
+            }
+            relax_api::HANDLE => {
+                b.1.insert(relax_compiler::provided::norm((e.key)()), (e.size, e.align, e.drop, e.offsets, e.enum_layout));
+            }
+            relax_api::PLAIN => {
+                b.2.insert(relax_compiler::provided::norm((e.key)()), (e.size, e.align, e.offsets, e.enum_layout));
+            }
+            relax_api::PER_SIDE => {
+                b.3.insert(relax_compiler::provided::norm((e.key)()));
+            }
+            relax_api::SHARED => {
+                b.4.insert(relax_compiler::provided::norm((e.key)()), ((e.addr.expect("a shared static's address"))(), e.size, e.align));
+            }
+            _ => {}
+        }
     }
     relax_compiler::provided::register_option_layouts(options);
-    for krate in CRATES {
-        let mut shims = HashMap::new();
-        let mut types = HashMap::new();
-        let mut layouts = HashMap::new();
-        let mut per_side = std::collections::HashSet::new();
-        let mut shared = HashMap::new();
-        let mut table = Vec::new();
-        for e in entries {
-            if e.module.split("::").next() != Some(krate) {
-                continue;
-            }
-            table.push(e);
-            if e.kind == 0 || e.kind > relax_api::OPTION {
-                continue;
-            }
-            match e.kind {
-                relax_api::OP => {
-                    if let Some(f) = e.shim {
-                        shims.insert(relax_compiler::provided::norm((e.key)()), relax_compiler::provided::Shim { sig: (e.sig)(), slots: e.slots, f });
-                    }
-                }
-                relax_api::HANDLE => {
-                    types.insert(relax_compiler::provided::norm((e.key)()), (e.size, e.align, e.drop, e.offsets, e.enum_layout));
-                }
-                relax_api::PLAIN => {
-                    layouts.insert(relax_compiler::provided::norm((e.key)()), (e.size, e.align, e.offsets, e.enum_layout));
-                }
-                relax_api::PER_SIDE => {
-                    per_side.insert(relax_compiler::provided::norm((e.key)()));
-                }
-                relax_api::SHARED => {
-                    shared.insert(relax_compiler::provided::norm((e.key)()), ((e.addr.expect("a shared static's address"))(), e.size, e.align));
-                }
-                _ => {}
-            }
-        }
-        relax_compiler::provided::register(krate, shims, types, layouts, per_side, shared, relax_api::last_panic, src(krate), source_manifest(krate), table);
+    for (krate, b) in CRATES.into_iter().zip(buckets) {
+        relax_compiler::provided::register(krate, b.0, b.1, b.2, b.3, b.4, relax_api::last_panic, src(krate), source_manifest(krate), b.5);
     }
 
     // Splash VM registry -> makepad inspect (vm list, script error events)
@@ -388,4 +384,69 @@ fn script_query(req: &relax_compiler::inspect::Req, out: &mut relax_compiler::in
         }
     }
     true
+}
+
+#[cfg(test)]
+mod provided_closure_tests {
+    const ALL_PROVIDED: &[&str] = &[
+        "relax_provided_fixture",
+        "makepad_live_id",
+        "makepad_script",
+        "makepad_script_std",
+        "makepad_script_census",
+        "makepad_script_compute",
+        "makepad_shader",
+        "makepad_cpu_budget",
+        "makepad_tween_script",
+        "makepad_script_audio_aot",
+        "makepad_hal",
+    ];
+
+    fn pkg_name(key: &str) -> &str {
+        key.strip_prefix("host:").unwrap_or(key).split('@').next().unwrap()
+    }
+
+    /// The HAL is built into this binary: a source of the network stack or of makepad-remote in
+    /// its closure makes every edit there a stale host (the HAL takes makepad-remote-core only).
+    #[test]
+    fn makepad_hal_closure_excludes_makepad_network_and_remote() {
+        let manifest = relax_base::srchash::decode_manifest(super::source_manifest("makepad_hal")).unwrap();
+        assert!(manifest.keys().any(|(package, _)| package.starts_with("makepad_remote_core@")), "the HAL's closure lost makepad-remote-core: this test reads the wrong names");
+        for (package, path) in manifest.keys() {
+            let name = pkg_name(package);
+            assert!(name != "makepad_network" && name != "makepad_remote", "{package} ({path}) is in makepad-hal's closure");
+        }
+    }
+
+    /// An edit under platform/network must not change makepad-script-std's source identity
+    /// (a provided crate: a changed one reads as "the JIT itself changed"). It shares only
+    /// the API crate with the network runtime.
+    #[test]
+    fn provided_script_std_closure_excludes_makepad_network() {
+        let manifest = relax_base::srchash::decode_manifest(super::source_manifest("makepad_script_std"))
+            .expect("the manifest build.rs wrote");
+        let network: Vec<_> = manifest.keys().filter(|(key, _)| pkg_name(key) == "makepad_network").collect();
+        assert!(network.is_empty(), "makepad-script-std's closure holds makepad-network: {network:?}");
+        assert!(
+            manifest.keys().any(|(key, _)| key.starts_with("makepad_network_api@")),
+            "makepad-script-std's closure holds makepad-network-api"
+        );
+    }
+
+    /// Regression fence across every PROVIDED crate: none of them may depend on makepad-network
+    /// or makepad-remote, so edits to platform/network never invalidate the running JIT.
+    #[test]
+    fn all_provided_closures_exclude_makepad_network() {
+        for &provided in ALL_PROVIDED {
+            let manifest = relax_base::srchash::decode_manifest(super::source_manifest(provided))
+                .unwrap_or_else(|e| panic!("missing source manifest for {provided}: {e:?}"));
+            for (package, path) in manifest.keys() {
+                let name = pkg_name(package);
+                assert!(
+                    name != "makepad_network" && name != "makepad_remote",
+                    "{provided}'s closure pulled in {package} ({path})"
+                );
+            }
+        }
+    }
 }

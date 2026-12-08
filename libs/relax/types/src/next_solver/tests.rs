@@ -21,7 +21,7 @@ fn round11_impl_candidates_and_nested_projection() {
     let infcx = InferCtxt::new(&t, TypingMode::PostAnalysis, Default::default()); let env = ParamEnvId::EMPTY;
     let marker = named(&p, "Marker");
     for (ty, yes) in [(t.tys.u32_, true), (t.tys.bool_, false)] {
-        let r = infcx.evaluate_root_goal(&p, Goal { param_env: env.clone(), predicate: collect::trait_predicate(marker, vec![GenericArg::Type(ty)]) }, None);
+        let r = infcx.evaluate_root_goal(&p, Goal { param_env: env.clone(), predicate: collect::trait_predicate(&infcx.tcx.tys, marker, &[GenericArg::Type(ty)]) }, None);
         assert_eq!(r.is_ok_and(|r| r.certainty.is_yes()), yes);
     }
     let outer = named(&p, "Outer"); let assoc = p.traits[p.def(outer).sub as usize][0];
@@ -43,7 +43,7 @@ fn round11_projection_keeps_full_lifetime_arguments() {
 fn round11_param_env_projection_is_rigid_without_equality_bound() {
     let (p,t) = program("trait Tr { type Out; }", "rigid");
     let infcx = InferCtxt::new(&t, TypingMode::PostAnalysis, Default::default()); let param = t.tys.intern(TyKind::Param(0));
-    let env = t.intern_param_env(ParamEnv { clauses: vec![collect::trait_predicate(named(&p,"Tr"),vec![GenericArg::Type(param)])].into() });
+    let env = t.intern_param_env(ParamEnv { clauses: vec![collect::trait_predicate(&infcx.tcx.tys, named(&p,"Tr"), &[GenericArg::Type(param)])].into() });
     let alias = t.alias_ty_with_args(AliasTyKind::Projection { def_id: named(&p,"Out") }, &[GenericArg::Type(param)]);
     let mut ocx = fulfill::ObligationCtxt::new(&infcx,&p); let value = ocx.deeply_normalize_ty(&env,alias).unwrap();
     assert!(matches!(t.tys.kind(value), TyKind::Alias(crate::consts::IsRigid::Yes,_)));
@@ -118,7 +118,7 @@ fn round11_rpitit_full_signature_checks_function_header() {
 #[test]
 fn round12_global_cache_replays_reads_and_invalidates_with_revision() {
     let (p, mut t) = program("trait Marker {} impl Marker for u32 {}", "global_cache");
-    let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: collect::trait_predicate(named(&p,"Marker"),vec![GenericArg::Type(t.tys.u32_)]) };
+    let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: collect::trait_predicate(&t.tys, named(&p,"Marker"), &[GenericArg::Type(t.tys.u32_)]) };
     let node = {
         let infcx = InferCtxt::new(&t, TypingMode::PostAnalysis, Default::default());
         let (r, node) = t.queries.engine.with_anon_task(&mut || infcx.evaluate_root_goal(&p, goal.clone(), None));
@@ -130,7 +130,7 @@ fn round12_global_cache_replays_reads_and_invalidates_with_revision() {
         assert!(r.unwrap().certainty.is_yes()); hit
     };
     assert_eq!(node,cached,"cache hits record the same collected-program dependency");
-    t.trait_impls.clear(); t.publish_collected();
+    t.trait_impls.clear(); t.traits.clear_impls(); t.publish_collected();
     let infcx = InferCtxt::new(&t,TypingMode::PostAnalysis, Default::default());
     assert!(infcx.evaluate_root_goal(&p,goal,None).is_err());
 }
@@ -152,7 +152,7 @@ fn round12_stalled_fulfillment_wakes_on_type_and_subtype_progress() {
     let (p,t) = program("trait Marker {} impl Marker for bool {}", "stalled");
     let infcx = InferCtxt::new(&t,TypingMode::PostAnalysis, Default::default()); let env = ParamEnvId::EMPTY;
     let a = infcx.next_ty_var(); let b = infcx.next_ty_var();
-    let goal = Goal { param_env: env.clone(), predicate: collect::trait_predicate(named(&p,"Marker"),vec![GenericArg::Type(a)]) };
+    let goal = Goal { param_env: env.clone(), predicate: collect::trait_predicate(&infcx.tcx.tys, named(&p,"Marker"), &[GenericArg::Type(a)]) };
     let result = infcx.evaluate_root_goal(&p,goal.clone(),None).unwrap();
     assert!(result.stalled_on.is_some());
     assert!(!eval_ctxt::fast_path::rerunning_stalled_goal_may_make_progress(&infcx,result.stalled_on.as_ref()));
@@ -174,7 +174,7 @@ fn round12_structural_unsize_requires_only_tail_parameters() {
     let wrong = t.tys.intern(TyKind::Slice(t.tys.bool_));
     let wrap = |name,ty| t.tys.intern(TyKind::Adt(named(&p,name),t.tys.mk_list(&[ty]),crate::types::RegionArgsId::EMPTY));
     for (a,b,yes) in [(array,slice,true),(array,wrong,false),(wrap("Tail",array),wrap("Tail",slice),true),(wrap("Repeated",array),wrap("Repeated",slice),false)] {
-        let goal = Goal { param_env:ParamEnvId::EMPTY,predicate:collect::trait_predicate(named(&p,"Unsize"),vec![GenericArg::Type(a),GenericArg::Type(b)]) };
+        let goal = Goal { param_env:ParamEnvId::EMPTY,predicate:collect::trait_predicate(&infcx.tcx.tys, named(&p,"Unsize"), &[GenericArg::Type(a),GenericArg::Type(b)]) };
         assert_eq!(infcx.evaluate_root_goal(&p,goal,None).is_ok_and(|r| r.certainty.is_yes()),yes);
     }
 }
@@ -188,11 +188,11 @@ fn round12_coherence_distinguishes_upstream_downstream_and_local_ownership() {
     let container=t.tys.intern(TyKind::Adt(named(&p,"Container"),t.tys.mk_list(&[local_ty]),crate::types::RegionArgsId::EMPTY));
     let unknown=infcx.next_ty_var();
     for (ty,expected) in [(t.tys.bool_,Err(coherence::Conflict::Upstream)),(local_ty,Ok(())),(container,Err(coherence::Conflict::Upstream)),(unknown,Err(coherence::Conflict::Downstream))] {
-        let tr=TraitRef { def_id:named(&p,"Foreign"),args:vec![GenericArg::Type(ty),GenericArg::Type(t.tys.bool_)] };
+        let tr=TraitRef { def_id:named(&p,"Foreign"),args:t.tys.mk_list(&[GenericArg::Type(ty),GenericArg::Type(t.tys.bool_)]) };
         let actual=infcx.enter_root(&p,|ecx| coherence::trait_ref_is_knowable(ecx,&ParamEnvId::EMPTY,&tr,1)).unwrap();
         assert_eq!(actual,expected);
     }
-    let tr=TraitRef { def_id:named(&p,"Foreign"),args:vec![GenericArg::Type(unknown),GenericArg::Type(local_ty)] };
+    let tr=TraitRef { def_id:named(&p,"Foreign"),args:t.tys.mk_list(&[GenericArg::Type(unknown),GenericArg::Type(local_ty)]) };
     let result=coherence::orphan_check_trait_ref(&t,&p,&tr,1,coherence::InCrate::Local,&mut |ty| { let ty = infcx.shallow_resolve(ty); (ty, Ok(ty)) }).unwrap();
     assert!(matches!(result,Err(coherence::OrphanCheckErr::UncoveredTyParams { local_ty:Some(t),.. }) if t==local_ty));
 }
@@ -252,7 +252,7 @@ fn round33_elaboration_dedups_alpha_equivalent_supertraits() {
     // names (`for<'x> B<'x>` / `for<'y> B<'y>`) are one elaborated predicate.
     let (p,t) = program("trait B<'a> {} trait A: for<'x> B<'x> + for<'y> B<'y> {}", "elab_anon");
     let a = named(&p, "A"); let b = named(&p, "B");
-    let initial = collect::trait_predicate(a, vec![GenericArg::Type(t.tys.u32_)]);
+    let initial = collect::trait_predicate(&t.tys, a, &[GenericArg::Type(t.tys.u32_)]);
     let elaborated = t.supertraits(&p, initial);
     let count = elaborated.iter().filter(|pred| matches!(&pred.kind, PredicateKind::Clause(ClauseKind::Trait(tr)) if tr.trait_ref.def_id == b)).count();
     assert_eq!(count, 1, "{elaborated:?}");
@@ -264,7 +264,7 @@ fn round12_unsize_to_object_and_supertrait_upcast() {
     let make_dyn=|name| t.tys.intern(TyKind::Dyn(named(&p,name),crate::types::List::EMPTY,crate::types::List::EMPTY,crate::types::RegionArgsId::EMPTY,t.tys.intern_region(RegionKind::ReStatic),0,crate::types::List::EMPTY));
     let parent=make_dyn("Parent"); let child=make_dyn("Child");
     for (a,b,yes) in [(t.tys.u32_,child,true),(child,parent,true),(parent,child,false),(t.tys.bool_,child,false)] {
-        let goal=Goal { param_env:ParamEnvId::EMPTY,predicate:collect::trait_predicate(named(&p,"Unsize"),vec![GenericArg::Type(a),GenericArg::Type(b)]) };
+        let goal=Goal { param_env:ParamEnvId::EMPTY,predicate:collect::trait_predicate(&infcx.tcx.tys, named(&p,"Unsize"), &[GenericArg::Type(a),GenericArg::Type(b)]) };
         assert_eq!(infcx.evaluate_root_goal(&p,goal,None).is_ok_and(|r| r.certainty.is_yes()),yes);
     }
 }
@@ -277,7 +277,7 @@ fn auto_trait_impls_only_disqualify_matching_simplified_types() {
     let infcx = InferCtxt::new(&t, TypingMode::PostAnalysis, Default::default());
     for mutable in [false, true] {
         for ty in [t.tys.intern(TyKind::Ref(mutable, t.tys.u8_, crate::types::RegionId::ERASED)), t.tys.intern(TyKind::Ptr(mutable, t.tys.u8_))] {
-            let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: collect::trait_predicate(named(&p, "Auto"), vec![GenericArg::Type(ty)]) };
+            let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: collect::trait_predicate(&infcx.tcx.tys, named(&p, "Auto"), &[GenericArg::Type(ty)]) };
             assert_eq!(infcx.evaluate_root_goal(&p, goal, None).is_ok_and(|r| r.certainty.is_yes()), mutable);
         }
     }
@@ -302,7 +302,7 @@ fn closure_uses_minimum_capture_types() {
     assert_eq!(layout.fields.len(), 1);
     assert_ne!(layout.fields[0], t.tys.u32_);
     let infcx = InferCtxt::new(&t,TypingMode::PostAnalysis, Default::default());
-    let goal = |ty| Goal { param_env:ParamEnvId::EMPTY,predicate:collect::trait_predicate(named(&p,"Auto"),vec![GenericArg::Type(ty)]) };
+    let goal = |ty| Goal { param_env:ParamEnvId::EMPTY,predicate:collect::trait_predicate(&t.tys, named(&p,"Auto"), &[GenericArg::Type(ty)]) };
     assert!(infcx.evaluate_root_goal(&p,goal(semantic),None).unwrap().certainty.is_yes());
     let result = infcx.evaluate_root_goal(&p,goal(closure),None);
     assert!(result.is_ok_and(|r| r.certainty.is_yes()),"native closure auto trait must use minimum captures");
@@ -317,8 +317,8 @@ fn closure_kind_and_captures_change_canonical_input() {
     let sig = t.tys.intern(TyKind::FnPtr(t.tys.mk_list(&[]),t.tys.unit,crate::types::FnHeader::RUST,0));
     let closure = t.tys.intern(TyKind::Closure(0,0,crate::types::ClosureArgs { parent_args:owner, closure_kind_ty:kind, closure_sig_as_fn_ptr_ty:sig, tupled_upvars_ty:upvars }));
     let env = ParamEnvId::EMPTY;
-    let call = Goal { param_env:env.clone(), predicate:collect::trait_predicate(named(&p,"Call"),vec![GenericArg::Type(closure), GenericArg::Type(t.tys.unit)]) };
-    let auto = Goal { param_env:env.clone(), predicate:collect::trait_predicate(named(&p,"Auto"),vec![GenericArg::Type(closure)]) };
+    let call = Goal { param_env:env.clone(), predicate:collect::trait_predicate(&infcx.tcx.tys, named(&p,"Call"), &[GenericArg::Type(closure), GenericArg::Type(t.tys.unit)]) };
+    let auto = Goal { param_env:env.clone(), predicate:collect::trait_predicate(&infcx.tcx.tys, named(&p,"Auto"), &[GenericArg::Type(closure)]) };
     let before_call = infcx.evaluate_root_goal(&p,call.clone(),None).unwrap();
     let before_auto = infcx.evaluate_root_goal(&p,auto.clone(),None).unwrap();
     assert!(!before_call.certainty.is_yes()); assert!(!before_auto.certainty.is_yes());
@@ -343,7 +343,7 @@ fn closure_clone_requires_captured_places_not_storage_roots() {
     let storage = crate::layout::ClosureStorage::new(&t,&body,expr);
     assert!(matches!(t.tys.kind(storage.fields[0]),TyKind::Adt(d,..) if *d == named(&p,"Pair")));
     let infcx = InferCtxt::new(&t,TypingMode::PostAnalysis, Default::default());
-    let goal = |ty| Goal { param_env:ParamEnvId::EMPTY, predicate:collect::trait_predicate(named(&p,"Clone"),vec![GenericArg::Type(ty)]) };
+    let goal = |ty| Goal { param_env:ParamEnvId::EMPTY, predicate:collect::trait_predicate(&t.tys, named(&p,"Clone"), &[GenericArg::Type(ty)]) };
     assert!(infcx.evaluate_root_goal(&p,goal(closure),None).unwrap().certainty.is_yes());
     assert!(infcx.evaluate_root_goal(&p,goal(storage.fields[0]),None).is_err());
 }
@@ -393,7 +393,7 @@ fn round15_sizedness_uses_definition_constraints() {
     let infcx = InferCtxt::new(&t, TypingMode::PostAnalysis, Default::default());
     for (arg, yes) in [(t.tys.u32_,true), (t.tys.intern(TyKind::Slice(t.tys.u8_)),false)] {
         let ty = t.tys.intern(TyKind::Adt(named(&p,"Nested"),t.tys.mk_list(&[arg]),crate::types::RegionArgsId::EMPTY));
-        let result = infcx.evaluate_root_goal(&p,Goal { param_env: ParamEnvId::EMPTY, predicate: collect::trait_predicate(named(&p,"Sized"),vec![GenericArg::Type(ty)]) },None);
+        let result = infcx.evaluate_root_goal(&p,Goal { param_env: ParamEnvId::EMPTY, predicate: collect::trait_predicate(&infcx.tcx.tys, named(&p,"Sized"), &[GenericArg::Type(ty)]) },None);
         assert_eq!(result.is_ok_and(|r|r.certainty.is_yes()),yes);
     }
 }
@@ -456,12 +456,12 @@ fn round16_selection_replays_impl_args_after_cached_evaluation() {
     let (p, t) = program("trait Marker {} impl Marker for bool {} struct Wrap<T>(T); trait Trait {} impl<T: Marker> Trait for Wrap<T> {}", "select_cached");
     let infcx = InferCtxt::new(&t, TypingMode::PostAnalysis, Default::default());
     let ty = t.tys.intern(TyKind::Adt(named(&p, "Wrap"), t.tys.mk_list(&[t.tys.bool_]), crate::types::RegionArgsId::EMPTY));
-    let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: collect::trait_predicate(named(&p, "Trait"), vec![GenericArg::Type(ty)]) };
+    let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: collect::trait_predicate(&infcx.tcx.tys, named(&p, "Trait"), &[GenericArg::Type(ty)]) };
     assert!(infcx.evaluate_root_goal(&p, goal.clone(), None).unwrap().certainty.is_yes());
     for _ in 0..2 {
         let selected = infcx.select_in_new_trait_solver(&p, goal.clone()).unwrap().unwrap();
         let select::ImplSource::UserDefined { impl_def_id, args, nested } = selected else { panic!("impl candidate expected") };
-        assert_eq!(t.impl_trait[&impl_def_id], named(&p, "Trait"));
+        assert_eq!(t.impl_trait(&p, impl_def_id).expect("collected impl"), named(&p, "Trait"));
         assert_eq!(args, vec![GenericArg::Type(t.tys.bool_)]); assert!(nested.is_empty());
     }
     assert_eq!(infcx.num_open_snapshots(), 0);
@@ -474,7 +474,7 @@ fn round16_selection_preserves_lifetime_and_const_impl_args() {
     let lifetime = t.tys.intern_region(RegionKind::ReStatic);
     let ct = t.tys.const_usize(7);
     let ty = t.tys.intern(TyKind::Adt(named(&p, "Wrap"), t.tys.mk_list(&[t.tys.bool_, t.tys.intern(TyKind::Const(ct))]), t.tys.intern_region_args(&[lifetime])));
-    let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: collect::trait_predicate(named(&p, "Trait"), vec![GenericArg::Type(ty)]) };
+    let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: collect::trait_predicate(&infcx.tcx.tys, named(&p, "Trait"), &[GenericArg::Type(ty)]) };
     let select::ImplSource::UserDefined { args, .. } = infcx.select_in_new_trait_solver(&p, goal).unwrap().unwrap() else { panic!("impl candidate expected") };
     assert_eq!(args, vec![GenericArg::Lifetime(lifetime), GenericArg::Type(t.tys.bool_), GenericArg::Const(ct)]);
 }
@@ -485,7 +485,7 @@ fn round16_selection_retains_nested_ambiguity_and_rejects_failed_candidate() {
     let infcx = InferCtxt::new(&t, TypingMode::PostAnalysis, Default::default());
     let var = infcx.next_ty_var();
     let ty = t.tys.intern(TyKind::Adt(named(&p, "Wrap"), t.tys.mk_list(&[var]), crate::types::RegionArgsId::EMPTY));
-    let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: collect::trait_predicate(named(&p, "Trait"), vec![GenericArg::Type(ty)]) };
+    let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: collect::trait_predicate(&infcx.tcx.tys, named(&p, "Trait"), &[GenericArg::Type(ty)]) };
     let select::ImplSource::UserDefined { args, nested, .. } = infcx.select_in_new_trait_solver(&p, goal.clone()).unwrap().unwrap() else { panic!("impl candidate expected") };
     assert_eq!(args.len(), 1); assert!(!nested.is_empty());
     infcx.at(&p, ParamEnvId::EMPTY).eq(var, t.tys.u32_).unwrap();
@@ -499,15 +499,15 @@ fn round16_selection_unknown_self_is_ambiguous_and_proof_cache_invalidates() {
     let tr = named(&p, "Trait");
     {
         let infcx = InferCtxt::new(&t, TypingMode::PostAnalysis, Default::default());
-        let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: collect::trait_predicate(tr, vec![GenericArg::Type(infcx.next_ty_var())]) };
+        let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: collect::trait_predicate(&infcx.tcx.tys, tr, &[GenericArg::Type(infcx.next_ty_var())]) };
         assert!(infcx.select_in_new_trait_solver(&p, goal).unwrap().is_none());
     }
-    let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: collect::trait_predicate(tr, vec![GenericArg::Type(t.tys.bool_)]) };
+    let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: collect::trait_predicate(&t.tys, tr, &[GenericArg::Type(t.tys.bool_)]) };
     let engine = &t.queries.engine;
     let (_, first) = engine.with_anon_task(&mut || assert!(InferCtxt::new(&t, TypingMode::PostAnalysis, Default::default()).select_in_new_trait_solver(&p, goal.clone()).unwrap().is_some()));
     let (_, hit) = engine.with_anon_task(&mut || assert!(InferCtxt::new(&t, TypingMode::PostAnalysis, Default::default()).select_in_new_trait_solver(&p, goal.clone()).unwrap().is_some()));
     assert_eq!(first, hit);
-    t.trait_impls.clear(); t.publish_collected();
+    t.trait_impls.clear(); t.traits.clear_impls(); t.publish_collected();
     assert!(InferCtxt::new(&t, TypingMode::PostAnalysis, Default::default()).select_in_new_trait_solver(&p, goal).is_err());
 }
 
@@ -517,8 +517,8 @@ fn round16_selection_alias_self_and_global_bound_precedence() {
     let infcx = InferCtxt::new(&t, TypingMode::PostAnalysis, Default::default());
     let assoc = named(&p, "Item"); let marker = named(&p, "Marker");
     let ty = t.alias_ty_with_args(AliasTyKind::Projection { def_id: assoc }, &[GenericArg::Type(t.tys.bool_)]);
-    let bound = collect::trait_predicate(marker, vec![GenericArg::Type(t.tys.u32_)]);
-    let goal = Goal { param_env: t.intern_param_env(ParamEnv { clauses: vec![bound].into() }), predicate: collect::trait_predicate(marker, vec![GenericArg::Type(ty)]) };
+    let bound = collect::trait_predicate(&infcx.tcx.tys, marker, &[GenericArg::Type(t.tys.u32_)]);
+    let goal = Goal { param_env: t.intern_param_env(ParamEnv { clauses: vec![bound].into() }), predicate: collect::trait_predicate(&infcx.tcx.tys, marker, &[GenericArg::Type(ty)]) };
     assert!(matches!(infcx.select_in_new_trait_solver(&p, goal).unwrap(), Some(select::ImplSource::UserDefined { .. })));
 }
 
@@ -527,7 +527,7 @@ fn round16_selection_ambiguous_impls_do_not_choose_one() {
     let (p, t) = program("trait Trait<T> {} impl Trait<bool> for u32 {} impl Trait<u32> for u32 {}", "select_multi");
     let infcx = InferCtxt::new(&t, TypingMode::PostAnalysis, Default::default());
     let var = infcx.next_ty_var();
-    let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: collect::trait_predicate(named(&p, "Trait"), vec![GenericArg::Type(t.tys.u32_), GenericArg::Type(var)]) };
+    let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: collect::trait_predicate(&infcx.tcx.tys, named(&p, "Trait"), &[GenericArg::Type(t.tys.u32_), GenericArg::Type(var)]) };
     assert!(infcx.select_in_new_trait_solver(&p, goal.clone()).unwrap().is_none());
     assert_eq!(infcx.shallow_resolve(var), var);
     infcx.at(&p, ParamEnvId::EMPTY).eq(var, t.tys.bool_).unwrap();
@@ -537,7 +537,7 @@ fn round16_selection_ambiguous_impls_do_not_choose_one() {
 #[test]
 fn round16_codegen_selection_rejects_unconstrained_impl_parameter() {
     let (p, t) = program("trait Trait {} impl<T> Trait for bool {}", "select_unconstrained");
-    let result = t.codegen_select_candidate(&p, crate::tcx::TypingEnv::fully_monomorphized(&p), TraitRef { def_id: named(&p, "Trait"), args: vec![GenericArg::Type(t.tys.bool_)] });
+    let result = t.codegen_select_candidate(&p, crate::tcx::TypingEnv::fully_monomorphized(&p), TraitRef { def_id: named(&p, "Trait"), args: t.tys.mk_list(&[GenericArg::Type(t.tys.bool_)]) });
     assert!(matches!(result, Err(codegen::CodegenObligationError::UnconstrainedParam)));
 }
 
@@ -552,7 +552,7 @@ fn round16_codegen_erasure_preserves_generic_arity_and_bound_regions() {
     for argument in [inner, signature] {
         let self_ty = t.tys.intern(TyKind::Adt(named(&p, "Outer"), t.tys.mk_list(&[argument]), crate::types::RegionArgsId::EMPTY));
         let erased = t.tys.erase_regions(self_ty);
-        let selected = t.codegen_select_candidate(&p, crate::tcx::TypingEnv::fully_monomorphized(&p), TraitRef { def_id: named(&p, "Tr"), args: vec![GenericArg::Type(erased)] }).unwrap();
+        let selected = t.codegen_select_candidate(&p, crate::tcx::TypingEnv::fully_monomorphized(&p), TraitRef { def_id: named(&p, "Tr"), args: t.tys.mk_list(&[GenericArg::Type(erased)]) }).unwrap();
         let select::ImplSource::UserDefined { args, nested, .. } = selected else { panic!("expected impl") };
         assert!(nested.is_empty());
         assert_eq!(args, vec![GenericArg::Type(t.tys.erase_regions(argument))]);
@@ -595,7 +595,7 @@ fn round17_dyn_receiver_uses_library_dispatch_impl() {
     let trait_def = named(&p, "Write");
     let object = t.tys.intern(TyKind::Dyn(trait_def, crate::types::List::EMPTY, crate::types::List::EMPTY, crate::types::RegionArgsId::EMPTY, t.tys.intern_region(RegionKind::ReStatic), 0, crate::types::List::EMPTY));
     let infcx = InferCtxt::new(&t, TypingMode::PostAnalysis, Default::default());
-    let goal = Goal { param_env: Default::default(), predicate: collect::trait_predicate(trait_def, vec![GenericArg::Type(object)]) };
+    let goal = Goal { param_env: Default::default(), predicate: collect::trait_predicate(&infcx.tcx.tys, trait_def, &[GenericArg::Type(object)]) };
     assert!(infcx.evaluate_root_goal(&p, goal, None).unwrap().certainty.is_yes());
 }
 
@@ -605,7 +605,7 @@ fn round17_property_query_preserves_uncertainty_and_rolls_back() {
     let (p, t) = program("trait Bound {} impl Bound for u32 {} trait Outer {} impl<T: Bound> Outer for [T; 2] {}", "property_query");
     let infcx = InferCtxt::new(&t, TypingMode::PostAnalysis, Default::default());
     let variable = infcx.next_ty_var();
-    let tr = |ty| TraitRef { def_id: named(&p, "Outer"), args: vec![GenericArg::Type(ty)] };
+    let tr = |ty| TraitRef { def_id: named(&p, "Outer"), args: infcx.tcx.tys.mk_list(&[GenericArg::Type(ty)]) };
     assert_eq!(infcx.type_implements_trait(&p, ParamEnvId::EMPTY, tr(variable)), EvaluatedToAmbig);
     assert_eq!(infcx.shallow_resolve(variable), variable);
     for (element, expected) in [(t.tys.u32_, true), (t.tys.bool_, false)] {
@@ -657,7 +657,7 @@ fn n01b_await_output_keeps_late_param_region() {
     let ast = &prog.files[b.file as usize].ast;
     let mut awaits = 0;
     for i in 0..b.expr_ty.len() {
-        if !matches!(ast.expr(b.expr_at(i)).kind, crate::ast::ExprKind::Await(_)) { continue; }
+        if !matches!(ast.expr(b.expr_at(i)).kind(), crate::ast::ExprKind::Await(_)) { continue; }
         awaits += 1;
         let TyKind::Ref(false, inner, r) = t.tys.kind(b.expr_ty[i]).clone() else { panic!("await output is not a shared reference") };
         assert_eq!(inner, t.tys.u32_);
@@ -679,7 +679,7 @@ fn n01c_fully_perform_op_converts_normalization_outlives_for_region_inference() 
     let (p, t) = program("trait Get<'b> { type Out; } impl<'a: 'b, 'b> Get<'b> for &'a u32 { type Out = (); } fn root() {}", "n01c_conversion");
     // Borrowck inference always belongs to a body (its environment is the body's param_env query).
     let infcx = BorrowckInferCtxt::new(&t, &p, named(&p, "root"), named(&p, "root"), &[]);
-    let vid = |r| match t.tys.region_kind(r) { RegionKind::ReVar(v) => v as usize, _ => unreachable!() };
+    let vid = |r| match t.tys.region_kind(r) { RegionKind::ReVar(v) => v, _ => unreachable!() };
     let fr_static = vid(infcx.next_nll_region_var(NllRegionVariableOrigin::FreeRegion, || RegionCtxt::Unknown));
     let a = infcx.next_nll_region_var(NllRegionVariableOrigin::FreeRegion, || RegionCtxt::Unknown);
     let b = infcx.next_nll_region_var(NllRegionVariableOrigin::FreeRegion, || RegionCtxt::Unknown);
@@ -694,9 +694,9 @@ fn n01c_fully_perform_op_converts_normalization_outlives_for_region_inference() 
     let output = fully_perform_op_raw(&infcx, &universal_regions, &[], &[], &mut constraints, Locations::All(crate::mir::Span { file: 0, lo: span.lo, hi: span.hi }), span, ConstraintCategory::Internal, op).unwrap();
     assert_eq!(output, t.tys.unit);
     // The impl's `'a: 'b` reaches region inference as `'a: 'b` at every point.
-    assert!(constraints.outlives_constraints.outlives.iter().any(|c|
+    assert!(constraints.outlives_constraints.iter().any(|c|
         c.sup == vid(a) && c.sub == vid(b) && c.location.is_none() && c.category == ConstraintCategory::Internal && c.span == span),
-        "{:?}", constraints.outlives_constraints.outlives);
+        "{:?}", constraints.outlives_constraints);
     assert!(infcx.take_and_reset_region_constraints().constraints.is_empty());
 }
 
@@ -711,17 +711,17 @@ fn round19_body(t: &Tcx, p: &Program) -> crate::mir::Body {
     Body { phase: MirPhase::Analysis(AnalysisPhase::Initial), source: MirSource { owner: named(p, "seam_test_body"), kind: BodyKind::Fn },
         basic_blocks: vec![BasicBlockData { statements: vec![Statement { kind: StatementKind::Nop, source_info }],
             terminator: Some(Terminator { kind: TerminatorKind::Return, source_info }), is_cleanup: false }],
-        local_decls: vec![LocalDecl { ty: t.tys.unit, mutability: Mutability::Mut, source_info, user_ty: vec![], local_info: LocalInfo::Boring, kind: LocalKind::Return }],
+        local_decls: vec![LocalDecl { ty: t.tys.unit, mutability: Mutability::Mut, source_info, user_ty: vec![], local_info: LocalInfo::Boring, kind: LocalKind::Return }].into(),
         source_scopes: vec![SourceScopeData { span: source_info.span, parent_scope: None }], user_type_annotations: vec![], span: Span::default(), upvars: Vec::new(), allocs: AllocMap::default(),
-        var_debug_info: vec![], arg_count: 0, spread_arg: None, promoted: vec![], coroutine: None }
+        var_debug_info: vec![], arg_count: 0, spread_arg: None, promoted: vec![], coroutine: None, projs: crate::mir::place_table::fixture::projs() }
 }
 fn round19_owner<'a>(p: &'a Program, t: &'a Tcx, body: &'a crate::mir::Body) -> crate::borrowck::infer_ctxt::BorrowckInferCtxt<'a> {
     use crate::borrowck::{region_infer::NllRegionVariableOrigin as Origin, renumber::RegionCtxt, universal_regions::{UniversalRegions, RegionClassification}};
     let mut cx = crate::borrowck::infer_ctxt::BorrowckInferCtxt::new(t, p, body.source.owner, body.source.owner, &[]);
     let r = cx.next_nll_region_var(Origin::FreeRegion, || RegionCtxt::Unknown);
     let RegionKind::ReVar(v) = t.tys.region_kind(r) else { unreachable!() };
-    let mut universals = UniversalRegions::new(v as usize, None, vec![(v as usize, RegionClassification::Global)]);
-    universals.indices.push((t.tys.intern_region(RegionKind::ReStatic), v as usize));
+    let mut universals = UniversalRegions::new(v, None, vec![(v, RegionClassification::Global)]);
+    universals.indices.push((t.tys.intern_region(RegionKind::ReStatic), v));
     cx.configure_mir(body, universals, vec![]); cx
 }
 #[test]
@@ -735,8 +735,8 @@ fn round19_borrowck_type_ops_normalization_location_and_taint() {
     let at = crate::mir::Location { block: crate::mir::BasicBlock(0), statement_index: 1 };
     let mut out = MirTypeckRegionConstraints::new(2);
     assert_eq!(BorrowckTypeOps::normalize(&mut cx, &mut out, projection, Locations::Single(at)), t.tys.intern(TyKind::Ref(false,t.tys.u32_,b)));
-    let vid = |r| match t.tys.region_kind(r) { RegionKind::ReVar(v) => v as usize, _ => unreachable!() };
-    assert!(out.outlives_constraints.outlives.iter().any(|c| c.sup == vid(a) && c.sub == vid(b) && c.location == Some(1) && c.category == Cat::Boring && c.span.lo == 21));
+    let vid = |r| match t.tys.region_kind(r) { RegionKind::ReVar(v) => v, _ => unreachable!() };
+    assert!(out.outlives_constraints.iter().any(|c| c.sup == vid(a) && c.sub == vid(b) && c.location == Some(1) && c.category == Cat::Boring && c.span.lo == 21));
     assert!(!cx.tainted_by_errors.get());
     let shared_projection = t.tys.intern(TyKind::Ref(false,projection,a));
     cx.prove_trait_ref(&mut out,crate::lang_items::LangItem::Copy,&[GenericArg::Type(shared_projection)],Locations::Single(at),Cat::Predicate(crate::mir::Span::default(), named(&p, "Copy")));
@@ -789,7 +789,7 @@ fn round19_borrowck_type_ops_full_args_fields_and_clauses() {
     let b = cx.infcx.next_region_var();
     cx.normalize_and_prove_instantiated_clauses(&mut out,ClauseOwner::Def(named(&p,"bound")),&[GenericArg::Lifetime(a),GenericArg::Lifetime(b)],Locations::Single(at));
     assert!(!cx.tainted_by_errors.get());
-    assert!(out.outlives_constraints.outlives.iter().any(|c| c.sup == cx.to_region_vid(a) && c.sub == cx.to_region_vid(b) && c.location == Some(0)));
+    assert!(out.outlives_constraints.iter().any(|c| c.sup == cx.to_region_vid(a) && c.sub == cx.to_region_vid(b) && c.location == Some(0)));
 }
 #[test]
 fn round19_borrowck_type_ops_opaque_storage_and_failure_rollback() {
@@ -830,9 +830,9 @@ fn round19_codegen_opens_only_the_item_signature_binder() {
     let (p,t) = program("trait Get<'b> { type Out; } impl<'a: 'b, 'b> Get<'b> for &'a u32 { type Out = (); } fn f<'a, 'b>(x: &'a u32, y: <&'a u32 as Get<'b>>::Out, nested: for<'c> fn(&'c u32)) {}", "codegen_binder");
     let sig = t.fn_item_sig(&p,named(&p,"f")).unwrap();
     let env = crate::tcx::TypingEnv::fully_monomorphized(&p);
-    assert_eq!(t.normalize_erasing_late_bound_regions(&p,env,sig.params[1]),t.tys.unit);
-    assert_eq!(t.normalize_erasing_late_bound_regions(&p,env,sig.params[2]),sig.params[2]);
-    let TyKind::FnPtr(ps,_,_,1) = t.tys.kind(sig.params[2]) else { panic!("nested fn binder") };
+    assert_eq!(t.normalize_erasing_late_bound_regions(&p,env,sig.params(&t.tys)[1]),t.tys.unit);
+    assert_eq!(t.normalize_erasing_late_bound_regions(&p,env,sig.params(&t.tys)[2]),sig.params(&t.tys)[2]);
+    let TyKind::FnPtr(ps,_,_,1) = t.tys.kind(sig.params(&t.tys)[2]) else { panic!("nested fn binder") };
     let TyKind::Ref(_,_,r) = t.tys.kind(t.tys.list(*ps)[0]) else { unreachable!() };
     assert!(matches!(t.tys.region_kind(*r),RegionKind::ReBound(0,_)));
 }
@@ -844,7 +844,7 @@ fn round19_mir_renumber_keeps_native_const_and_lifetime_arguments() {
     let (p,t) = round19_program("const N: usize = 4;", "seam_const_args");
     let region = t.tys.intern_region(RegionKind::ReEarlyParam(0));
     let reference = t.tys.intern(TyKind::Ref(false,t.tys.u32_,region));
-    let ct = t.tys.intern_const(ConstKind::Alias(IsRigid::No,AliasConst { kind:AliasConstKind::Free { def_id:named(&p,"N") },args:vec![GenericArg::Lifetime(region),GenericArg::Type(reference)].into() }));
+    let ct = t.tys.intern_const(ConstKind::Alias(IsRigid::No,AliasConst { kind:AliasConstKind::Free { def_id:named(&p,"N") },args:t.tys.mk_list(&[GenericArg::Lifetime(region),GenericArg::Type(reference)]) }));
     let mut body = round19_body(&t, &p);
     body.basic_blocks[0].statements[0].kind = StatementKind::Assign(Place::local(Local(0)),Rvalue::Aggregate(Box::new(AggregateKind::Closure(ClosureId { file:0,expr:0 },vec![GenericArg::Lifetime(region),GenericArg::Const(ct)])),vec![]));
     let owner = named(&p,"seam_test_body");
@@ -856,9 +856,9 @@ fn round19_mir_renumber_keeps_native_const_and_lifetime_arguments() {
     assert!(matches!(t.tys.region_kind(r),RegionKind::ReVar(_)));
     let GenericArg::Const(c) = args[1] else { unreachable!() };
     let ConstKind::Alias(_,alias) = t.tys.const_kind(c) else { unreachable!() };
-    let GenericArg::Lifetime(r) = alias.args[0] else { unreachable!() };
+    let GenericArg::Lifetime(r) = t.tys.list(alias.args)[0] else { unreachable!() };
     assert!(matches!(t.tys.region_kind(r),RegionKind::ReVar(_)));
-    let GenericArg::Type(ty) = alias.args[1] else { unreachable!() };
+    let GenericArg::Type(ty) = t.tys.list(alias.args)[1] else { unreachable!() };
     let TyKind::Ref(_,_,r) = t.tys.kind(ty) else { unreachable!() };
     assert!(matches!(t.tys.region_kind(*r),RegionKind::ReVar(_)));
 }
@@ -885,7 +885,7 @@ fn round22_foreign_types_are_unsized_with_thin_pointers() {
     let cx = crate::layout::LayoutCx::new(&p);
     assert!(lay.is_unsized(&cx, &t, ty));
     let sig = t.fn_sig(&p, named(&p,"input")).unwrap();
-    for &ptr in &sig.params { assert_eq!(lay.of(&cx, &t, ptr).size, 8); }
+    for &ptr in sig.params(&t.tys) { assert_eq!(lay.of(&cx, &t, ptr).size, 8); }
     assert_eq!(t.adt_sizedness_constraint(&p,named(&p,"Tail"),sizedness::SizedTraitKind::Sized).unwrap(),Some(ty));
     assert_eq!(t.adt_sizedness_constraint(&p,named(&p,"Tail"),sizedness::SizedTraitKind::MetaSized).unwrap(),Some(ty));
 }
@@ -960,11 +960,11 @@ fn round25_vtable_binder_erasure_retains_nested_binders() {
     let reference = t.tys.intern(TyKind::Ref(false, t.tys.u32_, bound));
     let nested = t.tys.intern(TyKind::FnPtr(t.tys.mk_list(&[reference]), reference, FnHeader::RUST, 1));
     let value = t.instantiate_bound_regions_with_erased(TraitRef {
-        def_id: DefId(0), args: vec![GenericArg::Type(t.tys.u32_), GenericArg::Lifetime(bound), GenericArg::Type(reference), GenericArg::Type(nested)],
+        def_id: DefId(0), args: t.tys.mk_list(&[GenericArg::Type(t.tys.u32_), GenericArg::Lifetime(bound), GenericArg::Type(reference), GenericArg::Type(nested)]),
     });
-    assert_eq!(value.args[1], GenericArg::Lifetime(RegionId::ERASED));
-    assert_eq!(value.args[2], GenericArg::Type(t.tys.intern(TyKind::Ref(false, t.tys.u32_, RegionId::ERASED))));
-    assert_eq!(value.args[3], GenericArg::Type(nested));
+    assert_eq!(t.tys.list(value.args)[1], GenericArg::Lifetime(RegionId::ERASED));
+    assert_eq!(t.tys.list(value.args)[2], GenericArg::Type(t.tys.intern(TyKind::Ref(false, t.tys.u32_, RegionId::ERASED))));
+    assert_eq!(t.tys.list(value.args)[3], GenericArg::Type(nested));
 }
 
 #[test]
@@ -990,8 +990,8 @@ fn round28_identity_response_preserves_kinds_and_subroots() {
     use crate::types::{UniverseIndex as U, BoundVar};
     let t = Tcx::new();
     let kinds = vec![K::Ty { ui: U(2), sub_root: BoundVar(0) }, K::Ty { ui: U(2), sub_root: BoundVar(0) }, K::Int, K::Float, K::Region(U(1)), K::Const(U(2))];
-    let response = response_no_constraints_raw(&t.tys, U(2), &kinds, Certainty::AMBIGUOUS);
-    assert_eq!(response.var_kinds, kinds);
+    let response = response_no_constraints_raw(&t.tys, U(2), t.tys.mk_canonical_var_kinds(&kinds), Certainty::AMBIGUOUS);
+    assert_eq!(t.tys.list(response.var_kinds).iter().map(|k| k.unpack()).collect::<Vec<_>>(), kinds);
     assert_eq!(response.max_universe, U(2));
     assert!(has_no_inference_or_external_constraints(&t.tys, &response));
     assert_ne!(response.value.var_values[0], response.value.var_values[1]);
@@ -1016,8 +1016,8 @@ fn round28_at_failure_rollback_is_owned_by_caller() {
 fn round28_unused_binder_does_not_allocate_universe() {
     let (p, t) = program("trait Tr {}", "r28_binder");
     let infcx = InferCtxt::new(&t, TypingMode::PostAnalysis, Default::default());
-    let mut predicate = collect::trait_predicate(named(&p, "Tr"), vec![GenericArg::Type(t.tys.u32_)]);
-    predicate.bound_vars = vec![BoundVariableKind::Region(crate::types::BoundRegionKind::Anon)].into();
+    let mut predicate = collect::trait_predicate(&infcx.tcx.tys, named(&p, "Tr"), &[GenericArg::Type(t.tys.u32_)]);
+    predicate.bound_vars = t.tys.mk_anon_bound_regions(1);
     assert!(!predicate.has_bound_vars(&t.tys));
     infcx.enter_forall_predicate_and_leak_universe(&predicate);
     assert_eq!(infcx.universe(), crate::types::UniverseIndex::ROOT);
@@ -1048,7 +1048,7 @@ fn round28_elaborates_compound_outlives() {
 #[test]
 fn round28_negative_trait_does_not_elaborate_supertraits() {
     let (p, t) = program("trait A {} trait B: A {}", "r28_negative");
-    let mut pred = collect::trait_predicate(named(&p, "B"), vec![GenericArg::Type(t.tys.u32_)]);
+    let mut pred = collect::trait_predicate(&t.tys, named(&p, "B"), &[GenericArg::Type(t.tys.u32_)]);
     let PredicateKind::Clause(ClauseKind::Trait(clause)) = &mut pred.kind else { unreachable!() };
     clause.polarity = ClausePolarity::Negative;
     assert_eq!(t.supertraits(&p, pred).len(), 1);
@@ -1061,7 +1061,7 @@ fn round28_sizedness_rejects_foreign_and_infinite_tail() {
     let foreign = t.tys.intern(TyKind::Foreign(named(&p, "Foreign")));
     let infinite = t.tys.intern(TyKind::Adt(named(&p, "Infinite"), t.tys.mk_list(&[]), crate::types::RegionArgsId::EMPTY));
     for ty in [foreign, infinite] { for item in ["Sized", "MetaSized"] {
-        let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: collect::trait_predicate(named(&p, item), vec![GenericArg::Type(ty)]) };
+        let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: collect::trait_predicate(&infcx.tcx.tys, named(&p, item), &[GenericArg::Type(ty)]) };
         assert!(infcx.evaluate_root_goal(&p, goal, None).is_err());
     } }
 }
@@ -1087,7 +1087,7 @@ fn round28_builtin_metadata_and_discriminant() {
         let alias = t.alias_ty_with_args(AliasTyKind::Projection { def_id: named(&p, name) }, &[GenericArg::Type(ty)]);
         assert_eq!(fulfill::ObligationCtxt::new(&infcx, &p).deeply_normalize_ty(&env, alias).unwrap(), expected);
     }
-    let goal = Goal { param_env: env, predicate: collect::trait_predicate(named(&p, "Destruct"), vec![GenericArg::Type(t.tys.intern(TyKind::Slice(t.tys.u8_)))]) };
+    let goal = Goal { param_env: env, predicate: collect::trait_predicate(&infcx.tcx.tys, named(&p, "Destruct"), &[GenericArg::Type(t.tys.intern(TyKind::Slice(t.tys.u8_)))]) };
     assert!(infcx.evaluate_root_goal(&p, goal, None).unwrap().certainty.is_yes());
 }
 
@@ -1110,7 +1110,7 @@ fn round28_lifetime_only_param_env_is_not_global() {
     let (p, t) = program("trait Tr<'a> {} impl<'a> Tr<'a> for u32 {}", "r28_lifetime_env");
     let infcx = InferCtxt::new(&t, TypingMode::PostAnalysis, Default::default());
     let lifetime = t.tys.intern_region(RegionKind::ReEarlyParam(0));
-    let predicate = collect::trait_predicate(named(&p, "Tr"), vec![GenericArg::Type(t.tys.u32_), GenericArg::Lifetime(lifetime)]);
+    let predicate = collect::trait_predicate(&infcx.tcx.tys, named(&p, "Tr"), &[GenericArg::Type(t.tys.u32_), GenericArg::Lifetime(lifetime)]);
     let goal = Goal { param_env: t.intern_param_env(ParamEnv { clauses: vec![predicate.clone()].into() }), predicate };
     let tree = infcx.evaluate_root_goal_for_proof_tree(&p, goal);
     let inspect = inspect::InspectGoal::new(&infcx, &p, tree);
@@ -1124,7 +1124,7 @@ fn round28_projection_assumption_requires_item_where_clause() {
     let x = t.tys.intern(TyKind::Adt(named(&p, "X"), t.tys.mk_list(&[]), crate::types::RegionArgsId::EMPTY));
     let alias = t.alias_ty_with_args(AliasTyKind::Projection { def_id: named(&p, "A") }, &[GenericArg::Type(x)]);
     let env = t.intern_param_env(ParamEnv { clauses: vec![
-        collect::trait_predicate(named(&p, "G"), vec![GenericArg::Type(x)]),
+        collect::trait_predicate(&infcx.tcx.tys, named(&p, "G"), &[GenericArg::Type(x)]),
         Predicate::dummy(PredicateKind::Clause(ClauseKind::Projection(ProjectionClause { projection_term: AliasTerm::Ty(alias), term: Term::Ty(t.tys.u32_) }))),
     ].into() });
     let goal = Goal { param_env: env, predicate: Predicate::dummy(PredicateKind::NormalizesTo(NormalizesTo { alias: AliasTerm::Ty(alias), term: Term::Ty(t.tys.u32_) })) };
@@ -1139,7 +1139,7 @@ fn round28_coherence_unknowable_candidate_proves_supertraits() {
     let x = t.tys.intern(TyKind::Adt(named(&p, "X"), t.tys.mk_list(&[]), crate::types::RegionArgsId::EMPTY));
     let mut infcx = InferCtxt::new(&t, TypingMode::Coherence, Default::default());
     infcx.coherence_crate = Some(1);
-    let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: collect::trait_predicate(named(&p, "Foreign"), vec![GenericArg::Type(x)]) };
+    let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: collect::trait_predicate(&infcx.tcx.tys, named(&p, "Foreign"), &[GenericArg::Type(x)]) };
     assert!(infcx.evaluate_root_goal(&p, goal, None).is_err());
 }
 
@@ -1149,7 +1149,7 @@ fn round29_param_env_query_normalizes_and_keeps_failures_unnormalized() {
     let good = named(&p, "good");
     let result = t.param_env(&p, good);
     assert!(t.dcx.drain_reported().0.is_empty());
-    assert!(result.clauses.iter().any(|p| matches!(&p.kind, PredicateKind::Clause(ClauseKind::Trait(tr)) if tr.trait_ref.args.contains(&GenericArg::Type(t.tys.u32_)))));
+    assert!(result.clauses.iter().any(|p| matches!(&p.kind, PredicateKind::Clause(ClauseKind::Trait(tr)) if t.tys.list(tr.trait_ref.args).contains(&GenericArg::Type(t.tys.u32_)))));
     let bcx = crate::borrowck::infer_ctxt::BorrowckInferCtxt::new(&t, &p, good, good, &[t.tys.intern(TyKind::Param(0))]);
     assert_eq!(bcx.param_env, result);
     let const_env = t.param_env(&p, named(&p, "const_only"));
@@ -1181,7 +1181,7 @@ fn round29_recursion_limit_belongs_to_analysis_owner() {
     let high = InferCtxt::for_item(&t, &p, TypingMode::non_body_analysis(), named(&p, "high"));
     let low = InferCtxt::for_item(&t, &p, TypingMode::non_body_analysis(), named(&p, "low"));
     assert_eq!(high.recursion_limit(&p), 64); assert_eq!(low.recursion_limit(&p), 1);
-    let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: collect::trait_predicate(named(&p, "A"), vec![GenericArg::Type(t.tys.u32_)]) };
+    let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: collect::trait_predicate(&t.tys, named(&p, "A"), &[GenericArg::Type(t.tys.u32_)]) };
     assert!(high.evaluate_root_goal(&p, goal.clone(), None).unwrap().certainty.is_yes());
     assert!(low.evaluate_root_goal(&p, goal.clone(), None).unwrap().certainty.is_overflow(), "deep cached proof cannot bypass owner's depth limit");
     assert!(low.evaluate_root_goal_for_proof_tree(&p, goal.clone()).result.unwrap().value.certainty.is_overflow());
@@ -1218,7 +1218,7 @@ fn round30_typeck_children_share_root_param_env() {
     let root = t.param_env(&p, owner);
     assert!(!root.clauses.is_empty());
     let mut children = 0;
-    for (&def, &(_, node)) in &p.def_id_to_node_id {
+    for (def, (_, node)) in p.def_nodes() {
         if matches!(node, relax_front::def_collector::NodeId::Closure(_) | relax_front::def_collector::NodeId::InlineConst(_)) {
             assert_eq!(t.param_env(&p, def), root);
             children += 1;
@@ -1579,7 +1579,7 @@ fn drop_glue_of_a_type_parameter_is_too_generic_not_unmet() {
 }
 
 // ---- S6: the N01 borrowck seam with real annotations, dropck and liveness ----
-fn s6_vid(t: &Tcx, r: crate::types::RegionId) -> usize { match t.tys.region_kind(r) { RegionKind::ReVar(v) => v as usize, _ => unreachable!() } }
+fn s6_vid(t: &Tcx, r: crate::types::RegionId) -> crate::borrowck::constraints::RegionVid { match t.tys.region_kind(r) { RegionKind::ReVar(v) => v, _ => unreachable!() } }
 
 #[test]
 fn s6_ascribe_user_type_relates_a_canonical_annotation_to_the_mir_type() {
@@ -1592,7 +1592,7 @@ fn s6_ascribe_user_type_relates_a_canonical_annotation_to_the_mir_type() {
     let hole = cx.infcx.next_region_var();
     let written = t.tys.intern(TyKind::Ref(false, t.tys.u32_, hole));
     let canonical = canonicalize_user_type(&cx.infcx, &UserType::new(UserTypeKind::Ty(written)));
-    assert_eq!(canonical.var_kinds.len(), 1);
+    assert_eq!(t.tys.list(canonical.var_kinds).len(), 1);
     let user = cx.instantiate_canonical_user_type(crate::mir::Span::default(), &canonical);
     let UserTypeKind::Ty(instantiated) = user.kind else { unreachable!() };
     assert_ne!(instantiated, written, "fresh variables per ascription");
@@ -1604,8 +1604,8 @@ fn s6_ascribe_user_type_relates_a_canonical_annotation_to_the_mir_type() {
     let TyKind::Ref(_, _, fresh) = *t.tys.kind(instantiated) else { unreachable!() };
     let (a, b) = (s6_vid(&t, mir_region), s6_vid(&t, fresh));
     // the MIR type equals the annotation: outlives both ways at every point
-    assert!(out.outlives_constraints.outlives.iter().any(|c| c.sup == a && c.sub == b), "{:?}", out.outlives_constraints.outlives);
-    assert!(out.outlives_constraints.outlives.iter().any(|c| c.sup == b && c.sub == a), "{:?}", out.outlives_constraints.outlives);
+    assert!(out.outlives_constraints.iter().any(|c| c.sup == a && c.sub == b), "{:?}", out.outlives_constraints);
+    assert!(out.outlives_constraints.iter().any(|c| c.sup == b && c.sub == a), "{:?}", out.outlives_constraints);
     // a different type is an error
     cx.ascribe_user_type(&mut out, t.tys.bool_, user, crate::mir::Span::default());
     assert!(cx.tainted_by_errors.get());
@@ -1769,11 +1769,11 @@ fn s12_alias_outlives_uses_the_environment_bound_as_a_verify() {
     let data = QueryRegionConstraints { constraints: vec![QueryRegionConstraint { constraint: RegionConstraint::Outlives(OutlivesPredicate::Type(item, x)),
         category: ConstraintCategory::Boring, visible_for_leak_check: false }] };
     ConstraintConversion::new(&cx, &universals, &bound_pairs, &[], Locations::All(span), span, ConstraintCategory::Boring, &mut out).convert_all(&data);
-    assert_eq!(out.type_tests.len(), 1, "an alias with an environment bound is verified, not decomposed: {:?}", out.outlives_constraints.outlives);
-    assert!(out.outlives_constraints.outlives.is_empty());
+    assert_eq!(out.type_tests.len(), 1, "an alias with an environment bound is verified, not decomposed: {:?}", out.outlives_constraints);
+    assert!(out.outlives_constraints.is_empty());
     let test = &out.type_tests[0];
     assert_eq!(test.lower_bound, s6_vid(&t, x));
-    fn mentions(b: &VerifyBound, vid: usize) -> bool { match b {
+    fn mentions(b: &VerifyBound, vid: crate::borrowck::constraints::RegionVid) -> bool { match b {
         VerifyBound::OutlivedBy(v) => *v == vid,
         VerifyBound::AnyBound(bs) | VerifyBound::AllBounds(bs) => bs.iter().any(|b| mentions(b, vid)),
         _ => false } }
@@ -1799,5 +1799,264 @@ fn s12_type_outlives_obligations_are_normalized_before_decomposition() {
         category: ConstraintCategory::Boring, visible_for_leak_check: false }] };
     ConstraintConversion::new(&cx, &universals, &[], &[], Locations::All(span), span, ConstraintCategory::Boring, &mut out).convert_all(&data);
     assert!(out.type_tests.is_empty(), "{:?}", out.type_tests);
-    assert!(out.outlives_constraints.outlives.iter().any(|e| e.sup == s6_vid(&t, a) && e.sub == s6_vid(&t, c)), "{:?}", out.outlives_constraints.outlives);
+    assert!(out.outlives_constraints.iter().any(|e| e.sup == s6_vid(&t, a) && e.sub == s6_vid(&t, c)), "{:?}", out.outlives_constraints);
+}
+
+#[test]
+fn solver_ir_copy_size_and_list_elem_zero_padding() {
+    use crate::consts::{BoundConst, PlaceholderConst};
+    use crate::infer::opaque_types::OpaqueTypeKey;
+    use crate::types::{BoundRegionKind, BoundVar, LifetimeId, PlaceholderType, UniverseIndex};
+    use canonical::{CanonicalQueryInput, CanonicalVarKind, PackedCanonicalVarKind, PredefinedOpaque, QueryInput};
+    use std::mem::{needs_drop, size_of};
+    // Sizes: the blueprint's figures are ceilings (each of the last four lays out 4 B smaller).
+    assert_eq!(size_of::<TraitRef>(), 8, "TraitRef size");
+    assert_eq!(size_of::<AliasConst>(), 12, "AliasConst size");
+    assert_eq!(size_of::<AliasTerm>(), 12, "AliasTerm size");
+    assert_eq!(size_of::<OpaqueTypeKey>(), 8, "OpaqueTypeKey size");
+    assert!(size_of::<Predicate>() <= 32, "Predicate size {}", size_of::<Predicate>());
+    assert!(size_of::<Goal>() <= 36, "Goal size {}", size_of::<Goal>());
+    assert!(size_of::<QueryInput>() <= 40, "QueryInput size {}", size_of::<QueryInput>());
+    assert!(size_of::<CanonicalQueryInput>() <= 64, "CanonicalQueryInput size {}", size_of::<CanonicalQueryInput>());
+    assert!(!needs_drop::<CanonicalQueryInput>(), "CanonicalQueryInput needs drop");
+
+    let tys = crate::types::Types::new();
+    let nibble = |w: u32| w >> 28;
+    // GenericArg: tag word 0x4000_000x, then the id.
+    let ct = tys.const_usize(4);
+    let re = tys.intern_region(crate::types::RegionKind::ReStatic);
+    for (arg, tag) in [(GenericArg::Lifetime(re), 0x4000_0000), (GenericArg::Type(tys.u8_), 0x4000_0001), (GenericArg::Const(ct), 0x4000_0002)] {
+        let w: [u32; 2] = unsafe { std::mem::transmute(arg) };
+        assert_eq!(w[0], tag, "GenericArg tag of {arg:?}");
+        let id = match arg { GenericArg::Lifetime(r) => r.0, GenericArg::Type(t) => t.0, GenericArg::Const(c) => c.0 };
+        assert_eq!(w[1], id, "GenericArg payload of {arg:?}");
+    }
+    // PackedBoundVar: nibble 5, unused words 0.
+    let named = LifetimeId { owner: DefId(7), local: 3 };
+    for (v, words) in [
+        (BoundVariableKind::Ty, [0x5000_0000, 0, 0]),
+        (BoundVariableKind::Const, [0x5000_0001, 0, 0]),
+        (BoundVariableKind::Region(BoundRegionKind::Anon), [0x5000_0002, 0, 0]),
+        (BoundVariableKind::Region(BoundRegionKind::Named(named)), [0x5000_0003, 7, 3]),
+    ] {
+        let p = PackedBoundVar::pack(v);
+        assert_eq!(p.words(), words, "PackedBoundVar words of {v:?}");
+        assert_eq!(p.unpack(), v, "PackedBoundVar roundtrip of {v:?}");
+    }
+    // PackedCanonicalVarKind: nibble 6, all eight kinds.
+    let (u, b) = (UniverseIndex(2), BoundVar(5));
+    for (k, words) in [
+        (CanonicalVarKind::Ty { ui: u, sub_root: b }, [0x6000_0000, 2, 5]),
+        (CanonicalVarKind::Int, [0x6000_0001, 0, 0]),
+        (CanonicalVarKind::Float, [0x6000_0002, 0, 0]),
+        (CanonicalVarKind::Region(u), [0x6000_0003, 2, 0]),
+        (CanonicalVarKind::Const(u), [0x6000_0004, 2, 0]),
+        (CanonicalVarKind::PlaceholderTy(PlaceholderType { universe: u, bound: b }), [0x6000_0005, 2, 5]),
+        (CanonicalVarKind::PlaceholderRegion { universe: u, var: b }, [0x6000_0006, 2, 5]),
+        (CanonicalVarKind::PlaceholderConst(PlaceholderConst { universe: u, bound: BoundConst { var: b } }), [0x6000_0007, 2, 5]),
+    ] {
+        let p = PackedCanonicalVarKind::pack(k);
+        assert_eq!(p.words(), words, "PackedCanonicalVarKind words of {k:?}");
+        assert_eq!(p.unpack(), k, "PackedCanonicalVarKind roundtrip of {k:?}");
+    }
+    // PredefinedOpaque: nibble 7, then the key's two words and the type.
+    let key = OpaqueTypeKey::new(&tys, DefId(9), &[GenericArg::Type(tys.u8_)]);
+    let o = PredefinedOpaque::new(key, tys.bool_);
+    let w: [u32; 4] = unsafe { std::mem::transmute(o) };
+    assert_eq!(w, [0x7000_0000, 9, key.args.raw(), tys.bool_.0], "PredefinedOpaque words");
+    assert_eq!(o.tag(), 0x7000_0000);
+    // Disjoint high nibbles keep equal-length lists of different element types apart.
+    let nibbles = [nibble(0x4000_0000), nibble(PackedBoundVar::TY.words()[0]), nibble(PackedCanonicalVarKind::pack(CanonicalVarKind::Int).words()[0]), nibble(o.tag())];
+    assert_eq!(nibbles, [4, 5, 6, 7], "list element tag nibbles");
+}
+
+/// The impls `for_each_relevant_impl` visits for `tr`, checked to include every impl of the
+/// wanted polarity that deep rejection lets through (the index only ever skips rejected impls).
+fn dispatched(t: &Tcx, p: &Program, tr: &TraitRef, negative: bool) -> Vec<DefId> {
+    let mut seen = Vec::new();
+    let _ = t.trait_dispatch.for_each_relevant_impl(t, p, tr, negative, None, |e| { seen.push(e.def); Ok::<(), ()>(()) });
+    let reject = fast_reject::DeepRejectCtxt::relate_rigid_infer(&t.tys);
+    for &imp in t.trait_impls_of(p, tr.def_id) {
+        let d = p.def(imp); let ast = &p.files[d.file as usize].ast;
+        if ast.as_impl(&ast.item(d.item).kind).is_some_and(|i| i.negative) != negative { continue; }
+        if reject.args_may_unify(t.tys.list(tr.args), t.tys.list(t.identity_impl_trait_ref(p, imp).args)) {
+            assert!(seen.contains(&imp), "{} may apply to {tr:?} but was not visited", p.def_path(imp));
+        }
+    }
+    seen.sort(); seen
+}
+
+/// The one impl of `trait_name` whose self type and first trait argument pass `pick`.
+fn impl_with(p: &Program, t: &Tcx, trait_name: &str, pick: impl Fn(TyId, Option<TyId>) -> bool) -> DefId {
+    let found: Vec<DefId> = t.trait_impls_of(p, named(p, trait_name)).iter().copied()
+        .filter(|imp| pick(t.impl_self(p, *imp).expect("collected impl"), t.impl_trait_args(p, *imp).first().copied())).collect();
+    assert_eq!(found.len(), 1, "{trait_name} impls picked: {found:?}");
+    found[0]
+}
+fn is_param(t: &Tcx, ty: TyId) -> bool { matches!(t.tys.kind(ty), TyKind::Param(_)) }
+fn has_head(p: &Program, t: &Tcx, ty: TyId, name: &str) -> bool { matches!(t.tys.kind(ty), TyKind::Adt(d, ..) if *d == named(p, name)) }
+
+#[test]
+fn trait_dispatch_int_float_arg1_subindex_and_negative_polarity() {
+    let mut source = String::from("trait Conv<'a, T> {} trait Blank {} auto trait Snd {}
+        struct W; struct Bad; struct Other;
+        impl<'a> Conv<'a, u8> for u32 {} impl<'a> Conv<'a, u16> for u64 {} impl<'a> Conv<'a, u8> for f32 {}
+        impl<'a> Conv<'a, u8> for W {} impl<'a> Conv<'a, f64> for W {}
+        impl<'a, T: Blank> Conv<'a, u8> for T {}
+        impl !Snd for Bad {}");
+    for i in 0..13 { source.push_str(&format!(" struct S{i}; impl<'a> Conv<'a, S{i}> for W {{}}")); }
+    let (p, t) = program(&source, "dispatch_arg1");
+    let conv = named(&p, "Conv");
+    // `Self`, `'a`, `T`: the lifetime slot is skipped, as complete_args places the arguments
+    assert_eq!(t.trait_dispatch.arg1_full_idx(&t, &p, conv), 2);
+    assert_eq!(t.generic_indices_of(&p, conv).types_consts[1], 2);
+    let infcx = InferCtxt::new(&t, TypingMode::PostAnalysis, Default::default());
+    let tys = &t.tys;
+    let adt = |name: &str| tys.intern(TyKind::Adt(named(&p, name), tys.mk_list(&[]), crate::types::RegionArgsId::EMPTY));
+    let re = tys.intern_region(RegionKind::ReStatic);
+    let w = adt("W");
+    let conv_ref = |self_ty: TyId, arg: TyId| TraitRef { def_id: conv, args: tys.mk_list(&[GenericArg::Type(self_ty), GenericArg::Lifetime(re), GenericArg::Type(arg)]) };
+    let imp = |self_ty: TyId, arg: TyId| impl_with(&p, &t, "Conv", |s, a| s == self_ty && a == Some(arg));
+    let blanket = impl_with(&p, &t, "Conv", |s, _| is_param(&t, s));
+    let sorted = |mut v: Vec<DefId>| { v.sort(); v };
+    // `?int` visits the integer heads and the blanket impls only, `?float` the float heads
+    let any = infcx.next_ty_var();
+    assert_eq!(dispatched(&t, &p, &conv_ref(infcx.next_int_var(), any), false), sorted(vec![imp(tys.u32_, tys.u8_), imp(tys.u64_, tys.intern(TyKind::Int(crate::program::Prim::U16))), blanket]), "integer self");
+    assert_eq!(dispatched(&t, &p, &conv_ref(infcx.next_float_var(), any), false), sorted(vec![imp(tys.f32_, tys.u8_), blanket]), "float self");
+    // W's 15 impls cross the threshold: a concrete arg1 goes to its own sub-bucket (and the
+    // wildcards); the blanket impl's `u8` is no `S3`
+    assert_eq!(dispatched(&t, &p, &conv_ref(w, adt("S3")), false), vec![imp(w, adt("S3"))], "concrete arg1");
+    assert_eq!(dispatched(&t, &p, &conv_ref(w, infcx.next_int_var()), false), sorted(vec![imp(w, tys.u8_), blanket]), "integer arg1");
+    assert_eq!(dispatched(&t, &p, &conv_ref(w, infcx.next_float_var()), false), vec![imp(w, tys.f64_)], "float arg1");
+    assert_eq!(dispatched(&t, &p, &conv_ref(w, any), false).len(), 16, "an unknown arg1 visits the whole bucket and the blanket impl");
+    assert_eq!(dispatched(&t, &p, &conv_ref(adt("Other"), tys.u8_), false), vec![blanket], "a head without impls: the blanket impls");
+    // polarity: a trait with positive impls only answers a negative goal without a visit
+    assert!(dispatched(&t, &p, &conv_ref(w, adt("S3")), true).is_empty(), "no negative Conv impl");
+    let snd = named(&p, "Snd");
+    let snd_ref = |ty: TyId| TraitRef { def_id: snd, args: tys.mk_list(&[GenericArg::Type(ty)]) };
+    let negative = impl_with(&p, &t, "Snd", |s, _| s == adt("Bad"));
+    assert_eq!(dispatched(&t, &p, &snd_ref(adt("Bad")), true), vec![negative]);
+    assert!(dispatched(&t, &p, &snd_ref(adt("Bad")), false).is_empty(), "no positive Snd impl");
+    assert!(t.trait_is_auto(&p, snd) && !t.trait_is_auto(&p, conv));
+    assert!(t.trait_dispatch.has_explicit_impl_for_auto(&t, &p, snd, adt("Bad")) && !t.trait_dispatch.has_explicit_impl_for_auto(&t, &p, snd, w));
+    assert_eq!(t.trait_dispatch.unique_explicit_impl_for_summary(&t, &p, snd, adt("Bad")), Ok(Some((negative, true))));
+    assert_eq!(t.trait_dispatch.unique_explicit_impl_for_summary(&t, &p, conv, w), Err(()), "a blanket impl leaves it to the solver");
+    assert!(t.trait_dispatch.has_any_positive_impl_for(&t, &p, conv, adt("Other")) && !t.trait_dispatch.has_any_positive_impl_for(&t, &p, snd, adt("Bad")));
+    assert_eq!(t.trait_dispatch.blanket_param_impls(&t, &p, conv).iter().map(|e| e.def).collect::<Vec<_>>(), vec![blanket]);
+}
+
+#[test]
+fn trait_dispatch_live_reload_add_uncollect_and_retain_prefix() {
+    let (p, mut t) = program("trait Tr {} struct A; struct B; impl Tr for A {} impl Tr for B {}", "dispatch_reload");
+    let tr = named(&p, "Tr");
+    let (imp_a, imp_b) = (impl_with(&p, &t, "Tr", |s, _| has_head(&p, &t, s, "A")), impl_with(&p, &t, "Tr", |s, _| has_head(&p, &t, s, "B")));
+    let of = |t: &Tcx, name: &str| {
+        let ty = t.tys.intern(TyKind::Adt(named(&p, name), t.tys.mk_list(&[]), crate::types::RegionArgsId::EMPTY));
+        dispatched(t, &p, &TraitRef { def_id: tr, args: t.tys.mk_list(&[GenericArg::Type(ty)]) }, false)
+    };
+    assert_eq!((of(&t, "A"), of(&t, "B")), (vec![imp_a], vec![imp_b]));
+    assert!(t.trait_dispatch.populated());
+    t.uncollect_impls(&[imp_a]);
+    assert!(!t.trait_dispatch.populated(), "taking an impl out drops the index");
+    assert_eq!((of(&t, "A"), of(&t, "B")), (vec![], vec![imp_b]), "the removed impl is never visited");
+    let errors = t.collect_added(&p, &[imp_a], false);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(!t.trait_dispatch.populated(), "collecting an impl drops the index");
+    assert_eq!(of(&t, "A"), vec![imp_a], "collected again, the impl is visible at once");
+    t.invalidate_check(&[]);
+    assert!(!t.trait_dispatch.populated());
+    assert_eq!(of(&t, "A"), vec![imp_a]);
+    // a check's retained prefix: the suffix's impl goes and comes back with its collection
+    let first = imp_b.0 as usize;
+    assert!(p.defs.len() == first + 1, "the impl of B is the program's last definition");
+    t.retain_collected_prefix(first);
+    assert_eq!((of(&t, "A"), of(&t, "B")), (vec![imp_a], vec![]));
+    t.collect_collected_suffix(&p, first);
+    assert_eq!((of(&t, "A"), of(&t, "B")), (vec![imp_a], vec![imp_b]));
+}
+
+#[test]
+fn codegen_select_fast_matches_slow_and_allocates_zero_proof_trees() {
+    use codegen::CodegenObligationError::*;
+    let (p, mut t) = program(r#"
+        #[lang = "sized"] trait Sized: MetaSized {}
+        #[lang = "meta_sized"] trait MetaSized: PointeeSized {}
+        #[lang = "pointee_sized"] trait PointeeSized {}
+        #[lang = "clone"] trait Clone: Sized { fn clone(&self) -> Self; }
+        #[lang = "drop"] trait Drop { fn drop(&mut self); }
+        #[lang = "index"] trait Index<Idx: ?Sized> { type Output: ?Sized; fn index(&self, i: Idx) -> &Self::Output; }
+        struct S; struct Plain; struct Wrap<T>(T); struct Cy;
+        impl Drop for S { fn drop(&mut self) {} }
+        impl Clone for S { fn clone(&self) -> S { S } }
+        impl Index<usize> for S { type Output = S; fn index(&self, i: usize) -> &S { self } }
+        impl<T: Clone> Clone for Wrap<T> { fn clone(&self) -> Self { loop {} } }
+        trait Tr {} impl<'a> Tr for (&'a u32, &'a u32) {}
+        trait Un {} impl<T: PointeeSized> Un for bool {}
+        trait Dflt {} impl Dflt for u8 {} impl Dflt for u16 {}
+        trait Am {} impl<T: Dflt> Am for Plain {}
+        trait Obj {} impl Obj for S {}
+        trait Deep {} impl Deep for u8 {} impl<T: Deep> Deep for Wrap<T> {}
+        trait Cyc {} impl Cyc for Cy where Cy: Cyc {}
+    "#, "codegen_fast");
+    let tys = &t.tys;
+    let adt = |name: &str, args: &[TyId]| tys.intern(TyKind::Adt(named(&p, name), tys.mk_list(args), crate::types::RegionArgsId::EMPTY));
+    let goal = |name: &str, args: &[GenericArg]| TraitRef { def_id: named(&p, name), args: tys.mk_list(args) };
+    let ty = GenericArg::Type;
+    let (s, plain) = (adt("S", &[]), adt("Plain", &[]));
+    let s_ty = s;
+    let erased = tys.intern_region(RegionKind::ReErased);
+    let r_u32 = tys.intern(TyKind::Ref(false, tys.u32_, erased));
+    let object = tys.intern(TyKind::Dyn(named(&p, "Obj"), crate::types::List::EMPTY, crate::types::List::EMPTY, crate::types::RegionArgsId::EMPTY, tys.intern_region(RegionKind::ReStatic), 0, crate::types::List::EMPTY));
+    let mut deep = tys.u8_;
+    for _ in 0..6 { deep = adt("Wrap", &[deep]); }
+    let env = crate::tcx::TypingEnv::fully_monomorphized(&p);
+    let shallow = crate::tcx::TypingEnv { limit: crate::tcx::RecursionLimit(4), ..env };
+    let user = |imp: DefId, args: Vec<GenericArg>| Ok(select::ImplSource::UserDefined { impl_def_id: imp, args, nested: Vec::new() });
+    let clone_wrap = impl_with(&p, &t, "Clone", |s, _| has_head(&p, &t, s, "Wrap"));
+    // (goal, typing env, the fast path decides, expected selection)
+    let fast_cases = [
+        (goal("Drop", &[ty(s)]), env, user(impl_with(&p, &t, "Drop", |_, _| true), vec![])),
+        (goal("Clone", &[ty(s)]), env, user(impl_with(&p, &t, "Clone", |s, _| s == s_ty), vec![])),
+        (goal("Index", &[ty(s), ty(tys.usize_)]), env, user(impl_with(&p, &t, "Index", |_, _| true), vec![])),
+        (goal("Clone", &[ty(adt("Wrap", &[s]))]), env, user(clone_wrap, vec![ty(s)])),
+        (goal("Clone", &[ty(adt("Wrap", &[plain]))]), env, Err(Unimplemented)),
+        (goal("Tr", &[ty(tys.intern(TyKind::Tuple(tys.mk_list(&[r_u32, r_u32]))))]), env, user(impl_with(&p, &t, "Tr", |_, _| true), vec![GenericArg::Lifetime(crate::types::RegionId::ERASED)])),
+        (goal("Un", &[ty(tys.bool_)]), env, Err(UnconstrainedParam)),
+        (goal("Drop", &[ty(plain)]), env, Err(Unimplemented)),
+        // (a root goal takes no Copy/Clone fast path: only an impl proves it, and this crate has none)
+        (goal("Clone", &[ty(tys.u8_)]), env, Err(Unimplemented)),
+        (goal("Deep", &[ty(adt("Wrap", &[tys.u8_]))]), env, user(impl_with(&p, &t, "Deep", |s, _| has_head(&p, &t, s, "Wrap")), vec![ty(tys.u8_)])),
+    ];
+    // (the proof-tree selection decides: an ambiguous where-clause, an object, a builtin
+    // candidate, an overflow rerun at twice the limit, an inductive where-clause cycle)
+    let slow_cases = [
+        (goal("Am", &[ty(plain)]), env),
+        (goal("Obj", &[ty(object)]), env),
+        (goal("Clone", &[ty(tys.intern(TyKind::Tuple(tys.mk_list(&[tys.u8_, tys.u8_]))))]), env),
+        (goal("Deep", &[ty(deep)]), shallow),
+        (goal("Cyc", &[ty(adt("Cy", &[]))]), env),
+    ];
+    t.queries.solver.verify = false;
+    let trees = t.queries.solver.proof_trees.len();
+    for (tr, env, expected) in &fast_cases {
+        assert_eq!(t.try_codegen_select_fast(&p, *env, *tr).as_ref(), Some(expected), "fast path of {} {:?}", p.def_path(tr.def_id), t.tys.list(tr.args));
+        assert_eq!(&t.codegen_select_candidate(&p, *env, *tr), expected, "{tr:?}");
+    }
+    assert_eq!(t.queries.solver.proof_trees.len(), trees, "the fast path builds no proof tree");
+    for (tr, env) in &slow_cases {
+        assert!(t.try_codegen_select_fast(&p, *env, *tr).is_none(), "{tr:?} is left to the solver");
+    }
+    // the slow answers, and the fast ones checked against the proof-tree selection
+    t.queries.solver.verify = true;
+    for (tr, env, expected) in &fast_cases {
+        assert_eq!(&t.codegen_select_candidate_uncached(&p, *env, *tr), expected, "{tr:?} under the verifier");
+    }
+    let slow: Vec<_> = slow_cases.iter().map(|(tr, env)| t.codegen_select_candidate_uncached(&p, *env, *tr)).collect();
+    // (the selected impl's ambiguous nested goal is an error: evaluate_obligations_error_on_ambiguity)
+    assert_eq!(slow[0], Err(Unimplemented), "an ambiguous where-clause");
+    assert!(matches!(slow[1], Ok(select::ImplSource::Builtin(assembly::BuiltinImplSource::Object(_), _))), "{:?}", slow[1]);
+    // (its nested `u8: Clone` goals hold by the solver's Copy/Clone fast path)
+    assert_eq!(slow[2], Ok(select::ImplSource::Builtin(assembly::BuiltinImplSource::Misc, Vec::new())), "builtin Clone of a tuple");
+    assert!(matches!(&slow[3], Ok(select::ImplSource::UserDefined { .. })), "rerun at twice the limit: {:?}", slow[3]);
+    assert_eq!(slow[4], Err(Unimplemented), "an impl that needs itself");
 }

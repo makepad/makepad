@@ -9,7 +9,7 @@
 //! in the escape table in the row's upper 24 bits. `get(i)` is O(1): one base, one row, at
 //! most one escape pair; there is no cursor and no search.
 
-use crate::lexer::{Tok, T};
+use crate::lexer::{Span32, Tok, TokenSink, T};
 use std::sync::{Arc, Mutex, Weak};
 
 const BLOCK: usize = 64;
@@ -19,7 +19,7 @@ const L2_MAX_ENTRIES: usize = 128;
 const L2_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 // the kind shares its byte with the escape bit
-const _: () = assert!((T::DocComment as u8) < 0x80);
+const _: () = assert!((T::LazyBody as u8) < 0x80);
 
 /// Reconstructs the full uncompressed token array for a `PackedToks::sparse` image when a
 /// caller reads an unretained token index (e.g. `def_src_size`, live reload, dep scan, verify).
@@ -256,6 +256,96 @@ impl Default for PackedToks {
     fn default() -> Self { Self::encode(&[]) }
 }
 
+/// Packs a token stream one block at a time. Only the current block needs full spans.
+pub struct PackedToksBuilder {
+    n: usize,
+    buf_kinds: [T; BLOCK],
+    buf_spans: [Span32; BLOCK],
+    buf_len: usize,
+    bases: Vec<u32>,
+    rows: Vec<u32>,
+    esc: Vec<u32>,
+}
+
+impl PackedToksBuilder {
+    pub fn with_capacity(est_tokens: usize) -> Self {
+        let blocks = est_tokens.div_ceil(BLOCK);
+        // Leave space for the header so an exact estimate writes rows at their final offsets.
+        let mut rows = Vec::with_capacity(2 + blocks + est_tokens);
+        rows.resize(2 + blocks, 0);
+        Self {
+            n: 0,
+            buf_kinds: [T::Eof; BLOCK],
+            buf_spans: [Span32::default(); BLOCK],
+            buf_len: 0,
+            bases: Vec::with_capacity(blocks),
+            rows,
+            esc: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn push(&mut self, kind: T, lo: u32, hi: u32) {
+        self.buf_kinds[self.buf_len] = kind;
+        self.buf_spans[self.buf_len] = Span32 { lo, hi };
+        self.buf_len += 1;
+        if self.buf_len == BLOCK { self.flush_block(); }
+    }
+
+    #[inline(never)]
+    fn flush_block(&mut self) {
+        let spans = &self.buf_spans[..self.buf_len];
+        let Some(base) = spans.iter().map(|s| s.lo).min() else { return };
+        self.bases.push(base);
+        self.rows.reserve(spans.len());
+        for (&kind, &span) in self.buf_kinds.iter().zip(spans) {
+            self.rows.push(pack_row(kind, span.lo, span.hi, base, &mut self.esc));
+        }
+        self.n += self.buf_len;
+        self.buf_len = 0;
+    }
+
+    pub fn finish(mut self) -> PackedToks {
+        self.flush_block();
+        let n = self.n;
+        let blocks = self.bases.len();
+        let mut words = self.rows;
+        let old_header = words.len() - n;
+        let header = 2 + blocks;
+        let total = header + n + self.esc.len();
+        words.reserve_exact(total.saturating_sub(words.len()));
+        if header != old_header {
+            if header > old_header { words.resize(header + n, 0); }
+            words.copy_within(old_header..old_header + n, header);
+            words.truncate(header + n);
+        }
+        words[0] = n as u32;
+        words[1] = (self.esc.len() / 2) as u32;
+        words[2..header].copy_from_slice(&self.bases);
+        words.extend_from_slice(&self.esc);
+        let (bases, rows, esc) = PackedToks::pointers(&words, n, blocks);
+        PackedToks { n, bases, rows, esc, store: Store::Owned(words) }
+    }
+}
+
+impl TokenSink for PackedToksBuilder {
+    #[inline(always)]
+    fn push(&mut self, kind: T, lo: u32, hi: u32) { PackedToksBuilder::push(self, kind, lo, hi); }
+}
+
+#[inline]
+fn pack_row(kind: T, lo: u32, hi: u32, base: u32, esc: &mut Vec<u32>) -> u32 {
+    let kind = kind as u32;
+    if hi >= lo && hi - lo <= 255 && lo - base <= 0xffff {
+        kind | (hi - lo) << 8 | (lo - base) << 16
+    } else {
+        let e = (esc.len() / 2) as u32;
+        assert!(e < 1 << 24, "more than 16M escaped tokens in one file");
+        esc.extend_from_slice(&[lo, hi]);
+        kind | ESCAPE | e << 8
+    }
+}
+
 impl PackedToks {
     /// The array for `toks`.
     pub fn encode(toks: &[Tok]) -> Self {
@@ -268,16 +358,8 @@ impl PackedToks {
             words.push(block.iter().map(|t| t.lo).min().unwrap_or(0));
         }
         for (i, t) in toks.iter().enumerate() {
-            let (lo, hi, kind) = (t.lo, t.hi, t.kind as u8 as u32);
             let base = words[2 + i / BLOCK];
-            let row = if hi >= lo && hi - lo <= 255 && lo - base <= 0xffff {
-                kind | (hi - lo) << 8 | (lo - base) << 16
-            } else {
-                let e = (esc.len() / 2) as u32;
-                assert!(e < 1 << 24, "more than 16M escaped tokens in one file");
-                esc.extend_from_slice(&[lo, hi]);
-                kind | ESCAPE | e << 8
-            };
+            let row = pack_row(t.kind, t.lo, t.hi, base, &mut esc);
             words.push(row);
         }
         words[1] = (esc.len() / 2) as u32;
@@ -285,6 +367,15 @@ impl PackedToks {
         words.shrink_to_fit();
         let (bases, rows, escp) = Self::pointers(&words, n, nb);
         Self { n, bases, rows, esc: escp, store: Store::Owned(words) }
+    }
+
+    pub fn encode_soa(kinds: &[T], spans: &[Span32]) -> Self {
+        assert_eq!(kinds.len(), spans.len());
+        let mut builder = PackedToksBuilder::with_capacity(kinds.len());
+        for (&kind, &span) in kinds.iter().zip(spans) {
+            builder.push(kind, span.lo, span.hi);
+        }
+        builder.finish()
     }
 
     /// An array stored by `words()`; None when the words are not a whole array.
@@ -509,6 +600,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn packed_toks_direct_emit_matches_legacy() {
+        use crate::lexer::{lex, lex_into, LexToks};
+
+        let mut shapes = vec![Tok { kind: T::Ident, lo: 100, hi: 101 }; 65];
+        shapes[1] = Tok { kind: T::Str, lo: 0xffff, hi: 0xffff + 255 };
+        shapes[2] = Tok { kind: T::Str, lo: 0x10000, hi: 0x10000 };
+        shapes[3] = Tok { kind: T::RawBody, lo: 0, hi: 256 };
+        shapes[4] = Tok { kind: T::Interp, lo: u32::MAX, hi: 0 };
+        shapes[64] = Tok { kind: T::Eof, lo: u32::MAX, hi: u32::MAX };
+        for len in [0, 1, 63, 64, 65] {
+            let toks = &shapes[..len];
+            let expected = PackedToks::encode(toks);
+            for estimate in [0, len, 193] {
+                let mut builder = PackedToksBuilder::with_capacity(estimate);
+                for t in toks { builder.push(t.kind, t.lo, t.hi); }
+                assert_eq!(builder.finish().words(), expected.words(), "len {len}, estimate {estimate}");
+            }
+            let soa = LexToks::from_aos(toks);
+            assert_eq!(PackedToks::encode_soa(&soa.kinds, &soa.spans).words(), expected.words());
+        }
+        crate::for_each_relax_source(|path, src| {
+            let mut aos = Vec::new();
+            let result = lex(src, 2021, &mut aos);
+            let mut builder = PackedToksBuilder::with_capacity(aos.len());
+            assert_eq!(lex_into(src, 2021, &mut builder), result, "lex {path:?}");
+            let expected = PackedToks::encode(&aos);
+            assert_eq!(builder.finish().words(), expected.words(), "stream {path:?}");
+            let soa = LexToks::from_aos(&aos);
+            assert_eq!(PackedToks::encode_soa(&soa.kinds, &soa.spans).words(), expected.words(), "SoA {path:?}");
+        });
+    }
+
+    /// A skeleton lex's `T::LazyBody` tokens (W2.3a): an empty body (`lo == hi`), a body over 255
+    /// bytes (escaped) and one past a 64 KiB offset, through the stream builder, `encode` and a
+    /// mapped image.
+    #[test]
+    fn packed_toks_round_trip_skeleton_lazy_bodies() {
+        let src = format!("fn e() {{}}\nfn long() {{ {} }}\n{}\nfn far() {{ x }}", "a + ".repeat(100), " ".repeat(70000));
+        let sk = crate::lexer::lex_skeleton_soa(src.as_bytes(), 2021).unwrap();
+        let lazy: Vec<Tok> = (0..sk.len()).map(|i| sk.at(i)).filter(|t| t.kind == T::LazyBody).collect();
+        assert_eq!(lazy.len(), 3);
+        let spans: Vec<(u32, u32)> = lazy.iter().map(|t| (t.lo, t.hi)).collect();
+        assert_eq!(spans[0].0, spans[0].1, "empty body");
+        assert!(spans[1].1 - spans[1].0 > 255 && spans[2].0 > 70000, "{spans:?}");
+        let mut builder = PackedToksBuilder::with_capacity(sk.len());
+        crate::lexer::lex_skeleton_into(src.as_bytes(), 2021, &mut builder, None).unwrap();
+        let streamed = builder.finish();
+        assert_eq!(streamed.words(), PackedToks::encode_soa(&sk.kinds, &sk.spans).words());
+        assert_eq!(streamed.words(), PackedToks::encode(&sk.to_aos()).words());
+        let mapped = PackedToks::mapped(Box::leak(streamed.words().to_vec().into_boxed_slice())).unwrap();
+        assert_eq!(mapped.to_vec(), sk.to_aos());
+    }
+
+    #[test]
     fn round_trips_every_shape() {
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = move |m: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed % m) as u32 };
@@ -516,7 +661,7 @@ mod tests {
             let mut toks = Vec::new();
             let mut pos = 0u32;
             for _ in 0..n {
-                let kind = unsafe { std::mem::transmute::<u8, T>(next(T::DocComment as u64 + 1) as u8) };
+                let kind = unsafe { std::mem::transmute::<u8, T>(next(T::LazyBody as u64 + 1) as u8) };
                 pos += next(4);
                 let len = match next(20) { 0 => 256 + next(70000), 1 => 255, 2 => 0, _ => next(12) };
                 let lo = match next(30) { 0 => next(1 << 31), 1 => pos.saturating_sub(next(100000)), 2 => pos + 70000, _ => pos };

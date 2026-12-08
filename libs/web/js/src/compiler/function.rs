@@ -1,0 +1,407 @@
+//! Function declaration instantiation and bytecode construction.
+
+use super::*;
+
+/// Annex B.3.3: the plain function declarations nested in blocks of `stmts`
+/// (a function or script body) that also get a function-scoped `var`. One
+/// qualifies when a `var` of its name would hoist without an early error:
+/// no enclosing block, loop head or destructured catch parameter declares
+/// the name lexically, and `enclosing` (the body's own `let`/`const`/`class`
+/// names) does not hold it.
+fn collect_annex_b_functions(ast: &Ast, stmts: &[StmtId], enclosing: &mut Vec<Atom>, nested: bool, out: &mut Vec<(StmtId, Atom)>) {
+    let mark = enclosing.len();
+    if nested {
+        // This block's own `let`/`const`/`class` names shadow its functions;
+        // its functions shadow those of deeper blocks.
+        for (n, k) in lexical_decls(ast, stmts) {
+            if k != BindingKind::Function {
+                enclosing.push(n);
+            }
+        }
+        for &s in stmts {
+            if let Stmt::FuncDecl(f) = ast.stmt(s) {
+                let node = ast.func(*f);
+                if let Some(name) = node.name.filter(|n| !node.is_async && !node.is_generator && !enclosing.contains(n)) {
+                    out.push((s, name));
+                }
+            }
+        }
+        for (n, k) in lexical_decls(ast, stmts) {
+            if k == BindingKind::Function {
+                enclosing.push(n);
+            }
+        }
+    }
+    for &s in stmts {
+        collect_annex_b_stmt(ast, s, enclosing, out);
+    }
+    enclosing.truncate(mark);
+}
+
+fn collect_annex_b_stmt(ast: &Ast, s: StmtId, enclosing: &mut Vec<Atom>, out: &mut Vec<(StmtId, Atom)>) {
+    let mark = enclosing.len();
+    let lexical_head = |head: &ForInHead, enclosing: &mut Vec<Atom>| {
+        match head {
+            ForInHead::Decl(kind, p) if *kind != VarKind::Var => p.names(enclosing),
+            _ => {}
+        }
+    };
+    match ast.stmt(s) {
+        Stmt::Block(list) => collect_annex_b_functions(ast, list, enclosing, true, out),
+        Stmt::If(_, then, other) => {
+            collect_annex_b_stmt(ast, *then, enclosing, out);
+            if let Some(o) = other {
+                collect_annex_b_stmt(ast, *o, enclosing, out);
+            }
+        }
+        Stmt::While(_, body) | Stmt::DoWhile(body, _) | Stmt::Labeled(_, body) | Stmt::With(_, body) => {
+            collect_annex_b_stmt(ast, *body, enclosing, out)
+        }
+        Stmt::For { init, body, .. } => {
+            if let Some(ForInit::Decl(d)) = init {
+                match ast.stmt(*d) {
+                    Stmt::VarDecl(kind, decls) if *kind != VarKind::Var => decls.iter().for_each(|(p, _)| p.names(enclosing)),
+                    _ => {}
+                }
+            }
+            collect_annex_b_stmt(ast, *body, enclosing, out);
+        }
+        Stmt::ForIn { head, body, .. } | Stmt::ForOf { head, body, .. } => {
+            lexical_head(head, enclosing);
+            collect_annex_b_stmt(ast, *body, enclosing, out);
+        }
+        Stmt::Try { block, param, handler, finalizer } => {
+            collect_annex_b_stmt(ast, *block, enclosing, out);
+            if let Some(h) = handler {
+                if let Some(p) = param.as_ref().filter(|p| p.name().is_none()) {
+                    p.names(enclosing);
+                }
+                collect_annex_b_stmt(ast, *h, enclosing, out);
+                enclosing.truncate(mark);
+            }
+            if let Some(f) = finalizer {
+                collect_annex_b_stmt(ast, *f, enclosing, out);
+            }
+        }
+        Stmt::Switch(_, cases) => {
+            let all: Vec<StmtId> = cases.iter().flat_map(|c| c.body.iter().copied()).collect();
+            collect_annex_b_functions(ast, &all, enclosing, true, out);
+        }
+        _ => {}
+    }
+    enclosing.truncate(mark);
+}
+
+impl Compiler<'_> {
+    /// Compiles one function node. `self_binding` gives a named function
+    /// expression its own name, in a scope around its parameters and body.
+    pub(super) fn function(&mut self, id: FuncNodeId, name_hint: Option<Atom>, self_binding: bool) -> CResult<FuncId> {
+        let ast = self.ast;
+        let node = ast.func(id);
+        let is_script = node.kind == FuncKind::Script;
+        let is_module = node.kind == FuncKind::Module;
+        let in_function = match node.kind {
+            FuncKind::Module => false,
+            FuncKind::Script => matches!(self.mode, CompileMode::DirectEval(site) if site.in_function),
+            FuncKind::Arrow => self.fns.last().is_some_and(|f| f.in_function),
+            _ => true,
+        };
+        let allow_super_call = match node.kind {
+            FuncKind::DerivedConstructor => true,
+            FuncKind::Arrow => self.fns.last().is_some_and(|f| f.allow_super_call),
+            FuncKind::Script => matches!(self.mode, CompileMode::DirectEval(site) if site.allow_super_call),
+            _ => false,
+        };
+        let class_initializer = match node.kind {
+            FuncKind::Arrow => self.fns.last().is_some_and(|f| f.class_initializer),
+            FuncKind::Script => matches!(self.mode, CompileMode::DirectEval(site) if site.class_initializer),
+            _ => node.class_initializer,
+        };
+        let simple = node.params.iter().all(|p| p.name().is_some());
+        let has_nfe_scope = self_binding && node.name.is_some();
+        self.fns.push(FnState {
+            class_initializer,
+            binding_params: true,
+            is_generator: node.is_generator,
+            async_generator: node.is_async && node.is_generator,
+            is_async: node.is_async,
+            allow_super_call,
+            is_derived_ctor: node.kind == FuncKind::DerivedConstructor,
+            template_sites: Vec::new(),
+            eval_sites: Vec::new(),
+            dynamic_vars: Vec::new(),
+            in_function,
+            strict: node.strict,
+            is_arrow: node.kind == FuncKind::Arrow,
+            this_slot: None,
+            ops: Vec::new(),
+            consts: Vec::new(),
+            str_consts: HashMap::new(),
+            children: Vec::new(),
+            line_table: Vec::new(),
+            callee_names: Vec::new(),
+            line: 0,
+            control: Vec::new(),
+            completion: None,
+            body_scope_depth: 1 + usize::from(has_nfe_scope) + usize::from(!simple),
+            annex_b_fns: HashSet::new(),
+            using: Vec::new(),
+        });
+        let saved_labels = std::mem::take(&mut self.labels);
+        self.chain.push_func();
+        if is_script {
+            if let CompileMode::DirectEval(site) = self.mode {
+                self.chain.seed_eval(site);
+            }
+        } else if is_module {
+            if let CompileMode::Module(_, bindings) = self.mode { self.chain.seed_module(bindings); }
+        }
+        self.set_line(node.line);
+        if let (true, Some(name)) = (has_nfe_scope, node.name) {
+            // The function's own name lives in a scope of its own, outside
+            // the parameters (kept at their argument slots) and the body,
+            // which may shadow it.
+            self.push_scope();
+            self.chain.reserve_slots(node.params.len() as u16);
+            let slot = self.declare(name, BindingKind::FuncName)?;
+            self.emit(Op::PushClosure);
+            self.emit(Op::SetLocal(slot));
+            self.emit(Op::Pop);
+        }
+        self.push_scope();
+        self.emit(Op::CheckFuel);
+        if simple {
+            for (i, p) in node.params.iter().enumerate() {
+                let name = p.name().unwrap();
+                if has_nfe_scope {
+                    self.chain.declare_at(name, BindingKind::Param, i as u16);
+                } else {
+                    self.declare(name, BindingKind::Param)?;
+                }
+            }
+        } else {
+            if !has_nfe_scope {
+                for _ in &node.params {
+                    self.temp()?;
+                }
+            }
+            for p in &node.params {
+                self.declare_pattern(p, BindingKind::Let)?;
+            }
+        }
+        let inherited_receiver = is_script
+            && matches!(self.mode, CompileMode::DirectEval(_))
+            && matches!(self.chain.resolve_static(Atom::THIS), Resolved::Upvalue { .. });
+        if !inherited_receiver
+            && (node.kind == FuncKind::DerivedConstructor
+                || (node.has_direct_eval() && !is_script && node.kind != FuncKind::Arrow)
+                || (node.captures_receiver && node.kind != FuncKind::Arrow))
+        {
+            let this = self.declare(Atom::THIS, BindingKind::Var)?;
+            self.f().this_slot = Some(this);
+            self.emit(Op::PushThisRaw);
+            self.emit(Op::SetLocal(this));
+            self.emit(Op::Pop);
+            let target = self.declare(Atom::NEW_TARGET, BindingKind::Var)?;
+            self.emit(Op::PushNewTarget);
+            self.emit(Op::SetLocal(target));
+            self.emit(Op::Pop);
+        }
+        if !node.strict && !is_script && (if simple { node.has_direct_eval() } else { node.param_has_direct_eval }) {
+            let env_slot = self.temp()?;
+            self.chain.set_dynamic_env(env_slot, false);
+            self.emit(Op::InitEvalEnv(env_slot));
+        }
+        if node.kind == FuncKind::DerivedConstructor {
+            let slot = self.declare(Atom::ACTIVE_CTOR, BindingKind::Var)?;
+            self.emit(Op::PushClosure);
+            self.emit(Op::SetLocal(slot));
+            self.emit(Op::Pop);
+        } else if node.kind == FuncKind::ClassConstructor {
+            self.emit(Op::PushThisRaw);
+            self.emit(Op::PushClosure);
+            self.emit(Op::InitInstanceFields);
+            self.emit(Op::Pop);
+        }
+        let has_arguments = !class_initializer
+            && !is_script && !is_module
+            && node.uses_arguments
+            && node.kind != FuncKind::Arrow
+            && self.chain.declared_here(Atom::ARGUMENTS).is_none();
+        let mut mapped_params = Vec::new();
+        if has_arguments {
+            if !node.strict && simple {
+                // A repeated parameter name maps only its last occurrence.
+                for (i, p) in node.params.iter().enumerate() {
+                    if node.params[i + 1..].iter().all(|q| q.name() != p.name()) {
+                        mapped_params.push(i as u16);
+                    }
+                }
+            }
+            let slot = self.declare(Atom::ARGUMENTS, if simple { BindingKind::Var } else { BindingKind::Let })?;
+            self.emit(Op::BuildArguments(node.strict || !simple));
+            self.emit(Op::SetLocal(slot));
+            self.emit(Op::Pop);
+            self.chain.mark_initialized(Atom::ARGUMENTS);
+        }
+        let mut param_names = Vec::new();
+        if !simple {
+            for (i, p) in node.params.iter().enumerate() {
+                p.names(&mut param_names);
+                if matches!(p, Pattern::Rest(_)) {
+                    self.emit(Op::RestArgs(i as u16));
+                } else {
+                    self.emit(Op::GetLocal(i as u16));
+                }
+                self.bind_pattern(p, Some(VarKind::Let))?;
+            }
+            self.push_scope();
+            for (name, kind) in lexical_decls(ast, &node.body) {
+                if kind.is_lexical() && param_names.contains(&name) {
+                    return self.err(format!("Identifier '{}' has already been declared", self.atoms.to_rc(name)));
+                }
+            }
+        } else {
+            for p in &node.params {
+                p.names(&mut param_names);
+            }
+        }
+        let mut annex_b = Vec::new();
+        if !node.strict && !is_module {
+            let mut top_lex: Vec<Atom> =
+                lexical_decls(ast, &node.body).into_iter().filter(|(_, k)| k.is_lexical()).map(|(n, _)| n).collect();
+            collect_annex_b_functions(ast, &node.body, &mut top_lex, false, &mut annex_b);
+            // `arguments` gets no new binding (B.3.3.1); the copy on
+            // evaluation still reaches the function's own `arguments`.
+            annex_b.retain(|(_, name)| !param_names.contains(name) && (*name != Atom::ARGUMENTS || has_arguments));
+            self.f().annex_b_fns = annex_b.iter().map(|(s, _)| s.0).collect();
+        }
+        self.f().binding_params = false;
+        if is_script {
+            for (name, kind) in lexical_decls(ast, &node.body) {
+                if kind.is_lexical() && node.var_names.contains(&name) {
+                    return self.err(format!("Identifier '{}' has already been declared", self.atoms.to_rc(name)));
+                }
+            }
+            for &v in &node.var_names {
+                self.declare_script_var(v, false)?;
+            }
+            for &(s, name) in &annex_b {
+                if !node.var_names.contains(&name) && !self.declare_annex_b_var(name)? {
+                    self.f().annex_b_fns.remove(&s.0);
+                }
+            }
+            let slot = self.temp()?;
+            self.f().completion = Some(slot);
+        } else if !is_module {
+            for &v in &node.var_names {
+                if self.chain.declared_here(v).is_none() {
+                    if !simple && (param_names.contains(&v) || v == Atom::ARGUMENTS && has_arguments) {
+                        self.load_ident(v)?;
+                        let slot = self.declare(v, BindingKind::Var)?;
+                        self.emit(Op::SetLocal(slot));
+                        self.emit(Op::Pop);
+                    } else {
+                        self.declare(v, BindingKind::Var)?;
+                    }
+                }
+            }
+            for &(_, name) in &annex_b {
+                if name != Atom::ARGUMENTS && self.chain.declared_here(name).is_none() {
+                    self.declare(name, BindingKind::Var)?;
+                }
+            }
+            if !simple && !node.strict && node.body_has_direct_eval {
+                let slot = self.temp()?;
+                self.chain.set_dynamic_env(slot, false);
+                self.emit(Op::InitEvalEnv(slot));
+            }
+            if node.implicit_super {
+                self.emit_super_call(None, node.line)?;
+                self.emit(Op::Pop);
+            }
+        }
+        self.hoist(&node.body)?;
+        if node.is_generator {
+            self.emit(Op::SuspendStart);
+        }
+        self.stmt_list(&node.body)?;
+        match self.f().completion {
+            Some(slot) => self.emit(Op::GetLocal(slot)),
+            None => self.emit(Op::PushUndefined),
+        };
+        self.emit(Op::Return);
+        self.chain.pop_scope();
+        if !simple {
+            self.chain.pop_scope();
+        }
+        if has_nfe_scope {
+            self.chain.pop_scope();
+        }
+        let (local_count, upvalue_descs) = self.chain.pop_func();
+        self.labels = saved_labels;
+        let state = self.fns.pop().expect("function state");
+        let name = node.name.or(name_hint).unwrap_or(Atom::EMPTY);
+        let name_str = self.heap.alloc_string(self.atoms.to_rc(name));
+        let source = self.fn_source(id);
+        let eval_var_env_upvalue = match self.mode {
+            CompileMode::DirectEval(site) if is_script => site.own_eval_env_index.unwrap_or(0),
+            _ => 0,
+        };
+        let code = FunctionBytecode {
+            module_id: self.module_id,
+            is_async: node.is_async,
+            is_generator: node.is_generator,
+            this_slot: if state.is_derived_ctor { state.this_slot } else { None },
+            name,
+            name_str,
+            formal_length: node
+                .params
+                .iter()
+                .take_while(|p| !matches!(p, Pattern::Default(..) | Pattern::Rest(_)))
+                .count() as u16,
+            param_count: node.params.len() as u16,
+            local_count,
+            strict: node.strict,
+            is_arrow: node.kind == FuncKind::Arrow,
+            kind: node.kind,
+            uses_arguments: (!is_module && node.uses_arguments && node.kind != FuncKind::Arrow)
+                || node.params.iter().any(|p| matches!(p, Pattern::Rest(_))),
+            ops: state.ops,
+            template_sites: state.template_sites,
+            eval_sites: state.eval_sites,
+            dynamic_vars: state.dynamic_vars,
+            consts: state.consts,
+            upvalue_descs,
+            children: state.children,
+            line_table: state.line_table,
+            callee_names: state.callee_names,
+            source_name: self.source_name,
+            source,
+            mapped_params,
+            eval_var_env_upvalue,
+        };
+        Ok(self.heap.alloc_func(code))
+    }
+
+    /// Annex B.3.3: evaluating a hoisted block function declaration copies
+    /// the block's binding to the function-scoped `var` of the same name.
+    pub(super) fn annex_b_store(&mut self, name: Atom) -> CResult<()> {
+        self.load_ident(name)?;
+        let depth = self.f().body_scope_depth;
+        let hidden = self.chain.hide_from(depth);
+        // A script-level copy is skipped at run time when a global lexical
+        // binding took the name (B.3.3.2).
+        let global = matches!(self.mode, CompileMode::Script) && self.chain.resolve(name) == Resolved::Global;
+        let r = if global {
+            self.emit(Op::StoreAnnexBGlobal(name));
+            Ok(())
+        } else {
+            self.store_ident(name)
+        };
+        self.chain.unhide(&hidden);
+        r?;
+        self.emit(Op::Pop);
+        Ok(())
+    }
+}

@@ -1,18 +1,22 @@
-//! AES-128-GCM with 96-bit nonces and full 128-bit authentication tags (SP 800-38D).
+//! AES-GCM with 96-bit nonces and full 128-bit authentication tags (SP 800-38D).
 
-use super::seal::ctr_xor;
-use crate::tls::{constant_time_eq, Aes128Ecb};
+use super::seal::{ctr_xor, BlockEncrypt};
+use crate::tls::{constant_time_eq, Aes128Ecb, Aes256Ecb};
 use std::io;
 
-pub struct Gcm128 {
-    aes: Aes128Ecb,
-    h: [u8; 16],
+mod keyed {
+    pub struct Gcm<A> {
+        pub(super) aes: A,
+        pub(super) h: [u8; 16],
+    }
 }
 
-impl Drop for Gcm128 {
+pub type Gcm128 = keyed::Gcm<Aes128Ecb>;
+pub type Gcm256 = keyed::Gcm<Aes256Ecb>;
+
+impl<A> Drop for keyed::Gcm<A> {
     fn drop(&mut self) {
-        // SAFETY: H is live and exclusively borrowed. The volatile store keeps the erase.
-        unsafe { std::ptr::write_volatile(&mut self.h, [0; 16]) };
+        crate::sha3::wipe_words(&mut self.h);
     }
 }
 
@@ -46,8 +50,16 @@ fn multiply(mut x: u128, mut v: u128) -> u128 {
 }
 
 impl Gcm128 {
-    pub fn new(key: &[u8; 16]) -> io::Result<Self> {
-        let mut gcm = Self { aes: Aes128Ecb::new(key)?, h: [0; 16] };
+    pub fn new(key: &[u8; 16]) -> io::Result<Self> { Self::from_aes(Aes128Ecb::new(key)?) }
+}
+
+impl Gcm256 {
+    pub fn new(key: &[u8; 32]) -> io::Result<Self> { Self::from_aes(Aes256Ecb::new(key)?) }
+}
+
+impl<A: BlockEncrypt> keyed::Gcm<A> {
+    fn from_aes(aes: A) -> io::Result<Self> {
+        let mut gcm = Self { aes, h: [0; 16] };
         gcm.aes.encrypt_blocks(&mut gcm.h)?;
         Ok(gcm)
     }
@@ -101,6 +113,43 @@ impl Gcm128 {
 mod tests {
     use super::*;
     use crate::tls::from_hex;
+
+    #[test]
+    fn gcm256_nist_vectors() {
+        fn vector(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], plain: &[u8], ciphertext: &[u8], tag: &str) {
+            let mut gcm = Gcm256::new(key).unwrap();
+            let expected = [ciphertext, &from_hex::<16>(tag).unwrap()].concat();
+            assert_eq!(gcm.seal(nonce, aad, plain).unwrap(), expected);
+            assert_eq!(gcm.open(nonce, aad, &expected).as_deref(), Some(plain));
+            let mut bad = expected.clone();
+            *bad.last_mut().unwrap() ^= 1;
+            assert!(gcm.open(nonce, aad, &bad).is_none());
+            if !ciphertext.is_empty() {
+                let mut bad = expected.clone();
+                bad[0] ^= 1;
+                assert!(gcm.open(nonce, aad, &bad).is_none());
+            }
+            if !aad.is_empty() {
+                let mut bad = aad.to_vec();
+                bad[0] ^= 1;
+                assert!(gcm.open(nonce, &bad, &expected).is_none());
+            }
+        }
+        vector(&[0; 32], &[0; 12], &[], &[], &[], "530f8afbc74536b9a963b4f1c4cb738b");
+        vector(&[0; 32], &[0; 12], &[], &[0; 16], &from_hex::<16>("cea7403d4d606b6e074ec5d3baf39d18").unwrap(),
+            "d0d1c8a799996bf0265b98b5d48ab919");
+        let key = from_hex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308").unwrap();
+        let nonce = from_hex("cafebabefacedbaddecaf888").unwrap();
+        let plain = from_hex::<64>(concat!(
+            "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72",
+            "1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255")).unwrap();
+        let ct = from_hex::<64>(concat!(
+            "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa",
+            "8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662898015ad")).unwrap();
+        vector(&key, &nonce, &[], &plain, &ct, "b094dac5d93471bdec1a502270e3cc6c");
+        let aad = from_hex::<20>("feedfacedeadbeeffeedfacedeadbeefabaddad2").unwrap();
+        vector(&key, &nonce, &aad, &plain[..60], &ct[..60], "76fc6ece0f4e1768cddf8853bb2d551b");
+    }
 
     #[test]
     fn gcm_nist_vectors() {

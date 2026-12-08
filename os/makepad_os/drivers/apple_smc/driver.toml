@@ -1,0 +1,21 @@
+# MakepadOS source-driver manifest. The driver manager loads this crate only when the hardware
+# matches, compiles it ahead of time and caches the result.
+
+[driver]
+name = "apple_smc"
+crate = "makepad-os-driver-apple-smc"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+entry = "src/lib.rs"
+# No register access of its own: it talks to the SMC through the RTKit driver (endpoint 0x20)
+# and the shared buffer the SMC names.
+allow_unsafe = false
+# Power button, lid and power-off are needed from boot.
+load_stage = "boot"
+
+[match]
+dtb_compatible = ["apple,smc"]
+
+[capabilities]
+rtkit_endpoint = 0x20
+irq = false

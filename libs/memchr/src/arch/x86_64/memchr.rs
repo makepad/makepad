@@ -73,7 +73,8 @@ macro_rules! unsafe_ifunc {
         type RealFn = $fnty;
         static FN: AtomicPtr<()> = AtomicPtr::new(detect as Fn);
 
-        #[cfg(target_feature = "sse2")]
+        // MakepadOS's kernel saves the FXSAVE state only: no AVX code in its image.
+        #[cfg(all(target_feature = "sse2", not(makepad_os)))]
         #[target_feature(enable = "sse2", enable = "avx2")]
         unsafe fn find_avx2(
             $($needle: u8),+,
@@ -122,10 +123,18 @@ macro_rules! unsafe_ifunc {
                 }
                 #[cfg(target_feature = "sse2")]
                 {
-                    use crate::arch::x86_64::{sse2, avx2};
-                    if avx2::memchr::$memchrty::is_available() {
+                    use crate::arch::x86_64::sse2;
+                    #[cfg(not(makepad_os))]
+                    let avx2 = if crate::arch::x86_64::avx2::memchr::$memchrty::is_available() {
+                        Some(find_avx2 as RealFn)
+                    } else {
+                        None
+                    };
+                    #[cfg(makepad_os)]
+                    let avx2: Option<RealFn> = None;
+                    if let Some(find_avx2) = avx2 {
                         debug!("chose AVX2 for {}", stringify!($memchrty));
-                        find_avx2 as RealFn
+                        find_avx2
                     } else if sse2::memchr::$memchrty::is_available() {
                         debug!("chose SSE2 for {}", stringify!($memchrty));
                         find_sse2 as RealFn

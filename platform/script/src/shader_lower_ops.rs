@@ -20,6 +20,7 @@ fn is_uint_pod(b: &crate::mod_pod::ScriptPodBuiltins, t: ScriptPodType) -> bool 
 pub(crate) fn is_float_pod(b: &crate::mod_pod::ScriptPodBuiltins, t: ScriptPodType) -> bool {
     t == b.pod_f32
         || t == b.pod_f16
+        || t == b.pod_bf16
         || t == b.pod_vec2f
         || t == b.pod_vec3f
         || t == b.pod_vec4f
@@ -200,7 +201,7 @@ impl IrFnCompiler {
     }
 
     /// Check the RHS before settling an abstract count narrows it to u32.
-    fn check_shift_count(&self, op: BinOp, rhs: ExprId) {
+    fn check_shift_count(&self, op: BinOp, lhs: ExprId, rhs: ExprId) {
         if !matches!(op, BinOp::Shl | BinOp::Shr) {
             return;
         }
@@ -208,11 +209,24 @@ impl IrFnCompiler {
             Some(IrLit::AbstractInt(v)) => v,
             Some(IrLit::I32(v)) => i64::from(v),
             Some(IrLit::U32(v)) => i64::from(v),
+            Some(IrLit::I8(v)) => i64::from(v),
+            Some(IrLit::U8(v)) => i64::from(v),
+            Some(IrLit::I16(v)) => i64::from(v),
+            Some(IrLit::U16(v)) => i64::from(v),
+            Some(IrLit::I64(v)) => v,
+            Some(IrLit::U64(v)) => i64::try_from(v).unwrap_or(i64::MAX),
             Some(IrLit::AbstractFloat(v)) => v as i64,
             _ => return,
         };
-        if !(0..=31).contains(&count) {
-            script_err_shader!(self.trap, "shift count {count} is outside 0..=31");
+        // The count stays below the left operand's width.
+        let max = match (lhs != NO_EXPR).then(|| self.f.ty_of(lhs)) {
+            Some(TY_I8 | TY_U8) => 7,
+            Some(TY_I16 | TY_U16) => 15,
+            Some(TY_I64 | TY_U64) => 63,
+            _ => 31,
+        };
+        if !(0..=max).contains(&count) {
+            script_err_shader!(self.trap, "shift count {count} is outside 0..={max}");
         }
     }
 
@@ -249,7 +263,7 @@ impl IrFnCompiler {
                 let e = self.expr(ExprKind::Unary(UnOp::Not, e1), TY_BOOL);
                 self.push(ShaderType::Pod(pod_ty), e);
             }
-            Some(pod_ty) if pod_ty == pods.pod_i32 || pod_ty == pods.pod_u32 => {
+            Some(pod_ty) if [pods.pod_i8, pods.pod_u8, pods.pod_i16, pods.pod_u16, pods.pod_i32, pods.pod_u32, pods.pod_i64, pods.pod_u64].contains(&pod_ty) => {
                 let t = Self::ir_ty(vm, output, pod_ty);
                 let e = self.expr(ExprKind::Unary(UnOp::BitNot, e1), t);
                 self.push(ShaderType::Pod(pod_ty), e);
@@ -257,7 +271,7 @@ impl IrFnCompiler {
             Some(pod_ty) => {
                 script_err_shader!(
                     self.trap,
-                    "`!` in shaders only supports bool, i32, or u32; got {}",
+                    "`!` in shaders only supports bool or an integer type; got {}",
                     format_pod_type_name(&vm.bx.heap, pod_ty)
                 );
                 self.push(ShaderType::Error(NIL), NO_EXPR);
@@ -273,7 +287,7 @@ impl IrFnCompiler {
         let (t1, e1) = self.pop_resolved(vm, output);
         match self.lit_of(e1) {
             Some(IrLit::AbstractInt(v)) => {
-                let e = self.expr(ExprKind::Lit(IrLit::AbstractInt(-v)), TY_AINT);
+                let e = self.expr(ExprKind::Lit(IrLit::AbstractInt(v.wrapping_neg())), TY_AINT);
                 return self.push(ShaderType::AbstractInt, e);
             }
             Some(IrLit::AbstractFloat(v)) => {
@@ -419,7 +433,7 @@ impl IrFnCompiler {
         } else {
             type_table_float_arithmetic(&a1, &a2, self.trap.pass(), &pods)
         };
-        self.check_shift_count(op, e2);
+        self.check_shift_count(op, e1, e2);
         self.settle_operand(vm, output, e1, &t2, op);
         self.settle_operand(vm, output, e2, &t1, op);
         let it = match ty.make_concrete(&pods) {
@@ -454,7 +468,7 @@ impl IrFnCompiler {
                 format_pod_type_name(&vm.bx.heap, val_ty)
             );
         }
-        self.check_shift_count(op, e2);
+        self.check_shift_count(op, place, e2);
         self.settle_operand(vm, output, e2, &t1, op);
         self.emit(Stmt::CompoundAssign(place, op, e2));
         let n = self.nop();

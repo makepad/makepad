@@ -599,6 +599,88 @@ pub(crate) fn domain_leaf(n: usize) -> Func {
     f
 }
 
+#[cfg(test)]
+pub(crate) mod domain_and_u32_tests {
+    use super::*;
+
+    // Both backends compile these exact operations; the reference values use dirty high
+    // halves for the parameters, with low words 1 and 2.
+    pub const XOR_CASES: &[(IOp, Option<i64>, u32)] = &[(IOp::Xor, None, 3), (IOp::Xor, Some(0x5555_5555), 0x5555_5554)];
+    pub const IMM_CASES: &[(IOp, Option<i64>, u32)] = &[
+        (IOp::Add, Some(5000), 5001), (IOp::Sub, Some(5000), 1u32.wrapping_sub(5000)),
+        (IOp::Add, Some(-2), u32::MAX), (IOp::Sub, Some(-2), 3),
+        (IOp::Mul, Some(4), 4), (IOp::Mul, Some(3), 3), (IOp::Mul, Some(7), 7),
+        (IOp::Mul, Some(1 << 32), 0), (IOp::Mul, Some((1 << 32) + 1), 1),
+        (IOp::Or, Some(0xaaaa_aaaa), 0xaaaa_aaab), (IOp::Xor, Some(0x5555_5555), 0x5555_5554),
+        (IOp::And, Some(-2), 0), (IOp::Xor, Some(0x0123_4567), 0x0123_4566),
+    ];
+
+    pub fn cast_after_alu(op: IOp, imm: Option<i64>) -> (Func, VReg) {
+        let mut f = Func::new("cast_after_alu".into(), 0);
+        let [a, b, t, out] = std::array::from_fn(|_| f.vreg(Cls::I));
+        f.params.extend([a, b]);
+        f.rets.push(Cls::I);
+        f.block();
+        let alu = match imm { Some(k) => Inst::IBinI(op, U32, t, a, k), None => Inst::IBin(op, U32, t, a, b) };
+        f.blocks[0].insts = vec![alu, Inst::Conv(Conv::IntToInt(U32), out, t)];
+        f.blocks[0].pos = vec![0; 2];
+        f.blocks[0].term = Term::Ret(vec![out]);
+        f.verify().unwrap();
+        (f, t)
+    }
+
+    // The local is observable across a call. Each trip uses domain symbols on both sides
+    // of the call; their offset relocations identify the two address instructions.
+    pub fn domain_call_loop() -> Func {
+        let mut f = Func::new("domain_call_loop".into(), 0);
+        let [n, local, a, v, b, out] = std::array::from_fn(|_| f.vreg(Cls::I));
+        f.params.push(n);
+        f.rets.push(Cls::I);
+        let slot = f.slot(16, 16);
+        let mem = Mem::Int(8, false);
+        for _ in 0..3 { f.block(); }
+        f.blocks[0].insts = vec![Inst::SlotAddr(local, slot)];
+        f.blocks[0].term = Term::Jump(1);
+        f.blocks[1].insts = vec![
+            Inst::Addr(a, Sym::new(0)), Inst::Load(mem, v, a, 0), Inst::Store(mem, local, 0, v),
+            Inst::Call(Callee::Host(Sym::new(2)), vec![local], vec![]),
+            Inst::Addr(b, Sym::new(1)), Inst::Load(mem, out, local, 0), Inst::Store(mem, b, 0, out),
+            Inst::IBinI(IOp::Sub, U64, n, n, 1),
+        ];
+        f.blocks[1].term = Term::Branch(n, 1, 2);
+        f.blocks[2].term = Term::Ret(vec![out]);
+        for b in &mut f.blocks { b.pos.resize(b.insts.len(), 0); }
+        f.verify().unwrap();
+        f
+    }
+
+    // The test runner compiles these Rust frames under Relax. Panic through the ordinary
+    // domain-using caller into the catcher (only the catcher needs a landing pad).
+    #[repr(align(16))]
+    struct AlignedSlot([u64; 2]);
+
+    #[inline(never)]
+    fn raise(slot: &mut AlignedSlot) {
+        slot.0.swap(0, 1);
+        std::panic::resume_unwind(Box::new((slot.0, slot as *const _ as usize & 15)));
+    }
+
+    #[inline(never)]
+    fn domain_frame(callback: fn(&mut AlignedSlot)) -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static FIRST: AtomicU64 = AtomicU64::new(13);
+        static SECOND: AtomicU64 = AtomicU64::new(31);
+        let mut slot = AlignedSlot([FIRST.load(Ordering::Relaxed), SECOND.load(Ordering::Relaxed)]);
+        callback(&mut slot);
+        slot.0[0] ^ slot.0[1]
+    }
+
+    pub extern "C" fn catch_domain_frame() -> usize {
+        let res = std::panic::catch_unwind(|| domain_frame(std::hint::black_box(raise)));
+        usize::from(res.err().and_then(|e| e.downcast::<([u64; 2], usize)>().ok()).is_some_and(|p| *p == ([31, 13], 0)))
+    }
+}
+
 /// How one relocated field of a function's code is encoded (`RelocAt::kind`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum RelocKind {
@@ -612,6 +694,8 @@ pub enum RelocKind {
     A64AddLo12,
     /// arm64 ldr x (unsigned offset, scale 8) at `at`: (value & 0xfff) / 8 (value 8-aligned)
     A64LdrLo12X,
+    /// arm64 ldr x (unsigned offset, scale 8): the entire byte offset must fit in imm12 * 8
+    A64LdrUImm12X,
     /// the 4 bytes at `at` = value (must fit in 32 bits)
     Imm32,
     /// arm64 movz at `at` and movk (lsl 16) at `at + 4`: the low 32 bits of value (must fit)
@@ -832,11 +916,20 @@ pub fn link_with(code: &mut [u8], base: u64, relocs: &[RelocAt], value: &dyn Fn(
                 };
             }
         }
+        patch_resolved(code, base, &[(r.at, r.kind, v)])?;
+    }
+    Ok(())
+}
+
+/// Writes fields whose final values (including in-range branch veneers) the linker has resolved.
+pub fn patch_resolved(code: &mut [u8], base: u64, relocs: &[(u32, RelocKind, u64)]) -> Result<(), String> {
+    for &(off, kind, v) in relocs {
+        let at = off as usize;
         let rd32 = |c: &[u8], o: usize| -> Result<u32, String> {
             c.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).ok_or_else(|| format!("relocation at {} past the code", o))
         };
         let wr32 = |c: &mut [u8], o: usize, w: u32| c[o..o + 4].copy_from_slice(&w.to_le_bytes());
-        match r.kind {
+        match kind {
             RelocKind::Note => {}
             RelocKind::A64CoverageBit { bit, words } => {
                 if bit >= 64 || words == 0 || words >= 1 << 25 || at % 4 != 0 || at + words as usize * 4 > code.len() || rd32(code, at)? != 0xD503_201F {
@@ -884,6 +977,13 @@ pub fn link_with(code: &mut [u8], base: u64, relocs: &[RelocAt], value: &dyn Fn(
                 }
                 let w = rd32(code, at)? & !(0xFFF << 10);
                 wr32(code, at, w | (((v & 0xfff) >> 3) as u32) << 10);
+            }
+            RelocKind::A64LdrUImm12X => {
+                if v & 7 != 0 || v >= 4096 * 8 {
+                    return Err(format!("ldr uimm12x offset {:#x} out of range or unaligned", v));
+                }
+                let w = rd32(code, at)? & !(0xFFF << 10);
+                wr32(code, at, w | ((v >> 3) as u32) << 10);
             }
             RelocKind::Imm32 => {
                 if v > u32::MAX as u64 {
@@ -1027,7 +1127,7 @@ pub enum CArg {
 /// C-family calling convention, separate from ABI identity and unwinding.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(u8)]
-pub enum CConv { Host, SysV64, Win64 }
+pub enum CConv { Host, SysV64, Win64, Aapcs64 }
 
 impl CConv {
     pub fn target(self) -> crate::cabi::Target {
@@ -1035,6 +1135,7 @@ impl CConv {
             Self::Host => crate::cabi::HOST,
             Self::SysV64 => crate::cabi::Target::SysV,
             Self::Win64 => crate::cabi::Target::Win64,
+            Self::Aapcs64 => crate::cabi::Target::Aapcs64,
         }
     }
 }
@@ -1292,75 +1393,214 @@ impl Iterator for Succs {
     }
 }
 
+/// Single source of truth for the 48 standard `Inst` operand shapes.
+/// Adding a new `Inst` variant is one edit here (or in the 6 special arms below);
+/// rustc exhaustiveness checks every generated walker (`for_uses`, `for_defs`,
+/// `for_uses_defs`, `defs`, `vregs_mut`).
+macro_rules! walk_inst_vregs {
+    ($inst:expr, $mode:ident, $on_use:expr, $on_def:expr) => {{
+        match $inst {
+            // 0 defs, 0 uses (3 variants)
+            Inst::Coverage { .. } | Inst::Fence(..) | Inst::StorageDead(..) => {}
+
+            // 1 def, 0 uses (8 variants)
+            Inst::Iconst(d, _)
+            | Inst::Fconst(d, _, _)
+            | Inst::SlotAddr(d, _)
+            | Inst::Addr(d, _)
+            | Inst::FnAddr(d, _)
+            | Inst::TlsAddr(d, _)
+            | Inst::TlsStatic(d, _)
+            | Inst::VConst(d, _) => {
+                walk_inst_vregs!(@emit $mode, $on_use, $on_def; def: [d]; use: []);
+            }
+
+            // 1 def, 1 use (14 variants)
+            Inst::Mov(d, a)
+            | Inst::INeg(_, d, a)
+            | Inst::INot(_, d, a)
+            | Inst::IBit(_, d, a)
+            | Inst::FUnary(_, _, d, a)
+            | Inst::Conv(_, d, a)
+            | Inst::IBinI(_, _, d, a, _)
+            | Inst::ICmpI(_, _, d, a, _)
+            | Inst::Load(_, d, a, _)
+            | Inst::VSplat(d, a)
+            | Inst::VExtract(d, a, _)
+            | Inst::VLoad(d, a, _)
+            | Inst::VAny(d, a)
+            | Inst::AtomicLoad(_, _, d, a) => {
+                walk_inst_vregs!(@emit $mode, $on_use, $on_def; def: [d]; use: [a]);
+            }
+
+            // 0 defs, 2 uses (4 variants)
+            Inst::Store(_, a, _, b)
+            | Inst::Copy(a, b, _)
+            | Inst::VStore(a, _, b)
+            | Inst::AtomicStore(_, _, a, b) => {
+                walk_inst_vregs!(@emit $mode, $on_use, $on_def; def: []; use: [a, b]);
+            }
+
+            // 1 def, 2 uses (11 variants)
+            Inst::IBin(_, _, d, a, b)
+            | Inst::ICmp(_, _, d, a, b)
+            | Inst::FBin(_, _, d, a, b)
+            | Inst::FCmp(_, _, d, a, b)
+            | Inst::LoadX(_, d, a, b, _, _)
+            | Inst::VLoadX(d, a, b, _, _)
+            | Inst::VGather(d, a, b)
+            | Inst::VTbl(d, a, b, _)
+            | Inst::VShuffle(d, a, b, _)
+            | Inst::VInsert(d, a, _, b)
+            | Inst::AtomicRmw(_, _, _, d, a, b) => {
+                walk_inst_vregs!(@emit $mode, $on_use, $on_def; def: [d]; use: [a, b]);
+            }
+
+            // 0 defs, 3 uses (2 variants)
+            Inst::StoreX(_, a, b, _, _, c) | Inst::VStoreX(a, b, _, _, c) => {
+                walk_inst_vregs!(@emit $mode, $on_use, $on_def; def: []; use: [a, b, c]);
+            }
+
+            // 1 def, 3 uses (6 variants)
+            Inst::Sel(d, a, b, c)
+            | Inst::VSel(d, a, b, c)
+            | Inst::VFma(_, _, _, _, d, a, b, c)
+            | Inst::FMulAdd(_, _, _, d, a, b, c)
+            | Inst::VX3(_, d, a, b, c)
+            | Inst::AtomicCas(_, _, _, d, a, b, c) => {
+                walk_inst_vregs!(@emit $mode, $on_use, $on_def; def: [d]; use: [a, b, c]);
+            }
+
+            // ---- 6 special variants ----
+            Inst::VX(op, d, a, b) => {
+                walk_inst_vregs!(@vx $mode, $on_use, $on_def, op, d, a, b);
+            }
+            Inst::SelCmp(d, c, a, b) => {
+                walk_inst_vregs!(@selcmp $mode, $on_use, $on_def, d, c, a, b);
+            }
+            Inst::Call(c, args, rets) => {
+                walk_inst_vregs!(@call $mode, $on_use, $on_def, c, args, rets);
+            }
+            Inst::FpEnv(set, v) => {
+                walk_inst_vregs!(@fpenv $mode, $on_use, $on_def, set, v);
+            }
+            Inst::Cpuid(ds, a, b) => {
+                walk_inst_vregs!(@cpuid $mode, $on_use, $on_def, ds, a, b);
+            }
+            Inst::Xgetbv(d, a) => {
+                walk_inst_vregs!(@xgetbv $mode, $on_use, $on_def, d, a);
+            }
+        }
+    }};
+
+    // Mode expansions — dead actions vanish completely at macro expansion time.
+    (@emit uses, $u:expr, $_d:expr; def: [$($d:ident),*]; use: [$($a:ident),*]) => {
+        $($u(*$a);)*
+    };
+    (@emit defs, $_u:expr, $df:expr; def: [$($d:ident),*]; use: [$($a:ident),*]) => {
+        $($df(*$d);)*
+    };
+    (@emit conservative_defs, $_u:expr, $df:expr; def: [$($d:ident),*]; use: [$($a:ident),*]) => {
+        $($df(*$d);)*
+    };
+    (@emit uses_defs, $u:expr, $df:expr; def: [$($d:ident),*]; use: [$($a:ident),*]) => {
+        $($u(*$a);)*
+        $($df(*$d);)*
+    };
+    (@emit mut_all, $f:expr, $_d:expr; def: [$($d:ident),*]; use: [$($a:ident),*]) => {
+        $($f($d);)*
+        $($f($a);)*
+    };
+
+    // Special variant arms per mode:
+    (@vx uses, $u:expr, $_df:expr, $op:ident, $_d:ident, $a:ident, $b:ident) => { $u(*$a); if $op.arity() == 2 { $u(*$b); } };
+    (@vx defs, $_u:expr, $df:expr, $_op:ident, $d:ident, $_a:ident, $_b:ident) => { $df(*$d); };
+    (@vx conservative_defs, $_u:expr, $df:expr, $_op:ident, $d:ident, $_a:ident, $_b:ident) => { $df(*$d); };
+    (@vx uses_defs, $u:expr, $df:expr, $op:ident, $d:ident, $a:ident, $b:ident) => { $u(*$a); if $op.arity() == 2 { $u(*$b); } $df(*$d); };
+    (@vx mut_all, $f:expr, $_df:expr, $_op:ident, $d:ident, $a:ident, $b:ident) => { $f($d); $f($a); $f($b); };
+
+    (@selcmp uses, $u:expr, $_df:expr, $_d:ident, $c:ident, $a:ident, $b:ident) => { $c.uses(&mut $u); $u(*$a); $u(*$b); };
+    (@selcmp defs, $_u:expr, $df:expr, $d:ident, $_c:ident, $_a:ident, $_b:ident) => { $df(*$d); };
+    (@selcmp conservative_defs, $_u:expr, $df:expr, $d:ident, $_c:ident, $_a:ident, $_b:ident) => { $df(*$d); };
+    (@selcmp uses_defs, $u:expr, $df:expr, $d:ident, $c:ident, $a:ident, $b:ident) => { $c.uses(&mut $u); $u(*$a); $u(*$b); $df(*$d); };
+    (@selcmp mut_all, $f:expr, $_df:expr, $d:ident, $c:ident, $a:ident, $b:ident) => { $f($d); $c.vregs_mut(&mut $f); $f($a); $f($b); };
+
+    (@call uses, $u:expr, $_df:expr, $c:ident, $args:ident, $_rets:ident) => {
+        if let Callee::Indirect(v) | Callee::CIndirect(v, _) = $c { $u(*v); }
+        for v in $args { $u(*v); }
+    };
+    (@call defs, $_u:expr, $df:expr, $_c:ident, $_args:ident, $rets:ident) => {
+        for v in $rets { $df(*v); }
+    };
+    (@call conservative_defs, $_u:expr, $df:expr, $_c:ident, $_args:ident, $rets:ident) => {
+        for v in $rets { $df(*v); }
+    };
+    (@call uses_defs, $u:expr, $df:expr, $c:ident, $args:ident, $rets:ident) => {
+        if let Callee::Indirect(v) | Callee::CIndirect(v, _) = $c { $u(*v); }
+        for v in $args { $u(*v); }
+        for v in $rets { $df(*v); }
+    };
+    (@call mut_all, $f:expr, $_df:expr, $c:ident, $args:ident, $rets:ident) => {
+        if let Callee::Indirect(v) | Callee::CIndirect(v, _) = $c { $f(v); }
+        for v in $args { $f(v); }
+        for v in $rets { $f(v); }
+    };
+
+    (@fpenv uses, $u:expr, $_df:expr, $set:ident, $v:ident) => { if *$set { $u(*$v); } };
+    (@fpenv defs, $_u:expr, $df:expr, $set:ident, $v:ident) => { if !*$set { $df(*$v); } };
+    (@fpenv conservative_defs, $_u:expr, $df:expr, $_set:ident, $v:ident) => { $df(*$v); };
+    (@fpenv uses_defs, $u:expr, $df:expr, $set:ident, $v:ident) => { if *$set { $u(*$v); } else { $df(*$v); } };
+    (@fpenv mut_all, $f:expr, $_df:expr, $_set:ident, $v:ident) => { $f($v); };
+
+    (@cpuid uses, $u:expr, $_df:expr, $_ds:ident, $a:ident, $b:ident) => { $u(*$a); $u(*$b); };
+    (@cpuid defs, $_u:expr, $df:expr, $ds:ident, $_a:ident, $_b:ident) => { for d in $ds { $df(*d); } };
+    (@cpuid conservative_defs, $_u:expr, $df:expr, $ds:ident, $a:ident, $b:ident) => { for d in $ds { $df(*d); } $df(*$a); $df(*$b); };
+    (@cpuid uses_defs, $u:expr, $df:expr, $ds:ident, $a:ident, $b:ident) => { $u(*$a); $u(*$b); for d in $ds { $df(*d); } };
+    (@cpuid mut_all, $f:expr, $_df:expr, $ds:ident, $a:ident, $b:ident) => { for d in $ds { $f(d); } $f($a); $f($b); };
+
+    (@xgetbv uses, $u:expr, $_df:expr, $_d:ident, $a:ident) => { $u(*$a); };
+    (@xgetbv defs, $_u:expr, $df:expr, $d:ident, $_a:ident) => { $df(*$d); };
+    (@xgetbv conservative_defs, $_u:expr, $df:expr, $d:ident, $a:ident) => { $df(*$d); $df(*$a); };
+    (@xgetbv uses_defs, $u:expr, $df:expr, $d:ident, $a:ident) => { $u(*$a); $df(*$d); };
+    (@xgetbv mut_all, $f:expr, $_df:expr, $d:ident, $a:ident) => { $f($d); $f($a); };
+}
+
 impl Inst {
+    /// The registers this instruction reads, in operand order.
+    #[inline]
+    #[allow(unused_variables)]
+    pub fn for_uses(&self, mut f: impl FnMut(VReg)) {
+        walk_inst_vregs!(self, uses, f, |_| {});
+    }
+
+    /// The registers this instruction writes, exactly.
+    #[inline]
+    #[allow(unused_variables)]
+    pub fn for_defs(&self, mut f: impl FnMut(VReg)) {
+        walk_inst_vregs!(self, defs, |_| {}, f);
+    }
+
+    /// `for_uses` and `for_defs` in one walk.
+    #[inline]
+    #[allow(unused_variables)]
+    pub fn for_uses_defs(&self, mut on_use: impl FnMut(VReg), mut on_def: impl FnMut(VReg)) {
+        walk_inst_vregs!(self, uses_defs, on_use, on_def);
+    }
+
     /// The registers this instruction writes (its results), conservatively: where a register
     /// is both read and written (a vector lane insert, the FP control register, Xgetbv) it
     /// counts as written.
+    #[inline]
+    #[allow(unused_variables)]
     pub fn defs(&self, mut f: impl FnMut(VReg)) {
-        match self {
-            Inst::Iconst(d, _) | Inst::Fconst(d, _, _) | Inst::SlotAddr(d, _) | Inst::Addr(d, _) | Inst::FnAddr(d, _) | Inst::TlsAddr(d, _) | Inst::TlsStatic(d, _) | Inst::VConst(d, _) => f(*d),
-            Inst::Mov(d, _) | Inst::INeg(_, d, _) | Inst::INot(_, d, _) | Inst::IBit(_, d, _) | Inst::FUnary(_, _, d, _) | Inst::Conv(_, d, _) | Inst::IBinI(_, _, d, _, _) | Inst::ICmpI(_, _, d, _, _) | Inst::Load(_, d, _, _) | Inst::VSplat(d, _) | Inst::VExtract(d, _, _) | Inst::VLoad(d, _, _) | Inst::VAny(d, _) | Inst::AtomicLoad(_, _, d, _) => f(*d),
-            Inst::IBin(_, _, d, _, _) | Inst::ICmp(_, _, d, _, _) | Inst::FBin(_, _, d, _, _) | Inst::FCmp(_, _, d, _, _) | Inst::VGather(d, _, _) | Inst::VTbl(d, _, _, _) | Inst::VShuffle(d, _, _, _) | Inst::VX(_, d, _, _) | Inst::AtomicRmw(_, _, _, d, _, _) | Inst::LoadX(_, d, _, _, _, _) | Inst::VLoadX(d, _, _, _, _) => f(*d),
-            Inst::Sel(d, _, _, _) | Inst::SelCmp(d, _, _, _) | Inst::VX3(_, d, _, _, _) | Inst::VSel(d, _, _, _) | Inst::VFma(_, _, _, _, d, _, _, _) | Inst::FMulAdd(_, _, _, d, _, _, _) | Inst::AtomicCas(_, _, _, d, _, _, _) => f(*d),
-            Inst::VInsert(d, _, _, _) => f(*d),
-            Inst::Call(_, _, rets) => rets.iter().for_each(|r| f(*r)),
-            Inst::FpEnv(_, v) => f(*v),
-            Inst::Cpuid(ds, a, b) => { ds.iter().for_each(|d| f(*d)); f(*a); f(*b); }
-            Inst::Xgetbv(d, a) => { f(*d); f(*a); }
-            Inst::Store(..) | Inst::Copy(..) | Inst::VStore(..) | Inst::VStoreX(..) | Inst::AtomicStore(..) | Inst::StoreX(..) | Inst::Fence(..) | Inst::Coverage { .. } | Inst::StorageDead(..) => {}
-        }
+        walk_inst_vregs!(self, conservative_defs, |_| {}, f);
     }
 
     /// Every vreg operand and result, in place (renaming without rebuilding the instruction).
+    #[inline]
+    #[allow(unused_variables)]
     pub fn vregs_mut(&mut self, mut f: impl FnMut(&mut VReg)) {
-        match self {
-            Inst::Iconst(d, _) | Inst::Fconst(d, _, _) | Inst::SlotAddr(d, _) | Inst::Addr(d, _) | Inst::FnAddr(d, _) | Inst::TlsAddr(d, _) | Inst::TlsStatic(d, _) | Inst::VConst(d, _) => f(d),
-            Inst::Mov(d, a) | Inst::INeg(_, d, a) | Inst::INot(_, d, a) | Inst::IBit(_, d, a) | Inst::FUnary(_, _, d, a) | Inst::Conv(_, d, a) | Inst::IBinI(_, _, d, a, _) | Inst::ICmpI(_, _, d, a, _) | Inst::Load(_, d, a, _) | Inst::VSplat(d, a) | Inst::VExtract(d, a, _) | Inst::VLoad(d, a, _) | Inst::VAny(d, a) | Inst::AtomicLoad(_, _, d, a) => {
-                f(d);
-                f(a);
-            }
-            Inst::Store(_, a, _, b) | Inst::Copy(a, b, _) | Inst::VStore(a, _, b) | Inst::AtomicStore(_, _, a, b) => {
-                f(a);
-                f(b);
-            }
-            Inst::IBin(_, _, d, a, b) | Inst::ICmp(_, _, d, a, b) | Inst::FBin(_, _, d, a, b) | Inst::FCmp(_, _, d, a, b) | Inst::VGather(d, a, b) | Inst::VTbl(d, a, b, _) | Inst::VShuffle(d, a, b, _) | Inst::VX(_, d, a, b) | Inst::AtomicRmw(_, _, _, d, a, b) | Inst::LoadX(_, d, a, b, _, _) | Inst::VLoadX(d, a, b, _, _) => {
-                f(d);
-                f(a);
-                f(b);
-            }
-            Inst::StoreX(_, a, b, _, _, c) | Inst::VStoreX(a, b, _, _, c) | Inst::VInsert(a, b, _, c) => {
-                f(a);
-                f(b);
-                f(c);
-            }
-            Inst::Sel(d, a, b, c) | Inst::VX3(_, d, a, b, c) | Inst::VSel(d, a, b, c) | Inst::VFma(_, _, _, _, d, a, b, c) | Inst::FMulAdd(_, _, _, d, a, b, c) | Inst::AtomicCas(_, _, _, d, a, b, c) => {
-                f(d);
-                f(a);
-                f(b);
-                f(c);
-            }
-            Inst::SelCmp(d, c, a, b) => {
-                f(d);
-                c.vregs_mut(&mut f);
-                f(a);
-                f(b);
-            }
-            Inst::Call(c, args, rets) => {
-                if let Callee::Indirect(v) | Callee::CIndirect(v, _) = c {
-                    f(v);
-                }
-                args.iter_mut().for_each(&mut f);
-                rets.iter_mut().for_each(&mut f);
-            }
-            Inst::Fence(..) | Inst::Coverage { .. } | Inst::StorageDead(..) => {}
-            Inst::FpEnv(_, v) => f(v),
-            Inst::Cpuid(ds, a, b) => {
-                ds.iter_mut().for_each(&mut f);
-                f(a);
-                f(b);
-            }
-            Inst::Xgetbv(d, a) => { f(d); f(a); }
-        }
+        walk_inst_vregs!(self, mut_all, f, |_| {});
     }
 }
 
@@ -1448,6 +1688,109 @@ pub struct Access {
 /// read and written).
 pub type Extent = Option<Access>;
 
+/// Bit flags of `IpSummary::flags`. `0` is unknown: every pass then takes the call as any call.
+pub const IP_VALID: u16 = 1 << 0;
+/// No observable memory read or written (the body's own frame slots aside), a deterministic
+/// function of its arguments, no atomics, fences, asm, FP environment or I/O. Implies
+/// `IP_READONLY`.
+pub const IP_PURE: u16 = 1 << 1;
+/// Reads memory only: no observable store, no atomic access or fence, no I/O. A caller's loads
+/// stay valid across the call.
+pub const IP_READONLY: u16 = 1 << 2;
+/// Never unwinds out of itself.
+pub const IP_NOUNWIND: u16 = 1 << 3;
+/// The one integer or pointer result is nonzero on every normal return.
+pub const IP_NONNULL_RET: u16 = 1 << 4;
+/// The one integer result lies in `[ret_lo, ret_hi]` (unsigned, inclusive) on every normal
+/// return, as a value of `ret_bytes` bytes.
+pub const IP_HAS_RANGE: u16 = 1 << 5;
+/// Returns on every input (no cycle and every callee returns, or the source says so with
+/// `RelaxHints::PURE`). Deleting an unused pure call needs it.
+pub const IP_WILLRETURN: u16 = 1 << 6;
+/// May run where the program would not have called it (hoisted before a loop that runs zero
+/// times): pure, nounwind, returns, and holds no instruction that can trap.
+pub const IP_SPECULATABLE: u16 = 1 << 7;
+
+/// What a caller's passes may assume of one direct callee (`Func::call_summaries`): 24 bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct IpSummary {
+    pub flags: u16,
+    /// the width in bytes (1, 2, 4, 8) of the `IP_HAS_RANGE` interval; 0 without one
+    pub ret_bytes: u8,
+    pub _pad: u8,
+    /// bit k (k < 32): parameter k is never stored to memory, returned, or passed on to a callee
+    /// that keeps it
+    pub nocapture_mask: u32,
+    /// the `IP_HAS_RANGE` interval, unsigned and inclusive
+    pub ret_lo: u64,
+    pub ret_hi: u64,
+}
+
+impl IpSummary {
+    pub const UNKNOWN: Self = Self { flags: 0, ret_bytes: 0, _pad: 0, nocapture_mask: 0, ret_lo: 0, ret_hi: u64::MAX };
+
+    #[inline]
+    pub const fn is_valid(self) -> bool {
+        self.flags & IP_VALID != 0
+    }
+    #[inline]
+    pub const fn is_pure(self) -> bool {
+        self.flags & IP_PURE != 0
+    }
+    #[inline]
+    pub const fn is_readonly(self) -> bool {
+        self.flags & (IP_READONLY | IP_PURE) != 0
+    }
+    #[inline]
+    pub const fn is_nounwind(self) -> bool {
+        self.flags & IP_NOUNWIND != 0
+    }
+    #[inline]
+    pub const fn is_nonnull_ret(self) -> bool {
+        self.flags & IP_NONNULL_RET != 0
+    }
+    #[inline]
+    pub const fn is_willreturn(self) -> bool {
+        self.flags & IP_WILLRETURN != 0
+    }
+    #[inline]
+    pub const fn is_speculatable(self) -> bool {
+        self.flags & IP_SPECULATABLE != 0
+    }
+    #[inline]
+    pub const fn arg_nocapture(self, idx: usize) -> bool {
+        idx < 32 && (self.nocapture_mask & (1u32 << idx)) != 0
+    }
+    #[inline]
+    pub const fn return_range(self) -> Option<(u8, u64, u64)> {
+        if self.flags & IP_HAS_RANGE != 0 && self.ret_bytes > 0 && self.ret_lo <= self.ret_hi {
+            Some((self.ret_bytes, self.ret_lo, self.ret_hi))
+        } else {
+            None
+        }
+    }
+    /// The summary carries a fact a pass can use (more than `IP_VALID`).
+    #[inline]
+    pub const fn has_facts(self) -> bool {
+        (self.flags & !IP_VALID) != 0 || self.nocapture_mask != 0
+    }
+
+    /// What holds of both: the summary of a slot two bodies each carried one for (an inlined
+    /// callee's entry met its host's). Flags and nocapture bits intersect; the range widens to
+    /// cover both, or goes when either has none or the widths differ.
+    pub fn meet(self, o: IpSummary) -> IpSummary {
+        let mut flags = self.flags & o.flags;
+        let nocapture_mask = self.nocapture_mask & o.nocapture_mask;
+        match (self.return_range(), o.return_range()) {
+            (Some((ab, alo, ahi)), Some((bb, blo, bhi))) if ab == bb => IpSummary { flags: flags | IP_HAS_RANGE, ret_bytes: ab, _pad: 0, nocapture_mask, ret_lo: alo.min(blo), ret_hi: ahi.max(bhi) },
+            _ => {
+                flags &= !IP_HAS_RANGE;
+                IpSummary { flags, nocapture_mask, ..IpSummary::UNKNOWN }
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Func {
     pub name: String,
@@ -1496,6 +1839,10 @@ pub struct Func {
     /// Nounwind query answers consulted by this body's optimization, including false.
     /// They travel with the immutable O1 body, not with a mutable function slot.
     pub nounwind_inputs: Vec<(u32, bool)>,
+    /// What this body's passes may assume of its direct `Callee::Fn(slot)` callees: sorted by
+    /// slot, one entry per slot, only entries with `has_facts()`. Set by the O3 build from the
+    /// callees' bodies (the JIT records each as a dependency); empty otherwise.
+    pub call_summaries: Vec<(u32, IpSummary)>,
     /// This O1 body needs only mandatory legalization before direct codegen.
     /// Retained with the RIR across the startup boundary; O3 clears it.
     pub baseline: bool,
@@ -1741,6 +2088,13 @@ impl Func {
         for (c, _) in &mut self.nounwind_inputs {
             f(c);
         }
+        for (c, _) in &mut self.call_summaries {
+            f(c);
+        }
+        // (a renaming need not keep the order `call_summary` searches by)
+        if self.call_summaries.len() > 1 {
+            self.call_summaries.sort_unstable_by_key(|x| x.0);
+        }
         for c in &mut self.inl_slots {
             f(c);
         }
@@ -1756,16 +2110,24 @@ impl Func {
     /// compared through its own map (`ma` for self, `mb` for `o`; block counts by bits). With
     /// injective maps: the bodies are equal up to a renaming of their slots.
     pub fn same_body_mapped(&self, ma: &mut dyn FnMut(u32) -> u32, o: &Func, mb: &mut dyn FnMut(u32) -> u32) -> bool {
-        let Func { name: _, blocks, vregs, slots, params, rets, file, noalias, withheld_noalias, plain_calls, deref, cabi, sret, sret_callees, notes, nocapture, nounwind_inputs, baseline, lowering: _, pending, full, owned, nonnull, param_ints, ranged, naked, inl, inl_slots, dbg, halves, patch_flag: _, guard_calls, unguarded_flags: _, copy_ver: _, guard_size, patched_path, keep_frames, digest: _, inl_digest: _, inl_waits: _, hints } = self;
+        self.same_body_mapped_syms(ma, o, mb, &mut |_, _| false)
+    }
+
+    /// `same_body_mapped`, where two different symbols an `Inst::Addr` takes on each side are
+    /// equal when `sym_eq(self's, o's)` says so (two data objects of equal contents: a promoted
+    /// constant is one object per body that promotes it).
+    pub fn same_body_mapped_syms(&self, ma: &mut dyn FnMut(u32) -> u32, o: &Func, mb: &mut dyn FnMut(u32) -> u32, sym_eq: &mut dyn FnMut(Sym, Sym) -> bool) -> bool {
+        let Func { name: _, blocks, vregs, slots, params, rets, file, noalias, withheld_noalias, plain_calls, deref, cabi, sret, sret_callees, notes, nocapture, nounwind_inputs, call_summaries, baseline, lowering: _, pending, full, owned, nonnull, param_ints, ranged, naked, inl, inl_slots, dbg, halves, patch_flag: _, guard_calls, unguarded_flags: _, copy_ver: _, guard_size, patched_path, keep_frames, digest: _, inl_digest: _, inl_waits: _, hints } = self;
         let callee_eq = |a: &Callee, ma: &mut dyn FnMut(u32) -> u32, b: &Callee, mb: &mut dyn FnMut(u32) -> u32| match (a, b) {
             (Callee::Fn(x), Callee::Fn(y)) => ma(*x) == mb(*y),
             (Callee::CFn(x, xs), Callee::CFn(y, ys)) => ma(*x) == mb(*y) && xs == ys,
             (Callee::Fn(_) | Callee::CFn(..), _) | (_, Callee::Fn(_) | Callee::CFn(..)) => false,
             _ => a == b,
         };
-        let inst_eq = |a: &Inst, ma: &mut dyn FnMut(u32) -> u32, b: &Inst, mb: &mut dyn FnMut(u32) -> u32| match (a, b) {
+        let mut inst_eq = |a: &Inst, ma: &mut dyn FnMut(u32) -> u32, b: &Inst, mb: &mut dyn FnMut(u32) -> u32| match (a, b) {
             (Inst::Call(x, xa, xr), Inst::Call(y, ya, yr)) => xa == ya && xr == yr && callee_eq(x, ma, y, mb),
             (Inst::FnAddr(v, x), Inst::FnAddr(w, y)) => v == w && ma(*x) == mb(*y),
+            (Inst::Addr(v, x), Inst::Addr(w, y)) => v == w && (x == y || sym_eq(*x, *y)),
             (Inst::FnAddr(..), _) | (_, Inst::FnAddr(..)) => false,
             _ => a == b,
         };
@@ -1798,6 +2160,8 @@ impl Func {
             && nocapture.iter().zip(&o.nocapture).all(|(x, y)| x.1 == y.1 && x.2 == y.2 && x.3 == y.3 && callee_eq(&x.0, ma, &y.0, mb))
             && nounwind_inputs.len() == o.nounwind_inputs.len()
             && nounwind_inputs.iter().zip(&o.nounwind_inputs).all(|(x, y)| x.1 == y.1 && ma(x.0) == mb(y.0))
+            && call_summaries.len() == o.call_summaries.len()
+            && call_summaries.iter().zip(&o.call_summaries).all(|(x, y)| x.1 == y.1 && ma(x.0) == mb(y.0))
             && *baseline == o.baseline
             && *full == o.full
             && *owned == o.owned
@@ -1827,7 +2191,7 @@ impl Func {
     /// noalias facts count as one set, withheld or not (SPEC-V moves them by verdict, not text).
     pub fn lowering_digest(&self) -> BodyDigest {
         use std::hash::Hash;
-        let Func { name: _, blocks, vregs, slots, params, rets, file: _, noalias, withheld_noalias, plain_calls, deref, cabi, sret, sret_callees, notes, nocapture, nounwind_inputs, baseline: _, lowering: _, pending: _, full: _, owned, nonnull, param_ints, ranged, naked, inl: _, inl_slots: _, dbg: _, halves, patch_flag: _, guard_calls: _, unguarded_flags: _, copy_ver: _, guard_size: _, patched_path: _, keep_frames, digest: _, inl_digest: _, inl_waits: _, hints } = self;
+        let Func { name: _, blocks, vregs, slots, params, rets, file: _, noalias, withheld_noalias, plain_calls, deref, cabi, sret, sret_callees, notes, nocapture, nounwind_inputs, call_summaries, baseline: _, lowering: _, pending: _, full: _, owned, nonnull, param_ints, ranged, naked, inl: _, inl_slots: _, dbg: _, halves, patch_flag: _, guard_calls: _, unguarded_flags: _, copy_ver: _, guard_size: _, patched_path: _, keep_frames, digest: _, inl_digest: _, inl_waits: _, hints } = self;
         fn sym(s: &Sym, h: &mut relax_session::sip::Sip128, sy: &mut FirstSeen) {
             sy.get(s.id).hash(h);
             s.off.hash(h);
@@ -1913,6 +2277,14 @@ impl Func {
             sl.get(*x).hash(&mut h);
             v.hash(&mut h);
         }
+        // (only when present: a body as lowered has none, and keeps the digest it had)
+        if !call_summaries.is_empty() {
+            call_summaries.len().hash(&mut h);
+            for (x, s) in call_summaries {
+                sl.get(*x).hash(&mut h);
+                s.hash(&mut h);
+            }
+        }
         (owned, nonnull, param_ints, ranged, naked, halves, keep_frames, hints).hash(&mut h);
         BodyDigest { raw: h.finish128(), slots: sl.order, syms: sy.order }
     }
@@ -1920,7 +2292,7 @@ impl Func {
     /// A hash of what `same_body_mapped` compares, the function slots replaced by `m(slot)`.
     pub fn hash_body_mapped<H: std::hash::Hasher>(&self, h: &mut H, m: &mut dyn FnMut(u32) -> u32) {
         use std::hash::Hash;
-        let Func { name: _, blocks, vregs, slots, params, rets, file, noalias, withheld_noalias, plain_calls, deref, cabi, sret, sret_callees, notes, nocapture, nounwind_inputs, baseline, lowering: _, pending, full, owned, nonnull, param_ints, ranged, naked, inl, inl_slots, dbg, halves, patch_flag: _, guard_calls, unguarded_flags: _, copy_ver: _, guard_size, patched_path, keep_frames, digest: _, inl_digest: _, inl_waits: _, hints } = self;
+        let Func { name: _, blocks, vregs, slots, params, rets, file, noalias, withheld_noalias, plain_calls, deref, cabi, sret, sret_callees, notes, nocapture, nounwind_inputs, call_summaries, baseline, lowering: _, pending, full, owned, nonnull, param_ints, ranged, naked, inl, inl_slots, dbg, halves, patch_flag: _, guard_calls, unguarded_flags: _, copy_ver: _, guard_size, patched_path, keep_frames, digest: _, inl_digest: _, inl_waits: _, hints } = self;
         fn callee<H: std::hash::Hasher>(c: &Callee, h: &mut H, m: &mut dyn FnMut(u32) -> u32) {
             match c {
                 Callee::Fn(x) => {
@@ -2014,6 +2386,12 @@ impl Func {
         }
         if *keep_frames {
             keep_frames.hash(h);
+        }
+        if !call_summaries.is_empty() {
+            call_summaries.len().hash(h);
+            for (x, s) in call_summaries {
+                (m(*x), s).hash(h);
+            }
         }
     }
 
@@ -2237,7 +2615,7 @@ fn join_part_pc_maps(host: &mut Vec<(u32, u64)>, part: &[(u32, u64)], p_off: u32
 
 impl Func {
     pub fn new(name: String, file: u32) -> Func {
-        Func { name, blocks: Vec::new(), vregs: Vec::new(), slots: Vec::new(), params: Vec::new(), rets: Vec::new(), file, noalias: Vec::new(), withheld_noalias: Vec::new(), plain_calls: false, deref: Vec::new(), cabi: None, sret: None, sret_callees: Vec::new(), notes: Vec::new(), nocapture: Vec::new(), nounwind_inputs: Vec::new(), baseline: false, lowering: None, pending: Vec::new(), full: false, owned: Vec::new(), nonnull: Vec::new(), param_ints: Vec::new(), ranged: Vec::new(), naked: false, inl: Vec::new(), inl_slots: Vec::new(), dbg: Vec::new(), halves: Vec::new(), patch_flag: None, guard_calls: Vec::new(), unguarded_flags: Vec::new(), copy_ver: None, guard_size: GuardSize::default(), patched_path: false, keep_frames: false, digest: None, inl_digest: Vec::new(), inl_waits: Vec::new(), hints: RelaxHints::NONE }
+        Func { name, blocks: Vec::new(), vregs: Vec::new(), slots: Vec::new(), params: Vec::new(), rets: Vec::new(), file, noalias: Vec::new(), withheld_noalias: Vec::new(), plain_calls: false, deref: Vec::new(), cabi: None, sret: None, sret_callees: Vec::new(), notes: Vec::new(), nocapture: Vec::new(), nounwind_inputs: Vec::new(), call_summaries: Vec::new(), baseline: false, lowering: None, pending: Vec::new(), full: false, owned: Vec::new(), nonnull: Vec::new(), param_ints: Vec::new(), ranged: Vec::new(), naked: false, inl: Vec::new(), inl_slots: Vec::new(), dbg: Vec::new(), halves: Vec::new(), patch_flag: None, guard_calls: Vec::new(), unguarded_flags: Vec::new(), copy_ver: None, guard_size: GuardSize::default(), patched_path: false, keep_frames: false, digest: None, inl_digest: Vec::new(), inl_waits: Vec::new(), hints: RelaxHints::NONE }
     }
     pub fn vreg(&mut self, c: Cls) -> VReg {
         self.vregs.push(c);
@@ -2254,6 +2632,17 @@ impl Func {
 
     /// Is the call at `blocks[bi].insts[ii]` a guarded inline copy's slow call (`guard_calls`)?
     /// It runs only once a live patch replaced its callee.
+    #[inline]
+    pub fn call_summary(&self, slot: u32) -> IpSummary {
+        if self.call_summaries.is_empty() {
+            return IpSummary::UNKNOWN;
+        }
+        match self.call_summaries.binary_search_by_key(&slot, |x| x.0) {
+            Ok(i) => self.call_summaries[i].1,
+            Err(_) => IpSummary::UNKNOWN,
+        }
+    }
+
     pub fn guard_call(&self, bi: usize, ii: usize) -> bool {
         if self.guard_calls.is_empty() {
             return false;
@@ -2276,6 +2665,17 @@ impl Func {
         }
         if !self.noalias.is_empty() || !self.withheld_noalias.is_empty() {
             s.push_str(&format!("; noalias {:?} withheld {:?}\n", self.noalias, self.withheld_noalias));
+        }
+        if !self.call_summaries.is_empty() {
+            let d: Vec<String> = self
+                .call_summaries
+                .iter()
+                .map(|(c, x)| match x.return_range() {
+                    Some((b, lo, hi)) => format!("fn{}:{:#x}/{:#x}/u{}[{:#x},{:#x}]", c, x.flags, x.nocapture_mask, b as u32 * 8, lo, hi),
+                    None => format!("fn{}:{:#x}/{:#x}", c, x.flags, x.nocapture_mask),
+                })
+                .collect();
+            s.push_str(&format!("; call_summaries {}\n", d.join(" ")));
         }
         if self.slots.iter().any(|x| x.size >= 1024) {
             let big: Vec<String> = self.slots.iter().enumerate().filter(|(_, x)| x.size >= 1024).map(|(i, x)| format!("{}:{}", i, x.size)).collect();
@@ -2876,15 +3276,33 @@ pub fn split_unwind_info(code: &[u8]) -> SplitUnwindInfo {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
-use crate::arm64 as native;
-#[cfg(not(target_arch = "aarch64"))]
-use crate::x64 as native;
+/// Machine code, relocations and debug information from either native emitter.
+pub struct Compiled {
+    pub code: Vec<u8>,
+    /// (code offset, source position) in ascending offset order
+    pub pc_map: Vec<(u32, u64)>,
+    pub frame_size: u32,
+    /// End of the last function's instructions (a joined body includes the host pool and alignment).
+    /// The float constant pool follows.
+    pub text_len: u32,
+    /// regalloc::alloc_sig of the allocation (0 unless regalloc::SIG_ON)
+    pub alloc_sig: u64,
+    /// the relocated fields, emitted zeroed: the embedder links the code (`rir::link`) where it
+    /// installs it
+    pub relocs: Vec<RelocAt>,
+    /// Offsets of private calls to resolve when joining the outlined part.
+    pub part_calls: Vec<u32>,
+    /// (code offset, block, instruction index; u32::MAX = the terminator) of the function as
+    /// emitted -- filled only while `set_rir_map(true)` (asm dumps: tools/run/tools/asmcmp)
+    pub rir_map: Vec<(u32, u32, u32)>,
+    /// the emitted function's RIR (after the back end's own splits and rewrites), with rir_map
+    pub rir_emitted: String,
+}
 
 /// Both backends install the same layout. Only the four-byte private call field differs.
-pub(crate) fn join_native_part(mut host: native::Compiled, part: native::Compiled, call_word: fn(u32, u32) -> Result<u32, &'static str>) -> Result<native::Compiled, String> {
+pub(crate) fn join_native_part(mut host: Compiled, part: Compiled, call_word: fn(u32, u32) -> Result<u32, &'static str>) -> Result<Compiled, String> {
     if !part.part_calls.is_empty() { return Err("outlined part calls another part".into()); }
-    let code_len = |c: &native::Compiled| {
+    let code_len = |c: &Compiled| {
         let s = split_unwind_info(&c.code);
         if s.host.is_none() || s.part.is_some() || c.code.len() % 4 != 0 || c.text_len == 0 || c.text_len as usize > s.code_len {
             return Err("expected native function text, pool and one unwind trailer");
@@ -2969,6 +3387,10 @@ pub fn used_slots(f: &Func) -> Vec<bool> {
 
 #[cfg(test)]
 mod join_part_tests {
+    #[cfg(target_arch = "aarch64")]
+    use crate::arm64 as native;
+    #[cfg(not(target_arch = "aarch64"))]
+    use crate::x64 as native;
     use super::*;
 
     // Both functions add their own constant to the argument. The host then calls P
@@ -3263,4 +3685,128 @@ pub fn force_verify_passes() {
 pub(crate) unsafe fn reset_statics() {
     use relax_session::reset_static as reset;
     reset(&UNWIND_STATS, [const { std::sync::atomic::AtomicU64::new(0) }; 4]);
+}
+
+#[cfg(test)]
+mod operand_walker_tests {
+    use super::*;
+
+    /// One instruction of every variant: each walker visits exactly the operands its row of the
+    /// operand table names, in order, and `map_inst` renames them all and moves a slot.
+    #[test]
+    fn inst_operand_walkers_agree() {
+        let v = VReg;
+        let (m8, so, sym) = (Mem::Int(8, false), AtomOrd::SeqCst, Sym::new(3));
+        let ids = |s: &[u32]| s.iter().map(|&n| VReg(n)).collect::<Vec<VReg>>();
+        // (instruction, uses, defs): the conservative defs are the defs, and every vreg is the
+        // defs then the uses
+        let plain: Vec<(Inst, &[u32], &[u32])> = vec![
+            (Inst::Coverage { word: 1, mask: 2, disabled: sym }, &[], &[]),
+            (Inst::Fence(so, false), &[], &[]),
+            (Inst::StorageDead(4), &[], &[]),
+            (Inst::Iconst(v(1), 9), &[], &[1]),
+            (Inst::Fconst(v(1), 9, true), &[], &[1]),
+            (Inst::SlotAddr(v(1), 5), &[], &[1]),
+            (Inst::Addr(v(1), sym), &[], &[1]),
+            (Inst::FnAddr(v(1), 6), &[], &[1]),
+            (Inst::TlsAddr(v(1), sym), &[], &[1]),
+            (Inst::TlsStatic(v(1), sym), &[], &[1]),
+            (Inst::VConst(v(1), 7), &[], &[1]),
+            (Inst::Mov(v(1), v(2)), &[2], &[1]),
+            (Inst::INeg(U64, v(1), v(2)), &[2], &[1]),
+            (Inst::INot(U64, v(1), v(2)), &[2], &[1]),
+            (Inst::IBit(BitOp::Clz, v(1), v(2)), &[2], &[1]),
+            (Inst::FUnary(FUn::Neg, true, v(1), v(2)), &[2], &[1]),
+            (Inst::Conv(Conv::F32ToF64, v(1), v(2)), &[2], &[1]),
+            (Inst::IBinI(IOp::Add, U64, v(1), v(2), 8), &[2], &[1]),
+            (Inst::ICmpI(Cond::Lt, false, v(1), v(2), 8), &[2], &[1]),
+            (Inst::Load(m8, v(1), v(2), 16), &[2], &[1]),
+            (Inst::VSplat(v(1), v(2)), &[2], &[1]),
+            (Inst::VExtract(v(1), v(2), 3), &[2], &[1]),
+            (Inst::VLoad(v(1), v(2), 16), &[2], &[1]),
+            (Inst::VAny(v(1), v(2)), &[2], &[1]),
+            (Inst::AtomicLoad(m8, so, v(1), v(2)), &[2], &[1]),
+            (Inst::Store(m8, v(2), 16, v(3)), &[2, 3], &[]),
+            (Inst::Copy(v(2), v(3), 32), &[2, 3], &[]),
+            (Inst::VStore(v(2), 16, v(3)), &[2, 3], &[]),
+            (Inst::AtomicStore(m8, so, v(2), v(3)), &[2, 3], &[]),
+            (Inst::IBin(IOp::Add, U64, v(1), v(2), v(3)), &[2, 3], &[1]),
+            (Inst::ICmp(Cond::Lt, false, v(1), v(2), v(3)), &[2, 3], &[1]),
+            (Inst::FBin(FOp::Add, true, v(1), v(2), v(3)), &[2, 3], &[1]),
+            (Inst::FCmp(Cond::Lt, true, v(1), v(2), v(3)), &[2, 3], &[1]),
+            (Inst::LoadX(m8, v(1), v(2), v(3), 3, 16), &[2, 3], &[1]),
+            (Inst::VLoadX(v(1), v(2), v(3), 2, 16), &[2, 3], &[1]),
+            (Inst::VGather(v(1), v(2), v(3)), &[2, 3], &[1]),
+            (Inst::VTbl(v(1), v(2), v(3), 4), &[2, 3], &[1]),
+            (Inst::VShuffle(v(1), v(2), v(3), [0; 16]), &[2, 3], &[1]),
+            (Inst::VInsert(v(1), v(2), 3, v(3)), &[2, 3], &[1]),
+            (Inst::AtomicRmw(RmwOp::Add, m8, so, v(1), v(2), v(3)), &[2, 3], &[1]),
+            (Inst::StoreX(m8, v(2), v(3), 3, 16, v(4)), &[2, 3, 4], &[]),
+            (Inst::VStoreX(v(2), v(3), 2, 16, v(4)), &[2, 3, 4], &[]),
+            (Inst::Sel(v(1), v(2), v(3), v(4)), &[2, 3, 4], &[1]),
+            (Inst::VSel(v(1), v(2), v(3), v(4)), &[2, 3, 4], &[1]),
+            (Inst::VFma(false, true, false, true, v(1), v(2), v(3), v(4)), &[2, 3, 4], &[1]),
+            (Inst::FMulAdd(false, true, true, v(1), v(2), v(3), v(4)), &[2, 3, 4], &[1]),
+            (Inst::VX3(VX::ArmSha1C, v(1), v(2), v(3), v(4)), &[2, 3, 4], &[1]),
+            (Inst::AtomicCas(m8, so, so, v(1), v(2), v(3), v(4)), &[2, 3, 4], &[1]),
+            // a binary vector op reads both operands
+            (Inst::VX(VX::Add(VW::S), v(1), v(2), v(3)), &[2, 3], &[1]),
+            (Inst::SelCmp(v(1), Cmp::R(Cond::Lt, true, v(5), v(6)), v(2), v(3)), &[5, 6, 2, 3], &[1]),
+            (Inst::SelCmp(v(1), Cmp::K(Cond::Lt, true, v(5), 8), v(2), v(3)), &[5, 2, 3], &[1]),
+            (Inst::Call(Callee::Fn(9), vec![v(2), v(3)], vec![v(1), v(4)]), &[2, 3], &[1, 4]),
+        ];
+        // (instruction, uses, defs, conservative defs, every vreg)
+        let special: Vec<(Inst, &[u32], &[u32], &[u32], &[u32])> = vec![
+            // a unary vector op reads a only, and renaming still reaches the b that repeats it
+            (Inst::VX(VX::Neg(VW::S), v(1), v(2), v(2)), &[2], &[1], &[1], &[1, 2, 2]),
+            (Inst::Call(Callee::Indirect(v(7)), vec![v(2), v(3)], vec![v(1), v(4)]), &[7, 2, 3], &[1, 4], &[1, 4], &[7, 2, 3, 1, 4]),
+            (Inst::FpEnv(true, v(1)), &[1], &[], &[1], &[1]),
+            (Inst::FpEnv(false, v(1)), &[], &[1], &[1], &[1]),
+            (Inst::Cpuid([v(1), v(2), v(3), v(4)], v(5), v(6)), &[5, 6], &[1, 2, 3, 4], &[1, 2, 3, 4, 5, 6], &[1, 2, 3, 4, 5, 6]),
+            (Inst::Xgetbv(v(1), v(2)), &[2], &[1], &[1, 2], &[1, 2]),
+        ];
+        let plain_n = plain.len();
+        let mut cases: Vec<(Inst, Vec<VReg>, Vec<VReg>, Vec<VReg>, Vec<VReg>)> = Vec::new();
+        for (i, u, d) in plain {
+            let all = if matches!(i, Inst::Call(..)) { [u, d].concat() } else { [d, u].concat() };
+            cases.push((i, ids(u), ids(d), ids(d), ids(&all)));
+        }
+        for (i, u, d, c, all) in special {
+            cases.push((i, ids(u), ids(d), ids(c), ids(all)));
+        }
+        let mut kinds = std::collections::HashSet::new();
+        for (n, (i, uses, defs, cons, all)) in cases.iter().enumerate() {
+            kinds.insert(std::mem::discriminant(i));
+            let (mut u, mut d, mut c, mut a) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            i.for_uses(|x| u.push(x));
+            assert_eq!(&u, uses, "for_uses {:?}", i);
+            i.for_defs(|x| d.push(x));
+            assert_eq!(&d, defs, "for_defs {:?}", i);
+            let (mut u2, mut d2) = (Vec::new(), Vec::new());
+            i.for_uses_defs(|x| u2.push(x), |x| d2.push(x));
+            assert_eq!((&u2, &d2), (uses, defs), "for_uses_defs {:?}", i);
+            crate::regalloc::uses_defs(i, &mut u2, &mut d2);
+            assert_eq!((&u2, &d2), (uses, defs), "regalloc::uses_defs {:?}", i);
+            i.defs(|x| c.push(x));
+            assert_eq!(&c, cons, "defs {:?}", i);
+            i.clone().vregs_mut(|x| a.push(*x));
+            assert_eq!(&a, all, "vregs_mut {:?}", i);
+            // map_inst: every vreg renamed (a unary VX's b with its a), nothing else touched
+            // except a slot, which moves by slot_base
+            let mut mapped = crate::passes::map_inst(i, &|x| VReg(x.0 + 100), 7);
+            let mut want = i.clone();
+            want.vregs_mut(|x| x.0 += 100);
+            if let Inst::SlotAddr(_, s) = &mut want {
+                assert_eq!(*s, 5);
+                *s = 12;
+            }
+            assert_eq!(mapped, want, "map_inst {:?}", i);
+            let mut renamed = Vec::new();
+            mapped.vregs_mut(|x| renamed.push(VReg(x.0 - 100)));
+            assert_eq!(&renamed, all, "map_inst vregs {:?}", i);
+            assert_eq!(crate::passes::map_inst(i, &|x| x, 0), *i, "map_inst identity {:?}", i);
+            assert!(n >= plain_n || cons == defs, "{:?}", i);
+        }
+        assert_eq!(kinds.len(), 54, "one case per Inst variant");
+    }
 }

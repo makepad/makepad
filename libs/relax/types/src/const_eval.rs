@@ -169,8 +169,8 @@ pub fn const_body(prog: &Program, def: DefId) -> Option<relax_front::ast::ExprId
     use relax_front::def_collector::NodeId;
     let d = prog.def(def);
     match d.kind {
-        DefKind::AnonConst => match prog.def_id_to_node_id.get(&def) {
-            Some((_, NodeId::AnonConst(expr) | NodeId::InlineConst(expr))) => Some(*expr),
+        DefKind::AnonConst => match prog.def_node(def) {
+            Some((_, NodeId::AnonConst(expr) | NodeId::InlineConst(expr))) => Some(expr),
             _ => None,
         },
         DefKind::Const | DefKind::AssocConst | DefKind::Static => prog.const_body(d.file, d.item).ok().flatten(),

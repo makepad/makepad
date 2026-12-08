@@ -40,7 +40,7 @@ impl crate::tcx::Tcx {
     /// (Not item text of its own: the indices are read from `resolve_bound_vars`, whose cell reads
     /// the declaration's text, body_facts.rs item_text.)
     pub fn generic_indices_of(&self, prog: &Program, def: DefId) -> &GenericIndices {
-        self.declaration_queries(prog, def).generics.get_or_init(|| self.generic_indices_uncached(prog, def))
+        self.declared_generics(prog, def, || self.generic_indices_uncached(prog, def))
     }
 
     fn generic_indices_uncached(&self, prog: &Program, def: DefId) -> GenericIndices {
@@ -48,8 +48,8 @@ impl crate::tcx::Tcx {
         if matches!(prog.def(def).kind, crate::program::DefKind::Prim(_) | crate::program::DefKind::Mod | crate::program::DefKind::MacroRules) { return GenericIndices::default(); }
         // rustc_hir_analysis/src/collect/generics_of.rs:96-100: MCG has no
         // generic parent, unlike repeat counts and inline const bodies.
-        if prog.def(def).kind == crate::program::DefKind::AnonConst && !prog.repeat_expr_counts.contains(&def)
-            && matches!(prog.def_id_to_node_id.get(&def), Some((_, relax_front::def_collector::NodeId::AnonConst(_)))) {
+        if prog.def(def).kind == crate::program::DefKind::AnonConst && !prog.is_repeat_expr_count(def)
+            && matches!(prog.def_node(def), Some((_, relax_front::def_collector::NodeId::AnonConst(_)))) {
             return GenericIndices::default();
         }
         self.resolve_bound_vars(prog, def).generic_indices.clone()

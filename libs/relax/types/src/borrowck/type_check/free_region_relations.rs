@@ -22,14 +22,39 @@ impl UniversalRegionRelations {
     pub fn create_with(universal_regions: UniversalRegions, num_regions: usize, known: &[(RegionVid, RegionVid)], explicit: usize) -> Self {
         let indices: Vec<_> = universal_regions.universal_regions_iter().collect();
         let mut index = vec![None; num_regions];
-        for (i,&r) in indices.iter().enumerate() { index[r] = Some(i); }
-        let at = |r: RegionVid| index[r].expect("relation on non-universal region");
+        for (i,&r) in indices.iter().enumerate() { index[r as usize] = Some(i); }
+        let at = |r: RegionVid| index[r as usize].expect("relation on non-universal region");
         let n = indices.len();
+        if known.is_empty() {
+            let static_idx = if n == 0 { 0 } else { at(universal_regions.fr_static) };
+            let body_idx = universal_regions.fr_fn_body.map(at);
+            // If the body is 'static every universal is equal; let the closure below handle that case.
+            if n == 0 || body_idx != Some(static_idx) {
+                let mut outlives = BitMatrix::new(n, n);
+                let mut inverse_outlives = BitMatrix::new(n, n);
+                let mut outlives_order = Vec::with_capacity(n);
+                if n > 0 {
+                    outlives_order.push(0);
+                    if static_idx != 0 { outlives_order.push(static_idx); }
+                    if let Some(b) = body_idx.filter(|&b| b != 0 && b != static_idx) { outlives_order.push(b); }
+                }
+                for i in 0..n {
+                    if i != 0 && i != static_idx && Some(i) != body_idx { outlives_order.push(i); }
+                    outlives.insert(i, i);
+                    outlives.insert(static_idx, i);
+                    inverse_outlives.insert(i, i);
+                    inverse_outlives.insert(i, static_idx);
+                    if let Some(b) = body_idx { outlives.insert(i, b); inverse_outlives.insert(b, i); }
+                }
+                return Self { universal_regions, indices, index, outlives, inverse_outlives,
+                    inverse_order: outlives_order.clone(), outlives_order };
+            }
+        }
         // Insertion order is the elements' index order (`minimal_scc_representative` picks the lowest),
         // as rustc's build: the param-env's outlives clauses, then every universal region (reflexive,
         // outlived by 'static, outliving the fn body), then the implied bounds.
         let mut edges = vec![];
-        let known_edge = |edges: &mut Vec<(usize, usize)>, &(a, b): &(RegionVid, RegionVid)| if let (Some(a), Some(b)) = (index[a], index[b]) { edges.push((a, b)); };
+        let known_edge = |edges: &mut Vec<(usize, usize)>, &(a, b): &(RegionVid, RegionVid)| if let (Some(a), Some(b)) = (index[a as usize], index[b as usize]) { edges.push((a, b)); };
         for k in &known[..explicit.min(known.len())] { known_edge(&mut edges, k); }
         for &fr in &indices {
             edges.push((at(fr),at(fr)));
@@ -58,7 +83,7 @@ impl UniversalRegionRelations {
         Self { universal_regions, indices, index, outlives, inverse_outlives, outlives_order, inverse_order }
     }
     /// Variables created after the relations were built (existentials) are not universal.
-    fn idx(&self, r: RegionVid) -> Option<usize> { self.index.get(r).copied().flatten() }
+    fn idx(&self, r: RegionVid) -> Option<usize> { self.index.get(r as usize).copied().flatten() }
     pub fn outlives(&self, a: RegionVid, b: RegionVid) -> bool {
         match (self.idx(a),self.idx(b)) { (Some(a),Some(b)) => self.outlives.contains(a,b), _ => false }
     }
@@ -81,5 +106,35 @@ impl UniversalRegionRelations {
             }
         }
         external_parents
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::borrowck::universal_regions::RegionClassification as Class;
+
+    fn compare(fast: UniversalRegionRelations, general: UniversalRegionRelations) {
+        assert_eq!(fast.outlives, general.outlives);
+        assert_eq!(fast.inverse_outlives, general.inverse_outlives);
+        assert_eq!(fast.outlives_order, general.outlives_order);
+        assert_eq!(fast.inverse_order, general.inverse_order);
+    }
+
+    #[test]
+    fn universal_region_relations_empty_known_matches_general() {
+        let empty = UniversalRegions::empty_for_test();
+        // A known pair outside the universal set contributes no edge but selects the general builder.
+        compare(UniversalRegionRelations::create(empty.clone(), 1, &[]), UniversalRegionRelations::create(empty, 1, &[(0, 0)]));
+        for n in 1..=20 {
+            for s in 0..n {
+                for b in std::iter::once(None).chain((0..n).map(Some)) {
+                    let regions = (0..n).map(|i| (i, if i == s { Class::Global } else { Class::Local })).collect();
+                    let u = UniversalRegions::new(s, b, regions);
+                    compare(UniversalRegionRelations::create(u.clone(), n as usize + 1, &[]),
+                        UniversalRegionRelations::create(u, n as usize + 1, &[(n, n)]));
+                }
+            }
+        }
     }
 }

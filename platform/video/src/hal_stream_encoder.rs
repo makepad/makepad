@@ -41,6 +41,14 @@ pub(crate) struct HalStreamEncoder {
 impl HalStreamEncoder {
     /// On encode engine `engine` (`EncoderCaps::engines`).
     fn new(options: &VideoStreamEncoderOptions, engine: u32, tuning: StreamTuning) -> Result<Self, VideoFileError> {
+        // `hal_stream_encoder_open` has no profile choice: its flags are FULL_CHROMA, HEVC, CBR
+        // and SHARP, and the H.264 it opens is High (or High 4:4:4 Predictive). A decoder that
+        // takes baseline alone cannot be served until the HAL has a flag for it (profile_idc 66
+        // with constraint_set1 in its parameter sets, CAVLC, no 8x8 transform), so the open
+        // fails rather than send that decoder a profile it cannot read.
+        if options.constrained_baseline {
+            return Err(VideoFileError::new("this platform's stream encoder has no constrained baseline H.264 profile"));
+        }
         let flags = if options.full_chroma { hal::FULL_CHROMA } else { 0 } | if options.codec == StreamVideoCodec::Hevc { hal::HEVC } else { 0 } | if tuning.constant_rate { hal::CBR } else { 0 } | if tuning.sharp { hal::SHARP } else { 0 };
         let id = hal::hal_stream_encoder_open(options.width, options.height, options.fps, options.bitrate_kbps, engine, flags, tuning.quality, tuning.buffer_pictures);
         if id == 0 {

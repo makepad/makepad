@@ -1,25 +1,27 @@
 // ported from N:rustc_borrowck/src/polonius/constraints.rs @8d1a764
 use super::{ConstraintDirection, LiveLoans};
-use crate::borrowck::{borrow_set::BorrowSet, constraints::OutlivesConstraintSet, mir_nll::LocationMap};
+use crate::borrowck::{borrow_set::BorrowSet, constraints::{OutlivesConstraintSet, RegionVid, LOC_ALL}, mir_nll::LocationMap};
 use crate::fxhash::{HashMap, HashSet};
 use crate::mir::Body;
 use super::liveness::DeferredLivenessSource;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct LocalizedNode { region: usize, point: usize }
+struct LocalizedNode { region: RegionVid, point: u32 }
+const _: () = assert!(std::mem::size_of::<LocalizedNode>() == 8);
 pub(super) struct LocalizedConstraintGraph {
-    edges: HashMap<LocalizedNode, Vec<usize>>,
-    logical_edges: HashMap<usize, Vec<usize>>,
+    edges: HashMap<LocalizedNode, Vec<RegionVid>>,
+    logical_edges: HashMap<RegionVid, Vec<RegionVid>>,
 }
 impl LocalizedConstraintGraph {
     pub fn new(outlives: &OutlivesConstraintSet) -> Self {
         let mut this = Self { edges: HashMap::default(), logical_edges: HashMap::default() };
-        for c in &outlives.outlives {
-            let succs = match c.location {
-                Some(point) => this.edges.entry(LocalizedNode { region: c.sup, point }).or_default(),
-                None => this.logical_edges.entry(c.sup).or_default(),
+        for e in &outlives.edges {
+            let succs = if e.loc == LOC_ALL {
+                this.logical_edges.entry(e.sup).or_default()
+            } else {
+                this.edges.entry(LocalizedNode { region: e.sup, point: e.loc }).or_default()
             };
-            if !succs.contains(&c.sub) { succs.push(c.sub); }
+            if !succs.contains(&e.sub) { succs.push(e.sub); }
         }
         this
     }
@@ -30,26 +32,27 @@ impl LocalizedConstraintGraph {
         let mut stack = Vec::new();
         for (loan, data) in borrows.iter_enumerated() {
             visited.clear(); stack.clear();
-            let start = LocalizedNode { region: data.region.0 as usize, point: locations.point(data.reserve_location) };
+            let start = LocalizedNode { region: data.region.0 as RegionVid, point: locations.point(data.reserve_location) as u32 };
             visited.insert(start); stack.push(start);
             while let Some(node) = stack.pop() {
                 let live = liveness.liveness_for_region(node.region);
                 let direction = live.direction;
-                let is_live = |point| live.is_live_at(point);
-                if is_live(node.point) { live_loans.insert(node.point, loan); }
+                let is_live = |point: usize| live.is_live_at(point);
+                let at = node.point as usize;
+                if is_live(at) { live_loans.insert(at, loan); }
                 let mut successor = |next| { if visited.insert(next) { stack.push(next); } };
                 for &region in self.edges.get(&node).into_iter().flatten() {
                     successor(LocalizedNode { region, point: node.point });
                 }
                 if matches!(direction, ConstraintDirection::Forward | ConstraintDirection::Bidirectional) {
-                    for point in locations.successors(body, node.point) {
-                        if is_live(point) { successor(LocalizedNode { region: node.region, point }); }
+                    for point in locations.successors(body, at) {
+                        if is_live(point) { successor(LocalizedNode { region: node.region, point: point as u32 }); }
                     }
                 }
                 // Backward edges require liveness at the current (destination)
                 // point, not at the predecessor. This permits time travel.
-                if matches!(direction, ConstraintDirection::Backward | ConstraintDirection::Bidirectional) && is_live(node.point) {
-                    for &point in &predecessors[node.point] { successor(LocalizedNode { region: node.region, point }); }
+                if matches!(direction, ConstraintDirection::Backward | ConstraintDirection::Bidirectional) && is_live(at) {
+                    for &point in &predecessors[at] { successor(LocalizedNode { region: node.region, point: point as u32 }); }
                 }
                 for &region in self.logical_edges.get(&node.region).into_iter().flatten() {
                     successor(LocalizedNode { region, point: node.point });

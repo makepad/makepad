@@ -14,14 +14,15 @@ pub fn report_cannot_move_from(cx: &DiagCx<'_>, error: &BorrowckError) -> Diag {
     let Detail::IllegalMove { place, .. } = &error.detail else { unreachable!() };
     let span = error.span;
     // The first projection that makes the move illegal, as check.rs illegal_move finds it.
-    let (index, container) = illegal_projection(cx, place).unwrap_or((place.projection.len(), cx.place_ty(place)));
-    let deref_target = Place { local: place.local, projection: place.projection[..(index + 1).min(place.projection.len())].to_vec() };
+    let len = cx.body.projs.len(place.proj);
+    let (index, container) = illegal_projection(cx, place).unwrap_or((len, cx.place_ty(place)));
+    let deref_target = place.prefix(&cx.body.projs, (index + 1).min(len));
     let place_ty = cx.place_ty(place);
     let place_desc = cx.describe_place(place);
     let type_str = cx.ty_string(place_ty);
     let mut err = match error.kind {
         ErrorKind::MoveBorrowedContent => {
-            let deref_base = Place { local: deref_target.local, projection: deref_target.projection[..deref_target.projection.len().saturating_sub(1)].to_vec() };
+            let deref_base = deref_target.prefix(&cx.body.projs, cx.body.projs.len(deref_target.proj).saturating_sub(1));
             let ty = cx.place_ty(&deref_target);
             match cx.tcx.tys.kind(ty) {
                 TyKind::Array(..) | TyKind::Slice(_) => {
@@ -71,7 +72,7 @@ pub fn report_cannot_move_from(cx: &DiagCx<'_>, error: &BorrowckError) -> Diag {
 /// check.rs illegal_move: the index of the projection that cannot be moved through, and the
 /// type it projects from.
 fn illegal_projection(cx: &DiagCx<'_>, place: &Place) -> Option<(usize, crate::types::TyId)> {
-    for (i, elem) in place.projection.iter().enumerate() {
+    for (i, elem) in cx.body.projs.elems(place.proj).iter().enumerate() {
         let base_ty = cx.prefix_ty(place, i);
         let bad = match (elem, cx.tcx.tys.kind(base_ty)) {
             (PlaceElem::Deref, TyKind::Ref(..) | TyKind::Ptr(..)) => true,

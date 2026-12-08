@@ -40,14 +40,14 @@ use std::time::{Duration, Instant};
 use crate::digest::sha256_hash;
 
 #[cfg(any(
-    target_os = "linux",
+    all(target_os = "linux", not(makepad_os)),
     target_os = "macos", target_os = "ios", target_os = "tvos",
     target_os = "windows",
 ))]
 #[path = "tls_engine.rs"]
 pub(crate) mod engine;
 #[cfg(any(
-    target_os = "linux",
+    all(target_os = "linux", not(makepad_os)),
     target_os = "macos", target_os = "ios", target_os = "tvos",
     target_os = "windows",
 ))]
@@ -350,8 +350,14 @@ pub fn is_fleet_endpoint(host_port: &str) -> bool {
 
 /// The process's one OpenSSL setup (no exit handler): what code outside this crate that calls
 /// OpenSSL itself calls first.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 pub use crate::backend::linux::socket_stream::init_openssl;
+
+/// MakepadOS links no OpenSSL: there is none to set up, and a caller's TLS stops here.
+#[cfg(all(target_os = "linux", makepad_os))]
+pub fn init_openssl() -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "MakepadOS links no OpenSSL"))
+}
 
 /// A fresh P-256 key (X9.63) from the OS.
 pub fn generate_p256() -> io::Result<[u8; X963_KEY_LEN]> {
@@ -368,26 +374,33 @@ pub fn ecdh_p256(key: &[u8; X963_KEY_LEN], peer_point: &[u8]) -> io::Result<[u8;
     platform::ecdh_p256(key, peer_point)
 }
 
-/// The operating system's keyed AES-128 block cipher in ECB mode, used to build CTR.
-pub struct Aes128Ecb(platform::NativeAes128Ecb);
+macro_rules! aes_ecb {
+    ($name:ident, $native:ident, $key_bytes:literal) => {
+        /// The operating system's keyed AES block cipher in ECB mode.
+        pub struct $name(platform::$native);
 
-impl Aes128Ecb {
-    pub fn new(key: &[u8; 16]) -> io::Result<Self> {
-        platform::NativeAes128Ecb::new(key).map(Self)
-    }
+        impl $name {
+            pub fn new(key: &[u8; $key_bytes]) -> io::Result<Self> {
+                platform::$native::new(key).map(Self)
+            }
 
-    /// Encrypts whole 16-byte blocks in place. A partial block returns `InvalidInput`.
-    pub fn encrypt_blocks(&mut self, blocks: &mut [u8]) -> io::Result<()> {
-        if blocks.len() % 16 != 0 {
-            return Err(io::ErrorKind::InvalidInput.into());
+            /// Encrypts whole blocks in place. A partial block returns `InvalidInput`.
+            pub fn encrypt_blocks(&mut self, blocks: &mut [u8]) -> io::Result<()> {
+                if blocks.len() % 16 != 0 {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                // All backends can represent this length, including EVP's signed int.
+                for chunk in blocks.chunks_mut(i32::MAX as usize / 16 * 16) {
+                    self.0.encrypt_blocks(chunk)?;
+                }
+                Ok(())
+            }
         }
-        // All backends can represent this length, including EVP's signed int.
-        for chunk in blocks.chunks_mut(i32::MAX as usize / 16 * 16) {
-            self.0.encrypt_blocks(chunk)?;
-        }
-        Ok(())
-    }
+    };
 }
+
+aes_ecb!(Aes128Ecb, NativeAes128Ecb, 16);
+aes_ecb!(Aes256Ecb, NativeAes256Ecb, 32);
 
 /// DER ECDSA-SHA256 signature by an X9.63 P-256 key, made by the OS.
 pub fn sign_p256_sha256(key: &[u8; X963_KEY_LEN], msg: &[u8]) -> io::Result<Vec<u8>> {
@@ -1311,7 +1324,8 @@ impl Write for TlsStream {
 #[path = "backend/apple/tls_server.rs"]
 pub(crate) mod platform;
 
-#[cfg(target_os = "linux")]
+// MakepadOS links no OpenSSL: its TLS is the unsupported platform below.
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 #[path = "backend/linux/tls_server.rs"]
 #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
 pub(crate) mod platform;
@@ -1320,16 +1334,19 @@ pub(crate) mod platform;
 #[path = "backend/windows/tls_server.rs"]
 pub(crate) mod platform;
 
-#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos", target_os = "windows", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos", target_os = "windows", all(target_os = "linux", not(makepad_os)))))]
 mod unsupported_aes {
     use std::{cell::Cell, io};
 
-    pub(super) struct NativeAes128Ecb {
+    pub(super) type NativeAes128Ecb = NativeAesEcb<16>;
+    pub(super) type NativeAes256Ecb = NativeAesEcb<32>;
+
+    pub(super) struct NativeAesEcb<const KEY_LEN: usize> {
         _not_sync: Cell<()>,
     }
 
-    impl NativeAes128Ecb {
-        pub(super) fn new(_: &[u8; 16]) -> io::Result<Self> {
+    impl<const KEY_LEN: usize> NativeAesEcb<KEY_LEN> {
+        pub(super) fn new(_: &[u8; KEY_LEN]) -> io::Result<Self> {
             Err(io::ErrorKind::Unsupported.into())
         }
 
@@ -1342,7 +1359,7 @@ mod unsupported_aes {
 #[cfg(target_os = "android")]
 mod platform {
     //! The JIT host's registered provider (Java security on the device: backend/android.rs).
-    pub(super) use super::unsupported_aes::NativeAes128Ecb;
+    pub(super) use super::unsupported_aes::{NativeAes128Ecb, NativeAes256Ecb};
     use crate::backend::{platform_crypto, PlatformTlsServer, PlatformTlsSession};
     use std::io::{self, Read, Write};
     use std::net::TcpStream;
@@ -1458,12 +1475,12 @@ mod platform {
     target_os = "macos",
     target_os = "ios",
     target_os = "tvos",
-    target_os = "linux",
+    all(target_os = "linux", not(makepad_os)),
     target_os = "windows",
     target_os = "android"
 )))]
 mod platform {
-    pub(super) use super::unsupported_aes::NativeAes128Ecb;
+    pub(super) use super::unsupported_aes::{NativeAes128Ecb, NativeAes256Ecb};
     use std::io;
     use std::net::TcpStream;
 
@@ -1520,6 +1537,29 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_strict_server_and_client_handshake() {
+        let identity = engine::tests::identity();
+        let server = TlsServer::new(identity).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port().to_string();
+        let timeout = Duration::from_secs(5);
+        let peer = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let mut peer = server.accept_until(tcp, Instant::now() + timeout).unwrap();
+            assert_eq!(peer.inner.engine.native.negotiated_cipher_suite(), 0x1302);
+            peer.write_all(b"ok").unwrap();
+            peer.flush().unwrap();
+        });
+        let mut client = crate::SocketStream::connect_timeout("127.0.0.1", &port, true, true, timeout).unwrap();
+        client.set_read_timeout(Some(timeout)).unwrap();
+        let mut response = [0; 2];
+        client.read_exact(&mut response).unwrap();
+        assert_eq!(&response, b"ok");
+        peer.join().unwrap();
+    }
 
     #[test]
     fn pem_blocks_decode_and_refuse() {

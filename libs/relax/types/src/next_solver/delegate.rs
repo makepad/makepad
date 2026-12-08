@@ -43,19 +43,18 @@ impl Tcx {
         fold::fold_predicate(&self.tys, p, &mut ArgFolder { indices: &self.generic_indices_of(prog, def), args })
     }
     pub(crate) fn identity_impl_trait_ref(&self, prog: &Program, imp: DefId) -> &TraitRef {
-        self.declaration_queries(prog, imp).impl_trait_ref.get_or_init(|| crate::body_facts::item_text(prog, imp, crate::body_facts::ItemCell::Declaration, || {
-            let def_id = self.impl_trait[&imp];
-            let mut compact = vec![self.impl_self[&imp]];
-            compact.extend_from_slice(self.impl_trait_args.get(&imp).map_or(&[], |a| a.as_slice()));
-            let regions = self.impl_trait_regions.get(&imp).copied().unwrap_or(RegionArgsId::EMPTY);
-            TraitRef { def_id, args: self.complete_args(prog, def_id, &compact, regions) }
+        self.declared_impl_trait_ref(prog, imp, || crate::body_facts::item_text(prog, imp, crate::body_facts::ItemCell::Declaration, || {
+            let def_id = self.impl_trait(prog, imp).expect("collected impl");
+            let mut compact = vec![self.impl_self(prog, imp).expect("collected impl")];
+            compact.extend_from_slice(self.impl_trait_args(prog, imp));
+            let regions = self.impl_trait_regions(prog, imp).unwrap_or(RegionArgsId::EMPTY);
+            TraitRef::new(&self.tys, def_id, &self.complete_args(prog, def_id, &compact, regions))
         }))
     }
     pub fn impl_trait_ref(&self, prog: &Program, imp: DefId, args: &[GenericArg]) -> TraitRef {
         let identity = self.identity_impl_trait_ref(prog, imp);
         let mut f = ArgFolder { indices: self.generic_indices_of(prog, imp), args };
-        let args = identity.args.iter().map(|arg| fold::fold_arg(&self.tys, *arg, &mut f, 0)).collect();
-        TraitRef { def_id: identity.def_id, args }
+        TraitRef { def_id: identity.def_id, args: fold::fold_generic_args(&self.tys, identity.args, &mut f, 0) }
     }
 
     /// rustc_hir_analysis/src/collect/item_bounds.rs:526: elaborate in the impl's
@@ -63,9 +62,9 @@ impl Tcx {
     /// is read from the impl's trait reference and the trait's supertraits, cells that read their
     /// text, body_facts.rs item_text.)
     pub fn impl_super_outlives(&self, prog: &Program, imp: DefId) -> &[Predicate] {
-        self.declaration_queries(prog, imp).impl_super_outlives.get_or_init(|| {
+        self.declared_impl_super_outlives(prog, imp, || {
             let identity = self.identity_impl_trait_ref(prog, imp);
-            self.supertraits(prog, collect::trait_predicate(identity.def_id, identity.args.clone()))
+            self.supertraits(prog, identity.to_predicate())
                 .into_iter().filter(|p| matches!(p.kind,
                     PredicateKind::Clause(ClauseKind::RegionOutlives(..) | ClauseKind::TypeOutlives(..)))).collect()
         })
@@ -79,7 +78,7 @@ impl Tcx {
     /// leaf and an omitted item uses the trait's definition in every typing mode.
     pub fn fetch_eligible_assoc_item(&self, prog: &Program, trait_assoc_def_id: DefId, impl_def_id: DefId) -> DefId {
         let trait_item = prog.def(trait_assoc_def_id);
-        debug_assert_eq!(self.impl_trait.get(&impl_def_id), Some(&trait_item.parent));
+        debug_assert_eq!(self.impl_trait(prog, impl_def_id), Some(trait_item.parent));
         let imp = &prog.impls[prog.def(impl_def_id).sub as usize];
         for &item in &imp.items {
             if prog.trait_item_def_id.get(&item) == Some(&trait_assoc_def_id) { return item; }

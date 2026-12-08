@@ -27,7 +27,7 @@ fn block(kind: TerminatorKind, cleanup: bool) -> BasicBlockData {
     }
 }
 fn body(tcx: &Tcx) -> Body {
-    let mut locals = Vec::new();
+    let mut locals = LocalDecls::with_capacity(4);
     for kind in [LocalKind::Return, LocalKind::Arg, LocalKind::Temp, LocalKind::UserVar] {
         locals.push(LocalDecl {
             ty: tcx.tys.i32_,
@@ -52,7 +52,7 @@ fn body(tcx: &Tcx) -> Body {
         arg_count: 1,
         spread_arg: None,
         promoted: Vec::new(),
-        coroutine: None,
+        coroutine: None, projs: crate::mir::place_table::fixture::projs(),
     }
 }
 fn term(body: &mut Body, kind: TerminatorKind) {
@@ -195,13 +195,12 @@ fn match_switch_unique_values_and_edges() {
 fn local_range_in_operands_and_projection_indices() {
     let tcx = Tcx::new();
     let mut b = body(&tcx);
-    b.local_decls[1].ty = tcx.tys.usize_;
-    b.local_decls[2].ty = tcx.tys.intern(TyKind::Array(tcx.tys.i32_, tcx.tys.const_usize(4)));
-    let mut p = local(2);
-    p.projection.push(PlaceElem::Index(Local(1)));
-    b.basic_blocks[0].statements.push(stmt(StatementKind::PlaceMention(p.clone())));
+    *b.local_decls.ty_mut(Local(1)) = tcx.tys.usize_;
+    *b.local_decls.ty_mut(Local(2)) = tcx.tys.intern(TyKind::Array(tcx.tys.i32_, tcx.tys.const_usize(4)));
+    let p = b.projs.project_place(local(2), PlaceElem::Index(Local(1)));
+    b.basic_blocks[0].statements.push(stmt(StatementKind::PlaceMention(p)));
     good(&b, &tcx);
-    p.projection[0] = PlaceElem::Index(Local(10));
+    let p = b.projs.project_place(local(2), PlaceElem::Index(Local(10)));
     b.basic_blocks[0].statements[0] = stmt(StatementKind::PlaceMention(p));
     bad(&b, &tcx, "local is out of range");
     b.basic_blocks[0].statements[0] = stmt(StatementKind::Assign(local(2), Rvalue::Use(copy(10))));
@@ -257,13 +256,12 @@ fn place_mention_validated_in_all_runtime_phases() {
     for phase in [RuntimePhase::Initial, RuntimePhase::PostCleanup, RuntimePhase::Optimized] {
         let mut b = body(&tcx);
         b.phase = MirPhase::Runtime(phase);
-        b.local_decls[1].ty = tcx.tys.usize_;
-        b.local_decls[2].ty = tcx.tys.intern(TyKind::Array(tcx.tys.i32_, tcx.tys.const_usize(4)));
-        let mut p = local(2);
-        p.projection.push(PlaceElem::Index(Local(1)));
-        b.basic_blocks[0].statements.push(stmt(StatementKind::PlaceMention(p.clone())));
+        *b.local_decls.ty_mut(Local(1)) = tcx.tys.usize_;
+        *b.local_decls.ty_mut(Local(2)) = tcx.tys.intern(TyKind::Array(tcx.tys.i32_, tcx.tys.const_usize(4)));
+        let p = b.projs.project_place(local(2), PlaceElem::Index(Local(1)));
+        b.basic_blocks[0].statements.push(stmt(StatementKind::PlaceMention(p)));
         good(&b, &tcx);
-        p.projection[0] = PlaceElem::Index(Local(10));
+        let p = b.projs.project_place(local(2), PlaceElem::Index(Local(10)));
         b.basic_blocks[0].statements[0] = stmt(StatementKind::PlaceMention(p));
         bad(&b, &tcx, "local is out of range");
     }
@@ -297,7 +295,7 @@ fn two_phase_and_fake_borrows() {
         BorrowKind::Fake(FakeBorrowKind::Deep),
         BorrowKind::Fake(FakeBorrowKind::Shallow),
     ] {
-        b.local_decls[2].ty = tcx.tys.intern(TyKind::Ref(matches!(kind, BorrowKind::Mut { .. }), tcx.tys.i32_, crate::types::RegionId::ERASED));
+        *b.local_decls.ty_mut(Local(2)) = tcx.tys.intern(TyKind::Ref(matches!(kind, BorrowKind::Mut { .. }), tcx.tys.i32_, crate::types::RegionId::ERASED));
         b.phase = MirPhase::Built;
         b.basic_blocks[0].statements = vec![stmt(StatementKind::Assign(local(2), Rvalue::Ref(Region(0), kind, local(1))))];
         good(&b, &tcx);
@@ -334,18 +332,18 @@ fn primitive_assignment_types() {
     let tcx = Tcx::new();
     let mut b = body(&tcx);
     for ty in [tcx.tys.i32_, tcx.tys.bool_, tcx.tys.char_, tcx.tys.f64_] {
-        b.local_decls[2].ty = ty;
-        b.local_decls[1].ty = ty;
+        *b.local_decls.ty_mut(Local(2)) = ty;
+        *b.local_decls.ty_mut(Local(1)) = ty;
         b.basic_blocks[0].statements = vec![stmt(StatementKind::Assign(local(2), Rvalue::Use(copy(1))))];
         good(&b, &tcx);
-        b.local_decls[2].ty = if ty == tcx.tys.i32_ { tcx.tys.bool_ } else { tcx.tys.i32_ };
+        *b.local_decls.ty_mut(Local(2)) = if ty == tcx.tys.i32_ { tcx.tys.bool_ } else { tcx.tys.i32_ };
         bad(&b, &tcx, "incompatible primitive");
     }
-    b.local_decls[1].ty = tcx.tys.i32_;
-    b.local_decls[2].ty = tcx.tys.bool_;
+    *b.local_decls.ty_mut(Local(1)) = tcx.tys.i32_;
+    *b.local_decls.ty_mut(Local(2)) = tcx.tys.bool_;
     b.basic_blocks[0].statements = vec![stmt(StatementKind::Assign(local(2), Rvalue::BinaryOp(BinOp::Eq, Box::new((copy(1), copy(1))))))];
     good(&b, &tcx);
-    b.local_decls[2].ty = tcx.tys.i32_;
+    *b.local_decls.ty_mut(Local(2)) = tcx.tys.i32_;
     bad(&b, &tcx, "incompatible primitive");
     b.basic_blocks[0].statements = vec![stmt(StatementKind::Assign(local(2), Rvalue::Cast(CastKind::IntToInt, copy(1), tcx.tys.i32_)))];
     good(&b, &tcx);
@@ -375,7 +373,7 @@ fn constants_and_allocation_provenance() {
     b.allocs = allocations;
     for (value, ty) in values {
         let target = Local(b.local_decls.len() as u32);
-        let mut decl = b.local_decls[2].clone();
+        let mut decl = b.local_decls.clone_decl(Local(2));
         decl.ty = ty;
         b.local_decls.push(decl);
         b.basic_blocks[0].statements.push(stmt(StatementKind::Assign(Place::local(target), Rvalue::Use(val(ty, value)))));
@@ -435,7 +433,7 @@ fn body_metadata_rules() {
     b.arg_count = 4;
     bad(&b, &tcx, "argument count");
     let mut b = base.clone();
-    b.local_decls[1].kind = LocalKind::Temp;
+    b.local_decls.set_kind(Local(1), LocalKind::Temp);
     bad(&b, &tcx, "local kind");
     let mut b = base.clone();
     b.spread_arg = Some(Local(1));
@@ -453,13 +451,13 @@ fn body_metadata_rules() {
     b.source_scopes[0].parent_scope = Some(SourceScope(8));
     bad(&b, &tcx, "parent is out of range");
     let mut b = base.clone();
-    b.local_decls[0].source_info.scope = SourceScope(8);
+    b.local_decls.source_info_mut(Local(0)).scope = SourceScope(8);
     bad(&b, &tcx, "scope is out of range");
     let mut b = base.clone();
-    b.local_decls[0].ty = TyId(u32::MAX);
+    *b.local_decls.ty_mut(Local(0)) = TyId(u32::MAX);
     bad(&b, &tcx, "type is out of range");
     let mut b = base.clone();
-    b.local_decls[0].user_ty.push(UserTypeProjection { base: UserTypeAnnotationIndex(0), projection: vec![] });
+    b.local_decls.push_user_ty(Local(0), UserTypeProjection { base: UserTypeAnnotationIndex(0), projection: vec![] });
     good(&b, &tcx);
     b.user_type_annotations.clear();
     bad(&b, &tcx, "user type annotation");
@@ -538,7 +536,7 @@ fn visitors_preserve_place_contexts_and_rewrite_nested_data() {
     }
     let tcx = Tcx::new();
     let mut b = cleanup_body(&tcx);
-    let place = Place { local: Local(1), projection: vec![PlaceElem::Index(Local(2)), PlaceElem::Field(FieldIdx(0), tcx.tys.i32_)] };
+    let place = b.projs.place_from_slice(Local(1), &[PlaceElem::Index(Local(2)), PlaceElem::Field(FieldIdx(0), tcx.tys.i32_)]);
     b.basic_blocks[0].statements.push(stmt(StatementKind::Assign(
         local(2),
         Rvalue::Ref(Region(0), BorrowKind::Mut { kind: MutBorrowKind::TwoPhaseBorrow }, place.clone()),
@@ -635,19 +633,91 @@ fn global_allocs_name_statics_and_functions() {
 }
 
 #[test]
+fn local_decls_soa_sizes_and_flag_sync_invariants() {
+    assert_eq!(std::mem::size_of::<LocalFlags>(), 1, "LocalFlags is one byte");
+    assert!(std::mem::size_of::<LocalMeta>() <= 48, "LocalMeta stays at most 48 bytes");
+    let tcx = Tcx::new();
+    let (t, u) = (tcx.tys.i32_, tcx.tys.bool_);
+    let si = |lo| SourceInfo { span: Span { file: 0, lo, hi: lo + 1 }, scope: SourceScope(0) };
+    let user_ty = |i| UserTypeProjection { base: UserTypeAnnotationIndex(i), projection: vec![] };
+    // Every column has one entry per local and each flag mirrors its decl.
+    let check = |d: &LocalDecls, what: &str| {
+        assert!(d.tys().len() == d.len() && d.flags.len() == d.len() && d.meta.len() == d.len(), "{what}: columns in lockstep");
+        for i in 0..d.len() {
+            let (l, decl) = (Local(i as u32), d.clone_decl(Local(i as u32)));
+            let info = &decl.local_info;
+            let expected = LocalFlags::new(decl.kind, decl.mutability, info, d.user_tys.iter().any(|(ul, _)| *ul == l));
+            assert_eq!(d.flags(l), expected, "{what}: flags of _{i} mirror its decl");
+            assert_eq!(d.is_user_variable(l), matches!(info, LocalInfo::User(_)), "{what}: _{i} user bit");
+            assert_eq!(d.is_deref_temp(l), matches!(info, LocalInfo::DerefTemp), "{what}: _{i} deref-temp bit");
+            assert_eq!(d.is_ref_to_static(l), matches!(info, LocalInfo::StaticRef { .. }), "{what}: _{i} static bit");
+            assert_eq!(d.is_ref_to_thread_local(l), matches!(info, LocalInfo::StaticRef { is_thread_local: true, .. }), "{what}: _{i} thread-local bit");
+            assert_eq!(d.has_user_ty(l), !decl.user_ty.is_empty(), "{what}: _{i} user-type bit");
+        }
+        assert!(d.user_tys.iter().all(|(l, _)| (l.0 as usize) < d.len()), "{what}: user types name live locals");
+    };
+    let mut d = LocalDecls::new();
+    assert!(d.is_empty() && d.user_tys_empty());
+    let ret = d.push(LocalDecl { ty: t, mutability: Mutability::Mut, user_ty: vec![], source_info: si(1), kind: LocalKind::Return, local_info: LocalInfo::Boring });
+    let tmp = d.push_temp(u, si(2));
+    let var = d.push(LocalDecl { ty: t, mutability: Mutability::Not, user_ty: vec![user_ty(0)], source_info: si(3), kind: LocalKind::UserVar,
+        local_info: LocalInfo::user_var(BindingMode(ByRef::No, Mutability::Not), None, Span::default()) });
+    assert_eq!((ret, tmp, var), (Local(0), Local(1), Local(2)), "push returns the new local");
+    assert_eq!((d.ty(tmp), d.kind(tmp), d.mutability(tmp)), (u, LocalKind::Temp, Mutability::Mut), "push_temp is a mutable temp");
+    assert_eq!(d.source_info(var), si(3));
+    assert!(d.can_be_made_mutable(var) && d.is_nonref_binding(var) && !d.can_be_made_mutable(tmp), "binding queries");
+    assert_eq!(d.user_tys_of(var).count(), 1);
+    assert_eq!(d.user_tys_of(tmp).count(), 0);
+    check(&d, "push");
+
+    d.set_kind(tmp, LocalKind::Arg);
+    d.set_mutability(tmp, Mutability::Not);
+    assert_eq!((d.kind(tmp), d.mutability(tmp)), (LocalKind::Arg, Mutability::Not), "set_kind/set_mutability");
+    check(&d, "set_kind/set_mutability");
+    for info in [LocalInfo::DerefTemp, LocalInfo::StaticRef { def_id: DefId(1), is_thread_local: true },
+        LocalInfo::User(BindingForm::RefForGuard(Local(0))), LocalInfo::Boring] {
+        d.set_local_info(tmp, info);
+        check(&d, "set_local_info");
+    }
+    assert!(d.set_var_binding_mut(var, |v| v.from_desugaring = true) && d.from_compiler_desugaring(var), "set_var_binding_mut edits in place");
+    assert!(!d.set_var_binding_mut(tmp, |_| unreachable!()), "set_var_binding_mut skips other infos");
+
+    d.push_user_ty(tmp, user_ty(1));
+    d.push_user_ty(var, user_ty(2));
+    assert_eq!(d.user_tys_of(var).map(|p| p.base.0).collect::<Vec<_>>(), [0, 2], "user types keep declaration order");
+    check(&d, "push_user_ty");
+    d.set_user_tys(var, vec![]);
+    check(&d, "set_user_tys");
+    d.clear_user_tys();
+    assert!(d.user_tys_empty() && !d.has_user_ty(tmp));
+    check(&d, "clear_user_tys");
+
+    d.push_user_ty(var, user_ty(3));
+    d.truncate(2);
+    assert!(d.len() == 2 && d.user_tys_empty(), "truncate drops the user types of removed locals");
+    check(&d, "truncate");
+
+    d.replace(ret, LocalDecl { ty: u, mutability: Mutability::Not, user_ty: vec![user_ty(4)], source_info: si(9), kind: LocalKind::Return,
+        local_info: LocalInfo::StaticRef { def_id: DefId(2), is_thread_local: false } });
+    assert_eq!((d.ty(ret), d.source_info(ret), d.user_tys_of(ret).count()), (u, si(9), 1), "replace swaps every column");
+    assert!(d.is_ref_to_static(ret) && !d.is_ref_to_thread_local(ret));
+    check(&d, "replace");
+}
+
+#[test]
 fn contract_extensions_validate_and_visit() {
     let sess = &std::sync::Arc::new(crate::Session::default());
     let tcx = Tcx::new();
     let mut b = body(&tcx);
-    b.local_decls[2].local_info = LocalInfo::user_var(BindingMode(ByRef::No, Mutability::Not), None, Span::default());
-    assert!(b.local_decls[2].can_be_made_mutable() && b.local_decls[2].is_nonref_binding() && b.local_decls[2].is_user_variable());
-    b.local_decls[2].local_info = LocalInfo::user_var(BindingMode(ByRef::Yes(Mutability::Not), Mutability::Not), None, Span::default());
-    assert!(!b.local_decls[2].can_be_made_mutable() && !b.local_decls[2].is_nonref_binding());
-    b.local_decls[2].local_info = LocalInfo::User(BindingForm::RefForGuard(Local(1)));
-    assert!(b.local_decls[2].is_ref_for_guard());
-    b.local_decls[2].local_info = LocalInfo::StaticRef { def_id: DefId(1), is_thread_local: true };
-    assert!(b.local_decls[2].is_ref_to_static() && b.local_decls[2].is_ref_to_thread_local());
-    b.local_decls[2].local_info = LocalInfo::Boring;
+    b.local_decls.set_local_info(Local(2), LocalInfo::user_var(BindingMode(ByRef::No, Mutability::Not), None, Span::default()));
+    assert!(b.local_decls.can_be_made_mutable(Local(2)) && b.local_decls.is_nonref_binding(Local(2)) && b.local_decls.is_user_variable(Local(2)));
+    b.local_decls.set_local_info(Local(2), LocalInfo::user_var(BindingMode(ByRef::Yes(Mutability::Not), Mutability::Not), None, Span::default()));
+    assert!(!b.local_decls.can_be_made_mutable(Local(2)) && !b.local_decls.is_nonref_binding(Local(2)));
+    b.local_decls.set_local_info(Local(2), LocalInfo::User(BindingForm::RefForGuard(Local(1))));
+    assert!(b.local_decls.is_ref_for_guard(Local(2)));
+    b.local_decls.set_local_info(Local(2), LocalInfo::StaticRef { def_id: DefId(1), is_thread_local: true });
+    assert!(b.local_decls.is_ref_to_static(Local(2)) && b.local_decls.is_ref_to_thread_local(Local(2)));
+    b.local_decls.set_local_info(Local(2), LocalInfo::Boring);
     // The hint is a lint-only statement and visits its place as a non-use.
     b.basic_blocks[0].statements = vec![stmt(StatementKind::BackwardIncompatibleDropHint { place: local(2), reason: BackwardIncompatibleDropReason::Edition2024 })];
     good(&b, &tcx);
@@ -682,7 +752,7 @@ fn contract_extensions_validate_and_visit() {
 fn canonical_user_type_identity() {
     use crate::types::user_type::{UserArgs, UserType, UserTypeKind};
     let tcx = Tcx::new();
-    let canon = |kind| crate::next_solver::canonical::Canonical { value: UserType::new(kind), max_universe: crate::types::UniverseIndex::ROOT, var_kinds: Vec::new() };
+    let canon = |kind| crate::next_solver::canonical::Canonical { value: UserType::new(kind), max_universe: crate::types::UniverseIndex::ROOT, var_kinds: crate::types::List::EMPTY };
     let bound = |i| tcx.tys.intern(TyKind::Bound(0, crate::types::BoundTy { var: crate::types::BoundVar(i), kind: crate::types::BoundTyKind::Anon }));
     let identity = canon(UserTypeKind::TypeOf(DefId(1), UserArgs { args: vec![crate::consts::GenericArg::Type(bound(0)), crate::consts::GenericArg::Type(bound(1))], user_self_ty: None }));
     assert!(identity.is_identity(&tcx.tys));

@@ -233,6 +233,13 @@ mod imp {
         ) -> *const c_void;
         fn CTFontCopyAttribute(font: *const c_void, attribute: *const c_void) -> *const c_void;
         fn CTFontCopyPostScriptName(font: *const c_void) -> *const c_void;
+        fn CTFontCreateCopyWithSymbolicTraits(
+            font: *const c_void,
+            size: f64,
+            matrix: *const c_void,
+            sym_trait_value: u32,
+            sym_trait_mask: u32,
+        ) -> *const c_void;
         fn CTFontDescriptorCreateWithAttributes(attributes: *const c_void) -> *const c_void;
         fn CTFontDescriptorCreateMatchingFontDescriptors(
             descriptor: *const c_void,
@@ -400,7 +407,20 @@ mod imp {
         unsafe {
             if name.eq_ignore_ascii_case(SYSTEM_UI_FAMILY) {
                 let ui_type = if weight >= 600 { KCT_FONT_UI_FONT_EMPHASIZED_SYSTEM } else { KCT_FONT_UI_FONT_SYSTEM };
-                let font = OwnedCf::new(CTFontCreateUIFontForLanguage(ui_type, 16.0, std::ptr::null()))?;
+                let base = OwnedCf::new(CTFontCreateUIFontForLanguage(ui_type, 16.0, std::ptr::null()))?;
+                // The UI font has no italic of its own: CoreText derives it (SF's italic face).
+                let italic_font = if italic {
+                    OwnedCf::new(CTFontCreateCopyWithSymbolicTraits(
+                        base.0,
+                        16.0,
+                        std::ptr::null(),
+                        KCT_FONT_ITALIC_TRAIT as u32,
+                        KCT_FONT_ITALIC_TRAIT as u32,
+                    ))
+                } else {
+                    None
+                };
+                let font = italic_font.as_ref().unwrap_or(&base);
                 let url = OwnedCf::new(CTFontCopyAttribute(font.0, kCTFontURLAttribute))?;
                 let name = OwnedCf::new(CTFontCopyPostScriptName(font.0));
                 let postscript_name = name.as_ref().and_then(|name| cf_to_string(name.0));
@@ -881,5 +901,13 @@ mod tests {
         assert_eq!(fallback_script('あ'), fallback_script('カ'));
         assert_eq!(fallback_script('क'), Script::Devanagari);
         assert_eq!(fallback_script('ি'), Script::Bengali);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_system_ui_italic_resolves_distinct_face() {
+        let upright = find_family(SYSTEM_UI_FAMILY, 400, false).expect("system-ui upright");
+        let italic = find_family(SYSTEM_UI_FAMILY, 400, true).expect("system-ui italic");
+        assert_ne!((&upright.path, upright.index), (&italic.path, italic.index), "system-ui italic is the upright face");
     }
 }

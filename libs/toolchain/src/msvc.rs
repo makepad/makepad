@@ -165,7 +165,6 @@ fn install_build_tools(cache: &Path, dest: &Path, catalog: &Catalog) -> Result<(
         }));
     }
     jobs::wait_all(pending)?;
-    write_nvcc_bats(dest)?;
     if find_cl(dest).is_none() {
         return Err("cl.exe missing after msvc extract".into());
     }
@@ -628,17 +627,6 @@ fn channel_item_payload(channel: &Value, id: &str) -> Result<(String, String), S
         }
     }
     Err(format!("channel item {id} missing"))
-}
-
-fn write_nvcc_bats(dest: &Path) -> Result<(), String> {
-    let build = dest.join("VC/Auxiliary/Build");
-    fs::create_dir_all(&build).map_err(|e| e.to_string())?;
-    extract::write_file(
-        &build.join("vcvarsall.bat"),
-        b"rem placeholder for nvcc -ccbin discovery\r\n",
-    )?;
-    extract::write_file(&build.join("vcvars64.bat"), b"rem\r\n")?;
-    Ok(())
 }
 
 #[cfg(test)]

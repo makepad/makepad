@@ -520,6 +520,27 @@ impl ScriptHeap {
     // PODS
 
     #[inline]
+    fn scalar_value_bits(&self, value: ScriptValue, dest: ScriptPodType) -> Option<u64> {
+        let ty = &self.pod_types[dest.index as usize].ty;
+        if let Some(p) = value.as_pod() {
+            let pod = self.pods.get_checked(p)?;
+            if pod.ty == dest {
+                return Some(read_scalar_bits(&pod.data, 0, ty.size_of_impl()));
+            }
+        }
+        let x = value.as_number().or_else(|| self.pod_scalar_number(value))?;
+        Some(match ty {
+            ScriptPodTy::BF16 => crate::shader_ir::bf16_bits(x as f32) as u64,
+            ScriptPodTy::I8 => x as i8 as u64,
+            ScriptPodTy::U8 => x as u8 as u64,
+            ScriptPodTy::I16 => x as i16 as u64,
+            ScriptPodTy::U16 => x as u16 as u64,
+            ScriptPodTy::I64 => x as i64 as u64,
+            ScriptPodTy::U64 => x as u64,
+            _ => return None,
+        })
+    }
+
     pub fn new_pod(&mut self, ty: ScriptPodType) -> ScriptPod {
         self.pod_edit(POD_EDIT_NEW, ScriptPod::default(), ty, LiveId(0)).pod
     }
@@ -621,13 +642,13 @@ impl ScriptHeap {
         // our current offset slot is
         match &pod_type.ty {
             ScriptPodTy::Struct {
-                align_of, fields, ..
+                fields, ..
             } => {
                 // struct. ok so we are at field
                 if let Some(field) = fields.get(offset.field_index) {
                     // align the field offset
                     let align_bytes = field.ty.data.ty.align_of();
-                    let rem = offset.offset_of % align_of;
+                    let rem = offset.offset_of % align_bytes;
                     if rem != 0 {
                         offset.offset_of += align_bytes - rem
                     }
@@ -700,6 +721,19 @@ impl ScriptHeap {
                         "pod matrix expects number, got {:?}",
                         value.value_type()
                     );
+                }
+            }
+            ScriptPodTy::BF16 | ScriptPodTy::I8 | ScriptPodTy::U8 | ScriptPodTy::I16
+            | ScriptPodTy::U16 | ScriptPodTy::I64 | ScriptPodTy::U64 => {
+                if offset.field_index != 0 {
+                    script_err_pod!(trap, "scalar constructor takes one argument");
+                } else if let Some(bits) = self.scalar_value_bits(value, pod_ty) {
+                    let size = pod_type.ty.size_of_impl();
+                    write_scalar_bits(&mut out_data, 0, size, bits);
+                    offset.field_index = 1;
+                    offset.offset_of = size;
+                } else {
+                    script_err_pod!(trap, "expected a number for {:?}", pod_type.ty);
                 }
             }
             ScriptPodTy::F32 => {
@@ -794,6 +828,7 @@ impl ScriptHeap {
     /// declaration such as `uniform(float(1.0))` takes its type from one),
     /// and read as that number wherever script code wants a number: an
     /// array index, arithmetic, a comparison. Any other value is `None`.
+    #[relax_api(run)]
     pub fn pod_scalar_number(&self, value: ScriptValue) -> Option<f64> {
         let pod = value.as_pod()?;
         let pod = self.pods.get_checked(pod)?;
@@ -803,8 +838,44 @@ impl ScriptHeap {
             ScriptPodTy::F16 => Some(f16_to_f32(bits as u16) as f64),
             ScriptPodTy::U32 => Some(bits as f64),
             ScriptPodTy::I32 => Some(bits as i32 as f64),
+            ScriptPodTy::BF16 => Some(f32::from_bits(bits << 16) as f64),
+            ScriptPodTy::I8 => Some(bits as i8 as f64),
+            ScriptPodTy::U8 => Some(bits as u8 as f64),
+            ScriptPodTy::I16 => Some(bits as i16 as f64),
+            ScriptPodTy::U16 => Some(bits as u16 as f64),
+            ScriptPodTy::I64 => Some(read_scalar_bits(&pod.data, 0, 8) as i64 as f64),
+            ScriptPodTy::U64 => Some(read_scalar_bits(&pod.data, 0, 8) as f64),
             _ => None,
         }
+    }
+
+    /// A scalar pod of type `ty` holding `bits` (little-endian, the type's
+    /// size): what a `0xffu8` or `u64::MAX` literal evaluates to.
+    #[relax_api(run)]
+    pub fn new_scalar_pod(&mut self, ty: ScriptPodType, bits: u64) -> ScriptPod {
+        let pod = self.new_pod(ty);
+        let size = self.pod_types[ty.index as usize].ty.size_of_impl();
+        write_scalar_bits(&mut self.pods[pod].data, 0, size, bits);
+        pod
+    }
+
+    /// The exact value of a `u64` scalar pod (no f64 round trip).
+    #[relax_api(run)]
+    pub fn pod_scalar_u64(&self, value: ScriptValue) -> Option<u64> {
+        let pod = self.pods.get_checked(value.as_pod()?)?;
+        matches!(self.pod_types[pod.ty.index as usize].ty, ScriptPodTy::U64).then(|| read_scalar_bits(&pod.data, 0, 8))
+    }
+
+    /// The exact value of an `i64` scalar pod (no f64 round trip).
+    #[relax_api(run)]
+    pub fn pod_scalar_i64(&self, value: ScriptValue) -> Option<i64> {
+        let pod = self.pods.get_checked(value.as_pod()?)?;
+        matches!(self.pod_types[pod.ty.index as usize].ty, ScriptPodTy::I64).then(|| read_scalar_bits(&pod.data, 0, 8) as i64)
+    }
+
+    /// Whether `value` is a scalar number pod (`u8(1)`, `0xffu8`, `1u64`).
+    pub fn is_scalar_pod(&self, value: ScriptValue) -> bool {
+        self.pod_scalar_number(value).is_some()
     }
 
     pub fn pod_check_arg_total(
@@ -1217,6 +1288,14 @@ impl ScriptHeap {
                 script_err_unexpected!(trap, "cannot write to pod type {:?}", field_ty.data.ty);
                 return;
             }
+            ScriptPodTy::BF16 | ScriptPodTy::I8 | ScriptPodTy::U8 | ScriptPodTy::I16
+            | ScriptPodTy::U16 | ScriptPodTy::I64 | ScriptPodTy::U64 => {
+                if let Some(bits) = self.scalar_value_bits(value, field_ty.self_ref) {
+                    write_scalar_bits(out_data, offset_of, field_ty.data.ty.size_of_impl(), bits);
+                } else {
+                    script_err_pod!(trap, "expected a number for {:?}", field_ty.data.ty);
+                }
+            }
             ScriptPodTy::Bool => {
                 if let Some(value) = value.as_bool() {
                     out_data[offset_of >> 2] = if value { 1 } else { 0 }
@@ -1516,6 +1595,14 @@ impl ScriptHeap {
 
             let elem_pod_type = &self.pod_types[elem_ty.index as usize];
             match &elem_pod_type.ty {
+                ScriptPodTy::BF16 | ScriptPodTy::I8 | ScriptPodTy::U8 | ScriptPodTy::I16
+                | ScriptPodTy::U16 | ScriptPodTy::I64 | ScriptPodTy::U64 => {
+                    let size = elem_pod_type.ty.size_of_impl();
+                    let bits = read_scalar_bits(&pod.data, offset_of, size);
+                    let result = self.new_pod(elem_ty);
+                    write_scalar_bits(&mut self.pods[result].data, 0, size, bits);
+                    return result.into();
+                }
                 ScriptPodTy::Bool => {
                     if pod.data[offset_of >> 2] == 1 {
                         return TRUE;
@@ -1629,7 +1716,7 @@ impl ScriptHeap {
         // our current offset slot is
         match &pod_type.ty {
             ScriptPodTy::Struct {
-                align_of, fields, ..
+                fields, ..
             } => {
                 let mut offset_of = 0;
                 // alright we have to return a field now
@@ -1637,7 +1724,7 @@ impl ScriptHeap {
                 // do we 'new' pod types? or provide a 'window'
                 for field in fields {
                     let align_bytes = field.ty.data.ty.align_of();
-                    let rem = offset_of % align_of;
+                    let rem = offset_of % align_bytes;
                     if rem != 0 {
                         offset_of += align_bytes - rem
                     }
@@ -1653,6 +1740,14 @@ impl ScriptHeap {
                                     field.ty.data.ty
                                 );
                                 return NIL;
+                            }
+                            ScriptPodTy::BF16 | ScriptPodTy::I8 | ScriptPodTy::U8 | ScriptPodTy::I16
+                            | ScriptPodTy::U16 | ScriptPodTy::I64 | ScriptPodTy::U64 => {
+                                let size = field.ty.data.ty.size_of_impl();
+                                let bits = read_scalar_bits(&pod.data, offset_of, size);
+                                let result = self.new_pod(field.ty.self_ref);
+                                write_scalar_bits(&mut self.pods[result].data, 0, size, bits);
+                                return result.into();
                             }
                             ScriptPodTy::Bool => {
                                 if pod.data[offset_of >> 2] == 1 {
@@ -1899,7 +1994,7 @@ impl ScriptHeap {
         let pod_ty_data = &self.pod_types[pod_ty.index as usize];
         match &pod_ty_data.ty {
             // cross casting numbers
-            ScriptPodTy::F32 | ScriptPodTy::F16 | ScriptPodTy::U32 | ScriptPodTy::I32 => {
+            ty if ty.is_number() => {
                 if offset.field_index > 0 {
                     script_err_pod!(trap, "scalar pod constructor takes exactly 1 arg, got more");
                     return;
@@ -2005,11 +2100,7 @@ impl ScriptHeap {
     ) {
         let pod_ty_data = &self.pod_types[pod_ty.index as usize];
         match &pod_ty_data.ty {
-            ScriptPodTy::F32
-            | ScriptPodTy::F16
-            | ScriptPodTy::U32
-            | ScriptPodTy::I32
-            | ScriptPodTy::Bool => {
+            ty if ty.is_number() || matches!(ty, ScriptPodTy::Bool) => {
                 if offset.field_index != 1 {
                     script_err_pod!(
                         trap,
@@ -2075,7 +2166,7 @@ impl ScriptHeap {
         let pod_ty_arg_data = &self.pod_types[pod_ty_arg.index as usize];
         match &pod_ty_data.ty {
             // cross casting numbers
-            ScriptPodTy::F32 | ScriptPodTy::F16 | ScriptPodTy::U32 | ScriptPodTy::I32 => {
+            ty if ty.is_number() => {
                 // were casting to f32
                 if offset.field_index > 0 {
                     script_err_pod!(
@@ -2087,7 +2178,7 @@ impl ScriptHeap {
                 }
                 offset.field_index += 1;
                 match &pod_ty_arg_data.ty {
-                    ScriptPodTy::F32 | ScriptPodTy::F16 | ScriptPodTy::U32 | ScriptPodTy::I32 => {
+                    ty if ty.is_number() => {
                         return;
                     }
                     _ => {
@@ -2324,6 +2415,20 @@ impl ScriptHeap {
             ScriptPodTy::I32 | ScriptPodTy::AtomicI32 => {
                 write!(out, "i32:{}", data[offset_of >> 2] as i32).ok();
             }
+            ScriptPodTy::BF16 => {
+                let bits = read_scalar_bits(data, offset_of, 2) as u32;
+                write!(out, "bf16:{}", f32::from_bits(bits << 16)).ok();
+            }
+            ScriptPodTy::I8 | ScriptPodTy::I16 | ScriptPodTy::I64 => {
+                let size = pod_type.ty.size_of_impl();
+                let shift = 64 - size * 8;
+                let bits = read_scalar_bits(data, offset_of, size);
+                write!(out, "i{}:{}", size * 8, ((bits << shift) as i64) >> shift).ok();
+            }
+            ScriptPodTy::U8 | ScriptPodTy::U16 | ScriptPodTy::U64 => {
+                let size = pod_type.ty.size_of_impl();
+                write!(out, "u{}:{}", size * 8, read_scalar_bits(data, offset_of, size)).ok();
+            }
             ScriptPodTy::F32 => {
                 write!(out, "f32:{}", f32::from_bits(data[offset_of >> 2])).ok();
             }
@@ -2457,6 +2562,26 @@ impl ScriptHeap {
                 write!(out, "{:?}@{offset_of}", p).ok();
             }
         }
+    }
+}
+
+// A pod stores little-endian lanes in words. Subword updates preserve
+// neighboring fields, including other array elements sharing the same word.
+fn read_scalar_bits(data: &[u32], offset: usize, size: usize) -> u64 {
+    let mut bits = 0u64;
+    for i in 0..size {
+        let byte = offset + i;
+        bits |= (((data[byte / 4] >> (8 * (byte % 4))) & 255) as u64) << (8 * i);
+    }
+    bits
+}
+
+fn write_scalar_bits(data: &mut [u32], offset: usize, size: usize, bits: u64) {
+    for i in 0..size {
+        let byte = offset + i;
+        let shift = 8 * (byte % 4);
+        let word = &mut data[byte / 4];
+        *word = (*word & !(255 << shift)) | ((((bits >> (8 * i)) as u32) & 255) << shift);
     }
 }
 

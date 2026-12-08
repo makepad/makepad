@@ -1,0 +1,800 @@
+//! `DrawWebBox`: the CSS box in one instanced quad.
+//!
+//! One shader draws a filled rounded rectangle, a tiled CSS gradient, a border with per-side widths,
+//! colours and styles, and an outer or inset box shadow. Which of these an instance draws is its
+//! `mode`; all of them are evaluated analytically per pixel, so nothing is rasterised on the CPU
+//! and a page of boxes is one draw call of instances.
+//!
+//! Colours reach the shader premultiplied, with any group opacity already folded in. Lengths are
+//! in the quad's own layout pixels, measured from its top-left corner.
+//!
+//! Cost per pixel: one rounded-rect distance for a fill or gradient, two for a border, and the
+//! four-tap Gaussian integral of `GaussShadow` for a shadow.
+
+pub(crate) use crate::draw_web_calls::clip_vectors;
+pub use crate::draw_web_calls::{fit_radii, premultiplied};
+use crate::wt;
+use makepad_widgets::*;
+
+script_mod! {
+    use mod.prelude.widgets_internal.*
+
+    mod.draw.DrawWebBox = set_type_default() do #(DrawWebBox::script_shader(vm)){
+        ..mod.draw.DrawQuad
+        box_rect: vec4(0.0, 0.0, 0.0, 0.0)
+        aux_rect: vec4(0.0, 0.0, 0.0, 0.0)
+        radii: vec4(0.0, 0.0, 0.0, 0.0)
+        color0: vec4(0.0, 0.0, 0.0, 0.0)
+        color1: vec4(0.0, 0.0, 0.0, 0.0)
+        color2: vec4(0.0, 0.0, 0.0, 0.0)
+        color3: vec4(0.0, 0.0, 0.0, 0.0)
+        vec_a: vec4(0.0, 0.0, 0.0, 0.0)
+        vec_b: vec4(0.0, 0.0, 0.0, 0.0)
+        params: vec4(0.0, 0.0, 0.0, 0.0)
+        clip_rect: vec4(0.0, 0.0, 0.0, 0.0)
+        clip_radii: vec4(0.0, 0.0, 0.0, 0.0)
+        gradient_tile: vec4(0.0, 0.0, 0.0, 0.0)
+
+        xf_abcd: vec4(1.0, 0.0, 0.0, 1.0)
+        xf_txty_aa: vec4(0.0, 0.0, 0.0, 0.0)
+        world_px: varying(vec2f)
+
+        place_quad: fn(translation: vec2) -> vec4 {
+            let p = self.geom.pos * self.rect_size + self.rect_pos
+            self.pos = self.geom.pos
+            self.world_px = self.xf_abcd.xy * p.x + self.xf_abcd.zw * p.y + translation
+            let shifted = self.world_px + self.draw_list.view_shift
+            self.world = self.draw_list.view_transform * vec4(shifted.x, shifted.y, self.draw_depth + self.draw_call.zbias, 1.0)
+            return self.draw_pass.camera_projection * (self.draw_pass.camera_view * self.world)
+        }
+
+        vertex: fn() {
+            self.vertex_pos = self.place_quad(self.xf_txty_aa.xy)
+        }
+
+        outside_clip: fn(p: vec2) -> bool {
+            let lo = max(self.draw_clip.xy, self.draw_list.view_clip.xy - self.draw_list.view_shift)
+            let hi = min(self.draw_clip.zw, self.draw_list.view_clip.zw - self.draw_list.view_shift)
+            return p.x < lo.x || p.y < lo.y || p.x >= hi.x || p.y >= hi.y
+        }
+
+        // Signed distance to a rounded rectangle centred on the origin, `half` its half size and
+        // `r` its corner radii (top-left, top-right, bottom-right, bottom-left). Negative inside.
+        rrect: fn(p: vec2, half: vec2, r: vec4) -> float {
+            let right = step(0.0, p.x)
+            let bottom = step(0.0, p.y)
+            let rr = mix(mix(r.x, r.w, bottom), mix(r.y, r.z, bottom), right)
+            let q = abs(p) - half + vec2(rr, rr)
+            return min(max(q.x, q.y), 0.0) + length(max(q, vec2(0.0, 0.0))) - rr
+        }
+
+        // Coverage of a pixel at signed distance `d` (layout pixels) from an edge.
+        cover: fn(d: float) -> float {
+            return clamp(0.5 - d / max(length(vec2(dFdx(d), dFdy(d))), 0.0001), 0.0, 1.0)
+        }
+
+        // Coverage of a pixel at `p` by a rounded rectangle of `size` at the origin. An upright
+        // rectangle without radii takes the pixel's exact overlap, as the software fill does.
+        tile_cover: fn(p: vec2, size: vec2, r: vec4) -> float {
+            let m = self.xf_abcd
+            let dpi = self.draw_pass.dpi_factor
+            if m.y == 0.0 && m.z == 0.0 && m.x > 0.0 && m.w > 0.0 && dot(r, r) == 0.0 {
+                let scale = m.xw * dpi
+                let h = vec2(0.5) / scale
+                let overlap = clamp((min(p + h, size) - max(p - h, vec2(0.0))) * scale, vec2(0.0), vec2(1.0))
+                return overlap.x * overlap.y
+            }
+            let half = size * 0.5
+            var d = self.rrect(p - half, half, r)
+            if max(max(r.x, r.y), max(r.z, r.w)) > min(half.x, half.y) {
+                d = self.rrect(p - half, half, vec4(0.0))
+                let far = size - p
+                if p.x < r.x && p.y < r.x { d = max(d, length(p - vec2(r.x)) - r.x) }
+                if far.x < r.y && p.y < r.y { d = max(d, length(vec2(far.x, p.y) - vec2(r.y)) - r.y) }
+                if far.x < r.z && far.y < r.z { d = max(d, length(far - vec2(r.z)) - r.z) }
+                if p.x < r.w && far.y < r.w { d = max(d, length(vec2(p.x, far.y) - vec2(r.w)) - r.w) }
+            }
+            return clamp(0.5 - d * sqrt(abs(m.x * m.w - m.y * m.z)) * dpi, 0.0, 1.0)
+        }
+
+        // The gradient colour at `t` along the gradient line: up to four stops, the offsets in
+        // `vec_a`. An instance carries a window `aux_rect.xy` of `t` and is clear outside it, so
+        // a gradient of more stops is a run of instances that meet edge to edge.
+        gradient_stops: fn(position: float) -> vec4 {
+            let window = self.aux_rect
+            var t = position
+            if window.w >= 0.0 && abs(t) <= #(f32::MAX) {
+                t = if window.w > 0.0 { window.z + mod(t - window.z, window.w) } else { window.z }
+            }
+            if t <= window.x || t > window.y { return vec4(0.0) }
+            let s = self.vec_a
+            if t <= s.x { return self.color0 }
+            if t <= s.y { return mix(self.color0, self.color1, (t - s.x) / (s.y - s.x)) }
+            if t <= s.z { return mix(self.color1, self.color2, (t - s.y) / (s.z - s.y)) }
+            if t <= s.w { return mix(self.color2, self.color3, (t - s.z) / (s.w - s.z)) }
+            return self.color3
+        }
+
+        gradient: fn(q: vec2) -> vec4 {
+            let tile = self.gradient_tile
+            var u = q - tile.xy
+            if self.params.z > 0.0 { u.x = mod(u.x, self.params.z) }
+            if self.params.w > 0.0 { u.y = mod(u.y, self.params.w) }
+            var mask = 1.0
+            if self.params.z <= 0.0 && self.params.w <= 0.0 {
+                // A lone tile has the same antialiased edge as the software fill.
+                mask = self.tile_cover(u, tile.zw, vec4(0.0))
+            } else if u.x < 0.0 || u.y < 0.0 || u.x >= tile.z || u.y >= tile.w {
+                return vec4(0.0)
+            }
+            let g = self.vec_b
+            var t = 0.5
+            if self.params.y < 0.5 {
+                if g.z > 0.0 { t = dot(u - tile.zw * 0.5, g.xy) / g.z + 0.5 }
+            } else if self.params.y < 1.5 {
+                // A zero radius arrives with only the final stop.
+                if g.z > 0.0 && g.w > 0.0 { t = length((u - g.xy) / g.zw) }
+            } else {
+                let delta = u - g.xy
+                // atan2(+0, -0) in GradientKind::t is half a turn.
+                if delta.x != 0.0 || delta.y != 0.0 { t = atan2(delta.x, -delta.y) / 6.283185307179586 }
+                t = fract(t - g.z)
+            }
+            return self.gradient_stops(t) * mask
+        }
+
+        // A border: the ring between the box and the box inset by the side widths (`vec_a`: top,
+        // right, bottom, left). A pixel takes the colour and style of the side it is nearest to,
+        // measured in that side's own width, which puts the joins on the corner mitres.
+        border: fn(q: vec2, d: float) -> vec4 {
+            let w = self.vec_a
+            let size = self.box_rect.zw
+            let inner_size = max(size - vec2(w.w + w.y, w.x + w.z), vec2(0.0, 0.0))
+            let inner_radii = max(
+                self.radii - vec4(max(w.x, w.w), max(w.x, w.y), max(w.z, w.y), max(w.z, w.w))
+                vec4(0.0, 0.0, 0.0, 0.0)
+            )
+            let d_in = self.rrect(q - vec2(w.w, w.x) - inner_size * 0.5, inner_size * 0.5, inner_radii)
+            let mut ring = max(self.cover(d) - self.cover(d_in), 0.0)
+            if inner_size.x <= 0.0 || inner_size.y <= 0.0 {
+                ring = self.cover(d)
+            }
+
+            // Only a side that has a width competes for a pixel.
+            let mut best = 1e30
+            let mut col = vec4(0.0, 0.0, 0.0, 0.0)
+            let mut style = 0.0
+            let mut bw = 1.0
+            let mut along = q.x
+            let mut across = q.y
+            if w.x > 0.0 {
+                best = q.y / w.x
+                col = self.color0
+                style = self.vec_b.x
+                bw = w.x
+            }
+            if w.y > 0.0 {
+                let right = (size.x - q.x) / w.y
+                if right < best {
+                    best = right
+                    col = self.color1
+                    style = self.vec_b.y
+                    bw = w.y
+                    along = q.y
+                    across = size.x - q.x
+                }
+            }
+            if w.z > 0.0 {
+                let bottom = (size.y - q.y) / w.z
+                if bottom < best {
+                    best = bottom
+                    col = self.color2
+                    style = self.vec_b.z
+                    bw = w.z
+                    along = q.x
+                    across = size.y - q.y
+                }
+            }
+            if w.w > 0.0 {
+                let left = q.x / w.w
+                if left < best {
+                    best = left
+                    col = self.color3
+                    style = self.vec_b.w
+                    bw = w.w
+                    along = q.y
+                    across = q.x
+                }
+            }
+
+            // 1 solid, 2 dashed (two widths on, one off), 3 dotted (round dots a width apart),
+            // 4 double (the outer and inner thirds).
+            let mut ink = 1.0
+            if style > 3.5 {
+                ink = 1.0 - self.cover(abs(across - bw * 0.5) - bw / 6.0)
+            } else if style > 2.5 {
+                let period = bw * 2.0
+                let du = (fract(along / period) - 0.5) * period
+                ink = self.cover(length(vec2(du, across - bw * 0.5)) - bw * 0.5)
+            } else if style > 1.5 {
+                let period = bw * 3.0
+                ink = self.cover(abs(fract(along / period) * period - bw) - bw)
+            }
+            return col * ring * ink
+        }
+
+        rounded_cover: fn(world_px: vec2) -> float {
+            if self.clip_rect.z <= 0.0 { return 1.0 }
+            let half = self.clip_rect.zw * 0.5
+            let d = self.rrect(world_px - self.clip_rect.xy - half, half, self.clip_radii)
+            return clamp(0.5 - d * max(self.draw_pass.dpi_factor, 0.0001), 0.0, 1.0)
+        }
+
+        wavy_coverage: fn(q: vec2) -> float {
+            let dx = dFdx(q) * 0.25
+            let dy = dFdy(q) * 0.25
+            var covered = 0.0
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let p = q + dx * (float(sx) - 1.5) + dy * (float(sy) - 1.5)
+                    // q is relative to the band top, one thickness above the decoration.
+                    let y = p.y / self.params.y - 1.5
+                    let wave = sin(6.283185307179586 * p.x / self.params.z)
+                    if p.x >= 0.0 && p.x < self.box_rect.z && abs(y - wave) <= 0.5 { covered += 1.0 }
+                }
+            }
+            return covered / 16.0
+        }
+
+        pixel: fn() {
+            if self.outside_clip(self.world_px) { discard() }
+            let p = self.pos * self.rect_size
+            let q = p - self.box_rect.xy
+            let half = self.box_rect.zw * 0.5
+            let c = q - half
+            let d = self.rrect(c, half, self.radii)
+            let mode = self.params.x
+            let mut out = vec4(0.0, 0.0, 0.0, 0.0)
+            if mode < 0.5 {
+                out = self.color0 * self.cover(d)
+            } else if mode < 1.5 {
+                out = self.gradient(q) * self.cover(d)
+            } else if mode < 2.5 {
+                out = self.border(q, d)
+            } else if mode < 3.5 {
+                // Outer shadow: the blurred `aux_rect`, cut away under the box itself.
+                let lower = self.aux_rect.xy
+                let upper = self.aux_rect.xy + self.aux_rect.zw
+                let v = GaussShadow.rounded_box_shadow(lower, upper, p, self.params.y, self.params.z)
+                out = self.color0 * v * (1.0 - self.cover(d))
+            } else if mode < 4.5 {
+                // Inset shadow: everything outside the blurred `aux_rect`, kept inside the box.
+                let lower = self.aux_rect.xy
+                let upper = self.aux_rect.xy + self.aux_rect.zw
+                let v = GaussShadow.rounded_box_shadow(lower, upper, p, self.params.y, self.params.z)
+                out = self.color0 * (1.0 - v) * self.cover(d)
+            } else {
+                out = self.color0 * self.wavy_coverage(q)
+            }
+            return out * self.rounded_cover(self.world_px)
+        }
+    }
+
+    mod.draw.DrawWebTexture = set_type_default() do #(DrawWebTexture::script_shader(vm)){
+        ..mod.draw.DrawQuad
+        image: texture_2d(float)
+        // The matrix takes straight sRGB, with a bias for each output channel.
+        filter_color: fn(c: vec4) -> vec4 {
+            if self.filter_enabled < 0.5 { return c }
+            let product = vec4(dot(self.filter_r, c), dot(self.filter_g, c), dot(self.filter_b, c), dot(self.filter_a, c))
+            return clamp(product + self.filter_bias, vec4(0.0), vec4(1.0))
+        }
+        world_px: varying(vec2f)
+        place_quad: mod.draw.DrawWebBox.place_quad
+        outside_clip: mod.draw.DrawWebBox.outside_clip
+        rrect: mod.draw.DrawWebBox.rrect
+        cover: mod.draw.DrawWebBox.cover
+        tile_cover: mod.draw.DrawWebBox.tile_cover
+        rounded_cover: mod.draw.DrawWebBox.rounded_cover
+        vertex: fn() {
+            self.vertex_pos = self.place_quad(self.xf_txty_op.xy)
+        }
+        tile_texel: fn(i: vec2) -> vec4 {
+            return self.image.sample_lod((i + vec2(0.5)) / self.src_size, 0.0)
+        }
+        sample_tile: fn(q: vec2) -> vec4 {
+            var u = q - self.tile.xy
+            var cov = self.tile_cover(q, self.box_rect.zw, self.radii)
+            if self.pitch.x <= 0.0 && self.pitch.y <= 0.0 {
+                cov = cov * self.tile_cover(u, self.tile.zw, vec4(0.0))
+            } else {
+                if self.pitch.x > 0.0 { u.x = mod(u.x, self.pitch.x) }
+                if self.pitch.y > 0.0 { u.y = mod(u.y, self.pitch.y) }
+                if u.x < 0.0 || u.y < 0.0 || u.x >= self.tile.z || u.y >= self.tile.w { return vec4(0.0) }
+            }
+            if cov <= 0.0 { return vec4(0.0) }
+            let s = clamp(u / self.tile.zw * self.src_size - vec2(0.5), vec2(0.0), self.src_size - vec2(1.0))
+            let lo = floor(s)
+            let hi = ceil(s)
+            let f = s - lo
+            let top = mix(self.tile_texel(lo), self.tile_texel(vec2(hi.x, lo.y)), f.x)
+            let bottom = mix(self.tile_texel(vec2(lo.x, hi.y)), self.tile_texel(hi), f.x)
+            var c = mix(top, bottom, f.y)
+            // A tile that was rendered here (an SVG's) is premultiplied; a decoded picture is not.
+            if self.src_premul > 0.5 { c = vec4(c.xyz / max(c.w, 0.0001), c.w) }
+            return Pal.premul(self.filter_color(c)) * cov
+        }
+        pixel: fn() {
+            if self.outside_clip(self.world_px) { discard() }
+            let q = self.pos * self.rect_size - self.box_rect.xy
+            if self.tile.z > 0.0 {
+                return self.sample_tile(q) * self.xf_txty_op.z * self.rounded_cover(self.world_px)
+            }
+            let half = self.box_rect.zw * 0.5
+            let distance = self.rrect(q - half, half, vec4(0.0, 0.0, 0.0, 0.0))
+            let texel = self.image.sample(clamp(q / self.box_rect.zw, vec2(0.0, 0.0), vec2(1.0, 1.0)))
+            return Pal.premul(self.filter_color(texel)) * self.xf_txty_op.z * self.cover(distance) * self.rounded_cover(self.world_px)
+        }
+    }
+
+    set_type_default() do #(DrawWebText::script_shader(vm)){
+        ..mod.draw.DrawText
+        force_slug: true
+        bitmap_opacity: 1.0
+        filter_color: mod.draw.DrawWebTexture.filter_color
+        clip_rect: vec4(0.0, 0.0, 0.0, 0.0)
+        clip_radii: vec4(0.0, 0.0, 0.0, 0.0)
+        world_px: varying(vec2f)
+        run_px: varying(vec2f)
+        outside_clip: mod.draw.DrawWebBox.outside_clip
+        rrect: mod.draw.DrawWebBox.rrect
+        rounded_cover: mod.draw.DrawWebBox.rounded_cover
+
+        // No pixel snapping: a glyph lands where layout, scrolling and the transform put it, and
+        // the coverage shader antialiases it there.
+        vertex: fn() {
+            let use_slug = if self.texture_index > 2.5 { 1.0 } else { 0.0 }
+
+            // An atlas (colour or bitmap) glyph: its quad as it is.
+            let p_raster = mix(self.rect_pos, self.rect_pos + self.rect_size, self.geom.pos) - self.xf_anchor
+            let world_raster = self.xf_abcd.xy * p_raster.x + self.xf_abcd.zw * p_raster.y + self.xf_anchor
+
+            // A slug glyph: its curves are in [0, 1]^2 over the ink box, which `DrawText` padded
+            // by `aa_pad_px` device pixels on every side. Take the padding off, map the ink box
+            // through the transform, then grow it outward by at least a device pixel in screen
+            // space (rotated, skewed or mirrored too), so `pos` stays an affine function of the
+            // quad and its derivatives are exact.
+            let dpi = max(self.draw_pass.dpi_factor, 0.0001)
+            let pad_lpx = max(self.aa_pad_px, 0.0) / dpi
+            let content_pos = self.rect_pos + vec2(pad_lpx, pad_lpx)
+            let content_size = max(self.rect_size - vec2(2.0 * pad_lpx, 2.0 * pad_lpx), vec2(0.0001, 0.0001))
+
+            let p0_run = content_pos - self.xf_anchor
+            let w0 = self.xf_abcd.xy * p0_run.x + self.xf_abcd.zw * p0_run.y + self.xf_anchor
+            let e_u = self.xf_abcd.xy * content_size.x
+            let e_v = self.xf_abcd.zw * content_size.y
+
+            // The ink box's edges in device pixels, and the inverse: how far one device pixel
+            // moves along each glyph axis.
+            let m = self.draw_pass.camera_projection * (self.draw_pass.camera_view * self.draw_list.view_transform)
+            let half_vp = self.slug_viewport_px * 0.5
+            let m_u = (m * vec4(e_u.x, e_u.y, 0.0, 0.0)).xy * half_vp
+            let m_v = (m * vec4(e_v.x, e_v.y, 0.0, 0.0)).xy * half_vp
+            let det = m_u.x * m_v.y - m_u.y * m_v.x
+            let safe_det = if abs(det) < 0.000001 {
+                if det < 0.0 { -0.000001 } else { 0.000001 }
+            } else {
+                det
+            }
+            let grad_u = vec2(m_v.y, -m_v.x) / safe_det
+            let grad_v = vec2(-m_u.y, m_u.x) / safe_det
+
+            let corner = self.geom.pos * 2.0 - 1.0
+            let pad_px = max(self.aa_pad_px, 1.0)
+            let du = corner.x * min(pad_px * (abs(grad_u.x) + abs(grad_u.y)), 4.0)
+            let dv = corner.y * min(pad_px * (abs(grad_v.x) + abs(grad_v.y)), 4.0)
+            let pos_slug = self.geom.pos + vec2(du, dv)
+            let world_slug = w0 + e_u * pos_slug.x + e_v * pos_slug.y
+            let run_slug = p0_run + vec2(pos_slug.x * content_size.x, pos_slug.y * content_size.y)
+
+            self.pos = mix(self.geom.pos, pos_slug, use_slug)
+            self.set_atlas_uvs(self.geom.pos.xy)
+            self.run_px = mix(p_raster, run_slug, use_slug)
+            self.world_px = mix(world_raster, world_slug, use_slug)
+
+            let shifted = self.world_px + self.draw_list.view_shift
+            self.world = self.draw_list.view_transform * vec4(shifted.x, shifted.y, self.glyph_depth + self.draw_call.zbias, 1.0)
+            self.vertex_pos = self.draw_pass.camera_projection * (self.draw_pass.camera_view * self.world)
+        }
+
+        // Slug coverage, supersampled: 4x4 taps for glyphs under about 40 device pixels, 2x2 for
+        // larger ones (never one tap). Each tap integrates its 1/grid of the pixel along the
+        // screen axes. The coverage is then shaped by the ink's luminance, because the target
+        // blends in sRGB: dark ink would come out heavy and light ink thin with plain coverage.
+        sample_web_slug_pixel: fn(dsdx: vec2, dsdy: vec2) -> vec4 {
+            if self.slug_curve_count() < 0.5 {
+                return vec4(0.0, 0.0, 0.0, 0.0)
+            }
+            let sample = self.pos
+            let px_x = max(length(vec2(dsdx.x, dsdy.x)), 0.00001)
+            let px_y = max(length(vec2(dsdx.y, dsdy.y)), 0.00001)
+            let px_max = max(px_x, px_y)
+
+            let use_4x4 = self.aa_4x4 > 0.5 || (self.aa_2x2 <= 0.5 && px_max > 0.025)
+            let grid = if use_4x4 { 4.0 } else { 2.0 }
+            let inv_grid = if use_4x4 { 0.25 } else { 0.5 }
+            let sub_px_x = max(px_x * inv_grid, 0.00001)
+            let sub_px_y = max(px_y * inv_grid, 0.00001)
+
+            var alpha_sum = 0.0
+            var sample_index = 0.0
+            loop {
+                if sample_index >= grid * grid { break }
+                let row = floor(sample_index * inv_grid)
+                let col = sample_index - row * grid
+                let u_off = (col + 0.5) * inv_grid - 0.5
+                let v_off = (row + 0.5) * inv_grid - 0.5
+                let offset = dsdx * u_off + dsdy * v_off
+                alpha_sum = alpha_sum + self.alpha_at(sample + offset, sub_px_x, sub_px_y)
+                sample_index = sample_index + 1.0
+            }
+
+            let alpha_base = clamp(alpha_sum * inv_grid * inv_grid, 0.0, 1.0)
+            if alpha_base <= 0.0 {
+                return vec4(0.0, 0.0, 0.0, 0.0)
+            }
+            let color = self.get_color()
+            var alpha = alpha_base
+            if alpha_base < 1.0 {
+                let luma = clamp(dot(color.rgb, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0)
+                let a_dark = 1.0 - pow(1.0 - alpha_base, 1.0 / 1.4)
+                let a_light = pow(alpha_base, 1.0 / 1.8)
+                alpha = clamp(mix(a_dark, a_light, luma), 0.0, 1.0)
+            }
+            return vec4(color.rgb * color.a * alpha, color.a * alpha)
+        }
+
+        // An atlas glyph, its texture derivatives taken before any branch.
+        sample_web_atlas_pixel: fn(dtdx: vec2, dtdy: vec2) -> vec4 {
+            if self.texture_index < -0.5 {
+                return self.color_texture.sample(vec2(0.5, 0.5) / self.color_texture.size())
+            }
+            if self.texture_index < 0.5 {
+                let dxt = length(dtdx)
+                let dyt = length(dtdy)
+                let c = self.get_color()
+                let tex_size = self.grayscale_texture.size()
+                let scale = (dxt + dyt) * tex_size.x * 0.5
+                let half_texel = vec2(0.5 / tex_size.x, 0.5 / tex_size.y)
+                let p = clamp(self.t.xy, self.t_min + half_texel, self.t_max - half_texel)
+                let s = self.sdf(scale, p, c)
+                return s * vec4(c.rgb * c.a, c.a)
+            } else if self.texture_index < 1.5 {
+                let tex_size = self.color_texture.size()
+                let half_texel = vec2(0.5 / tex_size.x, 0.5 / tex_size.y)
+                let p = clamp(self.t.xy, self.t_min + half_texel, self.t_max - half_texel)
+                let c = self.filter_color(self.color_texture.sample(p))
+                return vec4(c.rgb * c.a, c.a) * self.bitmap_opacity
+            } else {
+                let dxt = length(dtdx)
+                let dyt = length(dtdy)
+                let c = self.get_color()
+                let tex_size = self.msdf_texture.size()
+                let scale = (dxt + dyt) * tex_size.x * 0.5
+                let half_texel = vec2(0.5 / tex_size.x, 0.5 / tex_size.y)
+                let p = clamp(self.t.xy, self.t_min + half_texel, self.t_max - half_texel)
+                let s = self.msdf(scale, p, c)
+                return s * vec4(c.rgb * c.a, c.a)
+            }
+        }
+
+        pixel: fn() {
+            let dsdx = dFdx(self.pos)
+            let dsdy = dFdy(self.pos)
+            let dtdx = dFdx(self.t)
+            let dtdy = dFdy(self.t)
+            if self.outside_clip(self.world_px) { discard() }
+            // A control's overflow clip is in the glyph run's own scaled coordinate system.
+            if self.run_clip.z >= self.run_clip.x {
+                if self.run_px.x < self.run_clip.x || self.run_px.x >= self.run_clip.z ||
+                    self.run_px.y < self.run_clip.y || self.run_px.y >= self.run_clip.w { discard() }
+            }
+            let mask = self.rounded_cover(self.world_px)
+            if mask <= 0.0 { discard() }
+            if self.texture_index > 2.5 {
+                return self.sample_web_slug_pixel(dsdx, dsdy) * mask
+            }
+            return self.sample_web_atlas_pixel(dtdx, dtdy) * mask
+        }
+    }
+
+    set_type_default() do #(DrawWebSvg::script_shader(vm)){
+        ..mod.draw.DrawSvg
+        filter_color: mod.draw.DrawWebTexture.filter_color
+        rrect: mod.draw.DrawWebBox.rrect
+        rounded_cover: mod.draw.DrawWebBox.rounded_cover
+        svg_pixel: mod.draw.DrawVector.pixel
+        bg_rect: uniform(vec4(0.0))
+        bg_radii: uniform(vec4(0.0))
+        // The size of the SVG viewport in the sample plane. A document clips what its
+        // geometry draws outside its viewport, as an image does at its edges.
+        view_size: uniform(vec2(0.0))
+        cover: mod.draw.DrawWebBox.cover
+        pixel: fn() {
+            var mask = self.rounded_cover(self.v_world - self.draw_list.view_shift)
+            if self.view_size.x > 0.0 {
+                let half = self.view_size * 0.5
+                mask = mask * self.cover(self.rrect(self.svg_sample_px - half, half, vec4(0.0)))
+            }
+            if self.bg_rect.z > 0.0 {
+                let half = self.bg_rect.zw * 0.5
+                let d = self.rrect(self.svg_sample_px - self.bg_rect.xy - half, half, self.bg_radii)
+                mask = mask * self.cover(d)
+            }
+            if mask <= 0.0 { discard() }
+            return self.svg_pixel() * mask
+        }
+        get_color: fn() {
+            let base = self.eval_gradient()
+            if self.color.x >= 0.0 {
+                return Pal.premul(self.filter_color(vec4(self.color.rgb, self.color.a * base.a))) * self.opacity
+            }
+            if self.filter_enabled < 0.5 { return base * self.opacity }
+            var rgb = vec3(0.0)
+            if base.a > 0.0 { rgb = base.rgb / base.a }
+            return Pal.premul(self.filter_color(vec4(rgb, base.a))) * self.opacity
+        }
+        svg_xf_abcd: uniform(vec4(1.0, 0.0, 0.0, 1.0))
+        svg_xf_txty: uniform(vec2(0.0, 0.0))
+        clip_rect: uniform(vec4(0.0))
+        clip_radii: uniform(vec4(0.0))
+        filter_enabled: uniform(0.0)
+        filter_r: uniform(vec4(0.0))
+        filter_g: uniform(vec4(0.0))
+        filter_b: uniform(vec4(0.0))
+        filter_a: uniform(vec4(0.0))
+        filter_bias: uniform(vec4(0.0))
+        // Gradient distances stay in the SVG plane, including for anisotropic/skewed maps.
+        svg_sample_px: varying(vec2f)
+        transform_svg_point: fn(p: vec2) -> vec2 {
+            return self.svg_xf_abcd.xy * p.x + self.svg_xf_abcd.zw * p.y + self.svg_xf_txty
+        }
+        vertex: fn() {
+            let pos = vec2(self.geom.x, self.geom.y) * self.svg_scale + self.svg_offset
+            let mapped = self.transform_svg_point(pos) + self.rect_pos
+            self.svg_sample_px = pos
+            self.v_world = mapped + self.draw_list.view_shift
+            self.v_tcoord = unpack2f16(self.geom.uv)
+            self.v_color = unpack4u8(self.geom.color)
+            self.v_stroke_mult = self.geom.stroke_mult
+            self.v_stroke_dist = self.geom.stroke_dist
+            let kind = unpack2f16(self.geom.p0s)
+            let p12 = unpack2f16(self.geom.p12)
+            let p3c = unpack2f16(self.geom.p3c)
+            self.v_shape_id = kind.y
+            self.v_param0 = kind.x
+            self.v_param5 = self.geom.param5
+            let p0 = p12 * self.svg_scale + self.svg_offset
+            self.v_param1 = p0.x
+            self.v_param2 = p0.y
+            let p1 = vec2(p3c.x, self.geom.param4) * self.svg_scale
+            if kind.x > 1.5 {
+                self.v_param3 = p1.x
+                self.v_param4 = p1.y
+            } else {
+                self.v_param3 = p1.x + self.svg_offset.x
+                self.v_param4 = p1.y + self.svg_offset.y
+            }
+            let world = self.draw_list.view_transform * vec4(self.v_world.x, self.v_world.y,
+                self.draw_depth + self.draw_call.zbias + self.geom.zbias, 1.0)
+            self.v_world_clip = world
+            self.vertex_pos = self.draw_pass.camera_projection * (self.draw_pass.camera_view * world)
+        }
+        eval_gradient: fn() {
+            if self.v_param0 < 0.5 { return self.v_color }
+            let p0 = vec2(self.v_param1, self.v_param2)
+            let p1 = vec2(self.v_param3, self.v_param4)
+            let delta = self.svg_sample_px - p0
+            var t = 0.0
+            if self.v_param0 < 1.5 {
+                let axis = p1 - p0
+                t = dot(delta, axis) / max(dot(axis, axis), 0.000001)
+            } else if p1.x > 0.000001 && p1.y > 0.000001 {
+                t = length(delta / p1)
+            }
+            return self.sample_gradient(clamp(t, 0.0, 1.0))
+        }
+    }
+
+}
+
+/// See the module comment. The fields after `draw_super` are the shader's instance data, in this
+/// order; several are shared between modes, which never use them together.
+#[derive(Script, ScriptHook)]
+#[repr(C)]
+pub struct DrawWebBox {
+    #[deref]
+    pub draw_super: DrawQuad,
+    #[live] pub xf_abcd: Vec4f,
+    #[live] pub xf_txty_aa: Vec4f,
+    /// The box inside the quad: x, y, width, height.
+    #[live]
+    pub box_rect: Vec4f,
+    /// Shadows: the rectangle that is blurred. Gradients: the window of `t` this instance draws.
+    #[live]
+    pub aux_rect: Vec4f,
+    /// Corner radii of the box: top-left, top-right, bottom-right, bottom-left.
+    #[live]
+    pub radii: Vec4f,
+    /// Fill and shadow colour; gradient stop 0; top border colour.
+    #[live]
+    pub color0: Vec4f,
+    /// Gradient stop 1; right border colour.
+    #[live]
+    pub color1: Vec4f,
+    /// Gradient stop 2; bottom border colour.
+    #[live]
+    pub color2: Vec4f,
+    /// Gradient stop 3; left border colour.
+    #[live]
+    pub color3: Vec4f,
+    /// Gradient stop offsets; border widths (top, right, bottom, left).
+    #[live]
+    pub vec_a: Vec4f,
+    /// Gradient geometry (axis/length, centre/radii or centre/turn); border styles per side.
+    #[live]
+    pub vec_b: Vec4f,
+    /// Mode, then shadow sigma and corner radius or wave thickness and period.
+    #[live]
+    pub params: Vec4f,
+    /// A rounded clip inside the quad (x, y, width, height); none when its width is 0.
+    #[live]
+    pub clip_rect: Vec4f,
+    #[live]
+    pub clip_radii: Vec4f,
+    /// Origin relative to the painted box, then tile width and height.
+    #[live] pub gradient_tile: Vec4f,
+}
+
+#[derive(Script, ScriptHook)]
+#[repr(C)]
+pub struct DrawWebTexture {
+    #[deref] pub draw_super: DrawQuad,
+    #[live] pub xf_abcd: Vec4f,
+    #[live] pub xf_txty_op: Vec4f,
+    #[live] pub tile: Vec4f,
+    #[live] pub pitch: Vec2f,
+    #[live] pub src_size: Vec2f,
+    #[live] pub src_premul: f32,
+    #[live] pub radii: Vec4f,
+    #[live] pub box_rect: Vec4f,
+    #[live] pub clip_rect: Vec4f,
+    #[live] pub clip_radii: Vec4f,
+    #[live] pub filter_enabled: f32,
+    #[live] pub filter_r: Vec4f,
+    #[live] pub filter_g: Vec4f,
+    #[live] pub filter_b: Vec4f,
+    #[live] pub filter_a: Vec4f,
+    #[live] pub filter_bias: Vec4f,
+}
+
+#[derive(Script, ScriptHook)]
+#[repr(C)]
+pub struct DrawWebText {
+    #[deref] pub draw_super: DrawText,
+    #[live] pub xf_abcd: Vec4f,
+    #[live] pub xf_anchor: Vec2f,
+    #[live] pub run_clip: Vec4f,
+    /// A rounded clip in viewport coordinates (x, y, width, height); none when its width is 0.
+    #[live] pub clip_rect: Vec4f,
+    #[live] pub clip_radii: Vec4f,
+    #[live(1.0)] pub bitmap_opacity: f32,
+    #[live] pub filter_enabled: f32,
+    #[live] pub filter_r: Vec4f,
+    #[live] pub filter_g: Vec4f,
+    #[live] pub filter_b: Vec4f,
+    #[live] pub filter_a: Vec4f,
+    #[live] pub filter_bias: Vec4f,
+}
+
+#[derive(Script, ScriptHook)]
+#[repr(C)]
+pub struct DrawWebSvg {
+    #[deref] pub draw_super: DrawSvg,
+}
+
+// These three shaders apply the same rows to colours sampled on the GPU.
+macro_rules! impl_color_filter {
+    ($draw:ty) => {
+        impl $draw {
+            pub(crate) fn set_filter(&mut self, matrix: Option<&crate::affine::ColorMatrix>) {
+                self.filter_enabled = if matrix.is_some() { 1.0 } else { 0.0 };
+                if let Some(matrix) = matrix {
+                    [self.filter_r, self.filter_g, self.filter_b, self.filter_a, self.filter_bias] = matrix.shader_rows();
+                }
+            }
+        }
+    };
+}
+
+impl_color_filter!(DrawWebTexture);
+impl_color_filter!(DrawWebText);
+
+impl DrawWebSvg {
+    pub(crate) fn set_effects(&mut self, cx: &Cx, matrix: Option<&crate::affine::ColorMatrix>, clip: Option<RoundedClip>) {
+        self.draw_vars.set_uniform(cx, live_id!(filter_enabled), &[if matrix.is_some() { 1.0 } else { 0.0 }]);
+        let mut set = |id, v: Vec4f| self.draw_vars.set_uniform(cx, id, &[v.x, v.y, v.z, v.w]);
+        if let Some(matrix) = matrix {
+            let ids = [live_id!(filter_r), live_id!(filter_g), live_id!(filter_b), live_id!(filter_a), live_id!(filter_bias)];
+            for (id, row) in ids.into_iter().zip(matrix.shader_rows()) { set(id, row); }
+        }
+        let (rect, radii) = clip_vectors(clip);
+        set(live_id!(clip_rect), rect);
+        set(live_id!(clip_radii), radii);
+    }
+
+    pub fn set_transform(&mut self, cx: &Cx, abcd: Vec4f, txty: Vec2f) {
+        self.draw_vars.set_uniform(cx, live_id!(svg_xf_abcd), &[abcd.x, abcd.y, abcd.z, abcd.w]);
+        self.draw_vars.set_uniform(cx, live_id!(svg_xf_txty), &[txty.x, txty.y]);
+    }
+}
+
+/// A rounded clip in the same coordinates as the rectangles drawn under it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RoundedClip {
+    pub rect: wt::Rect,
+    pub radii: wt::BorderRadii,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::affine::ColorMatrix;
+    use makepad_widgets::test_cx::{checkout_test_cx, on_test_cx};
+
+    #[test]
+    fn texture_and_svg_bind_straight_rgba_rows_and_bias() {
+        on_test_cx(|| {
+            let mut cx = checkout_test_cx(|vm| {
+                makepad_widgets::script_mod(vm);
+                crate::script_mod(vm);
+            });
+            let (mut texture, mut svg) = cx.with_vm(|vm| (
+                DrawWebTexture::script_new_with_default(vm), DrawWebSvg::script_new_with_default(vm),
+            ));
+            let matrix = ColorMatrix(std::array::from_fn(|i| i as f32));
+            texture.set_filter(Some(&matrix));
+            svg.set_effects(&cx, Some(&matrix), None);
+            let mapping = &cx.draw_shaders[texture.draw_vars.draw_shader_id.expect("texture shader").index].mapping;
+            let instance = texture.draw_vars.as_slice();
+            for (id, values) in [
+                (live_id!(filter_r), [0., 1., 2., 3.]), (live_id!(filter_g), [5., 6., 7., 8.]),
+                (live_id!(filter_b), [10., 11., 12., 13.]), (live_id!(filter_a), [15., 16., 17., 18.]),
+                (live_id!(filter_bias), [4., 9., 14., 19.]),
+            ] {
+                let input = mapping.instances.find(id).expect("texture filter instance");
+                assert_eq!(&instance[input.offset..input.offset + 4], &values);
+                let (offset, slots) = svg.draw_vars.uniform_range(&cx, id).expect("SVG filter uniform");
+                assert!(offset >= 6, "SVG mesh transforms must preserve the filter");
+                assert_eq!(&svg.draw_vars.dyn_uniforms[offset..offset + slots], &values);
+            }
+            texture.set_filter(None);
+            svg.set_effects(&cx, None, None);
+            assert_eq!(texture.filter_enabled, 0.0);
+            let (enabled, _) = svg.draw_vars.uniform_range(&cx, live_id!(filter_enabled)).unwrap();
+            assert_eq!(svg.draw_vars.dyn_uniforms[enabled], 0.0);
+            for (draw, path) in [(&texture.draw_vars, "sample_tile"), (&svg.draw_vars, "bg_rect")] {
+                let id = draw.draw_shader_id.expect("filtered shader");
+                cx.with_vm(|vm| {
+                    let program = vm.cx().draw_shaders[id.index].mapping.source.as_object();
+                    for backend in ["metal", "hlsl", "glsl", "wgsl"] {
+                        let source = script_eval!(vm, {mod.shader.test_compile_draw_source(#(program), #(backend), false)});
+                        let source = vm.heap().string_with(source, |_, s| s.to_string()).expect("shader source");
+                        assert!(!source.starts_with("ERRORS:") && source.contains("filter_color"), "{backend}: {source}");
+                        assert!(source.contains(path), "{backend} is missing {path}");
+                    }
+                });
+            }
+        });
+    }
+}

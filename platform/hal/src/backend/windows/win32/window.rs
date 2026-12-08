@@ -1417,7 +1417,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
         }
         // the session ends: Windows ends this process once we return, skipping the exit handlers
         // that remove the makepad-remote endpoint's files
-        WM_ENDSESSION if wparam.0 != 0 => makepad_remote::carrier::unix::withdraw(),
+        WM_ENDSESSION if wparam.0 != 0 => makepad_remote_core::carrier::unix::withdraw(),
         WM_DESTROY => {
             let key = w.recipient.get();
             a11y::unregister(crate::a11y::window_key(key.0, key.1.index));

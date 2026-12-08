@@ -18,7 +18,8 @@ use crate::jit::Unit;
 use crate::program::DefId;
 use relax_backend::rir::{Mem, Sym, SymClass};
 use crate::types::{TyId, TyKind};
-use std::collections::{BTreeMap, HashMap};
+use crate::fxhash::HashMap;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use relax_session::sync::Mutex;
@@ -142,6 +143,9 @@ pub struct Syms {
     pub const_copies: Mutex<HashMap<u32, u64>>,
     /// Declared initial bytes of statics and their promoted data, before host execution.
     pub initial_data: Mutex<HashMap<u32, Vec<u8>>>,
+    /// What capture found in each initial image (INITIAL_ALL_ZERO, INITIAL_NO_DOMAIN_PTR): set
+    /// before its `initial_data` entry, so a domain's copy of an all-zero static skips its bytes.
+    pub(crate) initial_meta: Mutex<HashMap<u32, u8>>,
     /// the definition behind each Foreign / Missing symbol
     pub foreign_defs: Mutex<HashMap<u32, DefId>>,
     /// Reverse attribution is lazy and shared by every pointer word in this Unit.
@@ -165,15 +169,55 @@ struct ForeignIndex {
 #[derive(Default)]
 struct SymsInner {
     map: HashMap<SymKind, u32>,
+    rt_map: HashMap<&'static str, u32>,
+    /// the call-site notes (`SymKind::Note`), by name: probed with a `&str` (note_str)
+    note_map: HashMap<String, u32>,
 }
 
 #[derive(Default)]
 struct DataIndex {
     objs: Vec<DataObj>,
-    by_start: BTreeMap<u64, u32>,
+    by_start: Vec<(u64, u32)>,
     /// the objects named as vtables (`vtable:<type>:<dyn type>`), in registration order
     vtables: Vec<u32>,
+    /// the largest end (`start + len`) of every object inserted: no address above it is in one
+    max_end: u64,
 }
+
+impl DataIndex {
+    fn insert_start(&mut self, start: u64, len: u64, idx: u32) {
+        self.max_end = self.max_end.max(start.saturating_add(len));
+        if let Some(last) = self.by_start.last_mut() {
+            if last.0 == start {
+                last.1 = idx;
+                return;
+            }
+            if last.0 > start {
+                match self.by_start.binary_search_by_key(&start, |e| e.0) {
+                    Ok(i) => self.by_start[i].1 = idx,
+                    Err(i) => self.by_start.insert(i, (start, idx)),
+                }
+                return;
+            }
+        }
+        self.by_start.push((start, idx));
+    }
+
+    fn get_start(&self, start: u64) -> Option<u32> {
+        let i = self.by_start.binary_search_by_key(&start, |e| e.0).ok()?;
+        Some(self.by_start[i].1)
+    }
+
+    fn floor(&self, addr: u64) -> Option<(u64, u32)> {
+        let end = self.by_start.partition_point(|e| e.0 <= addr);
+        self.by_start.get(end.checked_sub(1)?).copied()
+    }
+}
+
+/// `Syms::initial_meta`: the initial image is all zero bytes.
+pub(crate) const INITIAL_ALL_ZERO: u8 = 1;
+/// `Syms::initial_meta`: no word of the initial image is an address in the compile domain's block.
+pub(crate) const INITIAL_NO_DOMAIN_PTR: u8 = 2;
 
 /// The name prefix of a vtable's data object (jit.rs Unit::vtable).
 pub const VTABLE_NAME: &str = "vtable:";
@@ -203,7 +247,7 @@ pub fn vtable_name_keys(name: &str) -> impl Iterator<Item = &str> {
 impl Syms {
     /// `made`: SYM_CAP zeroed bytes, the made cells (made_cell)
     pub fn new(vals: u64, dom0: u64, made: u64) -> Syms {
-        Syms { dom0, vals, classes: crate::jit::alloc_rw(SYM_CAP), made, kinds: crate::conc::AppendVec::new_kept(SYM_CAP), inner: Mutex::new(SymsInner::default()), data: Mutex::new(DataIndex::default()), vtable_count: AtomicUsize::new(0), thunk_count: AtomicUsize::new(0), rw_blocks: Mutex::new(Vec::new()), rw_starts: Mutex::new(BTreeMap::new()), rw_syms: Mutex::new(BTreeMap::new()), static_spans: Mutex::new(BTreeMap::new()), const_copies: Mutex::new(HashMap::new()), initial_data: Mutex::new(HashMap::new()), foreign_defs: Mutex::new(HashMap::new()), rt_by_addr: OnceLock::new(), foreign_by_addr: Mutex::new(ForeignIndex::default()) }
+        Syms { dom0, vals, classes: crate::jit::alloc_rw(SYM_CAP), made, kinds: crate::conc::AppendVec::new_kept(SYM_CAP), inner: Mutex::new(SymsInner::default()), data: Mutex::new(DataIndex::default()), vtable_count: AtomicUsize::new(0), thunk_count: AtomicUsize::new(0), rw_blocks: Mutex::new(Vec::new()), rw_starts: Mutex::new(BTreeMap::new()), rw_syms: Mutex::new(BTreeMap::new()), static_spans: Mutex::new(BTreeMap::new()), const_copies: Mutex::new(HashMap::default()), initial_data: Mutex::new(HashMap::default()), initial_meta: Mutex::new(HashMap::default()), foreign_defs: Mutex::new(HashMap::default()), rt_by_addr: OnceLock::new(), foreign_by_addr: Mutex::new(ForeignIndex::default()) }
     }
 
     pub(crate) fn insert_static_span(&self, start: u64, def: DefId, size: u64) {
@@ -253,10 +297,26 @@ impl Syms {
         f()
     }
 
+    /// What capture found in symbol `sym`'s initial image (`initial_meta`; 0: nothing known).
+    pub(crate) fn initial_meta(&self, sym: u32) -> u8 {
+        self.initial_meta.lock().unwrap_or_else(|e| e.into_inner()).get(&sym).copied().unwrap_or(0)
+    }
+
+    /// Whether every byte of `b` is zero (eight at a time).
+    pub(crate) fn is_all_zero(b: &[u8]) -> bool {
+        let mut words = b.chunks_exact(8);
+        let mut acc = 0u64;
+        for w in words.by_ref() { acc |= u64::from_ne_bytes(w.try_into().unwrap()); }
+        acc == 0 && words.remainder().iter().all(|&x| x == 0)
+    }
+
     /// The symbol for `kind` (created with `value` on first use; later calls return the same id).
     pub fn intern(&self, kind: SymKind, value: u64) -> Sym {
         if matches!(kind, SymKind::Data(_) | SymKind::Rw(_)) {
             return self.push(kind, value);
+        }
+        if let SymKind::Note(name) = kind {
+            return self.note_str(&name);
         }
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&id) = g.map.get(&kind) {
@@ -266,8 +326,29 @@ impl Syms {
         let _k = crate::zone_alloc::kept();
         let own = kind.clone();
         let s = self.push(own.clone(), value);
+        if let SymKind::Rt(name) = own {
+            g.rt_map.insert(name, s.id);
+        }
         g.map.insert(own, s.id);
         s
+    }
+
+    /// `intern(SymKind::Provided(name), value)` for each of `items`, in order, under one hold of
+    /// the symbol map (the startup image's provided crates' symbols: thousands at once).
+    pub fn intern_provided_batch(&self, items: &[(&str, u64)]) -> Vec<Sym> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // identity state: the kind (and its string) outlives the compiler arena
+        let _k = crate::zone_alloc::kept();
+        g.map.reserve(items.len());
+        items.iter().map(|&(name, value)| {
+            let kind = SymKind::Provided(name.to_string());
+            if let Some(&id) = g.map.get(&kind) {
+                return Sym::new(id);
+            }
+            let s = self.push(kind.clone(), value);
+            g.map.insert(kind, s.id);
+            s
+        }).collect()
     }
 
     /// Vtable data symbol `vt`'s made cell: a byte code sets the first time it makes a trait
@@ -304,7 +385,21 @@ impl Syms {
 
     /// The symbol for a real-time call-site note.
     pub fn note(&self, name: String) -> Sym {
-        self.intern(SymKind::Note(name), 0)
+        self.note_str(&name)
+    }
+
+    /// `note` by `&str`: the name is copied only for a new note.
+    pub fn note_str(&self, name: &str) -> Sym {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&id) = g.note_map.get(name) {
+            return Sym::new(id);
+        }
+        // identity state: the name outlives the compiler arena
+        let _k = crate::zone_alloc::kept();
+        let name = name.to_string();
+        let s = self.push(SymKind::Note(name.clone()), 0);
+        g.note_map.insert(name, s.id);
+        s
     }
 
     fn push(&self, kind: SymKind, value: u64) -> Sym {
@@ -338,11 +433,11 @@ impl Syms {
     }
 
     pub fn kind(&self, id: u32) -> Option<SymKind> {
-        if (id as usize) < self.kinds.len() {
-            Some(self.kinds[id as usize].clone())
-        } else {
-            None
-        }
+        self.kind_ref(id).cloned()
+    }
+
+    pub fn kind_ref(&self, id: u32) -> Option<&SymKind> {
+        ((id as usize) < self.kinds.len()).then(|| &self.kinds[id as usize])
     }
 
     /// The symbol's table value: what code relocated against it holds. For a domain symbol that
@@ -388,30 +483,67 @@ impl Syms {
         let idx = d.objs.len() as u32;
         let s = self.intern(SymKind::Data(idx), start);
         d.objs.push(DataObj { start, len, align, kind, sym: s.id, name: None, mutable, ptrs: None, opaque: false });
-        d.by_start.insert(start, idx);
+        d.insert_start(start, len, idx);
         s
     }
 
     /// Registers data objects placed together (cache/image.rs place_data) under one lock:
     /// (start, len, align, name) each, read-only; `ptrs(i, syms)`: object `i`'s pointer words,
     /// given the symbol of every object of the batch.
-    pub fn add_data_batch(&self, objs: &[(u64, u64, u64, Option<String>)], mut ptrs: impl FnMut(usize, &[Sym]) -> Vec<(u32, Sym)>) -> Vec<Sym> {
+    pub fn add_data_batch(&self, objs: Vec<(u64, u64, u64, Option<String>)>, ptrs: impl FnMut(usize, &[Sym]) -> Vec<(u32, Sym)>) -> Vec<Sym> {
+        self.add_data_batch_with(objs, ptrs, crate::jit::realtime_vtable)
+    }
+
+    /// `add_data_batch` with each object's pointer words made by `build` on the image workers
+    /// (a large batch: the startup image's data): `build(i, syms)` writes only object `i`'s
+    /// memory and reads the symbols' values, so the objects' calls are independent. Registered
+    /// under the one data lock, in batch order, as add_data_batch registers them.
+    pub fn add_data_batch_par(&self, objs: Vec<(u64, u64, u64, Option<String>)>, build: impl Fn(usize, &[Sym]) -> Vec<(u32, Sym)> + Sync) -> Vec<Sym> {
+        let workers = if objs.len() >= 512 { crate::cache::image_workers() } else { 1 };
+        if workers <= 1 {
+            return self.add_data_batch(objs, |i, syms| build(i, syms));
+        }
+        let n = objs.len();
+        self.add_data_batch_relocs(objs, |syms| {
+            let per = n.div_ceil(workers);
+            let build = &build;
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..n).step_by(per).map(|lo| scope.spawn(move || {
+                    let _k = crate::zone_alloc::kept();
+                    (lo..(lo + per).min(n)).map(|i| build(i, syms)).collect::<Vec<_>>()
+                })).collect();
+                handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+            })
+        }, crate::jit::realtime_vtable)
+    }
+
+    fn add_data_batch_with(&self, objs: Vec<(u64, u64, u64, Option<String>)>, mut ptrs: impl FnMut(usize, &[Sym]) -> Vec<(u32, Sym)>, notify_vtable: impl FnMut(u64, &str)) -> Vec<Sym> {
+        let n = objs.len();
+        self.add_data_batch_relocs(objs, |syms| (0..n).map(|i| ptrs(i, syms)).collect(), notify_vtable)
+    }
+
+    /// The batch's registration: `relocs(syms)` gives each object's pointer words (made under
+    /// the data lock, in the kept heap), the objects' symbols interned first.
+    fn add_data_batch_relocs(&self, objs: Vec<(u64, u64, u64, Option<String>)>, relocs: impl FnOnce(&[Sym]) -> Vec<Vec<(u32, Sym)>>, mut notify_vtable: impl FnMut(u64, &str)) -> Vec<Sym> {
         let mut d = self.data.lock().unwrap_or_else(|e| e.into_inner());
         let _k = crate::zone_alloc::kept();
         d.objs.reserve(objs.len());
         let first = d.objs.len() as u32;
         let syms: Vec<Sym> = objs.iter().enumerate().map(|(i, o)| self.intern(SymKind::Data(first + i as u32), o.0)).collect();
-        let vtables = d.vtables.len();
-        for (i, (start, len, align, name)) in objs.iter().enumerate() {
-            let kind = DataKind::Relocs(ptrs(i, &syms));
-            if name.as_deref().is_some_and(|n| n.starts_with(VTABLE_NAME)) {
+        let relocs = relocs(&syms);
+        debug_assert_eq!(relocs.len(), objs.len());
+        d.by_start.reserve(objs.len());
+        let mut rt_vtables = Vec::new();
+        for ((i, (start, len, align, name)), r) in objs.into_iter().enumerate().zip(relocs) {
+            let kind = DataKind::Relocs(r);
+            if let Some(n) = name.as_deref().filter(|n| n.starts_with(VTABLE_NAME)) {
                 d.vtables.push(first + i as u32);
+                rt_vtables.push((start, n.to_owned()));
             }
-            d.objs.push(DataObj { start: *start, len: *len, align: *align, kind, sym: syms[i].id, name: name.clone(), mutable: false, ptrs: None, opaque: false });
-            d.by_start.insert(*start, first + i as u32);
+            d.objs.push(DataObj { start, len, align, kind, sym: syms[i].id, name, mutable: false, ptrs: None, opaque: false });
+            d.insert_start(start, len, first + i as u32);
         }
-        let vtables = d.vtables.len() > vtables;
-        if vtables { self.vtable_count.store(d.vtables.len(), Ordering::Release); }
+        if !rt_vtables.is_empty() { self.vtable_count.store(d.vtables.len(), Ordering::Release); }
         // a placed object that is no vtable and points at one (a constant holding a `&dyn`): the
         // trait object exists, though no code made it this run (made_cell)
         let is_vt = |i: usize| d.objs.get(i).and_then(|o| o.name.as_deref()).is_some_and(|n| n.starts_with(VTABLE_NAME));
@@ -421,7 +553,7 @@ impl Syms {
             }
             if let DataKind::Relocs(r) = &d.objs[i].kind {
                 for (_, t) in r {
-                    if t.off == 0 && matches!(self.kind(t.id), Some(SymKind::Data(k)) if is_vt(k as usize)) {
+                    if t.off == 0 && matches!(self.kind_ref(t.id), Some(SymKind::Data(k)) if is_vt(*k as usize)) {
                         self.set_made(*t);
                     }
                 }
@@ -429,18 +561,15 @@ impl Syms {
         }
         drop(d);
         // (the data lock released: the real-time reach's lock goes first)
-        if vtables {
-            for (start, _, _, name) in objs {
-                if let Some(n) = name.as_deref().filter(|n| n.starts_with(VTABLE_NAME)) {
-                    crate::jit::realtime_vtable(*start, n);
-                }
-            }
+        for (start, name) in rt_vtables {
+            notify_vtable(start, &name);
         }
         syms
     }
 
     /// The anonymous mutable block (`Unit::rw_sym`) containing `addr`, as its symbol + offset.
     pub(crate) fn rw_sym_at(&self, addr: u64) -> Option<Sym> {
+        if addr.wrapping_sub(self.dom0) >= crate::domain::BLOCK_SIZE as u64 { return None; }
         let (start, sym) = {
             let m = self.rw_syms.lock().unwrap_or_else(|e| e.into_inner());
             let (&start, &sym) = m.range(..=addr).next_back()?;
@@ -457,7 +586,7 @@ impl Syms {
             return None;
         }
         let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        let (&start, &i) = d.by_start.range(..=addr).next_back()?;
+        let (start, i) = d.floor(addr)?;
         let o = &d.objs[i as usize];
         (addr < start + o.len.max(1)).then(|| (o.start, o.len, o.align, o.mutable))
     }
@@ -465,13 +594,13 @@ impl Syms {
     /// What the data object starting at `start` holds (`Bytes` when unknown).
     pub(crate) fn kind_at(&self, start: u64) -> DataKind {
         let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        d.by_start.get(&start).map(|&i| d.objs[i as usize].kind.clone()).unwrap_or(DataKind::Bytes)
+        d.get_start(start).map(|i| d.objs[i as usize].kind.clone()).unwrap_or(DataKind::Bytes)
     }
 
     /// The symbol of the data object starting exactly at `start`.
     pub fn data_at(&self, start: u64) -> Option<Sym> {
         let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        d.by_start.get(&start).map(|&i| Sym::new(d.objs[i as usize].sym))
+        d.get_start(start).map(|i| Sym::new(d.objs[i as usize].sym))
     }
 
     /// Sets what a registered object holds (its bytes are written after `Unit::data`).
@@ -479,7 +608,7 @@ impl Syms {
         let _k = crate::zone_alloc::kept();
         let kind = kind.clone();
         let mut d = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&i) = d.by_start.get(&start) {
+        if let Some(i) = d.get_start(start) {
             let o = &mut d.objs[i as usize];
             o.kind = kind;
             o.ptrs = None;
@@ -494,7 +623,7 @@ impl Syms {
         let vtable = name.starts_with(VTABLE_NAME);
         {
             let mut d = self.data.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(&i) = d.by_start.get(&start) else { return };
+            let Some(i) = d.get_start(start) else { return };
             if vtable && !d.objs[i as usize].name.as_deref().is_some_and(|n| n.starts_with(VTABLE_NAME)) {
                 d.vtables.push(i);
                 self.vtable_count.store(d.vtables.len(), Ordering::Release);
@@ -511,6 +640,11 @@ impl Syms {
     /// image -- only a lowered one is in Unit::vtables): (start, name).
     pub fn vtable_objs(&self) -> Vec<(u64, String)> {
         self.vtables_from(0).0
+    }
+
+    pub fn vtable_starts(&self) -> crate::fxhash::HashSet<u64> {
+        let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        d.vtables.iter().map(|&i| d.objs[i as usize].start).collect()
     }
 
     pub fn vtable_count(&self) -> usize {
@@ -548,12 +682,12 @@ impl Syms {
     /// Whether a vtable's data object starts at `addr`.
     pub fn is_vtable(&self, addr: u64) -> bool {
         let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        d.by_start.get(&addr).and_then(|&i| d.objs.get(i as usize)).is_some_and(|o| o.name.as_deref().is_some_and(|n| n.starts_with(VTABLE_NAME)))
+        d.get_start(addr).and_then(|i| d.objs.get(i as usize)).is_some_and(|o| o.name.as_deref().is_some_and(|n| n.starts_with(VTABLE_NAME)))
     }
 
     /// The runtime entry named `name` (RtSyms field name).
     pub fn find_rt(&self, name: &str) -> Option<Sym> {
-        self.kinds.iter().position(|k| matches!(k, SymKind::Rt(n) if *n == name)).map(|i| Sym::new(i as u32))
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).rt_map.get(name).copied().map(Sym::new)
     }
 
     /// A resolved C symbol, including symbols from libraries with local visibility.
@@ -598,20 +732,31 @@ impl Syms {
     /// `containing` finds them, under one lock.
     pub(crate) fn data_words(&self, b: &[u8]) -> Vec<Sym> {
         let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(&(first, _)) = d.by_start.first() else { return Vec::new() };
+        // (a word below every object's start or past every object's end, as most words are:
+        // floats, text, small integers, is in none, without the search; one past an end is in it)
+        let (min_addr, max_end) = (first.max(0x10001), d.max_end);
         b.chunks_exact(8).filter_map(|w| {
             let addr = u64::from_le_bytes(w.try_into().unwrap());
-            if addr <= 0x10000 {
+            if addr < min_addr || addr > max_end {
                 return None;
             }
-            let (&start, &i) = d.by_start.range(..=addr).next_back()?;
+            let (start, i) = d.floor(addr)?;
             let o = &d.objs[i as usize];
             (addr <= o.start + o.len).then(|| Sym { id: o.sym, off: (addr - start) as i64 })
         }).collect()
     }
 
+    pub(crate) fn containing_mutable(&self, addr: u64) -> Option<Sym> {
+        let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        let (start, i) = d.floor(addr)?;
+        let o = &d.objs[i as usize];
+        (o.mutable && addr <= start + o.len).then(|| Sym { id: o.sym, off: (addr - start) as i64 })
+    }
+
     fn containing(&self, addr: u64) -> Option<Sym> {
         let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        let (&start, &i) = d.by_start.range(..=addr).next_back()?;
+        let (start, i) = d.floor(addr)?;
         let o = &d.objs[i as usize];
         if addr > o.start + o.len {
             return None;
@@ -800,8 +945,14 @@ pub(crate) fn static_initial_thunks_seen(u: &Unit, d: DefId, initial: Option<u64
             Some(SymKind::Static(_) | SymKind::Rw(_)) => {}
             _ => continue,
         }
-        let bytes = u.syms.initial_data.lock().unwrap_or_else(|e| e.into_inner()).get(&sym.id).cloned();
-        let Some(bytes) = bytes else { continue };
+        let bytes = {
+            let data = u.syms.initial_data.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(bytes) = data.get(&sym.id) else { continue };
+            // A zero initializer contains no thunk or child address. Its layout may still
+            // require const evaluation, which cannot run inside a fork precompile publish.
+            if bytes.iter().all(|&b| b == 0) { continue; }
+            bytes.clone()
+        };
         let Some(offsets) = pointer_offsets(u, u.syms.addr(Sym::new(sym.id)), &bytes) else { continue };
         for off in offsets {
             if off as usize + u.ptr_bytes() as usize > bytes.len() { continue; }
@@ -889,7 +1040,7 @@ fn obj_ptrs(u: &Unit, idx: u32) -> Option<(u64, u64, std::sync::Arc<Vec<(u32, Op
             // freed chunk in Types::flags during a cold run's adopt: SIGSEGV, JITCOLD3.)
             let _front = (!crate::owner::is_owner() && crate::jit::front_reads_held() == 0).then(|| crate::jit::front_read("ro data walk"));
             let mut words = Vec::new();
-            if walk(u, *t, start, 0, &mut words, 0, &mut Vec::new()).is_none() {
+            if walk(u, *t, start, 0, len, &mut words, 0, &mut Vec::new()).is_none() {
                 opaque = true;
             }
             for (off, pointee) in words {
@@ -958,6 +1109,13 @@ fn promoted_copy(u: &Unit, mutable: bool, v: u64) -> Option<Sym> {
     Some(s)
 }
 
+/// The domain-local target of a word in an initializer. Preserve data object precedence
+/// (including its one-past pointer) and avoid resolving process-wide symbols.
+pub(crate) fn domain_target_at(u: &Unit, addr: u64) -> Option<Sym> {
+    if addr.wrapping_sub(u.syms.dom0()) >= crate::domain::BLOCK_SIZE as u64 { return None; }
+    u.syms.containing_mutable(addr).or_else(|| u.static_sym_at(addr)).or_else(|| u.syms.rw_sym_at(addr))
+}
+
 /// What a pointer value stored in data points to, as a symbol: a data object (+ offset), a
 /// function's thunk, a static. None: not attributable (the word then never folds).
 fn provenance(u: &Unit, v: u64) -> Option<Sym> {
@@ -989,7 +1147,7 @@ fn provenance(u: &Unit, v: u64) -> Option<Sym> {
             _ => None,
         }).collect();
         entries.sort_unstable_by_key(|(n, s)| (*n, s.id));
-        let mut by_addr = HashMap::new();
+        let mut by_addr = HashMap::default();
         for (_, s) in entries {
             by_addr.entry(u.syms.value(s)).or_insert(s);
         }
@@ -1031,8 +1189,251 @@ fn provenance(u: &Unit, v: u64) -> Option<Sym> {
 }
 
 #[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn walk_accepts_zst_closure_and_zero_or_ptr_free_unions_rejects_nonzero_ptr_union() {
+        isolated_test!(walk_accepts_zst_closure_and_zero_or_ptr_free_unions_rejects_nonzero_ptr_union);
+        use crate::cache::tests::{snapshot_def, snapshot_dir, std_snapshot_unit};
+        let dir = snapshot_dir("pointer_maps", r#"
+            use std::{mem::MaybeUninit, sync::{LazyLock, OnceLock}};
+            pub type PtrUnion = MaybeUninit<*const u8>;
+            pub type ScalarUnion = MaybeUninit<u64>;
+            pub type PtrArray = [PtrUnion; 4];
+            pub type Lock = OnceLock<*const u8>;
+            pub type Locks = [OnceLock<u64>; 2];
+            unsafe fn write<T>(p: *mut u8, v: T) { (p as *mut T).write(v); }
+            pub unsafe fn make_lazy(p: *mut u8) { write(p, LazyLock::new(|| 42u64)); }
+            pub fn capture(p: &u64) -> u64 { (move || *p)() }
+        "#);
+        let (mut u, app) = std_snapshot_unit(&dir);
+        let ty = |name| u.tcx.type_of(&u.prog, snapshot_def(&u, app, name)).unwrap();
+        let (ptr, scalar, array, lock, locks) = (ty("PtrUnion"), ty("ScalarUnion"), ty("PtrArray"), ty("Lock"), ty("Locks"));
+        let make_lazy = snapshot_def(&u, app, "make_lazy");
+        let lazy_body = crate::typeck::codegen_body(&u.prog, &u.tcx, make_lazy, &[]);
+        let closure = |b: &crate::typeck::Body| b.expr_ty.iter().copied().find(|&t| matches!(u.tcx.tys.kind(t), TyKind::Closure(..))).unwrap();
+        let zst = closure(&lazy_body);
+        let captures = closure(&crate::typeck::codegen_body(&u.prog, &u.tcx, snapshot_def(&u, app, "capture"), &[]));
+        let lazy = lazy_body.expr_ty.iter().copied().find(|&t| matches!(
+            u.tcx.tys.kind(t), TyKind::Adt(d, args, _) if u.prog.name(*d) == "LazyLock" && u.tcx.tys.list(*args).last() == Some(&zst)
+        )).expect("uncoerced LazyLock closure");
+        let words = |u: &Unit, t, bytes: &[u8]| {
+            let sym = u.data_sym(u.data(bytes, 8, DataKind::Typed(t)));
+            obj_pointer_words(u, u.syms.obj_of(sym).unwrap())
+        };
+        assert_eq!(u.layout_of(zst).size, 0);
+        assert_eq!(words(&u, zst, &[]), Some(vec![]));
+        assert_eq!(u.layout_of(captures).size, 8);
+        assert_eq!(words(&u, captures, &[0; 8]), None);
+        assert_eq!(words(&u, ptr, &[0; 8]), Some(vec![]));
+        assert_eq!(words(&u, scalar, &7u64.to_ne_bytes()), Some(vec![]));
+        assert_eq!(words(&u, ptr, &0x1234_5678u64.to_ne_bytes()), None);
+        let mut elements = [0; 32];
+        elements[16..24].copy_from_slice(&0x1234_5678u64.to_ne_bytes());
+        assert_eq!(words(&u, array, &elements), None);
+
+        let lazy_size = u.layout_of(lazy).size as usize;
+        let mut lazy_bytes = vec![0u64; lazy_size.div_ceil(8)];
+        let entry = u.entry(u.fn_id(crate::jit::FnKey::Inst(make_lazy, vec![])));
+        unsafe { crate::jit::call_jit(&mut *u, entry, lazy_bytes.as_mut_ptr() as u64) }.unwrap_or_else(|p| panic!("{}", p.message));
+        let bytes = unsafe { std::slice::from_raw_parts(lazy_bytes.as_ptr().cast(), lazy_size) };
+        assert_eq!(words(&u, lazy, bytes), Some(vec![]));
+
+        for (t, count) in [(lock, 1usize), (locks, 2)] {
+            let et = match u.tcx.tys.kind(t) { TyKind::Array(et, _) => *et, _ => t };
+            let l = u.layout_of(et);
+            let stride = l.size as usize;
+            let state = l.fields[0] as usize;
+            let value = l.fields[1] as usize;
+            let mut bytes = vec![0xaa; count * stride];
+            bytes[state..state + 4].copy_from_slice(&3u32.to_ne_bytes());
+            if count == 2 {
+                bytes[stride + state..stride + state + 4].fill(0);
+                bytes[stride + value..stride + value + 8].fill(0x55);
+            }
+            crate::ctfe::zero_undefined(&mut u, t, bytes.as_mut_ptr() as u64);
+            assert_eq!(bytes[value..value + 8], [0; 8], "incomplete OnceLock");
+            if count == 2 { assert_eq!(bytes[stride + value..stride + value + 8], [0x55; 8], "complete OnceLock"); }
+            assert_eq!(words(&u, t, &bytes), Some(vec![]));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn walk_array_beyond_cutoff_never_drops_tail_elements() {
+        isolated_test!(walk_array_beyond_cutoff_never_drops_tail_elements);
+        const TAIL: usize = 1 << 20;
+        let (u, _) = crate::jit::tests::unit_of("array_relocations", r#"
+            #![no_std]
+            pub union PtrUnion { ptr: *const u8, bits: u64 }
+            pub union ScalarUnion { byte: u8, other: i8 }
+            #[repr(C)] pub enum OptPtr { None, Some(*const u8) }
+            pub type ArrU8 = [u8; 1048577];
+            pub type ArrScalarUnion = [ScalarUnion; 1048577];
+            pub type ArrPtr = [*const u8; 1048577];
+            pub type ArrPtrUnion = [PtrUnion; 1048577];
+            pub type ArrOptPtr = [OptPtr; 1048577];
+            pub type ArrZeroPtrUnion = [PtrUnion; 0];
+        "#, &[], false);
+        let ty = |name: &str| {
+            let d = DefId(u.prog.defs.iter().position(|d| u.prog.syms.str(d.name) == name).unwrap() as u32);
+            u.tcx.type_of(&u.prog, d).unwrap()
+        };
+        let scalars = vec![0x5a; TAIL + 1];
+        for name in ["ArrU8", "ArrScalarUnion"] {
+            assert_eq!(value_pointer_offsets(&u, ty(name), &scalars), Some(vec![]), "{name}");
+        }
+        assert_eq!(value_pointer_offsets(&u, ty("ArrZeroPtrUnion"), &[]), Some(vec![]));
+        let target = u.data(b"target", 1, DataKind::Bytes);
+        for name in ["ArrPtr", "ArrPtrUnion", "ArrOptPtr"] {
+            let t = ty(name);
+            let TyKind::Array(et, _) = *u.tcx.tys.kind(t) else { panic!("{name} array") };
+            let layout = u.layout_of(et);
+            let stride = layout.size as usize;
+            let mut bytes = vec![0; (TAIL + 1) * stride];
+            let last = &mut bytes[TAIL * stride..];
+            let ptr_off = if name == "ArrOptPtr" {
+                let (tag, _) = layout.tag.unwrap();
+                last[tag as usize] = 1;
+                layout.variant_fields[1][0] as usize
+            } else { 0 };
+            last[ptr_off..ptr_off + 8].copy_from_slice(&target.to_ne_bytes());
+            assert_eq!(value_pointer_offsets(&u, t, &bytes), None, "{name} tail");
+            let at = u.data(&bytes, layout.align as u64, DataKind::Typed(t));
+            let sym = u.data_sym(at);
+            assert_eq!(obj_pointer_words(&u, u.syms.obj_of(sym).unwrap()), None, "{name} object");
+            assert!(matches!(read_obj(&u, sym, 1), relax_backend::passes::RoRead::No), "{name} read");
+        }
+    }
+
+    #[test]
+    fn sorted_by_start_replacement_and_o1_find_rt() {
+        isolated_test!(sorted_by_start_replacement_and_o1_find_rt);
+        let session = std::sync::Arc::new(crate::Session::default());
+        let prog = crate::program::Program::new(&session);
+        let mut u = Unit::new(prog, crate::tcx::Tcx::new(), 0);
+        let boot = u.syms.find_rt("memcpy").unwrap();
+        assert_eq!(u.syms.kind_ref(boot.id), Some(&SymKind::Rt("memcpy")));
+        assert!(u.syms.find_rt("const_fuel").is_none());
+        let lazy = crate::lower::intern_lazy_rt(&mut u, "const_fuel").unwrap();
+        assert_eq!(u.syms.find_rt("const_fuel"), Some(lazy));
+        assert_eq!(u.syms.intern(SymKind::Rt("const_fuel"), 0), lazy);
+        // a cached twin's alias entry links through the lazy table as the other helpers do
+        let alias = crate::lower::intern_lazy_rt(&mut u, "alias_entry").expect("alias_entry is a lazy runtime helper");
+        assert_eq!(u.syms.addr(alias), relax_alias_entry as *const () as usize as u64);
+        assert_eq!(u.syms.find_rt("alias_entry"), Some(alias));
+
+        let syms = &u.syms;
+        // notes are found by name without a String (note_str), as note and intern find them
+        let note = syms.note_str("call site a");
+        assert_eq!(syms.note("call site a".to_string()), note);
+        assert_eq!(syms.intern(SymKind::Note("call site a".to_string()), 0), note);
+        assert_ne!(syms.note_str("call site b"), note);
+        assert!(matches!(syms.kind_ref(note.id), Some(SymKind::Note(n)) if n == "call site a"));
+        let start = 0x20000;
+        let old = syms.add_data(start, 32, 1, DataKind::Bytes, false);
+        syms.add_data(start + 64, 0, 4, DataKind::Bytes, false);
+        let name = "vtable:object#00000000:dyn Trait#00000000";
+        let mut notified = Vec::new();
+        let batch = syms.add_data_batch_with(
+            vec![(start + 64, 0, 1, None), (start, 16, 8, Some(name.into())), (start + 32, 8, 8, None)],
+            |i, all| if i == 2 { vec![(0, all[1])] } else { Vec::new() },
+            |at, n| {
+                assert!(syms.data.try_lock().is_ok(), "notify after releasing the data index");
+                notified.push((at, n.to_owned()));
+            },
+        );
+        assert_eq!(notified, [(start, name.to_owned())]);
+        assert!(syms.is_made(batch[1]), "a placed constant refers to the placed vtable");
+        assert!(syms.is_vtable(start));
+        assert_eq!(syms.data_at(start + 64), Some(batch[0]), "equal greatest start replaces that entry");
+        assert_eq!(syms.object_of(start + 64), Some((start + 64, 0, 1, false)), "zero-size objects own their start");
+        assert_eq!(syms.object_of(start + 65), None);
+        let new = syms.add_data(start, 8, 4, DataKind::Relocs(vec![(0, old)]), true);
+        assert_ne!(new, batch[1]);
+        assert_eq!(syms.data_at(start), Some(new));
+        assert!(matches!(syms.kind_at(start), DataKind::Relocs(r) if r == [(0, old)]));
+        assert_eq!(pointer_offsets(&u, start, &[]), Some(vec![0]));
+        assert!(!syms.is_vtable(start), "the latest object at this start has no vtable name");
+        assert!(syms.vtable_starts().contains(&start), "the earlier vtable keeps its address");
+        assert_eq!(syms.object_of(start + 7), Some((start, 8, 4, true)));
+        assert_eq!(syms.object_of(start + 8), None);
+        let end = Sym { id: new.id, off: 8 };
+        assert_eq!(syms.containing(start + 8), Some(end));
+        assert_eq!(syms.containing(start + 9), None);
+        assert_eq!(syms.data_words(&(start + 8).to_le_bytes()), [end]);
+        assert!(syms.data_words(&(start + 9).to_le_bytes()).is_empty());
+        // data_words' range guard finds what a search of every word finds: one past the highest
+        // object's end belongs to it; below the lowest start or past every end, nothing (a float,
+        // text, a small integer)
+        let words = [start + 64, start + 65, start - 1, 1.0f64.to_bits(), u64::from_le_bytes(*b"ASCIItxt"), start + 33, start, 0x10000, u64::MAX];
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let each: Vec<Sym> = words.iter().filter(|&&w| w > 0x10000).filter_map(|&w| syms.containing(w)).collect();
+        assert_eq!(each.len(), 3, "the highest object's end, an interior word and a start");
+        assert_eq!(syms.data_words(&bytes), each);
+        assert_eq!(syms.data_at(start + 1), None);
+        syms.set_data_kind(start, DataKind::Bytes);
+        assert_eq!(pointer_offsets(&u, start, &[]), Some(Vec::new()));
+    }
+}
+
+#[cfg(test)]
 mod provenance_tests {
     use super::*;
+
+    #[test]
+    fn rw_sym_at_rejects_out_of_block_addresses_without_lock() {
+        isolated_test!(rw_sym_at_rejects_out_of_block_addresses_without_lock);
+        let (u, _) = crate::jit::tests::unit_of("rw_lookup", "#![no_std] fn f() {}", &[], false);
+        let rw = u.rw_sym(16, 8, None);
+        let at = u.syms.addr(rw);
+        let ro = u.data(&[0; 8], 8, DataKind::Bytes);
+        let held = u.syms.rw_syms.lock().unwrap();
+        for word in [0, 0x10001, ro, u.syms.dom0() + crate::domain::BLOCK_SIZE as u64] {
+            assert_eq!(u.syms.rw_sym_at(word), None);
+        }
+        drop(held);
+        assert_eq!(u.syms.rw_sym_at(at + 7), Some(Sym { id: rw.id, off: 7 }));
+        assert_eq!(u.syms.rw_sym_at(at + 16), None);
+    }
+
+    #[test]
+    fn domain_create_rebases_static_and_rw_without_foreign_scan() {
+        isolated_test!(domain_create_rebases_static_and_rw_without_foreign_scan);
+        let (u, _) = crate::jit::tests::unit_of("domain_words",
+            "#![no_std] static A: usize = 0; static B: usize = 0; extern \"C\" { fn abs(x: i32) -> i32; }", &[], false);
+        let dom0 = u.syms.dom0();
+        let mut images = Vec::new();
+        for (name, size) in [("A", 16), ("B", 8)] {
+            let d = (0..u.prog.defs.len() as u32).map(DefId).find(|&d| u.prog.name(d) == name).unwrap();
+            let at = u.rw_data(size, 8);
+            u.syms.insert_static_span(at, d, size);
+            images.push((u.syms.intern(SymKind::Static(d), at), at));
+        }
+        let [(a, aa), (b, ab)] = images[..] else { unreachable!() };
+        let table = u.rw_sym(65544, 8, None);
+        let at = u.syms.addr(table);
+        let scalar = 0x1234_5678_4321u64;
+        unsafe {
+            (aa as *mut u64).write(aa);
+            ((aa + 8) as *mut u64).write(at);
+            (ab as *mut u64).write(aa);
+            std::slice::from_raw_parts_mut(at as *mut u64, 65544 / 8).fill(scalar);
+        }
+        crate::domain::capture_static_sized(&u, a, 16);
+        crate::domain::capture_static_sized(&u, b, 8);
+        let base = crate::domain::create(&u);
+        let copy = |addr| base + (addr - dom0);
+        unsafe {
+            assert_eq!(*(copy(aa) as *const u64), copy(aa));
+            assert_eq!(*(copy(aa + 8) as *const u64), copy(at));
+            assert_eq!(*(copy(ab) as *const u64), copy(aa));
+            assert!(std::slice::from_raw_parts(copy(at) as *const u64, 65544 / 8).iter().all(|&w| w == scalar));
+        }
+        assert_eq!(u.syms.foreign_by_addr.lock().unwrap().defs_scanned, 0);
+        crate::domain::destroy(base);
+    }
 
     #[test]
     fn address_maps_are_lazy_and_extend_for_new_defs() {
@@ -1121,7 +1522,9 @@ pub unsafe fn write_ptr(u: &Unit, at: u64, v: u64) {
     std::ptr::copy_nonoverlapping(w.as_ptr(), at as *mut u8, w.len());
 }
 
-fn walk(u: &Unit, t: TyId, base: u64, off: u32, out: &mut Vec<(u32, Option<bool>)>, depth: u32, discs: &mut Vec<(DefId, Vec<i128>)>) -> Option<()> {
+const WALK_ARRAY_CAP: u64 = 1 << 20;
+
+fn walk(u: &Unit, t: TyId, base: u64, off: u32, limit: u64, out: &mut Vec<(u32, Option<bool>)>, depth: u32, discs: &mut Vec<(DefId, Vec<i128>)>) -> Option<()> {
     if depth > 24 {
         return None;
     }
@@ -1157,18 +1560,31 @@ fn walk(u: &Unit, t: TyId, base: u64, off: u32, out: &mut Vec<(u32, Option<bool>
         TyKind::Array(et, n) => {
             let n = n.try_to_target_usize(&u.tcx.tys).expect("normalized array length");
             let es = u.lay.of(&crate::layout::LayoutCx::new(&u.prog), &u.tcx, et).size as u64;
-            if es == 0 {
+            if n == 0 || es == 0 {
                 return Some(());
             }
-            let n = n.min(1 << 20);
-            // a scalar element type without pointers: nothing to walk per element
+            let total = n.checked_mul(es)?;
+            if (off as u64).checked_add(total)? > limit { return None; }
             let mut probe = Vec::new();
-            walk(u, et, base, off, &mut probe, depth + 1, discs)?;
-            if probe.is_empty() && !has_enum(u, et, 0) {
-                return Some(());
-            }
-            for i in 0..n {
-                walk(u, et, base, off + (i * es) as u32, out, depth + 1, discs)?;
+            walk(u, et, base, off, limit, &mut probe, depth + 1, discs)?;
+            let value_dep = has_value_dependent(u, et, 0);
+            if probe.is_empty() && !value_dep { return Some(()); }
+            if n > WALK_ARRAY_CAP { return None; }
+            out.extend_from_slice(&probe);
+            if !value_dep {
+                out.reserve(probe.len().checked_mul((n - 1) as usize)?);
+                for i in 1..n {
+                    let delta = i.checked_mul(es)?;
+                    for &(po, m) in &probe {
+                        let next = u32::try_from((po as u64).checked_add(delta)?).ok()?;
+                        out.push((next, m));
+                    }
+                }
+            } else {
+                for i in 1..n {
+                    let elem_off = u32::try_from((off as u64).checked_add(i.checked_mul(es)?)?).ok()?;
+                    walk(u, et, base, elem_off, limit, out, depth + 1, discs)?;
+                }
             }
             Some(())
         }
@@ -1176,21 +1592,26 @@ fn walk(u: &Unit, t: TyId, base: u64, off: u32, out: &mut Vec<(u32, Option<bool>
             let l = u.lay.of(&crate::layout::LayoutCx::new(&u.prog), &u.tcx, t);
             for (i, ft) in u.tcx.tys.list(ts).iter().enumerate() {
                 let fo = *l.fields.get(i)?;
-                walk(u, *ft, base, off + fo, out, depth + 1, discs)?;
+                walk(u, *ft, base, off.checked_add(fo)?, limit, out, depth + 1, discs)?;
             }
             Some(())
         }
         TyKind::Adt(d, args, _) => {
             let adt = u.tcx.adts.get(&d)?;
-            if adt.is_union {
-                return None;
-            }
             let l = u.lay.of(&crate::layout::LayoutCx::new(&u.prog), &u.tcx, t);
+            if adt.is_union {
+                let end = (off as u64).checked_add(l.size as u64)?;
+                if end > limit { return None; }
+                let bytes = unsafe { std::slice::from_raw_parts((base + off as u64) as *const u8, l.size as usize) };
+                return (bytes.iter().all(|&b| b == 0) || type_has_no_ptrs(u, t, 0)).then_some(());
+            }
             let vi = if adt.is_enum {
                 match l.tag {
                     Some((toff, Mem::Int(n, _))) => {
                         let mut raw = [0u8; 16];
-                        let p = (base + (off + toff) as u64) as *const u8;
+                        let pos = (off as u64).checked_add(toff as u64)?;
+                        if pos.checked_add(n as u64)? > limit || n as usize > 16 { return None; }
+                        let p = (base + pos) as *const u8;
                         for k in 0..n as usize {
                             raw[k] = unsafe { *p.add(k) };
                         }
@@ -1216,29 +1637,57 @@ fn walk(u: &Unit, t: TyId, base: u64, off: u32, out: &mut Vec<(u32, Option<bool>
             for fi in 0..fields.len() {
                 let ft = u.tcx.field_ty(&u.prog, crate::tcx::TypingEnv::fully_monomorphized(&u.prog), d, vi as u32, fi as u32, u.tcx.tys.list(args));
                 let fo = if adt.is_enum { l.variant_fields.get(vi).and_then(|v| v.get(fi)).copied() } else { l.fields.get(fi).copied() };
-                walk(u, ft, base, off + fo?, out, depth + 1, discs)?;
+                walk(u, ft, base, off.checked_add(fo?)?, limit, out, depth + 1, discs)?;
             }
             Some(())
         }
-        // closures, coroutines, opaque types, trait objects by value: not classified
+        TyKind::Closure(..) => (u.lay.of(&crate::layout::LayoutCx::new(&u.prog), &u.tcx, t).size == 0).then_some(()),
         _ => None,
     }
 }
 
-/// Whether a type contains an enum (its pointer words then depend on the value).
-fn has_enum(u: &Unit, t: TyId, depth: u32) -> bool {
+/// A union is pointer-free only when every possible field is pointer-free.
+fn type_has_no_ptrs(u: &Unit, t: TyId, depth: u32) -> bool {
+    if depth > 16 { return false; }
+    let env = crate::tcx::TypingEnv::fully_monomorphized(&u.prog);
+    let Ok(t) = u.tcx.try_normalize_erasing_regions(&u.prog, env, t) else { return false };
+    match u.tcx.tys.kind(t).clone() {
+        TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Float(_) | TyKind::Never | TyKind::FnDef(..) => true,
+        TyKind::Closure(..) => u.lay.of(&crate::layout::LayoutCx::new(&u.prog), &u.tcx, t).size == 0,
+        TyKind::Tuple(ts) => u.tcx.tys.list(ts).iter().all(|&ft| type_has_no_ptrs(u, ft, depth + 1)),
+        TyKind::Array(e, _) => type_has_no_ptrs(u, e, depth + 1),
+        TyKind::Adt(d, args, _) => u.tcx.adts.get(&d).is_some_and(|a| {
+            a.variants.iter().enumerate().all(|(vi, v)| (0..v.fields.len()).all(|fi| {
+                let ft = u.tcx.field_ty(&u.prog, env, d, vi as u32, fi as u32, u.tcx.tys.list(args));
+                type_has_no_ptrs(u, ft, depth + 1)
+            }))
+        }),
+        _ => false,
+    }
+}
+
+/// Whether a different array element could have a different pointer map.
+fn has_value_dependent(u: &Unit, t: TyId, depth: u32) -> bool {
     if depth > 8 {
         return true;
     }
+    let env = crate::tcx::TypingEnv::fully_monomorphized(&u.prog);
+    let Ok(t) = u.tcx.try_normalize_erasing_regions(&u.prog, env, t) else { return true };
     match u.tcx.tys.kind(t).clone() {
         TyKind::Adt(d, args, _) => match u.tcx.adts.get(&d) {
             Some(a) if a.is_enum => true,
-            Some(a) => a.variants.iter().enumerate().any(|(vi, v)| (0..v.fields.len()).any(|fi| has_enum(u, u.tcx.field_ty(&u.prog, crate::tcx::TypingEnv::fully_monomorphized(&u.prog), d, vi as u32, fi as u32, u.tcx.tys.list(args)), depth + 1))),
+            Some(a) if a.is_union => !type_has_no_ptrs(u, t, 0),
+            Some(a) => a.variants.iter().enumerate().any(|(vi, v)| (0..v.fields.len()).any(|fi| {
+                let ft = u.tcx.field_ty(&u.prog, env, d, vi as u32, fi as u32, u.tcx.tys.list(args));
+                has_value_dependent(u, ft, depth + 1)
+            })),
             None => true,
         },
-        TyKind::Tuple(ts) => u.tcx.tys.list(ts).iter().any(|x| has_enum(u, *x, depth + 1)),
-        TyKind::Array(e, _) => has_enum(u, e, depth + 1),
-        _ => false,
+        TyKind::Tuple(ts) => u.tcx.tys.list(ts).iter().any(|&x| has_value_dependent(u, x, depth + 1)),
+        TyKind::Array(e, _) => has_value_dependent(u, e, depth + 1),
+        TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Float(_) | TyKind::Never | TyKind::FnDef(..)
+        | TyKind::FnPtr(..) | TyKind::Ref(..) | TyKind::Ptr(..) | TyKind::Closure(..) => false,
+        _ => true,
     }
 }
 
@@ -1380,6 +1829,7 @@ pub fn reloc_sig(u: &Unit, name: impl FnOnce() -> String, code: &[u8], relocs: &
         let w = match rl.kind {
             relax_backend::rir::RelocKind::Note => 0,
             relax_backend::rir::RelocKind::Pool64 => 8,
+            relax_backend::rir::RelocKind::A64LdrUImm12X => 4,
             _ => 4,
         };
         if o + w <= c.len() {
@@ -1464,6 +1914,8 @@ fn stable_fn_name_d(u: &Unit, id: u32, depth: u32) -> String {
             format!("closure:{}:{}@{}", u.prog.file_paths.get(file as usize).map_or("", |x| x.as_str()), e, parent)
         }
         crate::jit::FnKey::Shim(ref shim) => crate::lower::shim_name(&u.prog, &u.tcx, shim),
+        // a canonical drop plan by its structure (never its run-local index)
+        crate::jit::FnKey::Glue(g, _) if crate::jit::is_drop_plan_glue(g) => format!("drop_plan:{:016x}", crate::lower::drop_plan::plan_digest(u, crate::jit::drop_plan_id(g))),
         crate::jit::FnKey::Glue(g, t) => format!("glue{}:{}", g, stable_ty(u, t)),
     }
 }
@@ -1493,7 +1945,7 @@ pub fn stable_ty(u: &Unit, t: TyId) -> String {
 pub(crate) fn pointer_offsets(u: &Unit, start: u64, image: &[u8]) -> Option<Vec<u32>> {
     let described = {
         let d = u.syms.data.lock().unwrap_or_else(|e| e.into_inner());
-        d.by_start.get(&start).map(|&i| {
+        d.get_start(start).map(|i| {
             let o = &d.objs[i as usize];
             (o.len, o.kind.clone())
         })
@@ -1528,7 +1980,7 @@ pub(crate) fn pointer_offsets(u: &Unit, start: u64, image: &[u8]) -> Option<Vec<
 pub(crate) fn value_pointer_offsets(u: &Unit, t: TyId, image: &[u8]) -> Option<Vec<u32>> {
     if u.layout_of(t).size as usize > image.len() { return None; }
     let mut words = Vec::new();
-    walk(u, t, image.as_ptr() as u64, 0, &mut words, 0, &mut Vec::new())?;
+    walk(u, t, image.as_ptr() as u64, 0, image.len() as u64, &mut words, 0, &mut Vec::new())?;
     Some(words.into_iter().map(|(o, _)| o).collect())
 }
 

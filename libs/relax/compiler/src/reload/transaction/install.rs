@@ -7,7 +7,7 @@ use super::*;
 pub(super) unsafe fn commit_patch(up: *mut Unit, olds: &[u32], const_defs: &[DefId], consts_hit: Vec<DefId>, fresh_held: &[DefId], field_counts: (usize, usize), kept: Option<usize>, rekeyed: bool, cache_ahead0: u64, transaction: u64, tables: Tables, fv_cx: Option<std::rc::Rc<crate::borrowck::field_views::SummaryCx>>, rebuild: &Rebuild, staged: Staged, pause: LayoutPause, t3: Instant, out: &mut Outcome) {
     let Tables { news, news_pairs, added_defs, removed_defs, mut use_undo, redeclared, saved_adts, saved_variants, saved_traits, saved_consts, saved_failed, scope, full_inputs, .. } = tables;
     let Rebuild { slots, fresh, flagged, inlining_callers, .. } = rebuild;
-    let Staged { staged, pre, pending_ahead, pre_n, rebind, retarget, homes, rebuilt_hosts, .. } = staged;
+    let Staged { staged, pre, pending_ahead, pre_n, rebind, retarget, homes, rebuilt_hosts, aliases_before, evicted_exemplars, .. } = staged;
     let LayoutPause { staged_keeps, breaking, pre_paused, .. } = pause;
     let (field_named, field_deps) = field_counts;
     let u = &mut *up;
@@ -58,7 +58,28 @@ pub(super) unsafe fn commit_patch(up: *mut Unit, olds: &[u32], const_defs: &[Def
     // real-time thread running the new code met them as lazy stubs (the rt_lock live case: the new
     // callee's own callee, a std fn with no code yet). The old code runs until the install.
     let rt: Vec<jit::RtBuild> = staged.iter().map(|(id, c)| jit::realtime_before_install(up, *id, &c.2)).collect();
-    for (id, c) in staged {
+    // SPCS: the rebuilt aliases stop running their exemplars' code as their own goes in (each
+    // keeps its word until then: no call meets a lazy stub), and an alias a rebuilt exemplar took
+    // since the commit (aliases_before has the rest) goes to its stub: it builds from the new
+    // text at its next call. No alias follows an exemplar to code built for another text.
+    let mut detached_aliases: Vec<(u32, u32)> = Vec::new();
+    trace_count("spcs_exemplars_evicted", evicted_exemplars.len());
+    {
+        let u = &mut *up;
+        for &(l, p) in &aliases_before {
+            if u.fns[l as usize].alias_of == Some(p) && u.detach_alias_keep_word(l).is_some() {
+                detached_aliases.push((l, p));
+            }
+        }
+        for (id, _) in &staged {
+            for l in u.detach_all_aliases_of(*id) {
+                detached_aliases.push((l, *id));
+            }
+        }
+    }
+    let logical: crate::fxhash::HashSet<_> = detached_aliases.iter().map(|&(l, _)| l).collect();
+    let (aliases, others): (Vec<_>, Vec<_>) = staged.into_iter().partition(|(id, _)| logical.contains(id));
+    for (id, c) in aliases.into_iter().chain(others) {
         let installed = if homes.contains(&id) { jit::install_unforwarded(up, id, &c.0, c.1, &c.2, gen) } else { jit::install_patched(up, id, &c.0, c.1, &c.2, gen) };
         match installed {
             Ok(_) => {
@@ -70,6 +91,10 @@ pub(super) unsafe fn commit_patch(up: *mut Unit, olds: &[u32], const_defs: &[Def
         }
     }
     crate::zone_alloc::kept_with(|| (&mut *up).built_digests.clear());
+    // (a detached alias whose own code did not go in builds at its next call)
+    for &(l, _) in &detached_aliases {
+        (&*up).stub_if_unbuilt(l);
+    }
     // (the slots outside the real-time set are its walk's to take from here: their new code is in)
     drop(rt);
     for (id, target, cell) in forwards {
@@ -179,7 +204,10 @@ pub(super) unsafe fn commit_patch(up: *mut Unit, olds: &[u32], const_defs: &[Def
         }
     }
     out.files = olds.iter().map(|o| news.iter().find(|(x, _)| x == o).map_or(*o, |(_, n)| *n)).collect();
-    out.undo = Some(Undo { rekeyed, group: gen, versions: news.clone(), pairs: news_pairs.clone(), added: added_defs.clone(), removed: removed_defs.clone(), consts: saved_consts, consts_hit: consts_hit.clone(), adts: saved_adts, variants: saved_variants, const_failed: saved_failed, full_inputs, scope: scope.clone(), uses: std::mem::take(&mut use_undo), traits: saved_traits, redeclared });
+    // (the slots the patch made that run another instance's code: its precompile's, built
+    // from the new text, or an exemplar's that a rollback may replace)
+    let attached_aliases: Vec<u32> = (rebuild.n0..u.fns.len()).filter(|&s| u.fns[s].alias_of.is_some()).map(|s| s as u32).collect();
+    out.undo = Some(Undo { rekeyed, group: gen, versions: news.clone(), pairs: news_pairs.clone(), added: added_defs.clone(), removed: removed_defs.clone(), consts: saved_consts, consts_hit: consts_hit.clone(), adts: saved_adts, variants: saved_variants, const_failed: saved_failed, full_inputs, scope: scope.clone(), uses: std::mem::take(&mut use_undo), traits: saved_traits, redeclared, detached_aliases, attached_aliases });
     out.rung = Rung::Patch;
     if let Some(fv_cx) = fv_cx { fv_session_keep(transaction, fv_cx); }
     trace_count("inlining_callers", inlining_callers.len());

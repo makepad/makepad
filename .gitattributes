@@ -92,6 +92,7 @@ ci.toml merge=ci-proof
 *.Z        binary
 *.zip      binary
 *.zst      binary
+*.bin      binary
 
 # Text files where line endings should be preserved
 *.patch    -text

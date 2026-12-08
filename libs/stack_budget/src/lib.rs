@@ -79,7 +79,22 @@ fn os_stack_range() -> (usize, usize) {
     (low, high)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows)))]
+#[cfg(target_arch = "wasm32")]
+fn os_stack_range() -> (usize, usize) {
+    // wasm-ld synthesizes `__stack_low` and `__stack_high` for the main thread's
+    // downward-growing linear-memory shadow stack (default 1 MiB). Web workers
+    // run on separately allocated heap stacks outside this range, so
+    // `remaining_stack_bytes` safely falls back for markers outside it.
+    extern "C" {
+        static __stack_low: u8;
+        static __stack_high: u8;
+    }
+    let low = std::ptr::addr_of!(__stack_low) as usize;
+    let high = std::ptr::addr_of!(__stack_high) as usize;
+    if low < high { (low, high) } else { (0, 0) }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows, target_arch = "wasm32")))]
 fn os_stack_range() -> (usize, usize) {
     (0, 0)
 }

@@ -34,10 +34,10 @@ impl Tcx {
         if *principal != NO_DEF {
             let mut compact = vec![ty]; compact.extend_from_slice(self.tys.list(*args));
             let args = self.complete_args(prog, *principal, &compact, *rs);
-            let mut p = collect::trait_predicate(*principal, args); p.bound_vars = vec![BoundVariableKind::Region(crate::types::BoundRegionKind::Anon); *n as usize].into();
+            let mut p = collect::trait_predicate(&self.tys, *principal, &args); p.bound_vars = self.tys.mk_anon_bound_regions(*n as usize);
             predicates.push(p);
         }
-        for &auto in self.tys.list(*autos) { predicates.push(collect::trait_predicate(auto, vec![GenericArg::Type(ty)])); }
+        for &auto in self.tys.list(*autos) { predicates.push(collect::trait_predicate(&self.tys, auto, &[GenericArg::Type(ty)])); }
         for &(def, term, n) in self.tys.list(*bounds) {
             let owner = prog.def(def).parent;
             let mut tr = None;
@@ -45,8 +45,8 @@ impl Tcx {
                 if let PredicateKind::Clause(ClauseKind::Trait(t)) = p.kind { if t.trait_ref.def_id == owner { tr = Some(t.trait_ref); break; } }
             } }
             let tr = tr.expect("object projection's defining trait");
-            let alias = self.alias_ty_with_args(AliasTyKind::Projection { def_id: def }, &tr.args);
-            predicates.push(Predicate { kind: PredicateKind::Clause(ClauseKind::Projection(ProjectionClause { projection_term: AliasTerm::Ty(alias), term: Term::Ty(term) })), bound_vars: vec![BoundVariableKind::Region(crate::types::BoundRegionKind::Anon); n as usize].into() });
+            let alias = self.alias_ty_with_args(AliasTyKind::Projection { def_id: def }, self.tys.list(tr.args));
+            predicates.push(Predicate { kind: PredicateKind::Clause(ClauseKind::Projection(ProjectionClause { projection_term: AliasTerm::Ty(alias), term: Term::Ty(term) })), bound_vars: self.tys.mk_anon_bound_regions(n as usize) });
         }
         predicates
     }
@@ -89,7 +89,7 @@ impl EvalCtxt<'_, '_> {
                 return ecx.evaluate_added_goals_and_make_canonical_response(Certainty::Yes);
             }
             let PredicateKind::Clause(ClauseKind::Trait(t)) = ecx.delegate.instantiate_predicate_binder_with_infer(p) else { unreachable!() };
-            ecx.eq_args(env, &goal.trait_ref(ecx).args, &t.trait_ref.args)?;
+            let tcx = ecx.delegate.tcx; ecx.eq_args(env, tcx.tys.list(goal.trait_ref(ecx).args), tcx.tys.list(t.trait_ref.args))?;
             let certainty = if ecx.predicates_for_object_candidate(env, &t.trait_ref, bounds)? { Certainty::Yes } else { Certainty::AMBIGUOUS };
             ecx.evaluate_added_goals_and_make_canonical_response(certainty)
         });
@@ -99,14 +99,14 @@ impl EvalCtxt<'_, '_> {
     fn predicates_for_object_candidate(&mut self, env: &ParamEnvId, tr: &TraitRef, bounds: &[Predicate]) -> Result<bool, NoSolutionOrRerunNonErased> {
         let tcx = self.delegate.tcx; let prog = self.solver.prog; let mut requirements = Vec::new();
         for p in tcx.explicit_super_predicates_of(prog, tr.def_id) {
-            let p = tcx.instantiate_predicate(prog, tr.def_id, &tr.args, &p);
+            let p = tcx.instantiate_predicate(prog, tr.def_id, self.delegate.tcx.tys.list(tr.args), &p);
             requirements.extend(tcx.supertraits(prog, p));
         }
         for &item in &prog.traits[prog.def(tr.def_id).sub as usize] {
             if prog.def(item).kind != DefKind::AssocTy || tcx.generics_require_sized_self(prog, item) { continue; }
-            for p in tcx.item_bounds(prog, item) { requirements.push(tcx.instantiate_predicate(prog, item, &tr.args, &p)); }
+            for p in tcx.item_bounds(prog, item) { requirements.push(tcx.instantiate_predicate(prog, item, self.delegate.tcx.tys.list(tr.args), &p)); }
         }
-        let GenericArg::Type(self_ty) = tr.args[0] else { unreachable!() };
+        let GenericArg::Type(self_ty) = self.delegate.tcx.tys.list(tr.args)[0] else { unreachable!() };
         let mut folder = ReplaceProjectionWith { ecx: self, env, self_ty, mapping: bounds, ambiguous: false, failed: false };
         let mut mapped = Vec::new();
         for p in requirements { mapped.push(fold::fold_predicate(&tcx.tys, &p, &mut folder)); }

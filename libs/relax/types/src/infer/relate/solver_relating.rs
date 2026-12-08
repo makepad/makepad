@@ -93,8 +93,8 @@ impl<'tcx> TypeRelation<'tcx> for SolverRelating<'_, 'tcx> {
             (ConstKind::Infer(InferConst::Var(av)), ConstKind::Infer(InferConst::Var(bv))) => {
                 infcx.inner.borrow_mut().const_unification_table().union(av.0, bv.0);
             }
-            (ConstKind::Alias(IsRigid::No, alias), _) => self.register_predicate(Predicate::dummy(PredicateKind::Clause(ClauseKind::Projection(ProjectionClause { projection_term: AliasTerm::Const(alias), term: Term::Const(b) })))),
-            (_, ConstKind::Alias(IsRigid::No, alias)) => self.register_predicate(Predicate::dummy(PredicateKind::Clause(ClauseKind::Projection(ProjectionClause { projection_term: AliasTerm::Const(alias), term: Term::Const(a) })))),
+            (ConstKind::Alias(IsRigid::No, alias), _) => self.register_predicate(Predicate::dummy(PredicateKind::Clause(ClauseKind::Projection(ProjectionClause { projection_term: AliasTerm::from_const(alias), term: Term::Const(b) })))),
+            (_, ConstKind::Alias(IsRigid::No, alias)) => self.register_predicate(Predicate::dummy(PredicateKind::Clause(ClauseKind::Projection(ProjectionClause { projection_term: AliasTerm::from_const(alias), term: Term::Const(a) })))),
             (ConstKind::Infer(InferConst::Var(vid)), _) => infcx.instantiate_const_var(self, true, vid.0, b)?,
             (_, ConstKind::Infer(InferConst::Var(vid))) => infcx.instantiate_const_var(self, false, vid.0, a)?,
             _ => { structurally_relate_consts(self, a, b)?; }

@@ -12,13 +12,17 @@ pub(super) fn ctfe_relevant_bodies(prog: &Program, file: u32, changed: &[DefId])
         match prog.def(def).kind {
             DefKind::Const | DefKind::AssocConst | DefKind::Static => return true,
             DefKind::AnonConst | DefKind::OpaqueTy => {
-                if prog.def_id_to_node_id.get(&def).is_some_and(|(owner_file, _)| *owner_file == file) { return true; }
+                if prog.def_node(def).is_some_and(|(owner_file, _)| owner_file == file) { return true; }
             }
             _ => {},
         }
     }
     for &owner in changed {
         if prog.opaque_types_defined_by.get(&owner).is_some_and(|defs| !defs.is_empty()) { return true; }
+        // a lazily parsed body's constants are body-local (its definitions, opened here: the
+        // edit's own body)
+        if prog.fn_is_lazy(owner) && prog.def(owner).file == file
+            && relax_front::def_collector::ensure_body_defs(prog, owner).is_ok_and(|b| b.file == file && b.defs.iter().any(|d| d.kind == DefKind::AnonConst)) { return true; }
     }
     false
 }
@@ -175,10 +179,10 @@ pub(super) fn const_contexts_reading(prog: &Program, items: &[DefId]) -> Option<
             _ => continue,
         };
         if def.kind == DefKind::AnonConst {
-            match prog.def_id_to_node_id.get(&d) {
-                Some(&(file, NodeId::AnonConst(e) | NodeId::InlineConst(e))) => {
-                    let x = prog.files[file as usize].ast.expr(e);
-                    contexts.entry(file).or_default().push((x.lo, x.hi, true, d));
+            match prog.def_node(d) {
+                Some((file, NodeId::AnonConst(e) | NodeId::InlineConst(e))) => {
+                    let (lo, hi) = prog.files[file as usize].ast.expr_span(e);
+                    contexts.entry(file).or_default().push((lo, hi, true, d));
                 }
                 _ => return None,
             }
@@ -187,6 +191,21 @@ pub(super) fn const_contexts_reading(prog: &Program, items: &[DefId]) -> Option<
         let pf = &prog.files[def.file as usize];
         let it = pf.ast.item(def.item);
         contexts.entry(def.file).or_default().push((it.lo, it.hi, statics_count, d));
+    }
+    // the constants of the lazily parsed bodies (body-local): of the bodies opened, and of those
+    // whose text names one of the items (opened here; the others' constants name none)
+    let named: Vec<&[u8]> = all.iter().map(|n| n.as_slice()).collect();
+    for i in 0..prog.defs.len() {
+        let owner = DefId(i as u32);
+        if !prog.fn_is_lazy(owner) || items.contains(&owner) || !visible.get(prog.def(owner).krate as usize).copied().unwrap_or(true) { continue; }
+        if prog.body_defs.get(owner).is_none() && !super::layouts::lazy_item_mentions(prog, owner, &named) { continue; }
+        let Ok(b) = relax_front::def_collector::ensure_body_defs(prog, owner) else { return None };
+        for (k, node) in b.nodes.iter().enumerate() {
+            if let NodeId::AnonConst(e) | NodeId::InlineConst(e) = *node {
+                let (lo, hi) = prog.files[b.file as usize].ast.expr_span(e);
+                contexts.entry(b.file).or_default().push((lo, hi, true, DefId::body_local(owner, k as u16)));
+            }
+        }
     }
     let ident = |b: u8| b == b'_' || b.is_ascii_alphanumeric();
     // A const fn of an inherent impl goes by its type: `OnceLock::new` is not this `new`. What may
@@ -261,11 +280,11 @@ pub(super) fn const_contexts_reading(prog: &Program, items: &[DefId]) -> Option<
 pub(super) fn literal_initializer(pf: &crate::parser::ParsedFile, e: crate::ast::ExprId, depth: u32) -> bool {
     use crate::ast::{ExprKind, UnOp};
     if depth > 64 { return false; }
-    match pf.ast.expr(e).kind {
+    match pf.ast.expr(e).kind() {
         ExprKind::Lit(_) => true,
         ExprKind::Paren(x) | ExprKind::Unary(UnOp::Neg, x) | ExprKind::AddrOf(false, false, x) => literal_initializer(pf, x, depth + 1),
         ExprKind::Tuple(xs) | ExprKind::Array(xs) => pf.ast.list(xs).iter().all(|&x| literal_initializer(pf, x, depth + 1)),
-        ExprKind::Repeat(x, n) => matches!(pf.ast.expr(n).kind, ExprKind::Lit(_)) && literal_initializer(pf, x, depth + 1),
+        ExprKind::Repeat(x, n) => matches!(pf.ast.expr(n).kind(), ExprKind::Lit(_)) && literal_initializer(pf, x, depth + 1),
         ExprKind::Struct(row) => {
             let row = pf.ast.row(row);
             row.base.is_none() && !row.rest() && pf.ast.list(row.fields()).iter().all(|f| literal_initializer(pf, f.expr, depth + 1))

@@ -208,13 +208,26 @@ pub const MIN_TABLE_CLUSTERS: usize = 4;
 /// a table costs more than a short compare tree there; rustc's arm64 code of box3d's
 /// `match simplex.count` (four cases) has no tables, Relax's had six per shape_distance call
 pub const MIN_TABLE_CLUSTERS_ARM64: usize = 13;
+/// Dense ARM64 loop switches can use a table from eight distinct arms, with at most two
+/// extra slots beyond the cluster count. Smaller switches keep their compare trees.
+pub const MIN_DENSE_LOOP_TABLE_ARM64: usize = 8;
 /// jump table density: at most this many table entries per cluster
 const MAX_SPAN_PER_CLUSTER: u128 = 4;
 const MAX_TABLE: u128 = 4096;
 
+fn cluster_span(cl: &[Cluster]) -> u128 {
+    cl[cl.len() - 1].hi as u128 - cl[0].lo as u128 + 1
+}
+
+fn table_fits(span: u128, n: usize) -> bool {
+    span <= MAX_TABLE && span <= MAX_SPAN_PER_CLUSTER * n as u128
+}
+
 struct Planner {
     default: u32,
     min_table: usize,
+    min_dense_loop_table: usize,
+    in_loop: bool,
 }
 
 impl Planner {
@@ -224,8 +237,7 @@ impl Planner {
             return Node::Goto(self.default);
         }
         let lo = cl[0].lo;
-        let hi = cl[n - 1].hi;
-        let span = hi as u128 - lo as u128 + 1;
+        let span = cluster_span(cl);
         // distinct targets
         let mut dests: Vec<u32> = Vec::new();
         let mut cmps = 0usize;
@@ -247,7 +259,8 @@ impl Planner {
         }
         // a table pays when its entries are mostly distinct clusters: few clusters over a wide span
         // (identifier characters, say) are cheaper as range compares or bit tests
-        if n >= self.min_table && span <= MAX_TABLE && span <= MAX_SPAN_PER_CLUSTER * n as u128 {
+        let dense_loop_ok = self.in_loop && n >= self.min_dense_loop_table && dests.len() >= self.min_dense_loop_table && span <= n as u128 + 2;
+        if (n >= self.min_table || dense_loop_ok) && table_fits(span, n) {
             let mut targets = vec![self.default; span as usize];
             for c in cl {
                 for v in c.lo..=c.hi {
@@ -398,6 +411,10 @@ pub fn lower_switches(options: &relax_session::Options, f: &Func, min_table: usi
 /// the compares), never a binary search (more compares than the chain: code that ships and runs
 /// rarely, a wasm export's O1 bodies, keeps its chains).
 pub fn lower_switches_sized(options: &relax_session::Options, f: &Func, min_table: usize, size_first: bool) -> Option<(Func, Vec<u32>)> {
+    lower_switches_with_dense(options, f, min_table, min_table, size_first)
+}
+
+pub(crate) fn lower_switches_with_dense(options: &relax_session::Options, f: &Func, min_table: usize, min_dense_loop_table: usize, size_first: bool) -> Option<(Func, Vec<u32>)> {
     if options.no_jump_tables || f.baseline {
         return None;
     }
@@ -490,6 +507,7 @@ pub fn lower_switches_sized(options: &relax_session::Options, f: &Func, min_tabl
         }
     }
     let mut out: Option<Func> = None;
+    let mut depths: Option<Vec<u32>> = None;
     // per block of the result: the block of `f` whose execution frequency it shares
     let mut origin: Vec<u32> = (0..nb as u32).collect();
     for head in 0..nb {
@@ -542,10 +560,18 @@ pub fn lower_switches_sized(options: &relax_session::Options, f: &Func, min_tabl
             }
         }
         cl.sort_by_key(|c| c.lo);
-        if cl.len() < 3 {
+        let n = cl.len();
+        if n < 3 {
             continue;
         }
-        let planner = Planner { default, min_table };
+        // Compute depths on the original CFG only when a dense chain can use the lower threshold.
+        // Nested loop bodies can be visited repeatedly, so share this analysis across chain heads.
+        let in_loop = min_dense_loop_table < min_table && n >= min_dense_loop_table && n < min_table && {
+            let span = cluster_span(&cl);
+            span <= n as u128 + 2 && table_fits(span, n)
+                && depths.get_or_insert_with(|| crate::regalloc::loop_depths(f, &crate::regalloc::reachable(f)))[head] > 0
+        };
+        let planner = Planner { default, min_table, min_dense_loop_table, in_loop };
         let node = planner.plan(&cl);
         if size_first && !matches!(node, Node::Table { .. } | Node::Bits { .. }) {
             continue;
@@ -651,4 +677,65 @@ pub fn switch_in_range(f: &Func) -> Vec<bool> {
         out[bi] = ok;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arm64_dense_loop_switch_uses_table_at_8_to_12_cases() {
+        fn table_len(cases: usize, arms: usize, holes: usize, in_loop: bool) -> Option<usize> {
+            let mut f = Func::new("state_switch".into(), 0);
+            let state = f.vreg(Cls::I);
+            f.params.push(state);
+            f.rets.push(Cls::I);
+            let entry = f.block();
+            let head = f.block();
+            let exit = f.block();
+            f.blocks[entry as usize].term = Term::Jump(head);
+            f.blocks[exit as usize].term = Term::Ret(vec![state]);
+            let mut targets = Vec::new();
+            for arm in 0..arms {
+                let target = f.block();
+                let block = &mut f.blocks[target as usize];
+                block.insts.push(Inst::IBinI(IOp::Add, U64, state, state, (arm + 1) as i64));
+                block.pos.push(0);
+                block.term = Term::Jump(if in_loop { head } else { exit });
+                targets.push(target);
+            }
+            let mut test = head;
+            for i in 0..cases {
+                let key = if i < cases / 2 { i } else { i + holes };
+                let next = if i + 1 == cases { exit } else { f.block() };
+                let cmp = f.vreg(Cls::I);
+                let block = &mut f.blocks[test as usize];
+                block.insts.push(Inst::ICmpI(Cond::Eq, false, cmp, state, key as i64));
+                block.pos.push(0);
+                block.term = Term::Branch(cmp, targets[i % arms], next);
+                test = next;
+            }
+            let (g, _) = lower_switches_with_dense(
+                &relax_session::Options::default(), &f, MIN_TABLE_CLUSTERS_ARM64, MIN_DENSE_LOOP_TABLE_ARM64, false,
+            ).expect("the compare chain should be lowered");
+            g.verify().unwrap();
+            g.blocks.iter().find_map(|b| match &b.term {
+                Term::Switch(_, table) => Some(table.targets.len()),
+                _ => None,
+            })
+        }
+
+        for n in [8, 10, 12] {
+            assert_eq!(table_len(n, n, 0, true), Some(n), "dense {n}-arm loop");
+        }
+        for n in [4, 6, 7] {
+            assert_eq!(table_len(n, n, 0, true), None, "small {n}-arm loop");
+        }
+        assert_eq!(table_len(10, 10, 0, false), None, "ten arms outside a loop");
+        assert_eq!(table_len(13, 13, 0, false), Some(13), "ordinary ARM64 threshold");
+        assert_eq!(table_len(10, 10, 30, true), None, "ten loop arms spanning forty slots");
+        assert_eq!(table_len(10, 8, 2, true), Some(12), "eight distinct arms and two holes");
+        assert_eq!(table_len(10, 7, 2, true), None, "only seven distinct arms");
+        assert_eq!(table_len(10, 8, 3, true), None, "three holes exceed the dense threshold");
+    }
 }

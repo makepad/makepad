@@ -23,6 +23,7 @@ use crate::typeck::{Body, Res};
 use crate::types::TyKind;
 use relax_session::sync::Mutex;
 use std::collections::{HashMap, HashSet};
+use crate::fxhash::{HashMap as FxMap, HashSet as FxSet};
 
 pub const DEAD_CODE: Lint = lint::lint("dead_code");
 pub const DEAD_CODE_PUB_IN_BINARY: Lint = lint::lint("dead_code_pub_in_binary");
@@ -40,23 +41,39 @@ pub(crate) enum Ref {
 }
 
 /// What one body owner references, and the diagnostics it emits when it is live.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct BodyInfo {
     refs: Vec<Ref>,
     /// (position, message, attributes in scope): `useless assignment ... to itself`
     notes: Vec<(u32, String, Vec<Attr>)>,
+    /// A stored verdict's notes (`stored`): position less the owner's item start, message.
+    rel_notes: Vec<(u32, String)>,
 }
 
 /// Keeps the private reference representation behind the body-facts storage boundary.
 impl BodyInfo {
-    /// Drops refs the crate's dead-code pass cannot use; notes retain positions and cannot be stored.
-    pub(crate) fn stored(&self, prog: &Program, krate: u32) -> Option<BodyInfo> {
-        if !self.notes.is_empty() { return None; }
+    /// Whether it holds a note, placed or stored.
+    pub(crate) fn has_notes(&self) -> bool { !self.notes.is_empty() || !self.rel_notes.is_empty() }
+
+    /// Drops refs the crate's dead-code pass cannot use; keeps its notes relative to the owner's
+    /// item, `at` its span in the holder's file (body_facts.rs `owner_place`). None: a note
+    /// outside it or under attributes of its own.
+    pub(crate) fn stored(&self, prog: &Program, krate: u32, at: Option<(u32, u32)>) -> Option<BodyInfo> {
         let refs = self.refs.iter().copied().filter(|r| {
             let d = match *r { Ref::Use(d) | Ref::Field((d, _, _)) => d };
             prog.def(d).krate == krate
         }).collect();
-        Some(BodyInfo { refs, notes: Vec::new() })
+        let rel_notes = self.notes.iter().map(|(pos, msg, attrs)| {
+            let (lo, hi) = at?;
+            (attrs.is_empty() && *pos >= lo && *pos <= hi).then(|| (pos - lo, msg.clone()))
+        }).collect::<Option<Vec<_>>>()?;
+        Some(BodyInfo { refs, notes: Vec::new(), rel_notes })
+    }
+
+    /// Its stored notes at the owner's item's place now: `at` the position of one (None: none).
+    pub(crate) fn place(&mut self, at: &dyn Fn(u32) -> Option<u32>) -> Option<()> {
+        for (rel, msg) in std::mem::take(&mut self.rel_notes) { self.notes.push((at(rel)?, msg, Vec::new())); }
+        Some(())
     }
 
     /// Writes ordered, position-free refs using the table's stable definition indices.
@@ -76,6 +93,11 @@ impl BodyInfo {
                 }
             }
         }
+        out.extend_from_slice(&u32::try_from(self.rel_notes.len()).ok()?.to_le_bytes());
+        for (rel, msg) in &self.rel_notes {
+            out.extend_from_slice(&rel.to_le_bytes());
+            crate::body_facts::write_str(out, msg)?;
+        }
         Some(())
     }
 
@@ -89,25 +111,45 @@ impl BodyInfo {
                 _ => return None,
             });
         }
-        Some(BodyInfo { refs, notes: Vec::new() })
+        let mut rel_notes = Vec::new();
+        for _ in 0..read_u32(bytes)? { rel_notes.push((read_u32(bytes)?, crate::body_facts::read_str(bytes)?)); }
+        Some(BodyInfo { refs, notes: Vec::new(), rel_notes })
     }
 
-    /// Compares stored references without requiring equality on position-bearing syntax attributes.
+    /// Compares stored references and notes (stored ones hold no placed note).
     pub(crate) fn same_stored(&self, other: &BodyInfo) -> bool {
-        self.refs == other.refs && self.notes.is_empty() && other.notes.is_empty()
+        self.refs == other.refs && self.rel_notes == other.rel_notes && self.notes.is_empty() && other.notes.is_empty()
     }
 }
 
 /// Stored references as a set: one entry per holder (an empty one kept), its refs sorted and each
 /// once. The dead-code pass's live set does not rest on their order or repetition.
+/// Its stored notes are sorted, each kept (the dead-code pass emits each it holds).
 pub(crate) fn canonical_refs(refs: &[(DefId, BodyInfo)]) -> Vec<(DefId, BodyInfo)> {
-    let mut by: std::collections::BTreeMap<DefId, Vec<Ref>> = std::collections::BTreeMap::new();
-    for (holder, info) in refs { by.entry(*holder).or_default().extend_from_slice(&info.refs); }
-    by.into_iter().map(|(holder, mut refs)| {
+    let mut by: std::collections::BTreeMap<DefId, (Vec<Ref>, Vec<(u32, String)>)> = std::collections::BTreeMap::new();
+    for (holder, info) in refs {
+        let e = by.entry(*holder).or_default();
+        e.0.extend_from_slice(&info.refs);
+        e.1.extend(info.rel_notes.iter().cloned());
+    }
+    by.into_iter().map(|(holder, (mut refs, mut rel_notes))| {
         refs.sort_unstable();
         refs.dedup();
-        (holder, BodyInfo { refs, notes: Vec::new() })
+        rel_notes.sort_unstable();
+        (holder, BodyInfo { refs, notes: Vec::new(), rel_notes })
     }).collect()
+}
+
+/// The first stored note only one of two canonical ref lists (`canonical_refs`) holds, described.
+pub(crate) fn first_note_difference(stored: &[(DefId, BodyInfo)], fresh: &[(DefId, BodyInfo)]) -> Option<String> {
+    let notes = |refs: &[(DefId, BodyInfo)]| -> Vec<(DefId, u32, String)> {
+        refs.iter().flat_map(|(h, i)| i.rel_notes.iter().map(move |(r, m)| (*h, *r, m.clone()))).collect()
+    };
+    let (a, b) = (notes(stored), notes(fresh));
+    if a == b { return None; }
+    let at = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let says = |n: Option<&(DefId, u32, String)>| n.map_or("nothing".to_string(), |n| format!("`{}` {} bytes into the item", n.2, n.1));
+    Some(format!("dead-code note {at}: the stored verdict's {}, the body's check's {}", says(a.get(at)), says(b.get(at))))
 }
 
 /// Canonical refs (`canonical_refs`) as (holder, reference) pairs, sorted: the holders with no
@@ -130,11 +172,87 @@ pub(crate) fn describe_ref(prog: &Program, r: Option<Ref>) -> String {
 
 /// Each body owner's references, from a check's `reset` to its `finish` (None otherwise: a body
 /// linted outside a check -- a live save's -- adds nothing).
-static BODY_REFS: Mutex<Option<HashMap<DefId, BodyInfo>>> = Mutex::new(None);
+static BODY_REFS: Mutex<Option<FxMap<DefId, BodyInfo>>> = Mutex::new(None);
+
+/// The dead-code references of a resident crate's stored bodies that stand alone (`stands`):
+/// what publishing each one's facts adds to its own entry, kept across checks so a check that
+/// replays them all unchanged publishes none of them one by one (check.rs `BodyAgg`).
+#[derive(Default)]
+pub struct StoredRefs {
+    by_owner: FxMap<DefId, BodyInfo>,
+}
+
+impl StoredRefs {
+    /// Keeps owner `owner`'s stored facts `f` (None: it has none) when they stand alone: placed
+    /// where they are (no report, expectation or note to place) and every reference held by the
+    /// owner itself; else forgets it.
+    pub fn set(&mut self, owner: DefId, f: Option<&crate::body_facts::BodyFacts>) {
+        let alone = f.filter(|f| f.stored_reports.is_empty() && f.stored_fulfilled.is_empty() && f.reported.is_empty() && f.fulfilled.is_empty()
+            && f.refs.iter().all(|(h, i)| *h == owner && !i.has_notes()));
+        match alone {
+            Some(f) => { self.by_owner.insert(owner, BodyInfo { refs: f.refs.iter().flat_map(|(_, i)| i.refs.iter().copied()).collect(), ..Default::default() }); }
+            None => { self.by_owner.remove(&owner); }
+        }
+    }
+
+    /// Whether owner `owner`'s stored facts stand alone (`set`).
+    pub fn stands(&self, owner: DefId) -> bool { self.by_owner.contains_key(&owner) }
+}
+
+/// A crate's stored references standing in for its owners a check did not publish: every owner
+/// of `refs` but those of `published`.
+#[derive(Clone, Copy)]
+pub struct StoredView<'a> {
+    pub refs: &'a StoredRefs,
+    pub published: &'a HashSet<DefId>,
+}
+
+/// The references the dead-code pass reads: the ones published this check, else a crate's stored
+/// ones for an owner it did not publish (`StoredView`); `joined` both, of an owner with both.
+#[derive(Clone, Copy)]
+struct Refs<'a> {
+    prog: &'a Program,
+    fresh: &'a FxMap<DefId, BodyInfo>,
+    stored: &'a HashMap<u32, StoredView<'a>>,
+    joined: &'a FxMap<DefId, BodyInfo>,
+}
+
+impl<'a> Refs<'a> {
+    fn get(&self, id: DefId) -> Option<&'a BodyInfo> {
+        if self.stored.is_empty() { return self.fresh.get(&id); }
+        if let Some(i) = self.joined.get(&id).or_else(|| self.fresh.get(&id)) { return Some(i); }
+        self.stored_of(id)
+    }
+
+    fn stored_of(&self, id: DefId) -> Option<&'a BodyInfo> {
+        let v = self.stored.get(&self.prog.def(id).krate)?;
+        if v.published.contains(&id) { None } else { v.refs.by_owner.get(&id) }
+    }
+}
+
+/// The holders of the references in facts `f` (body_facts.rs `publish`): each owner's own, unless
+/// a body recorded references for another.
+pub fn holders(f: &crate::body_facts::BodyFacts) -> impl Iterator<Item = DefId> + '_ { f.refs.iter().map(|(h, _)| *h) }
+
+/// Facts whose references to `uses` are held by `holder`, not by the owner they are published
+/// with: what no body's check records (`collect_body` holds them under its owner), for tests of
+/// the guards that publish a holder's stored facts beside them (check.rs `materialize`).
+#[doc(hidden)]
+pub fn facts_held_by(holder: DefId, uses: &[DefId]) -> crate::body_facts::BodyFacts {
+    let info = BodyInfo { refs: uses.iter().map(|&d| Ref::Use(d)).collect(), ..Default::default() };
+    crate::body_facts::BodyFacts { refs: vec![(holder, info)], ..Default::default() }
+}
+
+/// The holders with references published so far this check, with how many references and notes
+/// each has.
+pub fn published_holders() -> HashMap<DefId, usize> {
+    BODY_REFS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        .map_or_else(HashMap::new, |g| g.iter().map(|(&h, i)| (h, i.refs.len() + i.notes.len())).collect())
+}
 
 pub fn reset() {
     crate::lint_imports::reset();
-    *BODY_REFS.lock().unwrap_or_else(|e| e.into_inner()) = Some(HashMap::new());
+    *BODY_REFS.lock().unwrap_or_else(|e| e.into_inner()) = Some(FxMap::default());
 }
 
 // ================================================================ type and signature walker
@@ -364,7 +482,7 @@ impl<'a> TypeWalker<'a> {
             fn ast(&self) -> &'a Ast { self.t.ast }
             fn expr(&mut self, e: ExprId) {
                 let ast = self.t.ast;
-                if let ExprKind::Path(p) = ast.expr(e).kind {
+                if let ExprKind::Path(p) = ast.expr(e).kind() {
                     self.t.path_args(&p);
                     let segs = crate::program::path_segs(self.t.prog, self.t.file, &p);
                     if let Some(&first) = segs.first() {
@@ -524,7 +642,7 @@ pub fn collect_body(prog: &Program, tcx: &Tcx, body: &Body) {
     };
     let mut out = std::mem::take(&mut b.out);
     out.append(&mut b.tw.out);
-    let mut info = BodyInfo { refs: out, notes: std::mem::take(&mut b.notes) };
+    let mut info = BodyInfo { refs: out, notes: std::mem::take(&mut b.notes), rel_notes: Vec::new() };
     if !crate::body_facts::record(|f| f.refs.push((holder, std::mem::take(&mut info)))) { merge_refs(holder, info); }
 }
 
@@ -556,7 +674,7 @@ impl<'a> BodyRefs<'a> {
     fn self_assign(&mut self, e: ExprId, l: ExprId, r: ExprId) {
         fn same(b: &BodyRefs, l: ExprId, r: ExprId) -> bool {
             let ast = b.ast;
-            match (ast.expr(l).kind, ast.expr(r).kind) {
+            match (ast.expr(l).kind(), ast.expr(r).kind()) {
                 (ExprKind::Path(_), ExprKind::Path(_)) => matches!((b.body.res.get(&l.0), b.body.res.get(&r.0)), (Some(Res::Local(x)), Some(Res::Local(y))) if x == y),
                 (ExprKind::Field(ll, nl), ExprKind::Field(rr, nr)) => {
                     let f = &b.prog.files[b.body.file as usize];
@@ -568,7 +686,7 @@ impl<'a> BodyRefs<'a> {
         }
         let ex = self.ast.expr(e);
         if !same(self, l, r) || self.prog.files[self.body.file as usize].expansion_kind(ex.lo) != crate::parser::ExpnKind::Root { return; }
-        let field = matches!(self.ast.expr(l).kind, ExprKind::Field(..) | ExprKind::TupleField(..));
+        let field = matches!(self.ast.expr(l).kind(), ExprKind::Field(..) | ExprKind::TupleField(..));
         let li = self.body.expr_ix(l);
         let ty = if li < self.body.expr_ty.len() { crate::typeck::ty_to_string(false, self.prog, self.tcx, self.body.expr_ty[li]) } else { "?".to_string() };
         self.notes.push((ex.lo, format!("useless assignment of {} of type `{}` to itself", if field { "field" } else { "variable" }, ty), self.stack.clone()));
@@ -593,7 +711,7 @@ impl<'a> BodyRefs<'a> {
     fn trait_item_of(&self, d: DefId) -> Option<DefId> {
         let def = self.prog.def(d);
         if def.parent == NO_DEF || self.prog.def(def.parent).kind != DefKind::Impl { return None; }
-        let t = *self.tcx.impl_trait.get(&def.parent)?;
+        let t = self.tcx.impl_trait(self.prog, def.parent)?;
         self.prog.lookup_in_container(t, def.name, matches!(def.kind, DefKind::AssocTy)).or_else(|| self.prog.lookup_in_container(t, def.name, false))
     }
 
@@ -634,7 +752,7 @@ impl<'a> BodyRefs<'a> {
         }
         // through an overloaded dereference (`Pin<&mut S>`, a guard): the struct the body names
         // a field of with this index and name
-        let name = match self.ast.expr(e).kind {
+        let name = match self.ast.expr(e).kind() {
             ExprKind::Field(_, n) => Some(self.prog.files[self.body.file as usize].text(n).to_string()),
             // a tuple field: the body's uses of that index (typeck records them as check_field does)
             _ => None,
@@ -689,8 +807,8 @@ impl<'a> BodyRefs<'a> {
     /// the pattern rustc lowers the assignee to): the ones it names, not `_` or `..`.
     fn assignee_fields(&mut self, a: ExprId) {
         let ast = self.ast;
-        let skip = |x: ExprId| matches!(ast.expr(x).kind, ExprKind::Underscore | ExprKind::Range(OptExprId::NONE, OptExprId::NONE, false));
-        match ast.expr(a).kind {
+        let skip = |x: ExprId| matches!(ast.expr(x).kind(), ExprKind::Underscore | ExprKind::Range(OptExprId::NONE, OptExprId::NONE, false));
+        match ast.expr(a).kind() {
             ExprKind::Paren(x) => self.assignee_fields(x),
             ExprKind::Tuple(xs) | ExprKind::Array(xs) => {
                 for &x in ast.list(xs) { self.assignee_fields(x); }
@@ -700,7 +818,7 @@ impl<'a> BodyRefs<'a> {
                 let (adt, vi) = self.variant_of(d);
                 let Some(nf) = self.tcx.adts.get(&adt).and_then(|ad| ad.variants.get(vi as usize)).map(|v| v.fields.len()) else { return };
                 let list = ast.list(args);
-                let rest = list.iter().position(|x| matches!(ast.expr(*x).kind, ExprKind::Range(OptExprId::NONE, OptExprId::NONE, false)));
+                let rest = list.iter().position(|x| matches!(ast.expr(*x).kind(), ExprKind::Range(OptExprId::NONE, OptExprId::NONE, false)));
                 for (k, &x) in list.iter().enumerate() {
                     if skip(x) { continue; }
                     let idx = match rest { Some(r) if k > r => nf.wrapping_sub(list.len() - k), _ => k };
@@ -853,7 +971,7 @@ impl<'a> Visitor<'a> for BodyRefs<'a> {
     fn expr(&mut self, e: ExprId) {
         let ast = self.ast;
         let ex = *ast.expr(e);
-        match ex.kind {
+        match ex.kind() {
             ExprKind::Path(p) => self.path_expr(e, &p),
             ExprKind::MethodCall(_, row) => {
                 let r = *ast.row(row);
@@ -1001,7 +1119,7 @@ impl Reach {
             let ast = &prog.files[def.file as usize].ast;
             let ItemKind::Impl(row) = ast.item(def.item).kind else { return false };
             let imp = *ast.row(row);
-            let self_reach = match tcx.impl_self.get(&d).map(|t| *tcx.tys.kind(*t)) {
+            let self_reach = match tcx.impl_self(prog, d).map(|t| *tcx.tys.kind(t)) {
                 Some(TyKind::Adt(a, ..)) => !local(a) || defs.contains(&a),
                 Some(_) => true,
                 // (no self type: never reached)
@@ -1010,7 +1128,7 @@ impl Reach {
             if !self_reach { return true; }
             let trait_reach = match imp.trait_.get() {
                 None => None,
-                Some(_) => Some(tcx.impl_trait.get(&d).map_or(true, |&t| !local(t) || defs.contains(&t))),
+                Some(_) => Some(tcx.impl_trait(prog, d).map_or(true, |t| !local(t) || defs.contains(&t))),
             };
             if trait_reach == Some(false) { return true; }
             if trait_reach.is_some() { defs.insert(d); }
@@ -1140,17 +1258,43 @@ struct Dead<'a> {
     prog: &'a Program,
     tcx: &'a Tcx,
     own: &'a [bool],
-    refs: &'a HashMap<DefId, BodyInfo>,
-    live: HashSet<DefId>,
+    refs: Refs<'a>,
+    live: FxSet<DefId>,
     /// the definitions made live since `mark_with_unsolved` last looked (the unsolved items they wake)
     live_log: Vec<DefId>,
-    live_fields: HashSet<FieldKey>,
+    live_fields: FxSet<FieldKey>,
     worklist: Vec<Work>,
-    scanned: HashSet<(DefId, bool)>,
+    scanned: FxSet<(DefId, bool)>,
     propagated: bool,
     /// ADTs with an ignored derived impl (Clone, Debug): the note
     ignored_derived: HashMap<DefId, Vec<String>>,
     children: &'a HashMap<DefId, Vec<DefId>>,
+    /// what exploring a definition reads of the interface, kept by a `DeadBase` (empty: none kept)
+    base_edges: &'a FxMap<DefId, Edges>,
+    /// the ones this run read (a `DeadBase` built from it keeps them)
+    fresh_edges: FxMap<DefId, Edges>,
+    /// the lint levels it asked of definitions and fields: kept (`levels`, a base's) or found
+    /// this check (`new_levels`)
+    levels: &'a Levels,
+    new_levels: std::cell::RefCell<Levels>,
+    /// `allow_or_lang` of the crate's items, kept by a `DeadBase` (empty: none kept)
+    allow_memo: &'a HashMap<DefId, Option<bool>>,
+}
+
+/// What `explore` reads of the interface for one definition (no body: those are `refs`), in the
+/// order it applies them.
+#[derive(Clone)]
+pub struct Edges {
+    /// an item of a derived impl of Clone / Debug, not explored: the local ADT whose note names
+    /// the trait
+    ignored: Option<Option<(DefId, &'static str)>>,
+    /// fields live by the ADT's representation (`repr(C)`, `repr(transparent)`, `repr(simd)`)
+    fields: Vec<FieldKey>,
+    /// definitions it keeps live (a trait's associated types; an associated item's trait, an
+    /// inherent one's type)
+    defs: Vec<DefId>,
+    /// what its signature mentions (`item_refs`)
+    refs: Vec<Ref>,
 }
 
 impl<'a> Dead<'a> {
@@ -1177,8 +1321,30 @@ impl<'a> Dead<'a> {
         if used_like || allocator || test || lint::has_attr(self.prog, def.file, attrs, "lang") { Some(false) } else { None }
     }
 
+    /// `allow_or_lang`, kept or asked.
+    fn allow(&self, d: DefId) -> Option<bool> {
+        if let Some(&a) = self.allow_memo.get(&d) { return a; }
+        let file = self.prog.def(d).file;
+        if let Some(&(f, a)) = self.levels.defs.get(&d) { if f == file { return a; } }
+        if let Some(&(f, a)) = self.new_levels.borrow().defs.get(&d) { if f == file { return a; } }
+        let a = self.allow_or_lang(d);
+        self.new_levels.borrow_mut().defs.insert(d, (file, a));
+        a
+    }
+
     fn own_allow(&self, d: DefId) -> bool {
-        self.propagated && self.allow_or_lang(d) == Some(true)
+        self.propagated && self.allow(d) == Some(true)
+    }
+
+    /// Whether field `k`'s `dead_code` level is `allow` (its attributes and its ADT's scope).
+    fn field_allowed(&self, k: FieldKey) -> bool {
+        let file = self.prog.def(k.0).file;
+        if let Some(&(f, a)) = self.levels.fields.get(&k) { if f == file { return a; } }
+        if let Some(&(f, a)) = self.new_levels.borrow().fields.get(&k) { if f == file { return a; } }
+        let (attrs, _) = field_ast(self.prog, k.0, k.1 as usize, k.2 as usize);
+        let a = lint::level_with(self.prog, k.0, &attrs, &DEAD_CODE) == Level::Allow;
+        self.new_levels.borrow_mut().fields.insert(k, (file, a));
+        a
     }
 
     fn check_def(&mut self, d: DefId) {
@@ -1195,10 +1361,7 @@ impl<'a> Dead<'a> {
                 Ref::Field(k) => {
                     // read in the scope of an allowed / expected item: a field that is allowed too
                     // is not made live by it
-                    if self.propagated {
-                        let (attrs, _) = field_ast(self.prog, k.0, k.1 as usize, k.2 as usize);
-                        if lint::level_with(self.prog, k.0, &attrs, &DEAD_CODE) == Level::Allow { continue; }
-                    }
+                    if self.propagated && self.field_allowed(k) { continue; }
                     self.live_fields.insert(k);
                 }
             }
@@ -1206,14 +1369,40 @@ impl<'a> Dead<'a> {
     }
 
     fn explore(&mut self, w: Work) {
-        let mut id = w.id;
+        let id = w.id;
         self.propagated = w.propagated;
         if !w.own && self.live.insert(id) { self.live_log.push(id); }
         if !self.scanned.insert((id, w.propagated)) { return; }
+        let (base, refs) = (self.base_edges, self.refs);
+        let mut fresh = None;
+        let e: &Edges = match base.get(&id) { Some(e) => e, None => fresh.insert(self.edges(id)) };
+        match e.ignored {
+            // a derived impl of Clone / Debug does not read fields
+            Some(note) => if let Some((a, name)) = note {
+                let v = self.ignored_derived.entry(a).or_default();
+                if !v.iter().any(|x| x == name) { v.push(name.to_string()); }
+            },
+            None => {
+                for &k in &e.fields { self.live_fields.insert(k); }
+                for &d in &e.defs { self.check_def(d); }
+                let body = refs.get(id);
+                if let Some(b) = body {
+                    let file = self.prog.def(id).file;
+                    for (pos, msg, attrs) in &b.notes { lint::emit_in(self.prog, id, attrs, &DEAD_CODE, file, *pos, msg); }
+                }
+                self.apply(&e.refs);
+                if let Some(b) = body { self.apply(&b.refs); }
+            }
+        }
+        if let Some(e) = fresh { self.fresh_edges.insert(id, e); }
+    }
+
+    /// What exploring `id` reads of the interface.
+    fn edges(&self, id: DefId) -> Edges {
         let def = *self.prog.def(id);
+        let mut e = Edges { ignored: self.ignored_impl_item(id), fields: Vec::new(), defs: Vec::new(), refs: Vec::new() };
+        if e.ignored.is_some() { return e; }
         let ast = &self.prog.files[def.file as usize].ast;
-        // a derived impl of Clone / Debug does not read fields
-        if self.should_ignore_impl_item(id) { return; }
         match def.kind {
             DefKind::Struct | DefKind::Union => {
                 // repr(C) and transparent fields, and the fields visible from outside, are live
@@ -1223,24 +1412,25 @@ impl<'a> Dead<'a> {
                 if let Some(adt) = self.tcx.adts.get(&id) {
                     for i in 0..adt.variants[0].fields.len() {
                         let positional = adt.variants[0].shape == 1;
-                        if repr_live || (positional && simd) { self.live_fields.insert((id, 0, i as u32)); }
+                        if repr_live || (positional && simd) { e.fields.push((id, 0, i as u32)); }
                     }
                 }
             }
             DefKind::Trait => {
-                let kids = self.children.get(&id).cloned().unwrap_or_default();
-                for c in kids { if self.prog.def(c).kind == DefKind::AssocTy { self.check_def(c); } }
+                if let Some(kids) = self.children.get(&id) {
+                    e.defs.extend(kids.iter().copied().filter(|&c| self.prog.def(c).kind == DefKind::AssocTy));
+                }
             }
             DefKind::AssocFn | DefKind::AssocConst | DefKind::AssocTy => {
                 if def.parent != NO_DEF {
                     let p = self.prog.def(def.parent);
-                    if p.kind == DefKind::Trait { self.check_def(def.parent); }
+                    if p.kind == DefKind::Trait { e.defs.push(def.parent); }
                     if p.kind == DefKind::Impl {
                         let pa = &self.prog.files[p.file as usize].ast;
                         if let ItemKind::Impl(r) = pa.item(p.item).kind {
                             if pa.row(r).trait_.is_none() {
                                 // an inherent item keeps its type alive
-                                if let Some(TyKind::Adt(a, ..)) = self.tcx.impl_self.get(&def.parent).map(|t| *self.tcx.tys.kind(*t)) { self.check_def(a); }
+                                if let Some(TyKind::Adt(a, ..)) = self.tcx.impl_self(self.prog, def.parent).map(|t| *self.tcx.tys.kind(t)) { e.defs.push(a); }
                             }
                         }
                     }
@@ -1248,33 +1438,25 @@ impl<'a> Dead<'a> {
             }
             _ => {}
         }
-        let _ = &mut id;
-        let mut refs = item_refs(self.prog, id);
-        if let Some(b) = self.refs.get(&id) {
-            refs.extend_from_slice(&b.refs);
-            for (pos, msg, attrs) in &b.notes {
-                lint::emit_in(self.prog, id, attrs, &DEAD_CODE, def.file, *pos, msg);
-            }
-        }
-        self.apply(&refs);
+        e.refs = item_refs(self.prog, id);
+        e
     }
 
-    fn should_ignore_impl_item(&mut self, d: DefId) -> bool {
+    /// An item of a derived impl of Clone / Debug (its field reads are ignored): Some, with the
+    /// local ADT and the trait the note names.
+    fn ignored_impl_item(&self, d: DefId) -> Option<Option<(DefId, &'static str)>> {
         let def = self.prog.def(d);
-        if !matches!(def.kind, DefKind::AssocFn | DefKind::AssocConst | DefKind::AssocTy) || def.parent == NO_DEF { return false; }
+        if !matches!(def.kind, DefKind::AssocFn | DefKind::AssocConst | DefKind::AssocTy) || def.parent == NO_DEF { return None; }
         let imp = self.prog.def(def.parent);
-        if imp.kind != DefKind::Impl { return false; }
-        if !lint::is_automatically_derived(self.prog, def.parent) { return false; }
-        let Some(&t) = self.tcx.impl_trait.get(&def.parent) else { return false };
-        let name = self.prog.name(t);
-        if !(matches!(name, "Clone" | "Debug") && !self.local(t)) { return false; }
-        if let Some(TyKind::Adt(a, ..)) = self.tcx.impl_self.get(&def.parent).map(|t| *self.tcx.tys.kind(*t)) {
-            if self.local(a) {
-                let e = self.ignored_derived.entry(a).or_default();
-                if !e.iter().any(|x| x == name) { e.push(name.to_string()); }
-            }
+        if imp.kind != DefKind::Impl { return None; }
+        if !lint::is_automatically_derived(self.prog, def.parent) { return None; }
+        let t = self.tcx.impl_trait(self.prog, def.parent)?;
+        let name = match self.prog.name(t) { "Clone" => "Clone", "Debug" => "Debug", _ => return None };
+        if self.local(t) { return None; }
+        match self.tcx.impl_self(self.prog, def.parent).map(|t| *self.tcx.tys.kind(t)) {
+            Some(TyKind::Adt(a, ..)) if self.local(a) => Some(Some((a, name))),
+            _ => Some(None),
         }
-        true
     }
 
     fn mark_live_symbols(&mut self) {
@@ -1283,7 +1465,7 @@ impl<'a> Dead<'a> {
 
     fn trait_item_of(&self, d: DefId) -> Option<DefId> {
         let def = self.prog.def(d);
-        let t = *self.tcx.impl_trait.get(&def.parent)?;
+        let t = self.tcx.impl_trait(self.prog, def.parent)?;
         let tn = self.prog.def(t);
         self.children.get(&t)?.iter().copied().find(|&c| {
             let cd = self.prog.def(c);
@@ -1296,11 +1478,11 @@ impl<'a> Dead<'a> {
     fn impl_keys(&self, d: DefId) -> [Option<DefId>; 2] {
         let def = self.prog.def(d);
         let (impl_block, trait_def) = if def.kind == DefKind::Impl {
-            (d, self.tcx.impl_trait.get(&d).copied())
+            (d, self.tcx.impl_trait(self.prog, d))
         } else {
             (def.parent, self.trait_item_of(d))
         };
-        let adt = match self.tcx.impl_self.get(&impl_block).map(|t| *self.tcx.tys.kind(*t)) {
+        let adt = match self.tcx.impl_self(self.prog, impl_block).map(|t| *self.tcx.tys.kind(t)) {
             Some(TyKind::Adt(a, ..)) => Some(a),
             _ => None,
         };
@@ -1379,8 +1561,11 @@ impl PartTimes {
         }
     }
     pub(crate) fn report(&self, crates: usize) {
+        // (RELAX_CHECK_TIMES=ms: every part, in milliseconds)
+        let all = std::env::var_os("RELAX_CHECK_TIMES").as_deref() == Some("ms".as_ref());
         for &(part, dt) in &self.parts {
-            if dt.as_millis() >= 50 { eprintln!("relax check: {} {} {:.2} s ({} crates)", self.pass, part, dt.as_secs_f64(), crates); }
+            if all { eprintln!("relax check: step {} {} {:.3} ms ({} crates)", self.pass, part, dt.as_secs_f64() * 1e3, crates); }
+            else if dt.as_millis() >= 50 { eprintln!("relax check: {} {} {:.2} s ({} crates)", self.pass, part, dt.as_secs_f64(), crates); }
         }
     }
 }
@@ -1414,14 +1599,150 @@ pub struct CrateItems<'p> {
 /// `layout_of` and `is_copy_raw` queries instead of rebuilding their answers per item.
 /// `late`: whether the late lints run, asked (once) when what is reachable is computed.
 pub fn finish(prog: &Program, tcx: &Tcx, own: &[bool], root: u32, late: impl FnOnce() -> bool, erroneous: &[usize], replayed: &[bool]) -> Vec<Deferred> {
-    if !lint::enabled() { late(); return Vec::new(); }
+    finish_with(prog, tcx, own, root, late, erroneous, replayed, None, &HashMap::new())
+}
+
+/// What `finish` computed of one checked crate from its interface alone, kept by a resident
+/// check: after an edit of bodies alone a crate marks from it (reading only the bodies'
+/// references), and the interface's late lints run again only on the files that changed.
+/// The `dead_code` levels the marking asked (`Dead::allow`, `Dead::field_allowed`), each with the
+/// file version of the definition it was asked of: an edit's new version asks again.
+#[derive(Default)]
+struct Levels {
+    defs: FxMap<DefId, (u32, Option<bool>)>,
+    fields: FxMap<FieldKey, (u32, bool)>,
+}
+
+impl Levels {
+    fn extend(&mut self, more: Levels) {
+        self.defs.extend(more.defs);
+        self.fields.extend(more.fields);
+    }
+}
+
+pub struct DeadBase {
+    /// the crate's definitions (`CrateItems::defs`) and their children, its modules and its
+    /// imports (by index)
+    defs: Vec<DefId>,
+    mods: Vec<u32>,
+    imports: Vec<usize>,
+    children: HashMap<DefId, Vec<DefId>>,
+    reach: Reach,
+    seeds: Seeds,
+    allow: HashMap<DefId, Option<bool>>,
+    edges: FxMap<DefId, Edges>,
+    levels: Levels,
+    /// (what `holds` compares) the crate's items by file (its first version): the version seen
+    /// and the items, sorted; and the program's module and import counts
+    items: HashMap<u32, (u32, Vec<DefId>)>,
+    counts: (usize, usize),
+    /// the interface's late lints (missing_copy_implementations, variant_size_differences,
+    /// async_fn_in_trait, unnameable_types) by the file they report in: the reports and the
+    /// expectations they met
+    late: HashMap<u32, LateFile>,
+    /// the import lint's reading of each file (lint_imports.rs `written_cached`)
+    written: HashMap<u32, crate::lint_imports::FileWritten>,
+}
+
+type LateFile = (Vec<lint::Reported>, Vec<lint::AttrKey>);
+
+/// The dead code worklist's seeds of a crate, and its items (`late_lints`).
+#[derive(Clone)]
+struct Seeds {
+    executable: bool,
+    worklist: Vec<Work>,
+    deferred: Vec<Work>,
+    unsolved: Vec<DefId>,
+    all: Vec<DefId>,
+}
+
+/// What a crate's late lints made for its `DeadBase`.
+enum Run {
+    /// a new one (no base was given)
+    Built { seeds: Seeds, allow: HashMap<DefId, Option<bool>>, edges: FxMap<DefId, Edges>, levels: Levels, late: HashMap<u32, LateFile> },
+    /// the given one's late lint reports now, and what this run explored that it did not keep
+    Kept { edges: FxMap<DefId, Edges>, levels: Levels, late: HashMap<u32, LateFile> },
+}
+
+fn item_kind(k: DefKind) -> bool {
+    matches!(k, DefKind::Mod | DefKind::Fn | DefKind::Struct | DefKind::Union | DefKind::Enum | DefKind::Const | DefKind::Static | DefKind::Trait | DefKind::Impl
+        | DefKind::TypeAlias | DefKind::AssocFn | DefKind::AssocConst | DefKind::AssocTy | DefKind::ForeignFn | DefKind::ForeignStatic | DefKind::ForeignTy)
+}
+
+impl DeadBase {
+    /// The crate's items in file `f`, sorted.
+    fn items_in(prog: &Program, krate: u32, f: u32) -> Vec<DefId> {
+        let mut v: Vec<DefId> = prog.defs_in_file(f).iter().map(|&d| DefId(d)).filter(|&d| {
+            let def = prog.def(d);
+            def.krate == krate && def.file == f && item_kind(def.kind) && prog.is_live_def(d)
+        }).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    fn build(prog: &Program, c: &CrateItems<'_>, children: HashMap<DefId, Vec<DefId>>, reach: Reach, run: Run, written: HashMap<u32, crate::lint_imports::FileWritten>) -> Option<DeadBase> {
+        let Run::Built { seeds, allow, edges, levels, late } = run else { return None };
+        let files: HashSet<u32> = c.defs.iter().filter(|&&d| prog.is_live_def(d)).map(|&d| prog.def(d).file).collect();
+        let items = files.into_iter().map(|f| (prog.first_version(f), (f, Self::items_in(prog, c.krate, f)))).collect();
+        let imports = prog.imports_iter().enumerate().filter(|(_, im)| prog.mods[im.module as usize].krate == c.krate).map(|(i, _)| i).collect();
+        Some(DeadBase { defs: c.defs.clone(), mods: c.mods.clone(), imports, children, reach, seeds, allow, edges, levels, items, counts: (prog.mods.len(), prog.imports.len()), late, written })
+    }
+
+    /// Whether the crate still has the items this base was built on: each file an edit made a
+    /// new version of holds the same items, and no module or import was added. The versions seen
+    /// are brought up to date.
+    fn holds(&mut self, prog: &Program, krate: u32) -> bool {
+        if self.counts != (prog.mods.len(), prog.imports.len()) { return false; }
+        let current = prog.current_versions();
+        for (boot, (seen, items)) in self.items.iter_mut() {
+            let now = current.get(boot).copied().unwrap_or(*boot);
+            if now == *seen { continue; }
+            if Self::items_in(prog, krate, now) != *items { return false; }
+            *seen = now;
+        }
+        true
+    }
+}
+
+/// `finish`, keeping each checked crate's `DeadBase` in `bases` (None: none is kept). A crate
+/// whose base is given (the caller knows its interface has not changed since; only bodies were
+/// edited) runs from it while it `holds`; every other checked crate whose late lints run gets a
+/// new one. `stored`: by crate, the stored references of the owners whose facts were not
+/// published (`StoredView`): an owner's references published before its body's would have been
+/// (an item check's) go first.
+pub fn finish_with(prog: &Program, tcx: &Tcx, own: &[bool], root: u32, late: impl FnOnce() -> bool, erroneous: &[usize], replayed: &[bool], bases: Option<&mut HashMap<u32, DeadBase>>, stored: &HashMap<u32, StoredView<'_>>) -> Vec<Deferred> {
+    let keep = bases.is_some();
+    let mut none = HashMap::new();
+    let bases = bases.unwrap_or(&mut none);
+    if !lint::enabled() { late(); bases.clear(); return Vec::new(); }
     let mut pt = PartTimes::new("lint_dead::finish");
     let refs = BODY_REFS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
     let mut traits = crate::lint_imports::take_method_traits();
-    let mut children: HashMap<DefId, Vec<DefId>> = HashMap::new();
-    let mut crates = crate_items(prog, own, erroneous, Some(&mut children));
+    // (a check of no crate: nothing to scan)
+    if !own.iter().any(|&o| o) { late(); return Vec::new(); }
+    let joined: FxMap<DefId, BodyInfo> = if stored.is_empty() { FxMap::default() } else {
+        let view = Refs { prog, fresh: &refs, stored, joined: &FxMap::default() };
+        refs.iter().filter_map(|(&id, f)| {
+            let s = view.stored_of(id)?;
+            let mut j = f.clone();
+            j.refs.extend_from_slice(&s.refs);
+            Some((id, j))
+        }).collect()
+    };
+    pt.mark("take");
+    bases.retain(|&k, b| own.get(k as usize).copied().unwrap_or(false) && b.holds(prog, k));
+    pt.mark("holds");
+    let kept: Vec<bool> = (0..prog.crates.len() as u32).map(|k| bases.contains_key(&k)).collect();
+    let mut children: Vec<HashMap<DefId, Vec<DefId>>> = Vec::new();
+    // (every checked crate kept: their items are the bases', no scan of the program's tables)
+    let all_kept = (0..own.len()).all(|k| !own[k] || kept[k]);
+    let mut crates = if all_kept { kept_items(prog, own, erroneous, bases, &mut children) } else { crate_items(prog, own, erroneous, Some(&mut children), &kept) };
     let split = (crate::preload::jobs() / crates.len().max(1)).max(1);
-    for c in &mut crates { c.split = split; }
+    for c in &mut crates {
+        c.split = split;
+        if let Some(b) = bases.get(&c.krate).filter(|_| !all_kept) { c.defs = b.defs.clone(); }
+    }
     pt.mark("children");
     // the crates on the pool, the biggest first
     let traits: Vec<HashSet<DefId>> = crates.iter().map(|c| traits.remove(&c.krate).unwrap_or_default()).collect();
@@ -1431,23 +1752,49 @@ pub fn finish(prog: &Program, tcx: &Tcx, own: &[bool], root: u32, late: impl FnO
     // later items/lints; fresh per-item tables could report the same cycle again.
     let lay = crate::layout::Layouts::new();
     let copy_memo = crate::conc::MemoMap::default();
-    let reaches = crate::lint::par_each(&order, |&i| Reach::compute(prog, tcx, &crates[i]));
+    let mut reaches = crate::lint::par_each(&order, |&i| (!kept[crates[i].krate as usize]).then(|| Reach::compute(prog, tcx, &crates[i])));
     pt.mark("Reach::compute");
     let late = late();
-    let ordered: Vec<(usize, &Reach)> = order.iter().copied().zip(&reaches).collect();
+    let ordered: Vec<(usize, Option<&Reach>)> = order.iter().copied().zip(reaches.iter().map(Option::as_ref)).collect();
+    // (each crate's import lint reading, kept: its task alone takes it)
+    let written: Vec<Mutex<HashMap<u32, crate::lint_imports::FileWritten>>> = crates.iter()
+        .map(|c| Mutex::new(bases.get_mut(&c.krate).map(|b| std::mem::take(&mut b.written)).unwrap_or_default())).collect();
+    let (shared, children_ref, written_ref) = (&*bases, &children, &written);
     let parts = crate::lint::par_each(&ordered, |&(i, reach)| {
         let mut pt = PartTimes::new("lint_dead::finish");
         let c = &crates[i];
+        let base = shared.get(&c.krate);
+        let reach = reach.or(base.map(|b| &b.reach)).expect("a crate's reach: computed or kept");
+        let children = base.map_or(&children_ref[i], |b| &b.children);
         let judge = if replayed.get(c.krate as usize).copied().unwrap_or(false) { Judge::Defer } else { Judge::Report };
-        let candidates = finish_crate(&CrateCx { prog, tcx, c, root, refs: &refs, children: &children, lay: &lay, copy_memo: &copy_memo }, reach, &traits[i], late, judge, &mut pt);
-        (pt, (judge == Judge::Defer && !candidates.is_empty()).then_some((i, candidates)))
+        let mut wc = written_ref[i].lock().unwrap_or_else(|e| e.into_inner());
+        let (candidates, run) = finish_crate(&CrateCx { prog, tcx, c, root, refs: Refs { prog, fresh: &refs, stored, joined: &joined }, children, lay: &lay, copy_memo: &copy_memo }, reach, &traits[i], late, judge, base, keep.then_some(&mut *wc), &mut pt);
+        (pt, (judge == Judge::Defer && !candidates.is_empty()).then_some((i, candidates)), run)
     });
     let mut deferred = Vec::new();
-    for (p, d) in parts {
+    let mut written: Vec<Option<HashMap<u32, crate::lint_imports::FileWritten>>> = written.into_iter().map(|w| Some(w.into_inner().unwrap_or_else(|e| e.into_inner()))).collect();
+    for ((p, d, run), (at, &i)) in parts.into_iter().zip(order.iter().enumerate()) {
         pt.add(p);
         if let Some((i, candidates)) = d { deferred.push(Deferred { krate: crates[i].krate, traits: traits[i].clone(), candidates }); }
+        let k = crates[i].krate;
+        let w = written[i].take().unwrap_or_default();
+        match run {
+            // (a kept base stands: without late lints, nothing else changed)
+            Some(Run::Kept { edges, levels, late }) => if let Some(b) = bases.get_mut(&k) { b.edges.extend(edges); b.levels.extend(levels); b.late = late; b.written = w; },
+            None => if let Some(b) = bases.get_mut(&k) { b.written = w; },
+            Some(run) => if keep {
+                let reach = reaches[at].take().expect("a new base's reach");
+                if let Some(b) = DeadBase::build(prog, &crates[i], std::mem::take(&mut children[i]), reach, run, w) { bases.insert(k, b); }
+            },
+        }
     }
-    pt.report(crates.len());
+    pt.mark("crates (wall)");
+    drop(refs);
+    pt.mark("drop");
+    let n = crates.len();
+    drop((copy_memo, lay, crates, children));
+    pt.mark("memos");
+    pt.report(n);
     deferred.sort_unstable_by_key(|d| d.krate);
     deferred
 }
@@ -1472,7 +1819,7 @@ pub fn finish_imports(prog: &Program, tcx: &Tcx, deferred: Vec<Deferred>, errone
     for d in &deferred { own[d.krate as usize] = true; }
     let mut cleared = Vec::new();
     // (both in crate order)
-    for (c, d) in crate_items(prog, &own, erroneous, None).iter().zip(deferred) {
+    for (c, d) in crate_items(prog, &own, erroneous, None, &[]).iter().zip(deferred) {
         let mut traits = d.traits;
         traits.extend(more.remove(&c.krate).unwrap_or_default());
         let reach = Reach::compute(prog, tcx, c);
@@ -1483,8 +1830,9 @@ pub fn finish_imports(prog: &Program, tcx: &Tcx, deferred: Vec<Deferred>, errone
 }
 
 /// The items of each crate `own` names, in crate order, with its imports and the ones still open
-/// (`erroneous` besides); `children`: each of their definitions', filled when given.
-fn crate_items<'p>(prog: &'p Program, own: &[bool], erroneous: &[usize], mut children: Option<&mut HashMap<DefId, Vec<DefId>>>) -> Vec<CrateItems<'p>> {
+/// (`erroneous` besides); `children`: each crate's definitions' (by its place in the list), filled
+/// when given. The `kept` crates' definitions are not gathered (a `DeadBase` has them).
+fn crate_items<'p>(prog: &'p Program, own: &[bool], erroneous: &[usize], mut children: Option<&mut Vec<HashMap<DefId, Vec<DefId>>>>, kept: &[bool]) -> Vec<CrateItems<'p>> {
     let n = prog.crates.len();
     let is_own = |k: u32| own.get(k as usize).copied().unwrap_or(false);
     let mut crates: Vec<CrateItems> = (0..n as u32).filter(|&k| is_own(k)).map(|k| {
@@ -1494,17 +1842,22 @@ fn crate_items<'p>(prog: &'p Program, own: &[bool], erroneous: &[usize], mut chi
     }).collect();
     let mut slot = vec![usize::MAX; n];
     for (i, c) in crates.iter().enumerate() { slot[c.krate as usize] = i; }
-    for i in 0..prog.defs.len() {
-        let def = &prog.defs[i];
-        // (a definition's parent is in its crate: only the checked crates' are asked)
-        if !is_own(def.krate) { continue; }
-        if let Some(ch) = children.as_deref_mut() {
-            if def.parent != NO_DEF { ch.entry(def.parent).or_default().push(DefId(i as u32)); }
+    if let Some(ch) = children.as_deref_mut() { ch.clear(); ch.resize_with(crates.len(), HashMap::new); }
+    let gather = |k: u32| is_own(k) && !kept.get(k as usize).copied().unwrap_or(false);
+    if (0..n as u32).any(gather) {
+        for i in 0..prog.defs.len() {
+            let def = &prog.defs[i];
+            // (a definition's parent is in its crate: only the checked crates' are asked)
+            if !gather(def.krate) || !prog.is_live_def(DefId(i as u32)) { continue; }
+            let at = slot[def.krate as usize];
+            if let Some(ch) = children.as_deref_mut() {
+                if def.parent != NO_DEF { ch[at].entry(def.parent).or_default().push(DefId(i as u32)); }
+            }
+            crates[at].defs.push(DefId(i as u32));
         }
-        crates[slot[def.krate as usize]].defs.push(DefId(i as u32));
     }
     for (m, md) in prog.mods.iter().enumerate() {
-        if is_own(md.krate) { crates[slot[md.krate as usize]].mods.push(m as u32); }
+        if is_own(md.krate) && prog.is_live_mod(m as u32) { crates[slot[md.krate as usize]].mods.push(m as u32); }
     }
     let open: HashSet<usize> = prog.open_reportable_imports(0).into_iter().chain(erroneous.iter().copied()).collect();
     for (i, im) in prog.imports_iter().enumerate() {
@@ -1517,6 +1870,26 @@ fn crate_items<'p>(prog: &'p Program, own: &[bool], erroneous: &[usize], mut chi
     crates
 }
 
+/// `crate_items` of the crates `own` names, every one with a `DeadBase` in `bases`: their
+/// definitions, modules and imports are the bases' (`holds`: none was added), the open ones
+/// asked among each crate's own; `children` one (empty) map per crate.
+fn kept_items<'p>(prog: &'p Program, own: &[bool], erroneous: &[usize], bases: &HashMap<u32, DeadBase>, children: &mut Vec<HashMap<DefId, Vec<DefId>>>) -> Vec<CrateItems<'p>> {
+    let n = prog.crates.len();
+    let mut crates = Vec::new();
+    for k in (0..n as u32).filter(|&k| own.get(k as usize).copied().unwrap_or(false)) {
+        let Some(b) = bases.get(&k) else { continue };
+        let mut mine = vec![false; n];
+        mine[k as usize] = true;
+        let open: HashSet<usize> = prog.open_reportable_among(&b.imports).into_iter().chain(erroneous.iter().copied()).collect();
+        let imports = b.imports.iter().map(|&i| &prog.imports[i]).collect();
+        let unresolved = b.imports.iter().filter(|i| open.contains(i)).map(|&i| &prog.imports[i]).collect();
+        crates.push(CrateItems { krate: k, own: mine, defs: b.defs.clone(), mods: b.mods.clone(), imports, unresolved, split: 1 });
+    }
+    children.clear();
+    children.resize_with(crates.len(), HashMap::new);
+    crates
+}
+
 /// One checked crate's lint context; `finish` owns its layout and Copy memos so crate workers
 /// reuse answers as rustc's `layout_of` and `is_copy_raw` queries do.
 struct CrateCx<'a> {
@@ -1524,7 +1897,7 @@ struct CrateCx<'a> {
     tcx: &'a Tcx,
     c: &'a CrateItems<'a>,
     root: u32,
-    refs: &'a HashMap<DefId, BodyInfo>,
+    refs: Refs<'a>,
     children: &'a HashMap<DefId, Vec<DefId>>,
     /// `finish`'s `layout_of` memo, shared by the three ADT layout lints to reuse layouts.
     lay: &'a crate::layout::Layouts,
@@ -1533,30 +1906,34 @@ struct CrateCx<'a> {
 }
 
 /// One checked crate's dead code and reachability lints (`late`), and its unused imports as
-/// `judge` says: the candidates judged.
-fn finish_crate(cx: &CrateCx<'_>, reach: &Reach, traits: &HashSet<DefId>, late: bool, judge: Judge, pt: &mut PartTimes) -> Vec<String> {
+/// `judge` says: the candidates judged, and what the late lints made for its `DeadBase` (`base`:
+/// the one they run from).
+fn finish_crate<'w>(cx: &CrateCx<'w>, reach: &Reach, traits: &HashSet<DefId>, late: bool, judge: Judge, base: Option<&DeadBase>, kept: Option<&'w mut HashMap<u32, crate::lint_imports::FileWritten>>, pt: &mut PartTimes) -> (Vec<String>, Option<Run>) {
     let CrateCx { prog, tcx, c, .. } = *cx;
     // what the import lint reads of the text alone (the scopes and the names written in them) on
-    // the pool beside the late lints; its judgement, which reads the recorded import uses, after
-    let written = crate::pool::scope(|sc| {
-        let written = sc.spawn(|| crate::lint_imports::written(prog, c));
-        if late { late_lints(cx, reach, pt); }
-        written.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
+    // the pool beside the late lints (`kept`: its files' parts kept there); its judgement, which
+    // reads the recorded import uses, after
+    let keep = kept.is_some();
+    let (written, run) = crate::pool::scope(|sc| {
+        let written = sc.spawn(move || match kept {
+            Some(w) => crate::lint_imports::written_cached(prog, c, w),
+            None => crate::lint_imports::written(prog, c),
+        });
+        let run = if late { Some(late_lints(cx, reach, base, keep, pt)) } else { None };
+        (written.join().unwrap_or_else(|p| std::panic::resume_unwind(p)), run)
     });
     let candidates = written.map_or_else(Vec::new, |w| crate::lint_imports::check(prog, tcx, c, reach, traits, judge, w));
     pt.mark("lint_imports::check");
-    candidates
+    (candidates, run)
 }
 
-/// misc_checking_3 of one checked crate: dead code, then the late lints of its items.
-/// The ADT lints share `finish`'s memos through `cx`, reusing rustc's `layout_of`/`is_copy_raw` answers.
-fn late_lints(cx: &CrateCx<'_>, reach: &Reach, pt: &mut PartTimes) {
-    let CrateCx { prog, tcx, c, root, refs, children, lay, copy_memo } = *cx;
-    let own = &c.own[..];
-    let mut s = Dead { prog, tcx, own, refs, live: HashSet::new(), live_log: Vec::new(), live_fields: HashSet::new(), worklist: Vec::new(), scanned: HashSet::new(), propagated: false, ignored_derived: HashMap::new(), children };
-    // seeds
+/// The dead code worklist's seeds of a crate, and the `allow_or_lang` of its items.
+fn seeds(s: &Dead<'_>, cx: &CrateCx<'_>, reach: &Reach) -> (Seeds, HashMap<DefId, Option<bool>>) {
+    let CrateCx { prog, c, root, .. } = *cx;
+    let mut worklist: Vec<Work> = Vec::new();
     let mut deferred: Vec<Work> = Vec::new();
     let mut unsolved: Vec<DefId> = Vec::new();
+    let mut allows: HashMap<DefId, Option<bool>> = HashMap::new();
     // rustc_passes dead.rs create_and_seed_worklist: a binary's `main` is live. Cargo checks each
     // target as a crate of its own, so every binary of the check seeds its entry: a package's
     // `src/bin/*.rs` and `[[bin]]` targets beside the one the check is rooted at. A binary built
@@ -1567,13 +1944,13 @@ fn late_lints(cx: &CrateCx<'_>, reach: &Reach, pt: &mut PartTimes) {
     let executable = if c.krate == root { is_executable(prog, root) } else { ci.is_bin && is_executable(prog, c.krate) };
     if executable {
         if let Some(m) = prog.lookup_in_container(prog.mods[ci.root_mod as usize].def, main, false) {
-            if prog.def(m).kind == DefKind::Fn { s.worklist.push(Work { id: m, propagated: false, own: false }); }
+            if prog.def(m).kind == DefKind::Fn { worklist.push(Work { id: m, propagated: false, own: false }); }
         }
     }
     // dead.rs: a `global_asm!` is live (DefKind::GlobalAsm seeds the worklist), and so is what
     // its operands name: a `sym` operand's fn or static, a `const` operand's constants
     for &(file, iid, module) in &prog.global_asms {
-        if prog.mods[module as usize].krate != c.krate { continue; }
+        if prog.mods[module as usize].krate != c.krate || !prog.is_current_version(file) || !prog.is_live_mod(module) { continue; }
         let ast = &prog.files[file as usize].ast;
         let ItemKind::Mac(m) = &ast.item(iid).kind else { continue };
         let m = ast.row(*m);
@@ -1584,50 +1961,49 @@ fn late_lints(cx: &CrateCx<'_>, reach: &Reach, pt: &mut PartTimes) {
             if let Some(x) = op.input.get() { w.const_expr(x); }
         }
         for r in w.out {
-            if let Ref::Use(d) = r { s.worklist.push(Work { id: d, propagated: false, own: false }); }
+            if let Ref::Use(d) = r { worklist.push(Work { id: d, propagated: false, own: false }); }
         }
     }
     for &d in reach.defs.iter() {
         if s.local(d) { deferred.push(Work { id: d, propagated: false, own: false }); }
     }
-    let item_kinds = |k: DefKind| matches!(k, DefKind::Mod | DefKind::Fn | DefKind::Struct | DefKind::Union | DefKind::Enum | DefKind::Const | DefKind::Static | DefKind::Trait | DefKind::Impl
-        | DefKind::TypeAlias | DefKind::AssocFn | DefKind::AssocConst | DefKind::AssocTy | DefKind::ForeignFn | DefKind::ForeignStatic | DefKind::ForeignTy);
-    let all: Vec<DefId> = c.defs.iter().copied().filter(|&d| item_kinds(prog.def(d).kind)).collect();
+    let all: Vec<DefId> = c.defs.iter().copied().filter(|&d| item_kind(prog.def(d).kind)).collect();
+    let mut allow_of = |d: DefId| *allows.entry(d).or_insert_with(|| s.allow_or_lang(d));
     for &d in &all {
         let def = prog.def(d);
         if def.kind == DefKind::Mod && def.parent == NO_DEF { continue; }
-        let allow = s.allow_or_lang(d);
+        let allow = allow_of(d);
         if let Some(a) = allow {
             let w = Work { id: d, propagated: a, own: a };
-            if a { deferred.push(w) } else { s.worklist.push(w) }
+            if a { deferred.push(w) } else { worklist.push(w) }
         }
         match def.kind {
             DefKind::Enum => {
                 if let Some(a) = allow {
                     for &v in &prog.variants[def.sub as usize] {
                         let w = Work { id: v, propagated: a, own: a };
-                        if a { deferred.push(w) } else { s.worklist.push(w) }
+                        if a { deferred.push(w) } else { worklist.push(w) }
                     }
                 }
             }
             DefKind::AssocFn | DefKind::AssocConst | DefKind::AssocTy => {
-                if allow.is_none() && def.parent != NO_DEF && prog.def(def.parent).kind == DefKind::Impl && s.tcx.impl_trait.get(&def.parent).is_some() {
+                if allow.is_none() && def.parent != NO_DEF && prog.def(def.parent).kind == DefKind::Impl && s.tcx.impl_trait(s.prog, def.parent).is_some() {
                     if let Some(t) = s.trait_item_of(d).filter(|&t| s.local(t)) {
-                        if let Some(a) = s.allow_or_lang(t) {
+                        if let Some(a) = allow_of(t) {
                             let w = Work { id: d, propagated: a, own: a };
-                            if a { deferred.push(w) } else { s.worklist.push(w) }
+                            if a { deferred.push(w) } else { worklist.push(w) }
                         }
                     }
                     unsolved.push(d);
                 }
             }
             DefKind::Impl => {
-                if allow.is_none() && s.tcx.impl_trait.get(&d).is_some() {
-                    if let Some(&t) = s.tcx.impl_trait.get(&d) {
+                if allow.is_none() && s.tcx.impl_trait(s.prog, d).is_some() {
+                    if let Some(t) = s.tcx.impl_trait(s.prog, d) {
                         if s.local(t) {
-                            if let Some(a) = s.allow_or_lang(t) {
+                            if let Some(a) = allow_of(t) {
                                 let w = Work { id: d, propagated: a, own: a };
-                                if a { deferred.push(w) } else { s.worklist.push(w) }
+                                if a { deferred.push(w) } else { worklist.push(w) }
                             }
                         }
                     }
@@ -1635,33 +2011,101 @@ fn late_lints(cx: &CrateCx<'_>, reach: &Reach, pt: &mut PartTimes) {
                 }
             }
             DefKind::Const => {
-                if prog.name(d) == "_" { s.worklist.push(Work { id: d, propagated: false, own: false }); }
+                if prog.name(d) == "_" { worklist.push(Work { id: d, propagated: false, own: false }); }
             }
             _ => {}
         }
     }
+    (Seeds { executable, worklist, deferred, unsolved, all }, allows)
+}
+
+/// misc_checking_3 of one checked crate: dead code, then the late lints of its items; from
+/// `base` when given. The ADT lints share `finish`'s memos through `cx`, reusing rustc's
+/// `layout_of`/`is_copy_raw` answers.
+fn late_lints(cx: &CrateCx<'_>, reach: &Reach, base: Option<&DeadBase>, keep: bool, pt: &mut PartTimes) -> Run {
+    let CrateCx { prog, tcx, c, refs, children, .. } = *cx;
+    let own = &c.own[..];
+    let (no_edges, no_allow, no_levels) = (FxMap::default(), HashMap::new(), Levels::default());
+    let mut s = Dead { prog, tcx, own, refs, live: FxSet::default(), live_log: Vec::new(), live_fields: FxSet::default(), worklist: Vec::new(), scanned: FxSet::default(), propagated: false, ignored_derived: HashMap::new(), children,
+        base_edges: base.map_or(&no_edges, |b| &b.edges), fresh_edges: FxMap::default(), levels: base.map_or(&no_levels, |b| &b.levels), new_levels: Default::default(), allow_memo: base.map_or(&no_allow, |b| &b.allow) };
+    let (seeds, allow) = match base {
+        Some(b) => (b.seeds.clone(), HashMap::new()),
+        None => seeds(&s, cx, reach),
+    };
     pt.mark("seeds");
+    let mut unsolved = seeds.unsolved.clone();
+    s.worklist.extend_from_slice(&seeds.worklist);
     s.mark_with_unsolved(&mut unsolved);
     pt.mark("mark 1");
-    let pre_live = s.live.clone();
-    let pre_derived = s.ignored_derived.clone();
-    s.worklist.extend(deferred);
+    let pre_live = if seeds.executable { s.live.clone() } else { FxSet::default() };
+    s.worklist.extend_from_slice(&seeds.deferred);
     s.mark_with_unsolved(&mut unsolved);
     pt.mark("mark 2");
-    let _ = pre_derived;
     // report
     let rep = Reporter { s: &s, reach };
-    if executable { rep.run(&DEAD_CODE_PUB_IN_BINARY, &pre_live, true, &all); }
-    rep.run(&DEAD_CODE, &s.live, false, &all);
+    if seeds.executable { rep.run(&DEAD_CODE_PUB_IN_BINARY, &pre_live, true, &seeds.all); }
+    rep.run(&DEAD_CODE, &s.live, false, &seeds.all);
     pt.mark("report");
-    crate::lint_late::missing_copy_implementations(prog, tcx, &c.defs, reach, lay, copy_memo);
-    pt.mark("missing_copy_implementations");
-    crate::lint_late::variant_size_differences(prog, tcx, &c.defs, lay);
-    pt.mark("variant_size_differences");
-    crate::lint_late::async_fn_in_trait(prog, &c.defs, reach);
-    pt.mark("async_fn_in_trait");
-    unnameable_types(prog, own, reach);
-    pt.mark("unnameable_types");
+    let late = if keep { late_interface_lints(cx, reach, base) } else {
+        let CrateCx { lay, copy_memo, .. } = *cx;
+        crate::lint_late::missing_copy_implementations(prog, tcx, &c.defs, reach, lay, copy_memo);
+        crate::lint_late::variant_size_differences(prog, tcx, &c.defs, lay);
+        crate::lint_late::async_fn_in_trait(prog, &c.defs, reach);
+        unnameable_types(prog, own, reach, None);
+        HashMap::new()
+    };
+    pt.mark("interface late lints");
+    let edges = std::mem::take(&mut s.fresh_edges);
+    let levels = s.new_levels.take();
+    match base {
+        Some(_) => Run::Kept { edges, levels, late },
+        None => Run::Built { seeds, allow, edges, levels, late },
+    }
+}
+
+/// The interface's late lints of a crate (missing_copy_implementations, variant_size_differences,
+/// async_fn_in_trait, unnameable_types), reported, and kept by the file each report is in. From
+/// `base`: only the files it keeps none of (the versions a body edit made) or whose kept met
+/// expectations are keyed in a replaced file version run, unless one of their reports is in
+/// another file.
+fn late_interface_lints(cx: &CrateCx<'_>, reach: &Reach, base: Option<&DeadBase>) -> HashMap<u32, LateFile> {
+    let CrateCx { prog, tcx, c, lay, copy_memo, .. } = *cx;
+    let run = |defs: &[DefId], files: Option<&HashSet<u32>>| lint::capture_scoped(|| {
+        crate::lint_late::missing_copy_implementations(prog, tcx, defs, reach, lay, copy_memo);
+        crate::lint_late::variant_size_differences(prog, tcx, defs, lay);
+        crate::lint_late::async_fn_in_trait(prog, defs, reach);
+        unnameable_types(prog, &c.own, reach, files);
+    });
+    let current: HashSet<u32> = c.defs.iter().filter(|&&d| prog.is_live_def(d)).map(|&d| prog.def(d).file).collect();
+    let keep = |by: &mut HashMap<u32, LateFile>, files: &HashSet<u32>, reported: Vec<lint::Reported>, fulfilled: Vec<(lint::AttrKey, u32)>| {
+        for &f in files { by.entry(f).or_default(); }
+        for r in reported { by.entry(r.at.0).or_default().0.push(r); }
+        for (k, f) in fulfilled { by.entry(f).or_default().1.push(k); }
+    };
+    let mut by: HashMap<u32, LateFile> = HashMap::new();
+    let mut done = false;
+    if let Some(b) = base {
+        // (a kept file whose met expectation is keyed in a file version an edit replaced, an
+        // out-of-line module's `#[expect]` in its parent: it runs again, its key made anew)
+        let files: HashSet<u32> = current.iter().copied().filter(|f| {
+            b.late.get(f).is_none_or(|(_, ks)| ks.iter().any(|k| !prog.is_current_version(k.0)))
+        }).collect();
+        let defs: Vec<DefId> = c.defs.iter().copied().filter(|&d| prog.is_live_def(d) && files.contains(&prog.def(d).file)).collect();
+        let ((), reported, fulfilled) = run(&defs, Some(&files));
+        if reported.iter().all(|r| files.contains(&r.at.0)) && fulfilled.iter().all(|(_, f)| files.contains(f)) {
+            for (&f, l) in &b.late { if current.contains(&f) { by.insert(f, l.clone()); } }
+            keep(&mut by, &files, reported, fulfilled);
+            done = true;
+        }
+    }
+    if !done {
+        let ((), reported, fulfilled) = run(&c.defs, None);
+        keep(&mut by, &current, reported, fulfilled);
+    }
+    let mut files: Vec<u32> = by.keys().copied().collect();
+    files.sort_unstable();
+    for f in files { let (r, k) = &by[&f]; lint::replay_reported_and_fulfilled(r, k); }
+    by
 }
 
 fn is_executable(prog: &Program, root: u32) -> bool {
@@ -1765,7 +2209,7 @@ impl<'a, 'b> Reporter<'a, 'b> {
         DeadItem { pos, name, level, scope, inner, descr: self.def_descr(d) }
     }
 
-    fn is_live_code(&self, live: &HashSet<DefId>, d: DefId) -> bool {
+    fn is_live_code(&self, live: &FxSet<DefId>, d: DefId) -> bool {
         let name = self.s.prog.name(d);
         if name.is_empty() { return true; }
         live.contains(&d) || name.starts_with('_')
@@ -1791,7 +2235,7 @@ impl<'a, 'b> Reporter<'a, 'b> {
         }
     }
 
-    fn should_warn_field(&self, adt: DefId, vi: u32, i: u32, live_fields: &HashSet<FieldKey>) -> bool {
+    fn should_warn_field(&self, adt: DefId, vi: u32, i: u32, live_fields: &FxSet<FieldKey>) -> bool {
         if live_fields.contains(&(adt, vi, i)) { return false; }
         let Some(a) = self.s.tcx.adts.get(&adt) else { return false };
         let f = &a.variants[vi as usize].fields[i as usize];
@@ -1802,7 +2246,7 @@ impl<'a, 'b> Reporter<'a, 'b> {
         true
     }
 
-    fn run(&self, lint: &Lint, live: &HashSet<DefId>, pub_in_binary: bool, all: &[DefId]) {
+    fn run(&self, lint: &Lint, live: &FxSet<DefId>, pub_in_binary: bool, all: &[DefId]) {
         let prog = self.s.prog;
         let tcx = self.s.tcx;
         // live fields are those found in the final solution (the pre-deferred one only for items)
@@ -1820,7 +2264,7 @@ impl<'a, 'b> Reporter<'a, 'b> {
                 _ => {}
             }
             // the items of an inherent impl and of a live trait
-            if (def.kind == DefKind::Impl && self.s.tcx.impl_trait.get(&d).is_none()) || (def.kind == DefKind::Trait && live.contains(&d)) {
+            if (def.kind == DefKind::Impl && self.s.tcx.impl_trait(self.s.prog, d).is_none()) || (def.kind == DefKind::Trait && live.contains(&d)) {
                 let mut dead = Vec::new();
                 for &c in self.s.children.get(&d).map(|v| v.as_slice()).unwrap_or(&[]) {
                     let cd = prog.def(c);
@@ -1917,9 +2361,10 @@ pub const UNNAMEABLE_TYPES: Lint = lint::lint("unnameable_types");
 
 /// rustc_privacy `check_unnameable`: a type reachable through the interface of a public item but
 /// not nameable by any public path.
-fn unnameable_types(prog: &Program, own: &[bool], reach: &Reach) {
+fn unnameable_types(prog: &Program, own: &[bool], reach: &Reach, files: Option<&HashSet<u32>>) {
     for &d in reach.defs.iter() {
         let def = prog.def(d);
+        if !lint::in_files(files, def.file) { continue; }
         if reach.named.contains(&d) || !own.get(def.krate as usize).copied().unwrap_or(false) || lint::generated(prog, d) { continue; }
         let kind = match def.kind {
             DefKind::Struct => "struct", DefKind::Enum => "enum", DefKind::Union => "union", DefKind::Trait => "trait", DefKind::TypeAlias => "type alias",

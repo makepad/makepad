@@ -96,12 +96,8 @@ macro_rules! script_args_def{
     }
 }
 
-// Natives are C-ABI callables: `{data, call, drop}` where `call` is an `extern "C-unwind"` fn
-// made per closure type by a generic trampoline. The VM calls them without knowing which
-// compiler built the closure: in the makepad loader the VM is rustc-built and app natives are
-// Rapid-built. Under one compiler this is the same
-// indirect call a `Box<dyn Fn>` makes. "C-unwind": a panicking native unwinds through the VM
-// as before.
+// The VM invokes and drops natives through C-unwind entries. The registering compiler
+// builds the trampoline so it can call its closure or plain function with its own Rust ABI.
 macro_rules! native_callable {
     ($(#[$m:meta])* $name:ident, $view:ident, ($($arg:ident: $ty:ty),*)) => {
         $(#[$m])*
@@ -143,6 +139,23 @@ macro_rules! native_callable {
                     call: call::<F>,
                     drop: drop_box::<F>,
                 }
+            }
+
+            /// Stores a plain function pointer with one trampoline per native signature.
+            /// Keep this constructor on the caller's side of the host/JIT boundary.
+            #[inline(never)]
+            pub fn from_fn(f: fn(&mut ScriptVm $(, $ty)*) -> ScriptValue) -> Self {
+                const _: () = assert!(
+                    core::mem::size_of::<fn(&mut ScriptVm $(, $ty)*) -> ScriptValue>()
+                        == core::mem::size_of::<*mut u8>()
+                );
+                unsafe extern "C-unwind" fn call_fn(data: *const u8, vm: &mut ScriptVm $(, $arg: $ty)*) -> ScriptValue {
+                    // SAFETY: from_fn pairs this entry with a pointer of exactly this signature.
+                    let f: fn(&mut ScriptVm $(, $ty)*) -> ScriptValue = unsafe { core::mem::transmute(data) };
+                    f(vm $(, $arg)*)
+                }
+                unsafe extern "C-unwind" fn drop_noop(_: *mut u8) {}
+                Self { data: f as *const () as *mut u8, call: call_fn, drop: drop_noop }
             }
 
             #[inline(always)]
@@ -278,6 +291,11 @@ impl ScriptNative {
         self.add_apply_transform_native(NativeFn::new(f))
     }
 
+    #[inline(never)]
+    pub fn add_apply_transform_fn_ptr(&mut self, f: fn(&mut ScriptVm, ScriptObject) -> ScriptValue) -> NativeId {
+        self.add_apply_transform_native(NativeFn::from_fn(f))
+    }
+
     pub fn add_apply_transform_native(&mut self, f: NativeFn) -> NativeId {
         let fn_index = self.functions.len();
         self.functions.push(f);
@@ -299,6 +317,18 @@ impl ScriptNative {
         F: Fn(&mut ScriptVm, ScriptObject) -> ScriptValue + 'static,
     {
         self.add_method_boxed(heap, module, method, args, NativeFn::new(f))
+    }
+
+    #[inline(never)]
+    pub fn add_method_fn(
+        &mut self,
+        heap: &mut ScriptHeap,
+        module: ScriptObject,
+        method: LiveId,
+        args: &[(LiveId, ScriptValue)],
+        f: fn(&mut ScriptVm, ScriptObject) -> ScriptValue,
+    ) {
+        self.add_method_boxed(heap, module, method, args, NativeFn::from_fn(f))
     }
 
     #[inline(never)]
@@ -418,6 +448,18 @@ impl ScriptNative {
     }
 
     #[inline(never)]
+    pub fn add_type_method_fn(
+        &mut self,
+        heap: &mut ScriptHeap,
+        ty_redux: ScriptTypeRedux,
+        method: LiveId,
+        args: &[(LiveId, ScriptValue)],
+        f: fn(&mut ScriptVm, ScriptObject) -> ScriptValue,
+    ) {
+        self.add_type_method_native(heap, ty_redux, method, args, NativeFn::from_fn(f))
+    }
+
+    #[inline(never)]
     pub fn add_type_method_native(
         &mut self,
         heap: &mut ScriptHeap,
@@ -446,40 +488,40 @@ impl ScriptNative {
     }
 
     pub fn add_shared(&mut self, heap: &mut ScriptHeap) {
-        self.add_type_method(heap, ScriptValueType::REDUX_NUMBER, id!(ty), &[], |_, _| {
+        self.add_type_method_fn(heap, ScriptValueType::REDUX_NUMBER, id!(ty), &[], |_, _| {
             id!(number).escape()
         });
-        self.add_type_method(heap, ScriptValueType::REDUX_NAN, id!(ty), &[], |_, _| {
+        self.add_type_method_fn(heap, ScriptValueType::REDUX_NAN, id!(ty), &[], |_, _| {
             id!(nan).escape()
         });
-        self.add_type_method(heap, ScriptValueType::REDUX_BOOL, id!(ty), &[], |_, _| {
+        self.add_type_method_fn(heap, ScriptValueType::REDUX_BOOL, id!(ty), &[], |_, _| {
             id!(bool).escape()
         });
-        self.add_type_method(heap, ScriptValueType::REDUX_NIL, id!(ty), &[], |_, _| {
+        self.add_type_method_fn(heap, ScriptValueType::REDUX_NIL, id!(ty), &[], |_, _| {
             id!(nil).escape()
         });
-        self.add_type_method(heap, ScriptValueType::REDUX_COLOR, id!(ty), &[], |_, _| {
+        self.add_type_method_fn(heap, ScriptValueType::REDUX_COLOR, id!(ty), &[], |_, _| {
             id!(color).escape()
         });
-        self.add_type_method(heap, ScriptValueType::REDUX_STRING, id!(ty), &[], |_, _| {
+        self.add_type_method_fn(heap, ScriptValueType::REDUX_STRING, id!(ty), &[], |_, _| {
             id!(string).escape()
         });
-        self.add_type_method(heap, ScriptValueType::REDUX_OBJECT, id!(ty), &[], |_, _| {
+        self.add_type_method_fn(heap, ScriptValueType::REDUX_OBJECT, id!(ty), &[], |_, _| {
             id!(object).escape()
         });
-        self.add_type_method(heap, ScriptValueType::REDUX_ARRAY, id!(ty), &[], |_, _| {
+        self.add_type_method_fn(heap, ScriptValueType::REDUX_ARRAY, id!(ty), &[], |_, _| {
             id!(rsid).escape()
         });
-        self.add_type_method(heap, ScriptValueType::REDUX_REGEX, id!(ty), &[], |_, _| {
+        self.add_type_method_fn(heap, ScriptValueType::REDUX_REGEX, id!(ty), &[], |_, _| {
             id!(regex).escape()
         });
-        self.add_type_method(heap, ScriptValueType::REDUX_OPCODE, id!(ty), &[], |_, _| {
+        self.add_type_method_fn(heap, ScriptValueType::REDUX_OPCODE, id!(ty), &[], |_, _| {
             id!(opcode).escape()
         });
-        self.add_type_method(heap, ScriptValueType::REDUX_ERR, id!(ty), &[], |_, _| {
+        self.add_type_method_fn(heap, ScriptValueType::REDUX_ERR, id!(ty), &[], |_, _| {
             id!(err).escape()
         });
-        self.add_type_method(heap, ScriptValueType::REDUX_ID, id!(ty), &[], |_, _| {
+        self.add_type_method_fn(heap, ScriptValueType::REDUX_ID, id!(ty), &[], |_, _| {
             id!(id).escape()
         });
 
@@ -499,11 +541,11 @@ impl ScriptNative {
         ];
 
         for (ty, _) in types {
-            self.add_type_method(heap, ty, id!(to_json), &[], |vm, args| {
+            self.add_type_method_fn(heap, ty, id!(to_json), &[], |vm, args| {
                 let sself = script_value!(vm, args.self);
                 vm.bx.heap.to_json(sself)
             });
-            self.add_type_method(heap, ty, id!(to_number), &[], |vm, args| {
+            self.add_type_method_fn(heap, ty, id!(to_number), &[], |vm, args| {
                 let sself = script_value!(vm, args.self);
                 vm.bx
                     .heap
@@ -511,7 +553,7 @@ impl ScriptNative {
                     .into()
             });
             if ty != ScriptValueType::REDUX_ARRAY {
-                self.add_type_method(heap, ty, id!(to_string), &[], |vm, args| {
+                self.add_type_method_fn(heap, ty, id!(to_string), &[], |vm, args| {
                     let sself = script_value!(vm, args.self);
                     if sself.is_string_like() {
                         return sself;
@@ -526,7 +568,7 @@ impl ScriptNative {
 
         // `is_fn()`: whether a value is a function (on every type).
         for ty in types.iter().map(|t| t.0).chain([ScriptValueType::REDUX_POD, ScriptValueType::REDUX_POD_TYPE]) {
-            self.add_type_method(heap, ty, id_lut!(is_fn), &[], |vm, args| {
+            self.add_type_method_fn(heap, ty, id_lut!(is_fn), &[], |vm, args| {
                 let sself = script_value!(vm, args.self);
                 sself.as_object().is_some_and(|o| vm.bx.heap.is_fn(o)).into()
             });
@@ -541,4 +583,24 @@ impl ScriptNative {
             }
         }
     }
+}
+
+#[test]
+fn test_native_fn_from_fn_call_and_unwind() {
+    let mut host = ScriptVmHost::new((), ());
+    let mut vm = ScriptVm { host: host.host_context(), bx: Box::new(ScriptVmBase::new()) };
+    let module = vm.new_module(id!(probe));
+    vm.add_method_fn(module, id!(echo), script_args_def!(value = NIL), |vm, args| {
+        vm.value(args, id!(value))
+    });
+    vm.add_method_fn(module, id!(fail), &[], |_, _| panic!("native fn panic"));
+
+    let echo = vm.value(module, id!(echo));
+    let value = ScriptValue::from_f64(42.0);
+    assert_eq!(vm.call(echo, &[value]), value, "the native reads the supplied argument");
+    let fail = vm.value(module, id!(fail));
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| vm.call(fail, &[])))
+        .expect_err("the native panic must unwind through the VM");
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"native fn panic"));
+    drop(vm); // Drops both registered function pointers through their table entries.
 }

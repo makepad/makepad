@@ -50,7 +50,10 @@ fn box_gap(k: i64) -> Func {
 
 #[test]
 fn min_and_max_of_one_compare_sit_together() {
-    let g = relax_backend::regalloc::pair_selects(&box_gap(0)).expect("the max select moves up");
+    let f = box_gap(0);
+    let mut g = std::borrow::Cow::Borrowed(&f);
+    relax_backend::regalloc::pair_selects_cow(&mut g);
+    assert!(matches!(g, std::borrow::Cow::Owned(_)), "the max select moves up");
     let sels: Vec<usize> = g.blocks[0].insts.iter().enumerate().filter(|(_, i)| matches!(i, Inst::Sel(_, c, ..) if *c == VReg(3))).map(|(k, _)| k).collect();
     assert_eq!(sels, vec![1, 2], "{:?}", g.blocks[0].insts);
     assert!(g.verify().is_ok());

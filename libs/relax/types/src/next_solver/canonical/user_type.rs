@@ -36,13 +36,13 @@ pub fn canonicalize_user_signature(infcx: &InferCtxt<'_>, signature: TyId) -> Ca
 /// rustc_borrowck/src/type_check/canonical.rs:64-81. The canonical variables
 /// are fresh for each ascription, and shared by its type, arguments and bounds.
 pub fn instantiate_user_type(infcx: &InferCtxt<'_>, user: &CanonicalUserType) -> UserType {
-    let values = instantiate_canonical_vars(infcx, user.max_universe, &user.var_kinds);
+    let values = instantiate_canonical_vars(infcx, user.max_universe, infcx.tcx.tys.list(user.var_kinds));
     user.value.fold_with(&infcx.tcx.tys, &mut CanonicalInstantiator { values: &values })
 }
 
 /// rustc_borrowck/src/type_check/input_output.rs:48-56. This instantiates only
 /// the outer canonical binder; the caller then instantiates the FnPtr binder.
 pub fn instantiate_user_signature(infcx: &InferCtxt<'_>, signature: &Canonical<TyId>) -> TyId {
-    let values = instantiate_canonical_vars(infcx, signature.max_universe, &signature.var_kinds);
+    let values = instantiate_canonical_vars(infcx, signature.max_universe, infcx.tcx.tys.list(signature.var_kinds));
     CanonicalInstantiator { values: &values }.fold_ty(&infcx.tcx.tys, signature.value, 0)
 }

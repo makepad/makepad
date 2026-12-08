@@ -88,7 +88,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 script_mod! {
     use mod.prelude.widgets_internal.*
@@ -444,7 +444,7 @@ impl ScreenCap {
             to_worker: None,
             events,
             worker,
-            started: Instant::now(),
+            started: makepad_platform::monotonic_seconds(),
             stopped: true,
             still_only: true,
             no_taker: false,
@@ -603,7 +603,7 @@ impl ScreenCap {
         if let Some(report) = &mut self.report {
             if !report.stopped {
                 report.stopped = true;
-                report.seconds = report.started.elapsed().as_secs_f64();
+                report.seconds = (makepad_platform::monotonic_seconds() - report.started).max(0.0);
                 self.stop(cx);
                 self.redraw_requested = true;
             }
@@ -641,7 +641,7 @@ impl ScreenCap {
         log!("ScreenCap: reporting an issue, still {} and recording {}", still_path.display(), video_path.display());
         self.session = Some(session);
         self.report = Some(Report {
-            still: Some(still), still_sent: false, to_worker: Some(to_worker), events, worker, started: Instant::now(),
+            still: Some(still), still_sent: false, to_worker: Some(to_worker), events, worker, started: makepad_platform::monotonic_seconds(),
             stopped: false, still_only: false, no_taker: false, seconds: 0.0, folder: dir,
         });
         self.notice = None;
@@ -802,7 +802,7 @@ struct Report {
     to_worker: Option<Sender<ReportMsg>>,
     events: Receiver<ReportEvent>,
     worker: TaskHandle<()>,
-    started: Instant,
+    started: f64,
     /// The second press happened (or still-only issue).
     stopped: bool,
     /// True when filed as an annotated still without an attached recording.
@@ -1332,7 +1332,12 @@ pub fn repo_screencap_dir() -> PathBuf {
     #[cfg(target_os = "android")]
     let starts: [Option<PathBuf>; 0] = [];
     screencap_dir_in(starts.into_iter().flatten()).unwrap_or_else(|| {
-        crate::makepad_platform::home::app_data_dir("screencap").unwrap_or_else(|| std::env::temp_dir().join("makepad-screencap"))
+        crate::makepad_platform::home::app_data_dir("screencap").unwrap_or_else(|| {
+            #[cfg(target_arch = "wasm32")]
+            { PathBuf::from("/tmp/makepad-screencap") }
+            #[cfg(not(target_arch = "wasm32"))]
+            { std::env::temp_dir().join("makepad-screencap") }
+        })
     })
 }
 
@@ -1375,6 +1380,9 @@ fn capture_path_as(dir: &Path, window: Option<usize>, tag: &str, extension: &str
         .unwrap_or_else(|| "app".into());
     let stamp = local_timestamp();
     let sequence = CAPTURE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    #[cfg(target_arch = "wasm32")]
+    let nanos = (Cx::time_now().max(0.0) * 1e9) as u128;
+    #[cfg(not(target_arch = "wasm32"))]
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     let tag = if tag.is_empty() { String::new() } else { format!("-{tag}") };
     dir.join(format!("screencap-{app}{tag}-{stamp}-p{}-w{}-{nanos}-{sequence}.{extension}", std::process::id(), window.unwrap_or(0)))

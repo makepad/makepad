@@ -92,8 +92,12 @@ pub enum LazyFontFamily {
 /// The presentation of one extended grapheme cluster. The default-presentation ranges
 /// are Unicode 17's Emoji_Presentation property, coalesced from unicode-properties.
 pub fn needs_emoji_presentation(cluster: &str) -> bool {
-    let mut chars = cluster.chars();
-    let Some(first) = chars.next() else { return false };
+    let Some(first) = cluster.chars().next() else { return false };
+    if cluster.contains('\u{fe0f}') { return true; }
+    if cluster.contains('\u{fe0e}') { return false; }
+    if cluster.chars().any(|ch| matches!(ch, '\u{1f3fb}'..='\u{1f3ff}' | '\u{20e3}')) {
+        return true;
+    }
     matches!(first as u32,
         0x231A..=0x231B | 0x23E9..=0x23EC | 0x23F0 | 0x23F3 | 0x25FD..=0x25FE | 0x2614..=0x2615
             | 0x2648..=0x2653 | 0x267F | 0x2693 | 0x26A1 | 0x26AA..=0x26AB | 0x26BD..=0x26BE
@@ -111,7 +115,7 @@ pub fn needs_emoji_presentation(cluster: &str) -> bool {
             | 0x1F7E0..=0x1F7EB | 0x1F7F0 | 0x1F90C..=0x1F93A | 0x1F93C..=0x1F945
             | 0x1F947..=0x1F9FF | 0x1FA70..=0x1FA7C | 0x1FA80..=0x1FA8A | 0x1FA8E..=0x1FAC6
             | 0x1FAC8 | 0x1FACD..=0x1FADC | 0x1FADF..=0x1FAEA | 0x1FAEF..=0x1FAF8
-    ) || first == '\u{FE0F}' || chars.any(|ch| ch == '\u{FE0F}')
+    )
 }
 
 impl LazyFontFamily {
@@ -588,6 +592,16 @@ pub const fn extend_font_asset_manifest<const N: usize>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn needs_emoji_presentation_handles_vs15_vs16_skin_tone_zwj_keycap_flags() {
+        for cluster in ["⚡", "🌩️", "❄️", "☝️", "☝🏽", "#️⃣", "#\u{20e3}", "👨‍👩‍👧‍👦", "🇳🇱", "⚡\u{fe0e}\u{fe0f}"] {
+            assert!(super::needs_emoji_presentation(cluster), "{cluster:?}");
+        }
+        for cluster in ["⚡\u{fe0e}", "☝", "✦", ""] {
+            assert!(!super::needs_emoji_presentation(cluster), "{cluster:?}");
+        }
+    }
+
     use super::*;
     use std::collections::{HashMap, HashSet};
 

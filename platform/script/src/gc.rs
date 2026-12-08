@@ -1037,6 +1037,7 @@ impl ScriptHeap {
     /// object is still swept — it only disables *eager* frees. The
     /// `*_unchecked` store variants skip the barrier on purpose: they are the
     /// host fast path for building containers the host itself will release.
+    #[relax_api(run)]
     #[inline]
     pub fn escape_value(&mut self, v: ScriptValue) {
         if let Some(obj) = v.as_object() {
@@ -1085,12 +1086,14 @@ impl ScriptHeap {
     /// structures (see [`Self::escape_value`]). Safe by construction: a value
     /// the script retained is REFFED and this is a no-op (normal GC collects
     /// it when it actually dies). Non-object values are ignored.
+    #[relax_api(run)]
     pub fn free_value_if_unreffed(&mut self, v: ScriptValue) {
         if let Some(obj) = v.as_object() {
             self.free_object_if_unreffed(obj);
         }
     }
 
+    #[relax_api(run)]
     pub fn free_object_if_unreffed(&mut self, ptr: ScriptObject) {
         // Free lists can grow. A physical refusal drops the scope roots during
         // the bail and leaves their slots to the next ordinary collection.

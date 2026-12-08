@@ -5,11 +5,13 @@
 //! A body verdict's key is the crate's body base (check_reuse.rs `body_base`: the crate key's
 //! parts without the crate's text, the crate's interface and its checked dependencies'
 //! interfaces), the owner's stable identity (cache.rs `def_key_in`) and its body's text
-//! (cache/items.rs `owner_body_hash`: a fn body no other item's check sees, with what its macros
-//! expanded to). Only such a fn's body is stored, and only one whose check was clean and whose
-//! facts hold no position (no lint reported, no expectation met, no dead-code note, nothing
-//! accepted only in relaxed Rust): any other is checked every time. A check that met a
-//! constant's evaluation failure, a query error or a delayed bug stores none.
+//! (cache/items.rs `owner_body_hash`: a fn body no other item's check sees, or a const or async
+//! fn's or one returning `impl Trait`, whose text is interface text the body base already holds,
+//! with what its macros expanded to). Only such a fn's body is stored, and only one whose check
+//! was clean and whose positions are its own item's (body_facts.rs `stored`: its lints,
+//! expectations met and dead-code notes kept relative to the item, placed where the item is now
+//! when replayed; nothing accepted only in relaxed Rust): any other is checked every time. A
+//! check that met a constant's evaluation failure, a query error or a delayed bug stores none.
 //!
 //! A crate's verdicts are one blob in the check store (`KIND_BODIES`, keyed by the body base):
 //! the late inputs its check read (any value changed, none of them stands), a stable table, and
@@ -30,8 +32,10 @@
 //! its import reports back as one with replayed bodies does (lint_imports::Judge): with a
 //! candidate its item checks run after all.
 //!
-//! A replayed body is still parsed and its macros expanded (check.rs): the late inputs it reads,
-//! the names its expansions write and the expansion records the early lints read come from that.
+//! A replayed body whose text may call a macro, carry an attribute or define an item
+//! (cache/items.rs `may_expand`) is still parsed and its macros expanded (check.rs): the late
+//! inputs it reads, the names its expansions write and the expansion records the early lints read
+//! come from that. Any other is not parsed: its parse would add nothing.
 //!
 //! Keys, decoding and encoding run on the pool: the definition keys are shared (`DefIndex`, each
 //! computed once a check), the bodies decode in slices with a resolver each, and the blobs
@@ -153,8 +157,16 @@ impl<'a> DefIndex<'a> {
         at.unwrap_or_else(|| def_key_in(self.prog, self.tcx, self.idents, &mut memo.keys, &mut memo.files, d))
     }
 
-    /// The stable entry of `d`; None: no definition of this program.
+    /// The stable entry of `d`; None: no definition of this program. A body-local definition
+    /// (`DefId::is_body_local`) is its owner's entry with BODY_LOCAL_ENTRY_BIT and its ordinal in
+    /// the kind: resolved by its owner, its body is never opened.
     fn entry(&self, d: DefId, memo: &mut Memo) -> Option<DefEntry> {
+        if d.is_body_local() {
+            let owner = d.body_owner();
+            let mut e = self.entry(owner, memo)?;
+            e.kind |= BODY_LOCAL_ENTRY_BIT | ((d.body_ord() as u32) << 8);
+            return Some(e);
+        }
         if d.0 as usize >= self.prog.defs.len() { return None; }
         let def = self.prog.def(d);
         Some(DefEntry {
@@ -169,6 +181,11 @@ impl<'a> DefIndex<'a> {
     fn resolve(&self, e: &DefEntry, memo: &mut Memo) -> Option<DefId> {
         let krate = *self.crate_ids.get(&e.krate)?;
         let name = self.prog.syms.get(&e.name)?;
+        if e.kind & BODY_LOCAL_ENTRY_BIT != 0 {
+            let ord = (e.kind & !BODY_LOCAL_ENTRY_BIT) >> 8;
+            let owner = (*self.bucket(krate, name, e.kind & 0xFF, memo)?.1.only.get(&e.key)?)?;
+            return crate::cache::body_local_def(owner, ord);
+        }
         *self.bucket(krate, name, e.kind, memo)?.1.only.get(&e.key)?
     }
 
@@ -321,6 +338,8 @@ struct WarmKeys<'i, 'a> {
 /// Answers every name so that a body is walked to its end.
 impl FactCodec for WarmKeys<'_, '_> {
     fn def(&mut self, d: DefId) -> Option<u32> {
+        // (a body-local definition's entry is its owner's)
+        let d = d.skeleton();
         if (d.0 as usize) < self.index.prog.defs.len() && self.seen.insert(d) { self.index.key(d, &mut self.memo); }
         Some(0)
     }
@@ -406,6 +425,35 @@ impl FactDecodec for FactResolver<'_, '_> {
 
 /// `items` in the slices the pool's workers take: a few each, so an unevenly costly one does not
 /// leave the others idle.
+/// A body's verdict key: its blob's, its owner's and its text's, and its place when the body's
+/// value can be its position. `anon`: the body can hold an anonymous constant (its crate's places;
+/// a crate with no places known reads them). A lazily parsed body's macros expand only when it is
+/// parsed, past its file's text, so its text hash misses what `line!()` gives (an eager body's
+/// expansions are in it): its place goes in when its text can call `line!` or `column!`.
+fn body_key(blob: u128, owner_key: u128, pf: &crate::parser::ParsedFile, text_hash: u128, span: (u32, u32), anon: Option<Option<&crate::check_reuse::CratePlaces>>, lazy: bool) -> u128 {
+    let mut h = crate::sip::Sip128::new();
+    h.str("relax-check-body");
+    h.u128(blob);
+    h.u128(owner_key);
+    h.u128(text_hash);
+    if let Some(places) = anon {
+        let (lo, hi) = span;
+        if places.is_none_or(|p| p.body_reads(pf, lo, hi)) || (lazy && mentions_position_macro(pf, lo, hi)) {
+            let (l, c) = pf.location(lo);
+            h.u8(1);
+            h.u64(l as u64);
+            h.u64(c as u64);
+        }
+    }
+    h.finish128()
+}
+
+/// Whether the text `lo..hi` of `pf` names `line` or `column` (a call of `line!` or `column!`
+/// by its text; unreadable text: yes).
+fn mentions_position_macro(pf: &crate::parser::ParsedFile, lo: u32, hi: u32) -> bool {
+    pf.src.get(lo as usize..hi as usize).is_none_or(|t| t.windows(4).any(|w| w == b"line") || t.windows(6).any(|w| w == b"column"))
+}
+
 fn slices<T>(items: &[T]) -> std::slice::Chunks<'_, T> {
     items.chunks(items.len().div_ceil(crate::preload::jobs() * 4).max(1))
 }
@@ -502,7 +550,7 @@ pub(crate) struct Stood {
 impl Stood {
     /// `bodies`: the owners whose body verdicts are replayed.
     pub(crate) fn holds(&self, prog: &Program, d: DefId, bodies: &HashSet<DefId>) -> bool {
-        (d.0 as usize) < self.known && self.replay[prog.def(d).krate as usize] && holding_fn(prog, d).is_none_or(|f| bodies.contains(&f))
+        !d.is_body_local() && (d.0 as usize) < self.known && self.replay[prog.def(d).krate as usize] && holding_fn(prog, d).is_none_or(|f| bodies.contains(&f))
     }
 }
 
@@ -531,18 +579,29 @@ impl ItemPhase {
     /// Before the item checks: publishes the stored item verdicts that stand, and opens the item
     /// phase for the fresh crates whose verdicts this check stores or compares.
     pub(crate) fn begin(bodies: &mut Bodies, reuse: &crate::check_reuse::Reuse, prog: &Program) -> ItemPhase {
-        let mut p = ItemPhase::none(prog);
+        let mut replayed = 0;
+        let verdicts = bodies.blobs.iter().enumerate().map(|(i, blob)| {
+            let stored = bodies.items_stored[i].as_ref().filter(|_| !bodies.verify);
+            replayed += usize::from(stored.is_some());
+            (blob.krate, stored, bodies.write || bodies.verify)
+        });
+        let phase = Self::from_verdicts(prog, verdicts, |d| {
+            reuse.digest(d.file as usize).is_none_or(|dg| dg.hole_owner(d.item) != d.item.0)
+        });
+        bodies.stats.items_replayed += replayed;
+        phase
+    }
+
+    /// The same item phase accepts verdicts from disk and from a resident session.
+    pub(crate) fn from_verdicts<'a>(prog: &Program, verdicts: impl Iterator<Item = (u32, Option<&'a BodyFacts>, bool)>,
+        in_hole: impl Fn(&crate::program::Def) -> bool) -> ItemPhase {
+        let mut p = Self::none(prog);
         let mut publish = Vec::new();
-        for (bi, blob) in bodies.blobs.iter().enumerate() {
-            let c = blob.krate as usize;
-            match &bodies.items_stored[bi] {
-                Some(f) if !bodies.verify => {
-                    p.replay[c] = true;
-                    bodies.stats.items_replayed += 1;
-                    publish.push((crate::program::NO_DEF, f.canonical()));
-                }
-                _ => p.record[c] = bodies.write || bodies.verify,
-            }
+        for (c, stored, record) in verdicts {
+            if let Some(f) = stored {
+                p.replay[c as usize] = true;
+                publish.push((crate::program::NO_DEF, f.canonical()));
+            } else { p.record[c as usize] = record; }
         }
         // the definitions every check checks: closures, anonymous constants and opaque types,
         // what holds an anonymous constant, and what a hole body's text defines
@@ -551,7 +610,8 @@ impl ItemPhase {
         for (i, def) in prog.defs.iter().enumerate() {
             if !judged(def.krate) { continue; }
             let d = DefId(i as u32);
-            let in_a_hole = reuse.digest(def.file as usize).is_none_or(|dg| dg.hole_owner(def.item) != def.item.0);
+            if !prog.is_live_def(d) { continue; }
+            let in_a_hole = in_hole(def);
             // (and what a block holds -- a `const _` block's impls -- its scope's `use`s named by
             // no stable name: checked, they record them)
             if matches!(def.kind, DefKind::Closure | DefKind::AnonConst | DefKind::OpaqueTy) || in_a_hole || block_scope(prog, def.scope) { p.live.insert(d); }
@@ -575,6 +635,8 @@ impl ItemPhase {
 
     /// Whether `d`'s item checks are the stored verdict's: none run.
     pub(crate) fn skips(&self, prog: &Program, d: DefId) -> bool {
+        // (a lazily parsed body's definitions are checked with it, as `live` holds the skeleton's)
+        if d.is_body_local() { return false; }
         self.replay[prog.def(d).krate as usize] && !self.live.contains(&d)
     }
 
@@ -589,6 +651,7 @@ impl ItemPhase {
     /// One item check of `d` (`silent`: its result reports nothing), recorded for its crate's
     /// verdict when this check makes one.
     pub(crate) fn check<R>(&self, prog: &Program, d: DefId, silent: impl Fn(&R) -> bool, f: impl FnOnce() -> R) -> R {
+        if d.is_body_local() { return f(); }
         let c = prog.def(d).krate;
         if !self.record[c as usize] || self.live.contains(&d) { return f(); }
         /// A check that unwinds (a file to load, a failure) leaves its crate's verdict unmade.
@@ -610,22 +673,9 @@ impl ItemPhase {
     /// verdict. Verify mode: each against the stored one; the differences, as internal errors.
     pub(crate) fn end(self, bodies: &mut Bodies, prog: &Program, whole: bool) -> Vec<String> {
         let mut out = Vec::new();
-        if !self.record.iter().any(|&r| r) { return out; }
-        let mut by: Vec<ImportUses> = (0..prog.crates.len()).map(|_| ImportUses::default()).collect();
-        let cells = relax_types::body_facts::items_end();
-        for (c, u) in cells.into_iter().chain(self.uses.into_inner().unwrap_or_else(|e| e.into_inner())) { by[c as usize].append(u); }
-        for (bi, blob) in bodies.blobs.iter().enumerate() {
-            let c = blob.krate as usize;
-            if !self.record[c] { continue; }
-            let made = (whole && !self.dirty[c].load(Ordering::Acquire)).then(|| {
-                let mut f = BodyFacts::default();
-                f.import_uses = std::mem::take(&mut by[c]);
-                f.retain_uses(prog, |k| bodies.checked[k as usize]);
-                // (a block's own: the checks that run in every check record them, `begin`)
-                f.import_uses.import.retain(|x| !block_scope(prog, x.0));
-                f.import_uses.glob.retain(|x| !block_scope(prog, x.0));
-                f.canonical()
-            });
+        let indices: HashMap<_, _> = bodies.blobs.iter().enumerate().map(|(i, b)| (b.krate as usize, i)).collect();
+        for (c, made) in self.verdicts(prog, whole, &bodies.checked) {
+            let bi = indices[&c];
             if !bodies.verify { bodies.items_found[bi] = made; continue; }
             // (a check whose item checks did not all run compares none)
             let Some(stored) = bodies.items_stored[bi].as_ref().filter(|_| whole) else { continue };
@@ -641,10 +691,37 @@ impl ItemPhase {
         }
         out
     }
+
+    /// Closes recording, returning each checked crate's reusable item facts.
+    pub(crate) fn verdicts(self, prog: &Program, whole: bool, checked: &[bool]) -> Vec<(usize, Option<BodyFacts>)> {
+        let mut out = Vec::new();
+        if !self.record.iter().any(|&r| r) { return out; }
+        let mut by: Vec<ImportUses> = (0..prog.crates.len()).map(|_| ImportUses::default()).collect();
+        let cells = relax_types::body_facts::items_end();
+        for (c, u) in cells.into_iter().chain(self.uses.into_inner().unwrap_or_else(|e| e.into_inner())) { by[c as usize].append(u); }
+        for c in 0..self.record.len() {
+            if !self.record[c] { continue; }
+            let made = (whole && !self.dirty[c].load(Ordering::Acquire)).then(|| {
+                let mut f = BodyFacts::default();
+                f.import_uses = std::mem::take(&mut by[c]);
+                f.retain_uses(prog, |k| checked[k as usize]);
+                // (a block's own: the checks that run in every check record them, `begin`)
+                f.import_uses.import.retain(|x| !block_scope(prog, x.0));
+                f.import_uses.glob.retain(|x| !block_scope(prog, x.0));
+                f.canonical()
+            });
+            out.push((c, made));
+        }
+        out
+    }
 }
 
 /// The blob format's version: a blob of another is no blob of this check's (it is in the key).
-pub(crate) const BLOB_VERSION: u32 = 3;
+pub(crate) const BLOB_VERSION: u32 = 6;
+
+/// In a stored definition entry's kind (def_kind_code is under 256): a body-local definition,
+/// its ordinal in bits 8.., named by its owner's crate, name, kind and key (DefIndex::entry).
+const BODY_LOCAL_ENTRY_BIT: u32 = 1 << 31;
 
 /// One fresh crate's stored body verdicts as this check read them.
 struct Blob {
@@ -720,6 +797,10 @@ pub(crate) struct Bodies {
     owners: HashMap<DefId, (usize, u128)>,
     /// The owners replayed, and in Verify mode the stored facts of the owners with a verdict.
     replayed: HashSet<DefId>,
+    /// The owners whose parse can do more than build their body's tree (items.rs `may_expand`),
+    /// and those whose body is interface text (another body's check can type-check them).
+    expand: HashSet<DefId>,
+    iface: HashSet<DefId>,
     expected: HashMap<DefId, BodyFacts>,
     /// The fresh owners' facts to store (`collect`), canonical.
     fresh: Vec<(DefId, BodyFacts)>,
@@ -741,7 +822,7 @@ impl Bodies {
         let t0 = std::time::Instant::now();
         let mut b = Bodies {
             verify: reuse.verifying(), write: reuse.writes(), blobs: Vec::new(), owners: HashMap::new(),
-            replayed: HashSet::new(), expected: HashMap::new(), fresh: Vec::new(), checked: vec![false; prog.crates.len()],
+            replayed: HashSet::new(), expand: HashSet::new(), iface: HashSet::new(), expected: HashMap::new(), fresh: Vec::new(), checked: vec![false; prog.crates.len()],
             items_stored: Vec::new(), items_found: Vec::new(), slot: vec![None; prog.crates.len()], stats: Stats::default(),
         };
         for &c in reuse.checked() { b.checked[c as usize] = true; }
@@ -790,7 +871,22 @@ impl Bodies {
         let slot = &b.slot;
         let idents = reuse.idents().to_vec();
         let index = DefIndex::new(prog, tcx, &idents);
-        // (owner, blob, its file and that file's digest)
+        // The fns of the fresh crates that hold an anonymous constant (`const { .. }`, an array
+        // length, a const argument), through the closures that hold it: its value can be the line
+        // it is on with no byte of the body changed, so such a body's key takes its place when
+        // its text can read one. (An item a body defines has the body's offset in its text hash.)
+        let mut has_anon_const: HashSet<DefId> = HashSet::new();
+        for def in prog.defs.iter() {
+            if def.kind != DefKind::AnonConst || slot.get(def.krate as usize).copied().flatten().is_none() { continue; }
+            let mut at = def.parent;
+            while at != crate::program::NO_DEF {
+                let held = prog.def(at);
+                if matches!(held.kind, DefKind::Fn | DefKind::AssocFn) { has_anon_const.insert(at); break; }
+                if !matches!(held.kind, DefKind::Field | DefKind::Variant | DefKind::Closure | DefKind::AnonConst | DefKind::OpaqueTy) { break; }
+                at = held.parent;
+            }
+        }
+        // (owner, blob, its file and that file's digest, with an anonymous constant: its crate's places)
         let mut owned = Vec::new();
         for (owner, _) in fns {
             if owner.kind != crate::borrowck::body::BodyKind::Function { continue; }
@@ -798,28 +894,29 @@ impl Bodies {
             let def = prog.def(d);
             let Some(bi) = slot.get(def.krate as usize).copied().flatten() else { continue };
             let (Some(pf), Some(dg)) = (prog.files.get(def.file as usize), reuse.digest(def.file as usize)) else { continue };
-            owned.push((d, bi, pf, dg.clone()));
+            // (a lazily parsed body's constants are body-local, out of the scan above: any such
+            // body may hold one -- the same answer whether it was opened or not)
+            owned.push((d, bi, pf, dg.clone(), (has_anon_const.contains(&d) || prog.fn_is_lazy(d)).then(|| reuse.crate_places(def.krate))));
         }
         let blobs = &b.blobs;
         let tasks: Vec<_> = slices(&owned).collect();
-        // (owner, blob, owner key, body key)
-        let keyed: Vec<(DefId, usize, u128, u128)> = par_each(&tasks, |task| {
+        // (owner, blob, owner key, body key, its parse can expand, interface text)
+        let keyed: Vec<(DefId, usize, u128, u128, bool, bool)> = par_each(&tasks, |task| {
             let mut memo = Memo::default();
-            task.iter().filter_map(|(d, bi, pf, dg)| {
+            task.iter().filter_map(|(d, bi, pf, dg, anon)| {
                 let text = crate::cache::owner_body_hash(pf, dg, prog.def(*d).item)?;
                 let owner_key = index.key(*d, &mut memo);
-                let mut h = crate::sip::Sip128::new();
-                h.str("relax-check-body");
-                h.u128(blobs[*bi].key);
-                h.u128(owner_key);
-                h.u128(text);
-                Some((*d, *bi, owner_key, h.finish128()))
+                let key = body_key(blobs[*bi].key, owner_key, pf, text.hash, text.span, *anon, prog.fn_is_lazy(*d));
+                Some((*d, *bi, owner_key, key, text.expand, text.iface))
             }).collect::<Vec<_>>()
         }).into_iter().flatten().collect();
         // two owners of one stable identity: neither is stored (a verdict names no other's facts)
         let mut seen: HashMap<(usize, u128), usize> = HashMap::new();
         for k in &keyed { *seen.entry((k.1, k.2)).or_default() += 1; }
-        b.owners = keyed.into_iter().filter(|k| seen[&(k.1, k.2)] == 1).map(|(d, bi, _, key)| (d, (bi, key))).collect();
+        let keyed: Vec<_> = keyed.into_iter().filter(|k| seen[&(k.1, k.2)] == 1).collect();
+        b.expand = keyed.iter().filter(|k| k.4).map(|k| k.0).collect();
+        b.iface = keyed.iter().filter(|k| k.5).map(|k| k.0).collect();
+        b.owners = keyed.into_iter().map(|(d, bi, _, key, _, _)| (d, (bi, key))).collect();
         b.stats.owners = b.owners.len();
         // the owners whose verdicts stand: decoded with their blob's table
         let mut by_blob: Vec<Vec<(DefId, u128)>> = vec![Vec::new(); b.blobs.len()];
@@ -837,6 +934,8 @@ impl Bodies {
         for (d, facts) in decode_bodies(&tables, &stored) {
             let Some(facts) = facts else { continue };
             if b.verify { b.expected.insert(d, facts); continue; }
+            // (its reports, expectations and notes where its item is now; none there: checked)
+            let Some(facts) = facts.placed(prog, d) else { continue };
             #[cfg(test)]
             let facts = test_dropped_uses(prog, d, facts);
             b.replayed.insert(d);
@@ -849,6 +948,14 @@ impl Bodies {
 
     /// The owners replayed.
     pub(crate) fn replayed(&self) -> &HashSet<DefId> { &self.replayed }
+
+    /// The owners whose parse can do more than build their body's tree: a replayed one is parsed.
+    pub(crate) fn needs_expand(&self) -> &HashSet<DefId> { &self.expand }
+
+    /// The owners whose body is interface text: a body that calls one can type-check it (its
+    /// hidden type, a constant's evaluation), replayed or not.
+    #[cfg(test)]
+    pub(crate) fn interface_bodies(&self) -> &HashSet<DefId> { &self.iface }
 
     /// The replayed owners `again` checked after all (lint_imports::Judge: a crate's import
     /// reports wait on them), `facts` their facts (`unclean`: the failed ones), taken out of the
@@ -874,7 +981,7 @@ impl Bodies {
                 let stored = resolver.as_mut().and_then(|r| BodyFacts::decode(&blob.raw[lo..hi], r));
                 let fresh = if unclean.contains(&d) { None } else {
                     let f = facts.binary_search_by_key(&d, |x| x.0).map_or(&none, |i| &facts[i].1);
-                    f.stored(prog, prog.def(d).krate).map(|mut f| { f.retain_uses(prog, |c| self.checked[c as usize]); f.canonical() })
+                    f.stored_for(prog, d).map(|mut f| { f.retain_uses(prog, |c| self.checked[c as usize]); f.canonical() })
                 };
                 let why = match (&stored, &fresh) {
                     (Some(s), Some(f)) => s.canonical().first_difference(prog, f),
@@ -921,7 +1028,7 @@ impl Bodies {
         let found: Vec<(DefId, Option<BodyFacts>)> = par_each(&tasks, |task| task.iter().map(|&d| {
             let stored = if unclean.contains(&d) { None } else {
                 let f = facts.binary_search_by_key(&d, |x| x.0).map_or(&none, |i| &facts[i].1);
-                f.stored(prog, prog.def(d).krate).map(|mut f| { f.retain_uses(prog, |c| checked[c as usize]); f.canonical() })
+                f.stored_for(prog, d).map(|mut f| { f.retain_uses(prog, |c| checked[c as usize]); f.canonical() })
             };
             (d, stored)
         }).collect::<Vec<_>>()).into_iter().flatten().collect();
@@ -931,7 +1038,7 @@ impl Bodies {
                 self.stats.verified += 1;
                 let why = match &stored {
                     None if failed => Some("the body's check failed or met a file the load skipped".to_string()),
-                    None => Some("the body's check left facts with positions (a lint, an expectation, a note)".to_string()),
+                    None => Some("the body's check left facts it cannot store (a position outside its item, relaxed Rust)".to_string()),
                     Some(f) => expected.canonical().first_difference(prog, f),
                 };
                 if let Some(why) = why {
@@ -1130,7 +1237,7 @@ pub(crate) fn assert_round_trip(prog: &Program, tcx: &Tcx, own_all: &[bool], fac
     for (owner, facts) in facts {
         let krate = prog.def(*owner).krate;
         if !own_all[krate as usize] { continue; }
-        let Some(stored) = facts.stored(prog, krate) else {
+        let Some(stored) = facts.stored_for(prog, *owner) else {
             FACT_CODEC_REFUSED.with(|r| r.borrow_mut().push(prog.def_path(*owner)));
             continue;
         };
@@ -1170,4 +1277,176 @@ pub(crate) fn assert_round_trip(prog: &Program, tcx: &Tcx, own_all: &[bool], fac
     }
     assert!(!encoded.is_empty(), "no body facts exercised the store codec");
     assert_eq!(failed, 0, "storable test owners had no stable fact encoding");
+}
+
+#[cfg(test)]
+mod tests {
+    //! Body verdicts end to end: each check runs in a child process (check_reuse_tests.rs
+    //! `reuse_child`) on a package on disk -- crate `pkg` (lib.rs) and binary `bin0` (bin.rs) --
+    //! with the verdict store in its `store` folder. A check that replays prints what a check of
+    //! every crate prints, and Verify mode finds every stored verdict as the body's check.
+    use std::path::{Path, PathBuf};
+
+    /// One child check: its diagnostic lines, its stderr, the bodies it replayed, and in Verify
+    /// mode how many stored verdicts differ.
+    struct Run { diags: Vec<String>, err: String, replayed: usize, differ: Option<usize> }
+
+    fn check(dir: &Path, reuse: bool, env: &[(&str, &str)]) -> Run {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "check_reuse_tests::reuse_child", "--nocapture", "--test-threads=1", "--format=terse"])
+            .env("RELAX_CHECK_REUSE_CHILD", dir).env_remove("RELAX_LINT_FLAGS").env_remove("RELAX_CHECK_REUSE_STORE").env_remove("RELAX_CACHE");
+        if reuse { cmd.env("RELAX_CHECK_REUSE_STORE", dir.join("store")); }
+        for (k, v) in env { cmd.env(k, v); }
+        let out = crate::test_child::output(&mut cmd);
+        let (stdout, err) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
+        assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{err}");
+        let lines: Vec<&str> = err.lines().chain(stdout.lines()).collect();
+        let diags = lines.iter().filter(|l| l.contains(": warning: ") || l.contains(": error: ") || l.contains("internal: ")).map(|l| l.to_string()).collect();
+        let after = |what: &str| lines.iter().find_map(|l| l.strip_prefix("relax check: ")?.split_once(what).map(|(a, b)| (a.to_string(), b.to_string())));
+        let replayed = after(" bodies replayed from stored verdicts").map_or(0, |(n, _)| n.split(' ').next().unwrap().parse().unwrap());
+        let differ = after(" stored body verdicts verified, ").map(|(_, n)| n.split(' ').next().unwrap().parse().unwrap());
+        Run { diags, err, replayed, differ }
+    }
+
+    /// A package folder with `files`, its store empty.
+    fn package(name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("relax-check-bodies-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::pack::ensure_private_dir(&dir.join("store")).unwrap();
+        for (f, src) in files { std::fs::write(dir.join(f), src).unwrap(); }
+        dir
+    }
+
+    /// The check reusing verdicts (`env` set) printing what the check of every crate prints, and
+    /// Verify mode finding each stored verdict as its body's check left it.
+    fn alike(dir: &Path, env: &[(&str, &str)], what: &str) -> Run {
+        let reused = check(dir, true, env);
+        let full = check(dir, false, env);
+        assert_eq!(reused.diags, full.diags, "{what}: replaying prints what a full check prints\n{}", reused.err);
+        let mut venv = env.to_vec();
+        venv.push(("RELAX_CACHE", "verify"));
+        let verify = check(dir, true, &venv);
+        assert!(verify.differ == Some(0) && !verify.diags.iter().any(|d| d.contains("internal: ")), "{what}: a stored verdict differs from its body's check\n{}", verify.err);
+        reused
+    }
+
+    #[test]
+    fn body_verdict_replays_warning_with_shifted_line_numbers() {
+        let lib = "pub fn a() {}\npub fn b() { let mut x = 1; let _ = x; }\n";
+        let dir = package("shifted", &[("lib.rs", lib), ("bin.rs", "fn main() { pkg::a(); pkg::b(); }\n")]);
+        let first = check(&dir, true, &[]);
+        assert!(first.diags.iter().any(|d| d.contains("lib.rs:2:") && d.ends_with("[unused_mut]")), "{:?}", first.diags);
+        std::fs::write(dir.join("lib.rs"), lib.replace("pub fn a() {}", "pub fn a() {\n\n\n\n\n}")).unwrap();
+        let r = alike(&dir, &[], "lines added above a body with a warning");
+        assert_eq!(r.replayed, 1, "`b` is replayed with its warning\n{}", r.err);
+        assert!(r.diags.iter().any(|d| d.contains("lib.rs:7:") && d.ends_with("[unused_mut]")), "the warning moves with its line: {:?}", r.diags);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn body_verdict_replays_expect_attr_fulfilled() {
+        // expectations on the fn, on its impl and in an inline module's inner attributes
+        let lib = "pub fn a() {}\n#[expect(unused_mut)]\npub fn b() { let mut x = 1; let _ = x; }\n\
+            pub struct S;\n#[expect(unused_mut)]\nimpl S { pub fn d() { let mut z = 3; let _ = z; } }\n\
+            pub mod inner {\n    #![expect(unused_mut)]\n    pub fn c() { let mut y = 2; let _ = y; }\n}\n";
+        let dir = package("expect", &[("lib.rs", lib), ("bin.rs", "fn main() { pkg::a(); pkg::b(); pkg::S::d(); pkg::inner::c(); }\n")]);
+        let first = check(&dir, true, &[]);
+        assert!(first.diags.is_empty(), "every expectation is met: {:?}", first.diags);
+        std::fs::write(dir.join("lib.rs"), lib.replace("pub fn a() {}", "pub fn a() {\n\n\n}")).unwrap();
+        let r = alike(&dir, &[], "lines added above bodies that meet expectations");
+        assert_eq!(r.replayed, 3, "`b`, `d` and `c` are replayed\n{}", r.err);
+        assert!(r.diags.is_empty(), "no expectation is unfulfilled: {:?}", r.diags);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn body_verdict_replays_async_const_and_rpit_fns() {
+        let lib = "pub async fn r() -> u32 { 1 }\npub const fn k() -> u32 { 3 }\npub fn f() -> impl Copy { 5u32 }\npub fn leaf() -> u32 { 7 }\n";
+        let dir = package("iface-bodies", &[("lib.rs", lib), ("bin.rs", "fn main() { let _ = pkg::r(); let _ = pkg::k(); let _ = pkg::f(); let _ = pkg::leaf(); }\n")]);
+        check(&dir, true, &[]);
+        std::fs::write(dir.join("lib.rs"), lib.replace("{ 7 }", "{ 8 }")).unwrap();
+        let r = alike(&dir, &[], "a leaf body edited");
+        assert_eq!(r.replayed, 3, "the async, const and `impl Copy` fns are replayed\n{}", r.err);
+        // the `impl Copy` fn's body is its callers' interface: none replayed, all checked
+        std::fs::write(dir.join("lib.rs"), lib.replace("{ 7 }", "{ 8 }").replace("5u32", "6u32")).unwrap();
+        let r = alike(&dir, &[], "an `impl Trait` fn's body edited");
+        assert_eq!(r.replayed, 0, "an interface edit replays no body\n{}", r.err);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn body_verdict_skips_fn_body_parse_for_macro_free_replay() {
+        let dir = package("parse", &[
+            ("lib.rs", "pub mod m;\npub mod e;\npub fn leaf() -> u32 { 7 }\n"),
+            ("m.rs", "pub fn z() -> u32 { let a = 1; a + 1 }\n"),
+            ("e.rs", "pub fn name() -> Option<&'static str> { option_env!(\"RELAX_CHECK_BODIES_TEST_UNSET\") }\n"),
+            ("bin.rs", "fn main() { pkg::leaf(); pkg::m::z(); pkg::e::name(); }\n"),
+        ]);
+        let env = [("RELAX_CHECK_TEST_UNPARSED", "1")];
+        check(&dir, true, &env);
+        std::fs::write(dir.join("lib.rs"), "pub mod m;\npub mod e;\npub fn leaf() -> u32 { 8 }\n").unwrap();
+        let r = alike(&dir, &env, "a leaf body edited");
+        assert_eq!(r.replayed, 2, "`z` and `name` are replayed\n{}", r.err);
+        let unparsed: Vec<&str> = r.err.lines().filter_map(|l| l.strip_prefix("relax check: replayed body not parsed: ")).collect();
+        // (a body that reads a late input is parsed: its macro records the input)
+        assert_eq!(unparsed, ["pkg::m::z"], "only the replayed body that calls no macro is left unparsed\n{}", r.err);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_file_digest_cache_hits_unchanged_files_in_edited_crate() {
+        let mods: Vec<(String, String)> = (0..9).map(|i| (format!("m{i}.rs"), format!("pub fn f() -> u32 {{ {i} }}\n"))).collect();
+        let lib: String = (0..9).map(|i| format!("pub mod m{i};\n")).collect::<String>() + "pub fn leaf() -> u32 { 7 }\n";
+        let mut files: Vec<(&str, &str)> = mods.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        files.push(("lib.rs", &lib));
+        files.push(("bin.rs", "fn main() { pkg::leaf(); }\n"));
+        let dir = package("digests", &files);
+        let env = [("RELAX_CHECK_TIMES", "1")];
+        check(&dir, true, &env);
+        std::fs::write(dir.join("m3.rs"), "pub fn f() -> u32 { 33 }\n").unwrap();
+        let r = check(&dir, true, &env);
+        assert!(r.err.lines().any(|l| l == "relax check: file digests by file: 9 from the store, 1 computed"), "{}", r.err);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A lazily parsed body's `const { line!() }` is its line with no byte of the body changed
+    /// (its macros expand only when it is parsed): its verdict key changes when a line is added
+    /// above it, as an eager body's does through its expansion, and a lazy body that cannot read
+    /// its place keeps its key across the shift.
+    #[test]
+    fn check_bodies_lazy_anon_const_line_macro_invalidates_on_shift() {
+        isolated_test!(check_bodies_lazy_anon_const_line_macro_invalidates_on_shift);
+        let src = "pub fn a() {}\npub fn at() -> u32 { let x = 1; x + const { line!() } }\npub fn plain() -> u32 { let x = 1; x + 2 }\n";
+        let shifted = src.replace("pub fn a() {}", "pub fn a() {\n}");
+        let dir = std::env::temp_dir().join(format!("relax-check-bodies-lazy-line-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let keys = |src: &str, lazy: bool| -> Vec<u128> {
+            crate::parser::LAZY_AUTO.store(lazy, std::sync::atomic::Ordering::Relaxed);
+            let path = dir.join("lib.rs");
+            std::fs::write(&path, src).unwrap();
+            let session = std::sync::Arc::new(crate::Session::default());
+            let mut prog = crate::program::Program::new(&session);
+            std::sync::Arc::make_mut(&mut prog.macros).s2_fmt = true;
+            prog.load_crate("lazy_line", path.to_str().unwrap(), 2021, crate::cfg::CfgSet::host(&session, &[]), vec![]).unwrap();
+            let places = crate::check_reuse::CratePlaces::default();
+            ["at", "plain"].iter().map(|name| {
+                let d = (0..prog.defs.len() as u32).map(crate::program::DefId).find(|&d| prog.name(d) == *name).unwrap();
+                assert_eq!(prog.fn_is_lazy(d), lazy, "`{name}`'s body is lazily parsed exactly under lazy loading");
+                let def = prog.def(d);
+                let pf = &prog.files[def.file as usize];
+                assert!(pf.part.get().is_none(), "computing `{name}`'s key opens no lazily parsed body");
+                let digest = crate::cache::file_digest(pf);
+                let text = crate::cache::owner_body_hash(pf, &digest, def.item).unwrap();
+                let anon = (*name == "at" || lazy).then_some(Some(&places));
+                super::body_key(1, 2, pf, text.hash, text.span, anon, prog.fn_is_lazy(d))
+            }).collect()
+        };
+        let (lazy_before, lazy_after) = (keys(src, true), keys(&shifted, true));
+        assert_ne!(lazy_before[0], lazy_after[0], "a lazy body's `const {{ line!() }}` moved a line: its verdict key changes");
+        assert_eq!(lazy_before[1], lazy_after[1], "a lazy body that names no position macro keeps its key across the shift");
+        let (eager_before, eager_after) = (keys(src, false), keys(&shifted, false));
+        assert_ne!(eager_before[0], eager_after[0], "an eager body's `line!()` expansion moved: its key changes as the lazy one does");
+        assert_eq!(eager_before[1], eager_after[1], "an eager body with no position keeps its key");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -2,10 +2,10 @@
 
 [app.linux]
 capture = ""
-date = "2026-11-29"
-digest = "a7b646e3142bebf7b29b50ff0ebf5e000f8cbfc883f8d0772cc6313d0310ea05"
-main = "2e04c58129d49fb883ee2571a19942a6c91a8678"
-work = "7fa1275e0132deccc947343965af6db48cac5a47"
+date = "2026-12-06"
+digest = "1de8575910b599ced4624bcd07449daaaa67462d8a0e4d14012d3d2db774d9c1"
+main = "1110084411edf174716aa5dc095892eb6b739d77"
+work = "1d81118b6a3044f4ab20a6020a3dcf2f91feb3e5"
 
 [app.macos]
 capture = ""
@@ -16,10 +16,10 @@ work = "6d2c9f780637b02870c296be911c35a7c424be42"
 
 [app.windows]
 capture = ""
-date = "2026-11-30"
-digest = "fdd70d5d073124e787f06bfe676a503cd8f399e110eab1da7678f9f60cff769c"
-main = "8743c465f1981eb09de9460f1bf575c0a7a07f83"
-work = "6f7a7f9ee7a34afbd792634971dcaf4def2aee49"
+date = "2026-12-03"
+digest = "f0c0e380fa6f7d56e85f8a1d19beb8eb98cc2ed5c82a359ee0fc691bb1fc00f2"
+main = "e92b414355728e04060e3814ef7eabae81945bb7"
+work = "e4910fd1c013dcf6ce6e582c7a1104b553ae0c50"
 
 [job.jit_05.linux]
 date = "2026-11-04"

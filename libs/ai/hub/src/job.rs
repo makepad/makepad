@@ -95,6 +95,11 @@ fn require_lease_protocol(base_url: &str, health: Option<&HealthJson>) -> Result
     Ok(())
 }
 
+/// Whether health identifies a lease-capable hub (`makepad-asset-ai` 0.3.0 or later).
+pub fn supports_lease_protocol(health: Option<&HealthJson>) -> bool {
+    require_lease_protocol("", health).is_ok()
+}
+
 /// One node's health and models, as the fleet scorer reads them. `Err`
 /// when its model list does not answer.
 pub fn probe_node(base_url: &str) -> Result<fleet::BoxSnapshot, AssetAiError> {
@@ -529,6 +534,7 @@ pub struct GenJob {
     refusals: Vec<(String, String)>,
     attempts: usize,
     admission_retry: Option<(Instant, GenPick)>,
+    fail_fast_admission: bool,
     queued: bool,
     admission_delay: Duration,
     pending_stage: Option<String>,
@@ -573,6 +579,7 @@ impl GenJob {
             refusals: Vec::new(),
             attempts: 0,
             admission_retry: None,
+            fail_fast_admission: false,
             queued: false,
             admission_delay: INITIAL_ADMISSION_DELAY,
             pending_stage: None,
@@ -588,6 +595,13 @@ impl GenJob {
             next_route_probe: None,
             queued_reroute: None,
         }
+    }
+
+    /// Return a typed admission refusal once every eligible node has refused,
+    /// so a caller with another model can try it without waiting for backoff.
+    pub fn with_fail_fast_admission(mut self, fail_fast: bool) -> Self {
+        self.fail_fast_admission = fail_fast;
+        self
     }
 
     /// The job's lease key, as it goes on the wire.
@@ -656,6 +670,9 @@ impl GenJob {
                 }
                 _ if retry_pick.is_some() => {
                     let (picked, reason) = retry_pick.take().unwrap();
+                    if self.fail_fast_admission {
+                        return Err(if self.refusals.is_empty() { reason } else { self.refusals_error() });
+                    }
                     let stage = format!("waiting for generation admission: {reason}");
                     if self.admission_delay == INITIAL_ADMISSION_DELAY { eprintln!("{stage}"); }
                     self.pending_stage = Some(stage);
@@ -1009,6 +1026,7 @@ impl GenJob {
     }
 
     /// Confirmed waiting, either for admission or for an admitted job's worker.
+    #[cfg(any(feature = "server", feature = "speech"))]
     pub(crate) fn waiting_for_worker(&self) -> bool {
         self.admission_retry.is_some() || self.queued
     }

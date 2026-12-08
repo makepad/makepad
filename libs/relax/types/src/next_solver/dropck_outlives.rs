@@ -16,7 +16,9 @@ use crate::consts::GenericArg;
 use crate::infer::InferCtxt;
 use crate::program::{DefId, Program};
 use crate::tcx::Tcx;
-use std::collections::HashSet;
+use crate::fxhash::HashSet;
+use std::sync::Arc;
+pub(crate) use super::normalize_at::{norm_bail_flags, predicate_has_aliases_or_non_region_infer};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DropckOutlives { pub dropped_ty: TyId }
@@ -49,7 +51,7 @@ pub fn trivial_dropck_outlives(tcx: &Tcx, ty: TyId) -> bool {
 fn destructor_constraints(tcx: &Tcx, prog: &Program, def: DefId, identity: &[GenericArg]) -> Vec<GenericArg> {
     let Some(dtor) = tcx.adt_destructor(def) else { return vec![] };
     let imp = prog.def(dtor.did).parent;
-    let Some(&self_ty) = tcx.impl_self.get(&imp) else { return vec![] };
+    let Some(self_ty) = tcx.impl_self(prog, imp) else { return vec![] };
     let TyKind::Adt(d, args, regions) = *tcx.tys.kind(self_ty) else { return vec![] };
     if d != def { return vec![]; }
     let impl_args = tcx.complete_args(prog, def, tcx.tys.list(args), regions);
@@ -73,22 +75,22 @@ fn type_param_decl_index(tcx: &Tcx, prog: &Program, imp: DefId, compact: u32) ->
 
 /// rustc_traits/src/dropck_outlives.rs:34 adt_dtorck_constraint, over the ADT's identity
 /// parameters.
-pub fn adt_dtorck_constraint(tcx: &Tcx, prog: &Program, def: DefId, limit: usize) -> DropckConstraint {
-    if let Some(done) = tcx.dtorck_constraints.lock().unwrap().get(&(def, limit)) { return (**done).clone(); }
-    let result = adt_dtorck_constraint_uncached(tcx, prog, def, limit);
-    tcx.dtorck_constraints.lock().unwrap().insert((def, limit), std::sync::Arc::new(result.clone()));
-    result
-}
-
-fn adt_dtorck_constraint_uncached(tcx: &Tcx, prog: &Program, def: DefId, limit: usize) -> DropckConstraint {
+pub fn adt_dtorck_constraint(tcx: &Tcx, prog: &Program, def: DefId, limit: usize) -> Arc<DropckConstraint> {
+    if let Some(done) = tcx.dtorck_constraints.get(&(def, limit)) { return done; }
     // A query cycle (rustc: a cycle error): an ADT that contains itself by value has no finite size, which
     // is reported (E0072) where the item is checked; its dropck constraint is empty here.
     thread_local! { static COMPUTING: std::cell::RefCell<Vec<DefId>> = const { std::cell::RefCell::new(Vec::new()) }; }
-    if COMPUTING.with(|c| c.borrow().contains(&def)) { return DropckConstraint::default(); }
+    if COMPUTING.with(|c| c.borrow().contains(&def)) { return Arc::new(DropckConstraint::default()); }
     COMPUTING.with(|c| c.borrow_mut().push(def));
     struct Pop;
     impl Drop for Pop { fn drop(&mut self) { COMPUTING.with(|c| { c.borrow_mut().pop(); }); } }
     let _pop = Pop;
+    let result = Arc::new(adt_dtorck_constraint_uncached(tcx, prog, def, limit));
+    tcx.dtorck_constraints.insert((def, limit), result.clone());
+    result
+}
+
+fn adt_dtorck_constraint_uncached(tcx: &Tcx, prog: &Program, def: DefId, limit: usize) -> DropckConstraint {
     let adt = &tcx.adts[&def];
     let identity = tcx.generic_indices_of(prog, def).identity_args(&tcx.tys);
     if adt.is_phantom_data() {
@@ -105,34 +107,44 @@ fn adt_dtorck_constraint_uncached(tcx: &Tcx, prog: &Program, def: DefId, limit: 
         for field in &variant.fields { dtorck_constraint_for_ty_inner(tcx, prog, limit, 0, field.ty, &mut result); }
     }
     result.outlives.extend(destructor_constraints(tcx, prog, def, &identity));
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     result.outlives.retain(|v| seen.insert(*v));
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     result.dtorck_types.retain(|v| seen.insert(*v));
     result
 }
 
 /// dropck_outlives.rs:284 dtorck_constraint_for_ty_inner.
 pub fn dtorck_constraint_for_ty_inner(tcx: &Tcx, prog: &Program, limit: usize, depth: usize, ty: TyId, out: &mut DropckConstraint) {
+    dtorck_constraint_for_ty_inner_tracked(tcx, prog, limit, depth, ty, out, None);
+}
+
+fn dtorck_constraint_for_ty_inner_tracked(tcx: &Tcx, prog: &Program, limit: usize, depth: usize, ty: TyId,
+    out: &mut DropckConstraint, mut saw_coroutine: Option<&mut bool>) {
     if depth > limit { out.overflows.push(ty); return; }
     if trivial_dropck_outlives(tcx, ty) { return; }
     let tys = &tcx.tys;
     match *tys.kind(ty) {
-        TyKind::Array(e, _) | TyKind::Slice(e) => dtorck_constraint_for_ty_inner(tcx, prog, limit, depth + 1, e, out),
-        TyKind::Tuple(ts) => for &t in tys.list(ts) { dtorck_constraint_for_ty_inner(tcx, prog, limit, depth + 1, t, out); },
+        TyKind::Array(e, _) | TyKind::Slice(e) => dtorck_constraint_for_ty_inner_tracked(tcx, prog, limit, depth + 1, e, out, saw_coroutine),
+        TyKind::Tuple(ts) => for &t in tys.list(ts) { dtorck_constraint_for_ty_inner_tracked(tcx, prog, limit, depth + 1, t, out, saw_coroutine.as_deref_mut()); },
         TyKind::Closure(file, expr, args) => {
             let upvars = match *tys.kind(args.tupled_upvars_ty) { TyKind::Tuple(ts) => tys.list(ts).to_vec(), _ => vec![] };
             // rustc dtorck_constraint_for_ty_inner (Coroutine): when any type of the witness needs drop, the
             // upvars are use-live; otherwise they are only drop-live. The resume type adds nothing: its regions
             // are the coroutine's own. A coroutine whose witness is not known (its MIR was not built) has none.
-            if tcx.is_coroutine(ty) && tcx.coroutine_witness_needs_drop.get(&(file, expr)).unwrap_or(false) {
+            let coroutine = tcx.is_coroutine(ty);
+            if coroutine {
+                if let Some(saw) = saw_coroutine.as_deref_mut() { *saw = true; }
+            }
+            if coroutine && tcx.coroutine_witness_needs_drop.get(&(file, expr)).unwrap_or(false) {
                 out.outlives.extend(upvars.iter().map(|&t| GenericArg::Type(t)));
             } else {
-                for t in upvars { dtorck_constraint_for_ty_inner(tcx, prog, limit, depth + 1, t, out); }
+                for t in upvars { dtorck_constraint_for_ty_inner_tracked(tcx, prog, limit, depth + 1, t, out, saw_coroutine.as_deref_mut()); }
             }
         }
         TyKind::Adt(def, args, regions) => {
             let c = adt_dtorck_constraint(tcx, prog, def, limit);
+            if c.dtorck_types.is_empty() && c.outlives.is_empty() && c.overflows.is_empty() { return; }
             let full = tcx.complete_args(prog, def, tys.list(args), regions);
             let inst = |t: TyId| tcx.instantiate_ty(prog, def, &full, t);
             let inst_arg = |a: GenericArg| match a {
@@ -162,7 +174,7 @@ pub fn compute_dropck_outlives_inner(ocx: &mut ObligationCtxt<'_, '_>, env: &Par
     let (tcx, prog) = (ocx.infcx.tcx, ocx.prog);
     let mut result = DropckOutlivesResult::default();
     let mut ty_stack = vec![(dropped_ty, 0usize)];
-    let mut ty_set = HashSet::new();
+    let mut ty_set = HashSet::default();
     let mut constraints = DropckConstraint::default();
     while let Some((ty, depth)) = ty_stack.pop() {
         dtorck_constraint_for_ty_inner(tcx, prog, limit, depth, ty, &mut constraints);
@@ -179,6 +191,31 @@ pub fn compute_dropck_outlives_inner(ocx: &mut ObligationCtxt<'_, '_>, env: &Par
         }
     }
     Ok(result)
+}
+
+/// Compute drop requirements without a solver while every dtorck type normalizes to itself.
+/// The flag records a visited coroutine whose drop requirements depend on its MIR witness.
+pub fn try_dropck_outlives_pure(tcx: &Tcx, prog: &Program, dropped_ty: TyId, limit: usize) -> Option<(DropckOutlivesResult, bool)> {
+    let mut result = DropckOutlivesResult::default();
+    let mut ty_stack = vec![(dropped_ty, 0usize)];
+    let mut ty_set = HashSet::default();
+    let mut constraints = DropckConstraint::default();
+    let mut saw_coroutine = false;
+    while let Some((ty, depth)) = ty_stack.pop() {
+        dtorck_constraint_for_ty_inner_tracked(tcx, prog, limit, depth, ty, &mut constraints, Some(&mut saw_coroutine));
+        result.kinds.append(&mut constraints.outlives);
+        result.overflows.append(&mut constraints.overflows);
+        if !result.overflows.is_empty() { break; }
+        for ty in std::mem::take(&mut constraints.dtorck_types) {
+            if tcx.tys.flags(ty).intersects(norm_bail_flags()) { return None; }
+            match tcx.tys.kind(ty) {
+                TyKind::Param(_) => {}
+                TyKind::Alias(..) => unreachable!("norm_bail_flags covers all aliases"),
+                _ => if ty_set.insert(ty) { ty_stack.push((ty, depth + 1)); },
+            }
+        }
+    }
+    Some((result, saw_coroutine))
 }
 
 impl TypeOp for ParamEnvAnd<DropckOutlives> {

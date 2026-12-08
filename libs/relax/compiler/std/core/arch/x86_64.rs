@@ -398,26 +398,6 @@ pub fn _mm256_permutevar8x32_epi32(a: __m256i, b: __m256i) -> __m256i {
     }
 }
 
-// rustc library/stdarch/crates/core_arch/src/x86/avx2.rs: _mm256_mul_epu32.
-// Only the low unsigned dword in each qword participates in the 64-bit product.
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_mul_epu32(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_mul_epu32(i_lo(&a), i_lo(&b)), _mm_mul_epu32(i_hi(&a), i_hi(&b)))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub const fn _mm256_mul_epi32(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        let [al, ah] = i_halves(a);
-        let [bl, bh] = i_halves(b);
-        i_join(_mm_mul_epi32(al, bl), _mm_mul_epi32(ah, bh))
-    }
-}
-
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
 pub fn _mm256_castsi256_si128(a: __m256i) -> __m128i {
@@ -552,22 +532,6 @@ pub fn _mm256_permute4x64_epi64<const IMM8: i32>(a: __m256i) -> __m256i {
         i += 1;
     }
     __m256i(r)
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
-pub fn _mm256_set1_epi16(a: i16) -> __m256i {
-    unsafe {
-        from256_i16([a; 16])
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
-pub fn _mm256_set1_epi32(a: i32) -> __m256i {
-    unsafe {
-        from256_i32([a; 8])
-    }
 }
 
 #[inline]
@@ -846,14 +810,6 @@ pub fn _mm256_movemask_epi8(a: __m256i) -> i32 {
     }
 }
 
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
-pub fn _mm256_set1_epi8(a: i8) -> __m256i {
-    unsafe {
-        from256_i8([a; 32])
-    }
-}
-
 // ---- 256-bit float vectors as two 128-bit halves -------------------------------------------
 // A __m256 is 32 bytes in memory; every lane-wise operation loads its two 16-byte halves into
 // V128 values, applies the 128-bit bridge operation to each half and stores the halves back,
@@ -881,44 +837,6 @@ const unsafe fn ps_halves(a: __m256) -> [__m128; 2] {
 
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
-pub fn _mm256_add_ps(a: __m256, b: __m256) -> __m256 {
-    unsafe {
-        ps_join(_mm_add_ps(ps_lo(&a), ps_lo(&b)), _mm_add_ps(ps_hi(&a), ps_hi(&b)))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
-pub const fn _mm256_addsub_ps(a: __m256, b: __m256) -> __m256 {
-    unsafe {
-        let [al, ah] = ps_halves(a);
-        let [bl, bh] = ps_halves(b);
-        ps_join(_mm_addsub_ps(al, bl), _mm_addsub_ps(ah, bh))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
-pub const fn _mm256_hadd_ps(a: __m256, b: __m256) -> __m256 {
-    unsafe {
-        let [al, ah] = ps_halves(a);
-        let [bl, bh] = ps_halves(b);
-        ps_join(_mm_hadd_ps(al, bl), _mm_hadd_ps(ah, bh))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
-pub const fn _mm256_hsub_ps(a: __m256, b: __m256) -> __m256 {
-    unsafe {
-        let [al, ah] = ps_halves(a);
-        let [bl, bh] = ps_halves(b);
-        ps_join(_mm_hsub_ps(al, bl), _mm_hsub_ps(ah, bh))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
 #[rustc_legacy_const_generics(2)]
 pub fn _mm256_dp_ps<const IMM8: i32>(a: __m256, b: __m256) -> __m256 {
     const { assert!(IMM8 >= 0 && IMM8 < 256) };
@@ -928,61 +846,12 @@ pub fn _mm256_dp_ps<const IMM8: i32>(a: __m256, b: __m256) -> __m256 {
         ps_join(_mm_dp_ps::<IMM8>(al, bl), _mm_dp_ps::<IMM8>(ah, bh))
     }
 }
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
-pub fn _mm256_sub_ps(a: __m256, b: __m256) -> __m256 {
-    unsafe {
-        ps_join(_mm_sub_ps(ps_lo(&a), ps_lo(&b)), _mm_sub_ps(ps_hi(&a), ps_hi(&b)))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
-pub fn _mm256_mul_ps(a: __m256, b: __m256) -> __m256 {
-    unsafe {
-        ps_join(_mm_mul_ps(ps_lo(&a), ps_lo(&b)), _mm_mul_ps(ps_hi(&a), ps_hi(&b)))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
-pub fn _mm256_div_ps(a: __m256, b: __m256) -> __m256 {
-    unsafe {
-        ps_join(_mm_div_ps(ps_lo(&a), ps_lo(&b)), _mm_div_ps(ps_hi(&a), ps_hi(&b)))
-    }
-}
 /// Intel vmaxps/vminps: the second operand when either is NaN (or both zero)
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
 pub fn _mm256_max_ps(a: __m256, b: __m256) -> __m256 {
     unsafe {
         ps_join(_mm_max_ps(ps_lo(&a), ps_lo(&b)), _mm_max_ps(ps_hi(&a), ps_hi(&b)))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
-pub fn _mm256_min_ps(a: __m256, b: __m256) -> __m256 {
-    unsafe {
-        ps_join(_mm_min_ps(ps_lo(&a), ps_lo(&b)), _mm_min_ps(ps_hi(&a), ps_hi(&b)))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
-pub fn _mm256_and_ps(a: __m256, b: __m256) -> __m256 {
-    unsafe {
-        ps_join(_mm_and_ps(ps_lo(&a), ps_lo(&b)), _mm_and_ps(ps_hi(&a), ps_hi(&b)))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
-pub fn _mm256_or_ps(a: __m256, b: __m256) -> __m256 {
-    unsafe {
-        ps_join(_mm_or_ps(ps_lo(&a), ps_lo(&b)), _mm_or_ps(ps_hi(&a), ps_hi(&b)))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
-pub fn _mm256_xor_ps(a: __m256, b: __m256) -> __m256 {
-    unsafe {
-        ps_join(_mm_xor_ps(ps_lo(&a), ps_lo(&b)), _mm_xor_ps(ps_hi(&a), ps_hi(&b)))
     }
 }
 /// (!a) & b
@@ -1267,13 +1136,6 @@ const unsafe fn i_halves(a: __m256i) -> [__m128i; 2] {
 // AVX2 integer operations that work within each 128-bit lane are the 128-bit bridge operation on
 // each half (lane order is memory order); lane-crossing ones (permutes, extracts, converts)
 // stay scalar.
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_add_epi16(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_add_epi16(i_lo(&a), i_lo(&b)), _mm_add_epi16(i_hi(&a), i_hi(&b)))
-    }
-}
 
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
@@ -1341,138 +1203,6 @@ pub const fn _mm256_adds_epu16(a: __m256i, b: __m256i) -> __m256i {
         from256_u16(int_lanes!(16, |i| a[i].saturating_add(b[i])))
     }
 }
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_add_epi32(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_add_epi32(i_lo(&a), i_lo(&b)), _mm_add_epi32(i_hi(&a), i_hi(&b)))
-    }
-}
-// rustc library/stdarch/crates/core_arch/src/x86/avx2.rs: _mm256_add_epi64 / _mm256_sub_epi64.
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_add_epi64(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_add_epi64(i_lo(&a), i_lo(&b)), _mm_add_epi64(i_hi(&a), i_hi(&b)))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_sub_epi64(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_sub_epi64(i_lo(&a), i_lo(&b)), _mm_sub_epi64(i_hi(&a), i_hi(&b)))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_sub_epi16(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_sub_epi16(i_lo(&a), i_lo(&b)), _mm_sub_epi16(i_hi(&a), i_hi(&b)))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_sub_epi32(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_sub_epi32(i_lo(&a), i_lo(&b)), _mm_sub_epi32(i_hi(&a), i_hi(&b)))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_cmpeq_epi8(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_cmpeq_epi8(i_lo(&a), i_lo(&b)), _mm_cmpeq_epi8(i_hi(&a), i_hi(&b)))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_cmpgt_epi8(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_cmpgt_epi8(i_lo(&a), i_lo(&b)), _mm_cmpgt_epi8(i_hi(&a), i_hi(&b)))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-#[rustc_legacy_const_generics(2)]
-pub fn _mm256_alignr_epi8<const IMM8: i32>(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_alignr_epi8::<IMM8>(i_lo(&a), i_lo(&b)), _mm_alignr_epi8::<IMM8>(i_hi(&a), i_hi(&b)))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_madd_epi16(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_madd_epi16(i_lo(&a), i_lo(&b)), _mm_madd_epi16(i_hi(&a), i_hi(&b)))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub const fn _mm256_hadd_epi16(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        let [al, ah] = i_halves(a);
-        let [bl, bh] = i_halves(b);
-        i_join(_mm_hadd_epi16(al, bl), _mm_hadd_epi16(ah, bh))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub const fn _mm256_hadd_epi32(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        let [al, ah] = i_halves(a);
-        let [bl, bh] = i_halves(b);
-        i_join(_mm_hadd_epi32(al, bl), _mm_hadd_epi32(ah, bh))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_hadds_epi16(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        let [al, ah] = i_halves(a);
-        let [bl, bh] = i_halves(b);
-        i_join(_mm_hadds_epi16(al, bl), _mm_hadds_epi16(ah, bh))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub const fn _mm256_hsub_epi16(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        let [al, ah] = i_halves(a);
-        let [bl, bh] = i_halves(b);
-        i_join(_mm_hsub_epi16(al, bl), _mm_hsub_epi16(ah, bh))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub const fn _mm256_hsub_epi32(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        let [al, ah] = i_halves(a);
-        let [bl, bh] = i_halves(b);
-        i_join(_mm_hsub_epi32(al, bl), _mm_hsub_epi32(ah, bh))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_hsubs_epi16(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        let [al, ah] = i_halves(a);
-        let [bl, bh] = i_halves(b);
-        i_join(_mm_hsubs_epi16(al, bl), _mm_hsubs_epi16(ah, bh))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_max_epi16(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_max_epi16(i_lo(&a), i_lo(&b)), _mm_max_epi16(i_hi(&a), i_hi(&b)))
-    }
-}
 
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
@@ -1495,14 +1225,6 @@ pub const fn _mm256_max_epi32(a: __m256i, b: __m256i) -> __m256i {
 }
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_min_epi16(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_min_epi16(i_lo(&a), i_lo(&b)), _mm_min_epi16(i_hi(&a), i_hi(&b)))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
 pub const fn _mm256_min_epi8(a: __m256i, b: __m256i) -> __m256i {
     unsafe {
         let a = lanes256_i8(a);
@@ -1520,14 +1242,6 @@ pub const fn _mm256_min_epi32(a: __m256i, b: __m256i) -> __m256i {
         from256_i32(int_lanes!(8, |i| if a[i] < b[i] { a[i] } else { b[i] }))
     }
 }
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_sad_epu8(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_sad_epu8(i_lo(&a), i_lo(&b)), _mm_sad_epu8(i_hi(&a), i_hi(&b)))
-    }
-}
-
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
 pub const fn _mm256_avg_epu8(a: __m256i, b: __m256i) -> __m256i {
@@ -1557,142 +1271,6 @@ pub fn _mm256_mpsadbw_epu8<const IMM8: i32>(a: __m256i, b: __m256i) -> __m256i {
         let [al, ah] = i_halves(a);
         let [bl, bh] = i_halves(b);
         i_join(mpsadbw_half(al, bl, IMM8), mpsadbw_half(ah, bh, IMM8 >> 3))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_shuffle_epi8(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_shuffle_epi8(i_lo(&a), i_lo(&b)), _mm_shuffle_epi8(i_hi(&a), i_hi(&b)))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_packs_epi32(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_packs_epi32(i_lo(&a), i_lo(&b)), _mm_packs_epi32(i_hi(&a), i_hi(&b)))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_packs_epi16(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        let [al, ah] = i_halves(a);
-        let [bl, bh] = i_halves(b);
-        i_join(_mm_packs_epi16(al, bl), _mm_packs_epi16(ah, bh))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_packus_epi16(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_packus_epi16(i_lo(&a), i_lo(&b)), _mm_packus_epi16(i_hi(&a), i_hi(&b)))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_packus_epi32(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_packus_epi32(i_lo(&a), i_lo(&b)), _mm_packus_epi32(i_hi(&a), i_hi(&b)))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_maddubs_epi16(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_maddubs_epi16(i_lo(&a), i_lo(&b)), _mm_maddubs_epi16(i_hi(&a), i_hi(&b)))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_unpacklo_epi8(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_unpacklo_epi8(i_lo(&a), i_lo(&b)), _mm_unpacklo_epi8(i_hi(&a), i_hi(&b)))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_unpackhi_epi8(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_unpackhi_epi8(i_lo(&a), i_lo(&b)), _mm_unpackhi_epi8(i_hi(&a), i_hi(&b)))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_unpacklo_epi16(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_unpacklo_epi16(i_lo(&a), i_lo(&b)), _mm_unpacklo_epi16(i_hi(&a), i_hi(&b)))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_unpackhi_epi16(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_unpackhi_epi16(i_lo(&a), i_lo(&b)), _mm_unpackhi_epi16(i_hi(&a), i_hi(&b)))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_unpacklo_epi32(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_unpacklo_epi32(i_lo(&a), i_lo(&b)), _mm_unpacklo_epi32(i_hi(&a), i_hi(&b)))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_unpackhi_epi32(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_unpackhi_epi32(i_lo(&a), i_lo(&b)), _mm_unpackhi_epi32(i_hi(&a), i_hi(&b)))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_unpacklo_epi64(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_unpacklo_epi64(i_lo(&a), i_lo(&b)), _mm_unpacklo_epi64(i_hi(&a), i_hi(&b)))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_unpackhi_epi64(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_unpackhi_epi64(i_lo(&a), i_lo(&b)), _mm_unpackhi_epi64(i_hi(&a), i_hi(&b)))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_blendv_epi8(a: __m256i, b: __m256i, mask: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_blendv_epi8(i_lo(&a), i_lo(&b), i_lo(&mask)), _mm_blendv_epi8(i_hi(&a), i_hi(&b), i_hi(&mask)))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_and_si256(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_and_si128(i_lo(&a), i_lo(&b)), _mm_and_si128(i_hi(&a), i_hi(&b)))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_or_si256(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_or_si128(i_lo(&a), i_lo(&b)), _mm_or_si128(i_hi(&a), i_hi(&b)))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_xor_si256(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_xor_si128(i_lo(&a), i_lo(&b)), _mm_xor_si128(i_hi(&a), i_hi(&b)))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_subs_epu8(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_subs_epu8(i_lo(&a), i_lo(&b)), _mm_subs_epu8(i_hi(&a), i_hi(&b)))
     }
 }
 
@@ -1796,14 +1374,7 @@ pub const fn _mm256_bslli_epi128<const IMM8: i32>(a: __m256i) -> __m256i {
 pub const fn _mm256_slli_si256<const IMM8: i32>(a: __m256i) -> __m256i {
     _mm256_bslli_epi128::<IMM8>(a)
 }
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-#[rustc_legacy_const_generics(1)]
-pub fn _mm256_slli_epi32<const IMM8: i32>(a: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_slli_epi32::<IMM8>(i_lo(&a)), _mm_slli_epi32::<IMM8>(i_hi(&a)))
-    }
-}
+
 // rustc library/stdarch/crates/core_arch/src/x86/avx2.rs: _mm256_slli_epi64 / _mm256_srli_epi64.
 // Counts >= 64 zero every lane, rather than wrapping the count modulo 64.
 #[inline]
@@ -1835,31 +1406,6 @@ pub fn _mm256_srli_epi64<const IMM8: i32>(a: __m256i) -> __m256i {
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
 #[rustc_legacy_const_generics(1)]
-pub fn _mm256_srai_epi16<const IMM8: i32>(a: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_srai_epi16::<IMM8>(i_lo(&a)), _mm_srai_epi16::<IMM8>(i_hi(&a)))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-#[rustc_legacy_const_generics(1)]
-pub fn _mm256_srai_epi32<const IMM8: i32>(a: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_srai_epi32::<IMM8>(i_lo(&a)), _mm_srai_epi32::<IMM8>(i_hi(&a)))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-#[rustc_legacy_const_generics(1)]
-pub fn _mm256_srli_epi16<const IMM8: i32>(a: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_srli_epi16::<IMM8>(i_lo(&a)), _mm_srli_epi16::<IMM8>(i_hi(&a)))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-#[rustc_legacy_const_generics(1)]
 pub const fn _mm256_bsrli_epi128<const IMM8: i32>(a: __m256i) -> __m256i {
     const { assert!(IMM8 >= 0 && IMM8 < 256) };
     unsafe {
@@ -1873,14 +1419,6 @@ pub const fn _mm256_bsrli_epi128<const IMM8: i32>(a: __m256i) -> __m256i {
 #[rustc_legacy_const_generics(1)]
 pub const fn _mm256_srli_si256<const IMM8: i32>(a: __m256i) -> __m256i {
     _mm256_bsrli_epi128::<IMM8>(a)
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-#[rustc_legacy_const_generics(1)]
-pub fn _mm256_srli_epi32<const IMM8: i32>(a: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_srli_epi32::<IMM8>(i_lo(&a)), _mm_srli_epi32::<IMM8>(i_hi(&a)))
-    }
 }
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
@@ -2029,14 +1567,6 @@ pub fn _mm512_sad_epu8(a: __m512i, b: __m512i) -> __m512i {
             i += 1;
         }
         __m512i(r)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx512f"))]
-pub fn _mm512_set1_epi16(a: i16) -> __m512i {
-    unsafe {
-        from512_i16([a; 32])
     }
 }
 
@@ -2231,14 +1761,6 @@ pub fn _mm512_slli_epi32<const IMM8: u32>(a: __m512i) -> __m512i {
     }
 }
 
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "ssse3"))]
-pub fn _mm_abs_epi16(a: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_unary(a, 0, 16, 0)
-    }
-}
-
 // The lower half holds adjacent pairs from a and the upper half holds pairs from b.
 macro_rules! horizontal_pairs {
     ($a:expr, $b:expr, $op:ident) => {{
@@ -2312,54 +1834,6 @@ pub fn _mm_sign_epi16(a: __m128i, b: __m128i) -> __m128i {
 }
 
 #[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_add_epi16(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 0, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_add_epi32(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 0, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_add_epi8(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 0, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_and_si128(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 6, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_andnot_si128(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(b, a, 9, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_avg_epu8(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 16, 8)
-    }
-}
-
-#[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
 pub fn _mm_blendv_epi8(a: __m128i, b: __m128i, mask: __m128i) -> __m128i {
     unsafe {
@@ -2428,30 +1902,6 @@ unsafe fn crc32c<const BYTES: u32>(crc: u32, data: u64) -> u32 {
             i += 1;
         }
         r
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_cmpeq_epi8(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 10, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_cmpeq_epi16(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 10, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_cmpgt_epi8(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 11, 8)
     }
 }
 
@@ -2582,23 +2032,11 @@ pub const fn _mm_extract_ps<const IMM8: i32>(a: __m128) -> i32 {
     a.0[IMM8 as usize].to_bits() as i32
 }
 
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub unsafe fn _mm_load_si128(mem_addr: *const __m128i) -> __m128i {
-    vx::vx_load(mem_addr as *const u8)
-}
-
 /// Streaming load from a 16-byte aligned address.
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
 pub unsafe fn _mm_stream_load_si128(mem_addr: *const __m128i) -> __m128i {
     _mm_loadu_si128(mem_addr)
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub unsafe fn _mm_loadu_si128(mem_addr: *const __m128i) -> __m128i {
-    vx::vx_load(mem_addr as *const u8)
 }
 
 #[inline]
@@ -2609,57 +2047,9 @@ pub unsafe fn _mm_lddqu_si128(mem_addr: *const __m128i) -> __m128i {
 
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_madd_epi16(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 23, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "ssse3"))]
-pub fn _mm_maddubs_epi16(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 27, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_min_epi16(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 12, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
 pub fn _mm_movemask_epi8(a: __m128i) -> i32 {
     unsafe {
         vx::vx_mask(a, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_or_si128(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 7, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_packus_epi16(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 19, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_sad_epu8(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 24, 8)
     }
 }
 
@@ -2690,22 +2080,6 @@ fn mpsadbw_half(a: __m128i, b: __m128i, control: i32) -> __m128i {
             i += 1;
         }
         from128_u16(sums)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_set1_epi16(a: i16) -> __m128i {
-    unsafe {
-        vx::vx_splat(a as u64, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_set1_epi8(a: i8) -> __m128i {
-    unsafe {
-        vx::vx_splat(a as u64, 8)
     }
 }
 
@@ -2750,38 +2124,6 @@ pub fn _mm_set_epi8(
     }
 }
 
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_setzero_si128() -> __m128i {
-    unsafe {
-        vx::vx_splat(0, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sha"))]
-pub fn _mm_sha1msg1_epu32(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 71, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sha"))]
-pub fn _mm_sha1msg2_epu32(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 72, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sha"))]
-pub fn _mm_sha1nexte_epu32(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 70, 32)
-    }
-}
-
 // Intel stores [D, C, B, A] from low to high; b[3] includes the initial E.
 // SHA1RNDS4 adds the selected constant here (unlike Arm SHA1C/P/M).
 #[inline]
@@ -2790,41 +2132,6 @@ pub fn _mm_sha1nexte_epu32(a: __m128i, b: __m128i) -> __m128i {
 pub fn _mm_sha1rnds4_epu32<const FUNC: i32>(a: __m128i, b: __m128i) -> __m128i {
     unsafe {
         vx::vx_sha1rnds4(a, b, FUNC)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-#[rustc_legacy_const_generics(1)]
-pub fn _mm_shuffle_epi32<const IMM8: i32>(a: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_unary(a, 4, 32, IMM8)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "ssse3"))]
-pub fn _mm_shuffle_epi8(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 25, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-#[rustc_legacy_const_generics(1)]
-pub fn _mm_slli_epi32<const IMM8: i32>(a: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_unary(a, 1, 32, IMM8)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-#[rustc_legacy_const_generics(1)]
-pub fn _mm_srli_si128<const IMM8: i32>(a: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_unary(a, 5, 8, IMM8)
     }
 }
 
@@ -2843,12 +2150,6 @@ pub const fn _mm_bsrli_si128<const IMM8: i32>(a: __m128i) -> __m128i {
         }
         from128_u8(r)
     }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub unsafe fn _mm_store_si128(mem_addr: *mut __m128i, a: __m128i) {
-    vx::vx_store(mem_addr as *mut u8, a)
 }
 
 /// Streaming store to a 16-byte aligned destination.
@@ -2870,12 +2171,6 @@ pub unsafe fn _mm_stream_si64(mem_addr: *mut i64, a: i64) {
     crate::ptr::write_unaligned(mem_addr, a);
 }
 
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub unsafe fn _mm_storeu_si128(mem_addr: *mut __m128i, a: __m128i) {
-    vx::vx_store(mem_addr as *mut u8, a)
-}
-
 /// Write only bytes whose corresponding mask byte has its high bit set.
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
@@ -2888,62 +2183,6 @@ pub unsafe fn _mm_maskmoveu_si128(a: __m128i, mask: __m128i, mem_addr: *mut i8) 
             *mem_addr.wrapping_add(i) = a[i];
         }
         i += 1;
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_sub_epi16(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 1, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_sub_epi8(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 1, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_unpackhi_epi64(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 18, 64)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_unpackhi_epi8(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 18, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_unpacklo_epi8(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 17, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_xor_si128(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 8, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
-pub fn _mm_add_ps(a: __m128, b: __m128) -> __m128 {
-    unsafe {
-        vx::vx_binary(a, b, 40, 32)
     }
 }
 
@@ -2997,22 +2236,6 @@ pub fn _mm_alignr_epi8<const IMM8: i32>(a: __m128i, b: __m128i) -> __m128i {
 }
 
 #[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
-pub fn _mm_and_ps(a: __m128, b: __m128) -> __m128 {
-    unsafe {
-        vx::vx_binary(a, b, 6, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
-pub fn _mm_andnot_ps(a: __m128, b: __m128) -> __m128 {
-    unsafe {
-        vx::vx_binary(b, a, 9, 32)
-    }
-}
-
-#[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
 #[rustc_legacy_const_generics(2)]
 pub const fn _mm_blend_epi16<const IMM8: i32>(a: __m128i, b: __m128i) -> __m128i {
@@ -3026,22 +2249,6 @@ pub const fn _mm_blend_epi16<const IMM8: i32>(a: __m128i, b: __m128i) -> __m128i
             i += 1;
         }
         from128_i16(r)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_cmpeq_epi32(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 10, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
-pub fn _mm_cmpeq_ps(a: __m128, b: __m128) -> __m128 {
-    unsafe {
-        vx::vx_binary(a, b, 46, 32)
     }
 }
 
@@ -3079,14 +2286,6 @@ pub fn _mm_cmpeq_ss(a: __m128, b: __m128) -> __m128 {
 
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
-pub fn _mm_cmpge_ps(a: __m128, b: __m128) -> __m128 {
-    unsafe {
-        vx::vx_binary(a, b, 51, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
 pub fn _mm_cmpge_ss(a: __m128, b: __m128) -> __m128 {
     compare_low_ps(a, b, 13)
 }
@@ -3101,22 +2300,6 @@ pub fn _mm_cmpnge_ps(a: __m128, b: __m128) -> __m128 {
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
 pub fn _mm_cmpnge_ss(a: __m128, b: __m128) -> __m128 {
     compare_low_ps(a, b, 9)
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_cmpgt_epi16(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 11, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_cmpgt_epi32(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 11, 32)
-    }
 }
 
 #[inline]
@@ -3145,14 +2328,6 @@ pub fn _mm_cmplt_epi32(a: __m128i, b: __m128i) -> __m128i {
 
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
-pub fn _mm_cmpgt_ps(a: __m128, b: __m128) -> __m128 {
-    unsafe {
-        vx::vx_binary(a, b, 50, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
 pub fn _mm_cmpgt_ss(a: __m128, b: __m128) -> __m128 {
     compare_low_ps(a, b, 14)
 }
@@ -3171,14 +2346,6 @@ pub fn _mm_cmpngt_ss(a: __m128, b: __m128) -> __m128 {
 
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
-pub fn _mm_cmple_ps(a: __m128, b: __m128) -> __m128 {
-    unsafe {
-        vx::vx_binary(a, b, 49, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
 pub fn _mm_cmple_ss(a: __m128, b: __m128) -> __m128 {
     compare_low_ps(a, b, 2)
 }
@@ -3193,14 +2360,6 @@ pub fn _mm_cmpnle_ps(a: __m128, b: __m128) -> __m128 {
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
 pub fn _mm_cmpnle_ss(a: __m128, b: __m128) -> __m128 {
     compare_low_ps(a, b, 6)
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
-pub fn _mm_cmplt_ps(a: __m128, b: __m128) -> __m128 {
-    unsafe {
-        vx::vx_binary(a, b, 48, 32)
-    }
 }
 
 #[inline]
@@ -3263,14 +2422,6 @@ pub const fn _mm256_cvtss_f32(a: __m256) -> f32 {
 
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
-pub fn _mm_div_ps(a: __m128, b: __m128) -> __m128 {
-    unsafe {
-        vx::vx_binary(a, b, 43, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
 pub const fn _mm_div_ss(a: __m128, b: __m128) -> __m128 {
     let (x, y) = (a.0[0], b.0[0]);
     with_low_ps(a, sse_result_f32(x, y, x / y))
@@ -3302,12 +2453,6 @@ pub const unsafe fn _mm_loadu_si64(mem_addr: *const u8) -> __m128i {
 
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
-pub unsafe fn _mm_load_ps(mem_addr: *const f32) -> __m128 {
-    vx::vx_load(mem_addr as *const u8)
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
 pub const unsafe fn _mm_load_ss(p: *const f32) -> __m128 {
     __m128([*p, 0.0, 0.0, 0.0])
 }
@@ -3334,31 +2479,8 @@ pub const unsafe fn _mm_loadr_ps(p: *const f32) -> __m128 {
 
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
-pub unsafe fn _mm_loadu_ps(mem_addr: *const f32) -> __m128 {
-    vx::vx_load(mem_addr as *const u8)
-}
-
-// Intel: a < b ? a : b / a > b ? a : b, so either operand NaN returns b.
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
-pub fn _mm_max_ps(a: __m128, b: __m128) -> __m128 {
-    unsafe {
-        vx::vx_binary(a, b, 45, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
 pub fn _mm_max_ss(a: __m128, b: __m128) -> __m128 {
     with_low_ps(a, if a.0[0] > b.0[0] { a.0[0] } else { b.0[0] })
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
-pub fn _mm_min_ps(a: __m128, b: __m128) -> __m128 {
-    unsafe {
-        vx::vx_binary(a, b, 44, 32)
-    }
 }
 
 #[inline]
@@ -3377,14 +2499,6 @@ pub const fn _mm_movehdup_ps(a: __m128) -> __m128 {
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse3"))]
 pub const fn _mm_moveldup_ps(a: __m128) -> __m128 {
     __m128([a.0[0], a.0[0], a.0[2], a.0[2]])
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
-pub fn _mm_movehl_ps(a: __m128, b: __m128) -> __m128 {
-    unsafe {
-        vx::vx_binary(b, a, 18, 64)
-    }
 }
 
 #[inline]
@@ -3410,25 +2524,9 @@ pub fn _mm_movemask_ps(a: __m128) -> i32 {
 
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
-pub fn _mm_mul_ps(a: __m128, b: __m128) -> __m128 {
-    unsafe {
-        vx::vx_binary(a, b, 42, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
 pub const fn _mm_mul_ss(a: __m128, b: __m128) -> __m128 {
     let (x, y) = (a.0[0], b.0[0]);
     with_low_ps(a, sse_result_f32(x, y, x * y))
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
-pub fn _mm_or_ps(a: __m128, b: __m128) -> __m128 {
-    unsafe {
-        vx::vx_binary(a, b, 7, 32)
-    }
 }
 
 // RCP treats denormal inputs as zero and flushes tiny results to signed zero.
@@ -3558,32 +2656,6 @@ pub fn _mm_setr_ps(e0: f32, e1: f32, e2: f32, e3: f32) -> __m128 {
     __m128([e0, e1, e2, e3])
 }
 
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
-pub fn _mm_setzero_ps() -> __m128 {
-    unsafe {
-        vx::vx_splat(0, 32)
-    }
-}
-
-// Intel SDM SHA256MSG1: dst[i] = W[i] + sigma0(W[i + 1]) with W0..W3 = a, W4 = b[0].
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sha"))]
-pub fn _mm_sha256msg1_epu32(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 73, 32)
-    }
-}
-
-// Intel SDM SHA256MSG2: W16..W19 from a (W16..W19 partial sums) and W14, W15 = b[2], b[3].
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sha"))]
-pub fn _mm_sha256msg2_epu32(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 74, 32)
-    }
-}
-
 // Intel SDM SHA256RNDS2: a = CDGH, b = ABEF (each high to low), k[0..2] = WK0, WK1; result = ABEF.
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sha"))]
@@ -3607,78 +2679,10 @@ pub fn _mm_shuffle_ps<const MASK: i32>(a: __m128, b: __m128) -> __m128 {
 }
 
 #[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-#[rustc_legacy_const_generics(1)]
-pub fn _mm_slli_epi16<const IMM8: i32>(a: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_unary(a, 1, 16, IMM8)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-#[rustc_legacy_const_generics(1)]
-pub fn _mm_slli_epi64<const IMM8: i32>(a: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_unary(a, 1, 64, IMM8)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-#[rustc_legacy_const_generics(1)]
-pub fn _mm_srai_epi32<const IMM8: i32>(a: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_unary(a, 3, 32, IMM8)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-#[rustc_legacy_const_generics(1)]
-pub fn _mm_srli_epi16<const IMM8: i32>(a: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_unary(a, 2, 16, IMM8)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-#[rustc_legacy_const_generics(1)]
-pub fn _mm_srli_epi32<const IMM8: i32>(a: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_unary(a, 2, 32, IMM8)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-#[rustc_legacy_const_generics(1)]
-pub fn _mm_srli_epi64<const IMM8: i32>(a: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_unary(a, 2, 64, IMM8)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
-pub fn _mm_sqrt_ps(a: __m128) -> __m128 {
-    unsafe {
-        vx::vx_unary(a, 7, 32, 0)
-    }
-}
-
-#[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
 pub fn _mm_sqrt_ss(a: __m128) -> __m128 {
     let x = a.0[0];
     with_low_ps(a, sse_result_f32(x, x, x.sqrt()))
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
-pub unsafe fn _mm_store_ps(mem_addr: *mut f32, a: __m128) {
-    vx::vx_store(mem_addr as *mut u8, a)
 }
 
 #[inline]
@@ -3717,87 +2721,9 @@ pub unsafe fn _mm_stream_ps(mem_addr: *mut f32, a: __m128) {
 
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
-pub unsafe fn _mm_storeu_ps(mem_addr: *mut f32, a: __m128) {
-    vx::vx_store(mem_addr as *mut u8, a)
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
-pub fn _mm_sub_ps(a: __m128, b: __m128) -> __m128 {
-    unsafe {
-        vx::vx_binary(a, b, 41, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
 pub const fn _mm_sub_ss(a: __m128, b: __m128) -> __m128 {
     let (x, y) = (a.0[0], b.0[0]);
     with_low_ps(a, sse_result_f32(x, y, x - y))
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_unpackhi_epi16(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 18, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_unpackhi_epi32(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 18, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
-pub fn _mm_unpackhi_ps(a: __m128, b: __m128) -> __m128 {
-    unsafe {
-        vx::vx_binary(a, b, 18, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_unpacklo_epi16(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 17, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_unpacklo_epi32(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 17, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_unpacklo_epi64(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 17, 64)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
-pub fn _mm_unpacklo_ps(a: __m128, b: __m128) -> __m128 {
-    unsafe {
-        vx::vx_binary(a, b, 17, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
-pub fn _mm_xor_ps(a: __m128, b: __m128) -> __m128 {
-    unsafe {
-        vx::vx_binary(a, b, 8, 32)
-    }
 }
 
 // ---------------------------------------------------------------- SSE2 double precision (_pd / _sd)
@@ -3808,61 +2734,12 @@ pub fn _mm_xor_ps(a: __m128, b: __m128) -> __m128 {
 // conversions follow Intel: rounding by MXCSR (or toward zero for cvtt*), NaN and out-of-range
 // lanes give the integer indefinite (0x8000_0000 / 0x8000_0000_0000_0000).
 
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_add_pd(a: __m128d, b: __m128d) -> __m128d {
-    unsafe {
-        vx::vx_binary(a, b, 40, 64)
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_sub_pd(a: __m128d, b: __m128d) -> __m128d {
-    unsafe {
-        vx::vx_binary(a, b, 41, 64)
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_mul_pd(a: __m128d, b: __m128d) -> __m128d {
-    unsafe {
-        vx::vx_binary(a, b, 42, 64)
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_div_pd(a: __m128d, b: __m128d) -> __m128d {
-    unsafe {
-        vx::vx_binary(a, b, 43, 64)
-    }
-}
 /// minpd / maxpd: a < b ? a : b / a > b ? a : b, so either operand NaN (or both zero) gives b
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
 pub fn _mm_min_pd(a: __m128d, b: __m128d) -> __m128d {
     unsafe {
         vx::vx_binary(a, b, 44, 64)
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_max_pd(a: __m128d, b: __m128d) -> __m128d {
-    unsafe {
-        vx::vx_binary(a, b, 45, 64)
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_sqrt_pd(a: __m128d) -> __m128d {
-    unsafe {
-        vx::vx_unary(a, 7, 64, 0)
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_and_pd(a: __m128d, b: __m128d) -> __m128d {
-    unsafe {
-        vx::vx_binary(a, b, 6, 64)
     }
 }
 /// (!a) & b
@@ -3873,71 +2750,12 @@ pub fn _mm_andnot_pd(a: __m128d, b: __m128d) -> __m128d {
         vx::vx_binary(b, a, 9, 64)
     }
 }
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_or_pd(a: __m128d, b: __m128d) -> __m128d {
-    unsafe {
-        vx::vx_binary(a, b, 7, 64)
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_xor_pd(a: __m128d, b: __m128d) -> __m128d {
-    unsafe {
-        vx::vx_binary(a, b, 8, 64)
-    }
-}
-
 /// all ones per f64 lane
 #[inline(always)]
 unsafe fn pd_ones() -> __m128d {
     vx::vx_splat(u64::MAX, 64)
 }
 
-// compares: all ones / zero per lane. eq, lt, le, gt, ge are ordered (false for NaN lanes);
-// neq and the negated forms (nlt, nle, ngt, nge) are unordered (true for NaN lanes).
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_cmpeq_pd(a: __m128d, b: __m128d) -> __m128d {
-    unsafe {
-        vx::vx_binary(a, b, 46, 64)
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_cmpneq_pd(a: __m128d, b: __m128d) -> __m128d {
-    unsafe {
-        vx::vx_binary(a, b, 47, 64)
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_cmplt_pd(a: __m128d, b: __m128d) -> __m128d {
-    unsafe {
-        vx::vx_binary(a, b, 48, 64)
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_cmple_pd(a: __m128d, b: __m128d) -> __m128d {
-    unsafe {
-        vx::vx_binary(a, b, 49, 64)
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_cmpgt_pd(a: __m128d, b: __m128d) -> __m128d {
-    unsafe {
-        vx::vx_binary(a, b, 50, 64)
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_cmpge_pd(a: __m128d, b: __m128d) -> __m128d {
-    unsafe {
-        vx::vx_binary(a, b, 51, 64)
-    }
-}
 /// neither lane NaN
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
@@ -4285,20 +3103,6 @@ pub fn _mm_movemask_pd(a: __m128d) -> i32 {
     }
 }
 
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_unpacklo_pd(a: __m128d, b: __m128d) -> __m128d {
-    unsafe {
-        vx::vx_binary(a, b, 17, 64)
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_unpackhi_pd(a: __m128d, b: __m128d) -> __m128d {
-    unsafe {
-        vx::vx_binary(a, b, 18, 64)
-    }
-}
 /// [a[MASK & 1], b[(MASK >> 1) & 1]]
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
@@ -4358,13 +3162,6 @@ pub fn _mm_setr_pd(a: f64, b: f64) -> __m128d {
 pub fn _mm_set_sd(a: f64) -> __m128d {
     __m128d([a, 0.0])
 }
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_setzero_pd() -> __m128d {
-    unsafe {
-        vx::vx_splat(0, 64)
-    }
-}
 /// stdarch returns zeros
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
@@ -4390,11 +3187,6 @@ pub fn _mm_undefined_ps() -> __m128 {
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
 pub unsafe fn _mm_load_pd(mem_addr: *const f64) -> __m128d {
-    vx::vx_load(mem_addr as *const u8)
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub unsafe fn _mm_loadu_pd(mem_addr: *const f64) -> __m128d {
     vx::vx_load(mem_addr as *const u8)
 }
 #[inline]
@@ -4432,16 +3224,6 @@ pub unsafe fn _mm_loadl_pd(a: __m128d, mem_addr: *const f64) -> __m128d {
     __m128d([crate::ptr::read_unaligned(mem_addr), a.0[1]])
 }
 
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub unsafe fn _mm_store_pd(mem_addr: *mut f64, a: __m128d) {
-    vx::vx_store(mem_addr as *mut u8, a)
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub unsafe fn _mm_storeu_pd(mem_addr: *mut f64, a: __m128d) {
-    vx::vx_store(mem_addr as *mut u8, a)
-}
 /// a non-temporal hint on hardware; the same store here
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
@@ -4509,50 +3291,6 @@ pub unsafe fn _mm_storeh_pd(mem_addr: *mut f64, a: __m128d) {
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
 pub unsafe fn _mm_storel_pd(mem_addr: *mut f64, a: __m128d) {
     crate::ptr::write_unaligned(mem_addr, a.0[0])
-}
-
-// ---- casts (bit reinterpretations)
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_castpd_ps(a: __m128d) -> __m128 {
-    unsafe {
-        crate::mem::transmute::<__m128d, __m128>(a)
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_castpd_si128(a: __m128d) -> __m128i {
-    unsafe {
-        crate::mem::transmute::<__m128d, __m128i>(a)
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_castps_pd(a: __m128) -> __m128d {
-    unsafe {
-        crate::mem::transmute::<__m128, __m128d>(a)
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_castps_si128(a: __m128) -> __m128i {
-    unsafe {
-        crate::mem::transmute::<__m128, __m128i>(a)
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_castsi128_pd(a: __m128i) -> __m128d {
-    unsafe {
-        crate::mem::transmute::<__m128i, __m128d>(a)
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_castsi128_ps(a: __m128i) -> __m128 {
-    unsafe {
-        crate::mem::transmute::<__m128i, __m128>(a)
-    }
 }
 
 // ---- conversions
@@ -4966,20 +3704,6 @@ pub fn _mm_round_pd<const ROUNDING: i32>(a: __m128d) -> __m128d {
         }
     }
 }
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
-pub fn _mm_floor_pd(a: __m128d) -> __m128d {
-    unsafe {
-        vx::vx_unary(a, 11, 64, 1)
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
-pub fn _mm_ceil_pd(a: __m128d) -> __m128d {
-    unsafe {
-        vx::vx_unary(a, 11, 64, 2)
-    }
-}
 /// [round(b0), a1]
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
@@ -5022,41 +3746,6 @@ const unsafe fn pd_join(lo: __m128d, hi: __m128d) -> __m256d {
     crate::mem::transmute::<[__m128d; 2], __m256d>([lo, hi])
 }
 
-macro_rules! pd256_binary {
-    ($feat:literal: $($name:ident => $op:ident;)*) => {$(
-        #[inline]
-        #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = $feat))]
-        pub fn $name(a: __m256d, b: __m256d) -> __m256d {
-            unsafe {
-                pd_join($op(pd_lo(&a), pd_lo(&b)), $op(pd_hi(&a), pd_hi(&b)))
-            }
-        }
-    )*};
-}
-pd256_binary! { "avx":
-    _mm256_add_pd => _mm_add_pd;
-    _mm256_sub_pd => _mm_sub_pd;
-    _mm256_mul_pd => _mm_mul_pd;
-    _mm256_div_pd => _mm_div_pd;
-    _mm256_min_pd => _mm_min_pd;
-    _mm256_max_pd => _mm_max_pd;
-    _mm256_and_pd => _mm_and_pd;
-    _mm256_andnot_pd => _mm_andnot_pd;
-    _mm256_or_pd => _mm_or_pd;
-    _mm256_xor_pd => _mm_xor_pd;
-    _mm256_addsub_pd => _mm_addsub_pd;
-    _mm256_hadd_pd => _mm_hadd_pd;
-    _mm256_hsub_pd => _mm_hsub_pd;
-    _mm256_unpackhi_pd => _mm_unpackhi_pd;
-    _mm256_unpacklo_pd => _mm_unpacklo_pd;
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
-pub fn _mm256_sqrt_pd(a: __m256d) -> __m256d {
-    unsafe {
-        pd_join(_mm_sqrt_pd(pd_lo(&a)), _mm_sqrt_pd(pd_hi(&a)))
-    }
-}
 /// [a0, a0, a2, a2]
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
@@ -5081,28 +3770,6 @@ pub const fn _mm256_moveldup_ps(a: __m256) -> __m256 {
     unsafe {
         let [lo, hi] = ps_halves(a);
         ps_join(_mm_moveldup_ps(lo), _mm_moveldup_ps(hi))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
-#[rustc_legacy_const_generics(1)]
-pub fn _mm256_round_pd<const ROUNDING: i32>(a: __m256d) -> __m256d {
-    unsafe {
-        pd_join(_mm_round_pd::<ROUNDING>(pd_lo(&a)), _mm_round_pd::<ROUNDING>(pd_hi(&a)))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
-pub fn _mm256_floor_pd(a: __m256d) -> __m256d {
-    unsafe {
-        pd_join(_mm_floor_pd(pd_lo(&a)), _mm_floor_pd(pd_hi(&a)))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
-pub fn _mm256_ceil_pd(a: __m256d) -> __m256d {
-    unsafe {
-        pd_join(_mm_ceil_pd(pd_lo(&a)), _mm_ceil_pd(pd_hi(&a)))
     }
 }
 /// per 128-bit half: bits 0, 1 of MASK for the low half, bits 2, 3 for the high half
@@ -5132,13 +3799,6 @@ pub const fn _mm256_blend_ps<const IMM8: i32>(a: __m256, b: __m256) -> __m256 {
         let [al, ah] = ps_halves(a);
         let [bl, bh] = ps_halves(b);
         ps_join(blend_ps(al, bl, IMM8), blend_ps(ah, bh, IMM8 >> 4))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
-pub fn _mm256_blendv_pd(a: __m256d, b: __m256d, c: __m256d) -> __m256d {
-    unsafe {
-        pd_join(_mm_blendv_pd(pd_lo(&a), pd_lo(&b), pd_lo(&c)), _mm_blendv_pd(pd_hi(&a), pd_hi(&b), pd_hi(&c)))
     }
 }
 /// lane i = a[bit i of IMM2] (vpermilpd)
@@ -5276,14 +3936,6 @@ pub fn _mm_cmp_pd<const IMM5: i32>(a: __m128d, b: __m128d) -> __m128d {
 pub fn _mm_cmp_sd<const IMM5: i32>(a: __m128d, b: __m128d) -> __m128d {
     unsafe {
         _mm_move_sd(a, _mm_cmp_pd::<IMM5>(a, b))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
-#[rustc_legacy_const_generics(2)]
-pub fn _mm256_cmp_pd<const IMM5: i32>(a: __m256d, b: __m256d) -> __m256d {
-    unsafe {
-        pd_join(_mm_cmp_pd::<IMM5>(pd_lo(&a), pd_lo(&b)), _mm_cmp_pd::<IMM5>(pd_hi(&a), pd_hi(&b)))
     }
 }
 #[inline]
@@ -5699,48 +4351,6 @@ pub const fn _mm_broadcastss_ps(a: __m128) -> __m128 {
 }
 
 // ---- casts, 128 <-> 256
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
-pub fn _mm256_castpd_ps(a: __m256d) -> __m256 {
-    unsafe {
-        crate::mem::transmute::<__m256d, __m256>(a)
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
-pub fn _mm256_castps_pd(a: __m256) -> __m256d {
-    unsafe {
-        crate::mem::transmute::<__m256, __m256d>(a)
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
-pub fn _mm256_castpd_si256(a: __m256d) -> __m256i {
-    unsafe {
-        crate::mem::transmute::<__m256d, __m256i>(a)
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
-pub fn _mm256_castsi256_pd(a: __m256i) -> __m256d {
-    unsafe {
-        crate::mem::transmute::<__m256i, __m256d>(a)
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
-pub fn _mm256_castps_si256(a: __m256) -> __m256i {
-    unsafe {
-        crate::mem::transmute::<__m256, __m256i>(a)
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
-pub fn _mm256_castsi256_ps(a: __m256i) -> __m256 {
-    unsafe {
-        crate::mem::transmute::<__m256i, __m256>(a)
-    }
-}
 /// [e0, e1, e2, e3] (low to high)
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
@@ -6322,21 +4932,6 @@ pub fn _mm256_fnmsub_pd(a: __m256d, b: __m256d, c: __m256d) -> __m256d {
         fma_pd256(a, b, c, true, true)
     }
 }
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "fma"))]
-pub fn _mm256_fmaddsub_pd(a: __m256d, b: __m256d, c: __m256d) -> __m256d {
-    unsafe {
-        pd_join(_mm_fmaddsub_pd(pd_lo(&a), pd_lo(&b), pd_lo(&c)), _mm_fmaddsub_pd(pd_hi(&a), pd_hi(&b), pd_hi(&c)))
-    }
-}
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "fma"))]
-pub fn _mm256_fmsubadd_pd(a: __m256d, b: __m256d, c: __m256d) -> __m256d {
-    unsafe {
-        pd_join(_mm_fmsubadd_pd(pd_lo(&a), pd_lo(&b), pd_lo(&c)), _mm_fmsubadd_pd(pd_hi(&a), pd_hi(&b), pd_hi(&c)))
-    }
-}
-
 // a vector prints its lanes as a tuple, as stdarch's Debug impls (`uint8x16_t(3, 3, ..)`)
 macro_rules! simd_debug {
     ($($t:ident)*) => {$(
@@ -6691,146 +5286,6 @@ pub fn _mm256_sign_epi16(a: __m256i, b: __m256i) -> __m256i {
     }
 }
 
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_sign_epi8(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        let [al, ah] = i_halves(a);
-        let [bl, bh] = i_halves(b);
-        i_join(_mm_sign_epi8(al, bl), _mm_sign_epi8(ah, bh))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_sign_epi32(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        let [al, ah] = i_halves(a);
-        let [bl, bh] = i_halves(b);
-        i_join(_mm_sign_epi32(al, bl), _mm_sign_epi32(ah, bh))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_add_epi64(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 0, 64)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_sub_epi32(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 1, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_sub_epi64(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 1, 64)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_adds_epi8(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 2, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_adds_epi16(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 2, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_adds_epu8(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 3, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_adds_epu16(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 3, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_subs_epi8(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 4, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_subs_epi16(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 4, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_subs_epu8(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 5, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_subs_epu16(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 5, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
-pub fn _mm_min_epi8(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 12, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
-pub fn _mm_min_epi32(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 12, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_min_epu8(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 13, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
-pub fn _mm_min_epu16(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 13, 16)
-    }
-}
-
 /// Return the unsigned minimum and its first lane index.
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
@@ -6846,78 +5301,6 @@ pub fn _mm_minpos_epu16(a: __m128i) -> __m128i {
             i += 1;
         }
         from128_u16([lanes[best], best as u16, 0, 0, 0, 0, 0, 0])
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
-pub fn _mm_min_epu32(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 13, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
-pub fn _mm_max_epi8(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 14, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_max_epi16(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 14, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
-pub fn _mm_max_epi32(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 14, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_max_epu8(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 15, 8)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
-pub fn _mm_max_epu16(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 15, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
-pub fn _mm_max_epu32(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 15, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_avg_epu16(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 16, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "ssse3"))]
-pub fn _mm_abs_epi8(a: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_unary(a, 0, 8, 0)
     }
 }
 
@@ -6942,14 +5325,6 @@ pub fn _mm_sign_epi8(a: __m128i, b: __m128i) -> __m128i {
 
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "ssse3"))]
-pub fn _mm_abs_epi32(a: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_unary(a, 0, 32, 0)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "ssse3"))]
 pub fn _mm_sign_epi32(a: __m128i, b: __m128i) -> __m128i {
     unsafe {
         let mut lanes = lanes128_i32(a);
@@ -6964,63 +5339,6 @@ pub fn _mm_sign_epi32(a: __m128i, b: __m128i) -> __m128i {
             i += 1;
         }
         from128_i32(lanes)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_set1_epi32(a: i32) -> __m128i {
-    unsafe {
-        vx::vx_splat(a as u64, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_set1_epi64x(a: i64) -> __m128i {
-    unsafe {
-        vx::vx_splat(a as u64, 64)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_packs_epi16(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 20, 16)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-pub fn _mm_packs_epi32(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 21, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
-pub fn _mm_packus_epi32(a: __m128i, b: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_binary(a, b, 22, 32)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse2"))]
-#[rustc_legacy_const_generics(1)]
-pub fn _mm_srai_epi16<const IMM8: i32>(a: __m128i) -> __m128i {
-    unsafe {
-        vx::vx_unary(a, 3, 16, IMM8)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
-pub fn _mm_cmpneq_ps(a: __m128, b: __m128) -> __m128 {
-    unsafe {
-        vx::vx_binary(a, b, 47, 32)
     }
 }
 
@@ -7226,24 +5544,8 @@ pub fn _mm_round_ss<const ROUNDING: i32>(a: __m128, b: __m128) -> __m128 {
 
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
-pub fn _mm_floor_ps(a: __m128) -> __m128 {
-    unsafe {
-        vx::vx_unary(a, 11, 32, 1)
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
 pub fn _mm_floor_ss(a: __m128, b: __m128) -> __m128 {
     _mm_round_ss::<1>(a, b)
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
-pub fn _mm_ceil_ps(a: __m128) -> __m128 {
-    unsafe {
-        vx::vx_unary(a, 11, 32, 2)
-    }
 }
 
 #[inline]
@@ -7415,110 +5717,14 @@ pub fn _mm_sra_epi32(a: __m128i, count: __m128i) -> __m128i {
 
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_add_epi8(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_add_epi8(i_lo(&a), i_lo(&b)), _mm_add_epi8(i_hi(&a), i_hi(&b)))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_sub_epi8(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_sub_epi8(i_lo(&a), i_lo(&b)), _mm_sub_epi8(i_hi(&a), i_hi(&b)))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_cmpeq_epi16(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_cmpeq_epi16(i_lo(&a), i_lo(&b)), _mm_cmpeq_epi16(i_hi(&a), i_hi(&b)))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_cmpeq_epi32(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_cmpeq_epi32(i_lo(&a), i_lo(&b)), _mm_cmpeq_epi32(i_hi(&a), i_hi(&b)))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
 pub const fn _mm256_cmpeq_epi64(a: __m256i, b: __m256i) -> __m256i {
     __m256i(int_lanes!(4, |i| if a.0[i] == b.0[i] { -1 } else { 0 }))
 }
 
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_cmpgt_epi16(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_cmpgt_epi16(i_lo(&a), i_lo(&b)), _mm_cmpgt_epi16(i_hi(&a), i_hi(&b)))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_cmpgt_epi32(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_cmpgt_epi32(i_lo(&a), i_lo(&b)), _mm_cmpgt_epi32(i_hi(&a), i_hi(&b)))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
 pub const fn _mm256_cmpgt_epi64(a: __m256i, b: __m256i) -> __m256i {
     __m256i(int_lanes!(4, |i| if a.0[i] > b.0[i] { -1 } else { 0 }))
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_max_epu8(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_max_epu8(i_lo(&a), i_lo(&b)), _mm_max_epu8(i_hi(&a), i_hi(&b)))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_max_epu16(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_max_epu16(i_lo(&a), i_lo(&b)), _mm_max_epu16(i_hi(&a), i_hi(&b)))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_max_epu32(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_max_epu32(i_lo(&a), i_lo(&b)), _mm_max_epu32(i_hi(&a), i_hi(&b)))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_min_epu8(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_min_epu8(i_lo(&a), i_lo(&b)), _mm_min_epu8(i_hi(&a), i_hi(&b)))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_min_epu16(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_min_epu16(i_lo(&a), i_lo(&b)), _mm_min_epu16(i_hi(&a), i_hi(&b)))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_min_epu32(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_min_epu32(i_lo(&a), i_lo(&b)), _mm_min_epu32(i_hi(&a), i_hi(&b)))
-    }
 }
 
 #[inline]
@@ -7549,69 +5755,6 @@ pub fn _mm256_cvtps_epi32(a: __m256) -> __m256i {
 pub fn _mm256_srl_epi16(a: __m256i, count: __m128i) -> __m256i {
     unsafe {
         i_join(_mm_srl_epi16(i_lo(&a), count), _mm_srl_epi16(i_hi(&a), count))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_sll_epi16(a: __m256i, count: __m128i) -> __m256i {
-    unsafe {
-        let [lo, hi] = i_halves(a);
-        i_join(_mm_sll_epi16(lo, count), _mm_sll_epi16(hi, count))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_sll_epi32(a: __m256i, count: __m128i) -> __m256i {
-    unsafe {
-        let [lo, hi] = i_halves(a);
-        i_join(_mm_sll_epi32(lo, count), _mm_sll_epi32(hi, count))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_sll_epi64(a: __m256i, count: __m128i) -> __m256i {
-    unsafe {
-        let [lo, hi] = i_halves(a);
-        i_join(_mm_sll_epi64(lo, count), _mm_sll_epi64(hi, count))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_srl_epi32(a: __m256i, count: __m128i) -> __m256i {
-    unsafe {
-        let [lo, hi] = i_halves(a);
-        i_join(_mm_srl_epi32(lo, count), _mm_srl_epi32(hi, count))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_srl_epi64(a: __m256i, count: __m128i) -> __m256i {
-    unsafe {
-        let [lo, hi] = i_halves(a);
-        i_join(_mm_srl_epi64(lo, count), _mm_srl_epi64(hi, count))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_sra_epi16(a: __m256i, count: __m128i) -> __m256i {
-    unsafe {
-        let [lo, hi] = i_halves(a);
-        i_join(_mm_sra_epi16(lo, count), _mm_sra_epi16(hi, count))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_sra_epi32(a: __m256i, count: __m128i) -> __m256i {
-    unsafe {
-        let [lo, hi] = i_halves(a);
-        i_join(_mm_sra_epi32(lo, count), _mm_sra_epi32(hi, count))
     }
 }
 
@@ -7718,22 +5861,6 @@ pub fn _mm256_setr_m128i(lo: __m128i, hi: __m128i) -> __m256i {
 
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
-pub fn _mm256_blendv_ps(a: __m256, b: __m256, mask: __m256) -> __m256 {
-    unsafe {
-        ps_join(_mm_blendv_ps(ps_lo(&a), ps_lo(&b), ps_lo(&mask)), _mm_blendv_ps(ps_hi(&a), ps_hi(&b), ps_hi(&mask)))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
-pub fn _mm256_sqrt_ps(a: __m256) -> __m256 {
-    unsafe {
-        ps_join(_mm_sqrt_ps(ps_lo(&a)), _mm_sqrt_ps(ps_hi(&a)))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
 pub fn _mm256_rcp_ps(a: __m256) -> __m256 {
     unsafe {
         let [lo, hi] = ps_halves(a);
@@ -7747,47 +5874,6 @@ pub fn _mm256_rsqrt_ps(a: __m256) -> __m256 {
     unsafe {
         let [lo, hi] = ps_halves(a);
         ps_join(_mm_rsqrt_ps(lo), _mm_rsqrt_ps(hi))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
-#[rustc_legacy_const_generics(1)]
-pub fn _mm256_round_ps<const ROUNDING: i32>(a: __m256) -> __m256 {
-    unsafe {
-        ps_join(_mm_round_ps::<ROUNDING>(ps_lo(&a)), _mm_round_ps::<ROUNDING>(ps_hi(&a)))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
-pub fn _mm256_floor_ps(a: __m256) -> __m256 {
-    unsafe {
-        ps_join(_mm_floor_ps(ps_lo(&a)), _mm_floor_ps(ps_hi(&a)))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
-pub fn _mm256_ceil_ps(a: __m256) -> __m256 {
-    unsafe {
-        ps_join(_mm_ceil_ps(ps_lo(&a)), _mm_ceil_ps(ps_hi(&a)))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
-pub fn _mm256_unpacklo_ps(a: __m256, b: __m256) -> __m256 {
-    unsafe {
-        ps_join(_mm_unpacklo_ps(ps_lo(&a), ps_lo(&b)), _mm_unpacklo_ps(ps_hi(&a), ps_hi(&b)))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
-pub fn _mm256_unpackhi_ps(a: __m256, b: __m256) -> __m256 {
-    unsafe {
-        ps_join(_mm_unpackhi_ps(ps_lo(&a), ps_lo(&b)), _mm_unpackhi_ps(ps_hi(&a), ps_hi(&b)))
     }
 }
 
@@ -7885,24 +5971,8 @@ pub fn _mm_cmp_ss<const IMM5: i32>(a: __m128, b: __m128) -> __m128 {
     compare_low_ps(a, b, IMM5)
 }
 
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
-#[rustc_legacy_const_generics(2)]
-pub fn _mm256_cmp_ps<const IMM5: i32>(a: __m256, b: __m256) -> __m256 {
-    unsafe {
-        ps_join(_mm_cmp_ps::<IMM5>(ps_lo(&a), ps_lo(&b)), _mm_cmp_ps::<IMM5>(ps_hi(&a), ps_hi(&b)))
-    }
-}
-
 // ppv-lite86 0.2.21 / rand_chacha 0.3.1 (Robrix's rand 0.8 ChaCha): the SSE2 / SSE4.1 / AVX2
 // integer intrinsics they use, lane by lane (core_arch x86 sse2.rs, sse41.rs, avx2.rs semantics)
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_andnot_si256(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_andnot_si128(i_lo(&a), i_lo(&b)), _mm_andnot_si128(i_hi(&a), i_hi(&b)))
-    }
-}
 
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
@@ -8635,34 +6705,6 @@ pub const unsafe fn _mm_storeu_si64(mem_addr: *mut u8, a: __m128i) {
 
 #[inline]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_mulhi_epu16(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        i_join(_mm_mulhi_epu16(i_lo(&a), i_lo(&b)), _mm_mulhi_epu16(i_hi(&a), i_hi(&b)))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub const fn _mm256_mulhi_epi16(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        let [al, ah] = i_halves(a);
-        let [bl, bh] = i_halves(b);
-        i_join(_mm_mulhi_epi16(al, bl), _mm_mulhi_epi16(ah, bh))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
-pub fn _mm256_mulhrs_epi16(a: __m256i, b: __m256i) -> __m256i {
-    unsafe {
-        let [al, ah] = i_halves(a);
-        let [bl, bh] = i_halves(b);
-        i_join(_mm_mulhrs_epi16(al, bl), _mm_mulhrs_epi16(ah, bh))
-    }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx2"))]
 pub fn _mm256_sllv_epi32(a: __m256i, count: __m256i) -> __m256i {
     unsafe {
         i_join(_mm_sllv_epi32(i_lo(&a), i_lo(&count)), _mm_sllv_epi32(i_hi(&a), i_hi(&count)))
@@ -8884,4 +6926,566 @@ pub fn _mm_cmpestrm<const IMM8: i32>(a: __m128i, la: i32, b: __m128i, lb: i32) -
         i += 1;
     }
     unsafe { from128_u8(r) }
+}
+
+// Intrinsic wrappers grouped by operation and target feature.
+
+macro_rules! x86_vx_bin {
+    ($feat:literal: $($name:ident $v:ident => $op:literal $bits:literal);* $(;)?) => {$(
+        #[inline]
+        #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = $feat))]
+        pub fn $name(a: $v, b: $v) -> $v {
+            unsafe { vx::vx_binary(a, b, $op, $bits) }
+        }
+    )*};
+}
+
+x86_vx_bin! { "sse":
+    _mm_add_ps __m128 => 40 32;
+    _mm_and_ps __m128 => 6 32;
+    _mm_cmpeq_ps __m128 => 46 32;
+    _mm_cmpge_ps __m128 => 51 32;
+    _mm_cmpgt_ps __m128 => 50 32;
+    _mm_cmple_ps __m128 => 49 32;
+    _mm_cmplt_ps __m128 => 48 32;
+    _mm_div_ps __m128 => 43 32;
+    // Intel: a < b ? a : b / a > b ? a : b, so either operand NaN returns b.
+    _mm_max_ps __m128 => 45 32;
+    _mm_min_ps __m128 => 44 32;
+    _mm_mul_ps __m128 => 42 32;
+    _mm_or_ps __m128 => 7 32;
+    _mm_sub_ps __m128 => 41 32;
+    _mm_unpackhi_ps __m128 => 18 32;
+    _mm_unpacklo_ps __m128 => 17 32;
+    _mm_xor_ps __m128 => 8 32;
+    _mm_cmpneq_ps __m128 => 47 32;
+}
+
+x86_vx_bin! { "sse2":
+    _mm_add_epi16 __m128i => 0 16;
+    _mm_add_epi32 __m128i => 0 32;
+    _mm_add_epi8 __m128i => 0 8;
+    _mm_and_si128 __m128i => 6 32;
+    _mm_avg_epu8 __m128i => 16 8;
+    _mm_cmpeq_epi8 __m128i => 10 8;
+    _mm_cmpeq_epi16 __m128i => 10 16;
+    _mm_cmpgt_epi8 __m128i => 11 8;
+    _mm_madd_epi16 __m128i => 23 16;
+    _mm_min_epi16 __m128i => 12 16;
+    _mm_or_si128 __m128i => 7 32;
+    _mm_packus_epi16 __m128i => 19 16;
+    _mm_sad_epu8 __m128i => 24 8;
+    _mm_sub_epi16 __m128i => 1 16;
+    _mm_sub_epi8 __m128i => 1 8;
+    _mm_unpackhi_epi64 __m128i => 18 64;
+    _mm_unpackhi_epi8 __m128i => 18 8;
+    _mm_unpacklo_epi8 __m128i => 17 8;
+    _mm_xor_si128 __m128i => 8 32;
+    _mm_cmpeq_epi32 __m128i => 10 32;
+    _mm_cmpgt_epi16 __m128i => 11 16;
+    _mm_cmpgt_epi32 __m128i => 11 32;
+    _mm_unpackhi_epi16 __m128i => 18 16;
+    _mm_unpackhi_epi32 __m128i => 18 32;
+    _mm_unpacklo_epi16 __m128i => 17 16;
+    _mm_unpacklo_epi32 __m128i => 17 32;
+    _mm_unpacklo_epi64 __m128i => 17 64;
+    _mm_add_pd __m128d => 40 64;
+    _mm_sub_pd __m128d => 41 64;
+    _mm_mul_pd __m128d => 42 64;
+    _mm_div_pd __m128d => 43 64;
+    _mm_max_pd __m128d => 45 64;
+    _mm_and_pd __m128d => 6 64;
+    _mm_or_pd __m128d => 7 64;
+    _mm_xor_pd __m128d => 8 64;
+    // compares: all ones / zero per lane. eq, lt, le, gt, ge are ordered (false for NaN lanes);
+    // neq and the negated forms (nlt, nle, ngt, nge) are unordered (true for NaN lanes).
+    _mm_cmpeq_pd __m128d => 46 64;
+    _mm_cmpneq_pd __m128d => 47 64;
+    _mm_cmplt_pd __m128d => 48 64;
+    _mm_cmple_pd __m128d => 49 64;
+    _mm_cmpgt_pd __m128d => 50 64;
+    _mm_cmpge_pd __m128d => 51 64;
+    _mm_unpacklo_pd __m128d => 17 64;
+    _mm_unpackhi_pd __m128d => 18 64;
+    _mm_add_epi64 __m128i => 0 64;
+    _mm_sub_epi32 __m128i => 1 32;
+    _mm_sub_epi64 __m128i => 1 64;
+    _mm_adds_epi8 __m128i => 2 8;
+    _mm_adds_epi16 __m128i => 2 16;
+    _mm_adds_epu8 __m128i => 3 8;
+    _mm_adds_epu16 __m128i => 3 16;
+    _mm_subs_epi8 __m128i => 4 8;
+    _mm_subs_epi16 __m128i => 4 16;
+    _mm_subs_epu8 __m128i => 5 8;
+    _mm_subs_epu16 __m128i => 5 16;
+    _mm_min_epu8 __m128i => 13 8;
+    _mm_max_epi16 __m128i => 14 16;
+    _mm_max_epu8 __m128i => 15 8;
+    _mm_avg_epu16 __m128i => 16 16;
+    _mm_packs_epi16 __m128i => 20 16;
+    _mm_packs_epi32 __m128i => 21 32;
+}
+
+x86_vx_bin! { "ssse3":
+    _mm_maddubs_epi16 __m128i => 27 8;
+    _mm_shuffle_epi8 __m128i => 25 8;
+}
+
+x86_vx_bin! { "sse4.1":
+    _mm_min_epi8 __m128i => 12 8;
+    _mm_min_epi32 __m128i => 12 32;
+    _mm_min_epu16 __m128i => 13 16;
+    _mm_min_epu32 __m128i => 13 32;
+    _mm_max_epi8 __m128i => 14 8;
+    _mm_max_epi32 __m128i => 14 32;
+    _mm_max_epu16 __m128i => 15 16;
+    _mm_max_epu32 __m128i => 15 32;
+    _mm_packus_epi32 __m128i => 22 32;
+}
+
+x86_vx_bin! { "sha":
+    _mm_sha1msg1_epu32 __m128i => 71 32;
+    _mm_sha1msg2_epu32 __m128i => 72 32;
+    _mm_sha1nexte_epu32 __m128i => 70 32;
+    // Intel SDM SHA256MSG1: dst[i] = W[i] + sigma0(W[i + 1]) with W0..W3 = a, W4 = b[0].
+    _mm_sha256msg1_epu32 __m128i => 73 32;
+    // Intel SDM SHA256MSG2: W16..W19 from a (W16..W19 partial sums) and W14, W15 = b[2], b[3].
+    _mm_sha256msg2_epu32 __m128i => 74 32;
+}
+
+macro_rules! x86_vx_bin_rev {
+    ($($feat:literal: $name:ident $v:ident => $op:literal $bits:literal);* $(;)?) => {$(
+        #[inline]
+        #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = $feat))]
+        pub fn $name(a: $v, b: $v) -> $v {
+            unsafe { vx::vx_binary(b, a, $op, $bits) }
+        }
+    )*};
+}
+
+x86_vx_bin_rev! {
+    "sse": _mm_andnot_ps __m128 => 9 32;
+    "sse": _mm_movehl_ps __m128 => 18 64;
+    "sse2": _mm_andnot_si128 __m128i => 9 32;
+}
+
+macro_rules! x86_vx_un {
+    ($($feat:literal: $name:ident $v:ident => $op:literal $bits:literal $control:literal);* $(;)?) => {$(
+        #[inline]
+        #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = $feat))]
+        pub fn $name(a: $v) -> $v {
+            unsafe { vx::vx_unary(a, $op, $bits, $control) }
+        }
+    )*};
+}
+
+x86_vx_un! {
+    "sse": _mm_sqrt_ps __m128 => 7 32 0;
+    "sse2": _mm_sqrt_pd __m128d => 7 64 0;
+    "ssse3": _mm_abs_epi16 __m128i => 0 16 0;
+    "ssse3": _mm_abs_epi8 __m128i => 0 8 0;
+    "ssse3": _mm_abs_epi32 __m128i => 0 32 0;
+    "sse4.1": _mm_floor_pd __m128d => 11 64 1;
+    "sse4.1": _mm_ceil_pd __m128d => 11 64 2;
+    "sse4.1": _mm_floor_ps __m128 => 11 32 1;
+    "sse4.1": _mm_ceil_ps __m128 => 11 32 2;
+}
+
+macro_rules! x86_vx_imm {
+    ($feat:literal: $($name:ident $v:ident => $op:literal $bits:literal);* $(;)?) => {$(
+        #[inline]
+        #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = $feat))]
+        #[rustc_legacy_const_generics(1)]
+        pub fn $name<const IMM8: i32>(a: $v) -> $v {
+            unsafe { vx::vx_unary(a, $op, $bits, IMM8) }
+        }
+    )*};
+}
+
+x86_vx_imm! { "sse2":
+    _mm_shuffle_epi32 __m128i => 4 32;
+    _mm_slli_epi32 __m128i => 1 32;
+    _mm_srli_si128 __m128i => 5 8;
+    _mm_slli_epi16 __m128i => 1 16;
+    _mm_slli_epi64 __m128i => 1 64;
+    _mm_srai_epi32 __m128i => 3 32;
+    _mm_srli_epi16 __m128i => 2 16;
+    _mm_srli_epi32 __m128i => 2 32;
+    _mm_srli_epi64 __m128i => 2 64;
+    _mm_srai_epi16 __m128i => 3 16;
+}
+
+macro_rules! x86_vx_load {
+    ($($feat:literal: $name:ident $elem:ident => $v:ident);* $(;)?) => {$(
+        #[inline]
+        #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = $feat))]
+        pub unsafe fn $name(mem_addr: *const $elem) -> $v {
+            vx::vx_load(mem_addr as *const u8)
+        }
+    )*};
+}
+
+x86_vx_load! {
+    "sse": _mm_load_ps f32 => __m128;
+    "sse": _mm_loadu_ps f32 => __m128;
+    "sse2": _mm_load_si128 __m128i => __m128i;
+    "sse2": _mm_loadu_si128 __m128i => __m128i;
+    "sse2": _mm_loadu_pd f64 => __m128d;
+}
+
+macro_rules! x86_vx_store {
+    ($($feat:literal: $name:ident $v:ident => $elem:ident);* $(;)?) => {$(
+        #[inline]
+        #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = $feat))]
+        pub unsafe fn $name(mem_addr: *mut $elem, a: $v) {
+            vx::vx_store(mem_addr as *mut u8, a)
+        }
+    )*};
+}
+
+x86_vx_store! {
+    "sse": _mm_store_ps __m128 => f32;
+    "sse": _mm_storeu_ps __m128 => f32;
+    "sse2": _mm_store_si128 __m128i => __m128i;
+    "sse2": _mm_storeu_si128 __m128i => __m128i;
+    "sse2": _mm_store_pd __m128d => f64;
+    "sse2": _mm_storeu_pd __m128d => f64;
+}
+
+macro_rules! x86_vx_splat {
+    ($feat:literal: $($name:ident $scalar:ident => $bits:literal);* $(;)?) => {$(
+        #[inline]
+        #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = $feat))]
+        pub fn $name(a: $scalar) -> __m128i {
+            unsafe { vx::vx_splat(a as u64, $bits) }
+        }
+    )*};
+}
+
+x86_vx_splat! { "sse2":
+    _mm_set1_epi16 i16 => 16;
+    _mm_set1_epi8 i8 => 8;
+    _mm_set1_epi32 i32 => 32;
+    _mm_set1_epi64x i64 => 64;
+}
+
+macro_rules! x86_vx_zero {
+    ($($feat:literal: $name:ident $v:ident => $bits:literal);* $(;)?) => {$(
+        #[inline]
+        #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = $feat))]
+        pub fn $name() -> $v {
+            unsafe { vx::vx_splat(0, $bits) }
+        }
+    )*};
+}
+
+x86_vx_zero! {
+    "sse": _mm_setzero_ps __m128 => 32;
+    "sse2": _mm_setzero_si128 __m128i => 32;
+    "sse2": _mm_setzero_pd __m128d => 64;
+}
+
+// ---- casts (bit reinterpretations)
+macro_rules! x86_cast {
+    ($($feat:literal: $name:ident $from:ident => $to:ident);* $(;)?) => {$(
+        #[inline]
+        #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = $feat))]
+        pub fn $name(a: $from) -> $to {
+            unsafe { crate::mem::transmute::<$from, $to>(a) }
+        }
+    )*};
+}
+
+x86_cast! {
+    "sse2": _mm_castpd_ps __m128d => __m128;
+    "sse2": _mm_castpd_si128 __m128d => __m128i;
+    "sse2": _mm_castps_pd __m128 => __m128d;
+    "sse2": _mm_castps_si128 __m128 => __m128i;
+    "sse2": _mm_castsi128_pd __m128i => __m128d;
+    "sse2": _mm_castsi128_ps __m128i => __m128;
+    "avx": _mm256_castpd_ps __m256d => __m256;
+    "avx": _mm256_castps_pd __m256 => __m256d;
+    "avx": _mm256_castpd_si256 __m256d => __m256i;
+    "avx": _mm256_castsi256_pd __m256i => __m256d;
+    "avx": _mm256_castps_si256 __m256 => __m256i;
+    "avx": _mm256_castsi256_ps __m256i => __m256;
+}
+
+macro_rules! x86_set1 {
+    ($($feat:literal: $name:ident $scalar:ident => $v:ident $from:ident $lanes:literal);* $(;)?) => {$(
+        #[inline]
+        #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = $feat))]
+        pub fn $name(a: $scalar) -> $v {
+            unsafe { $from([a; $lanes]) }
+        }
+    )*};
+}
+
+x86_set1! {
+    "avx": _mm256_set1_epi16 i16 => __m256i from256_i16 16;
+    "avx": _mm256_set1_epi32 i32 => __m256i from256_i32 8;
+    "avx": _mm256_set1_epi8 i8 => __m256i from256_i8 32;
+    "avx512f": _mm512_set1_epi16 i16 => __m512i from512_i16 32;
+}
+
+macro_rules! i256_binary {
+    ($feat:literal: $($name:ident => $op:ident);* $(;)?) => {$(
+        #[inline]
+        #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = $feat))]
+        pub fn $name(a: __m256i, b: __m256i) -> __m256i {
+            unsafe { i_join($op(i_lo(&a), i_lo(&b)), $op(i_hi(&a), i_hi(&b))) }
+        }
+    )*};
+}
+
+i256_binary! { "avx2":
+    // rustc library/stdarch/crates/core_arch/src/x86/avx2.rs: _mm256_mul_epu32.
+    // Only the low unsigned dword in each qword participates in the 64-bit product.
+    _mm256_mul_epu32 => _mm_mul_epu32;
+    _mm256_add_epi16 => _mm_add_epi16;
+    _mm256_add_epi32 => _mm_add_epi32;
+    // rustc library/stdarch/crates/core_arch/src/x86/avx2.rs: _mm256_add_epi64 / _mm256_sub_epi64.
+    _mm256_add_epi64 => _mm_add_epi64;
+    _mm256_sub_epi64 => _mm_sub_epi64;
+    _mm256_sub_epi16 => _mm_sub_epi16;
+    _mm256_sub_epi32 => _mm_sub_epi32;
+    _mm256_cmpeq_epi8 => _mm_cmpeq_epi8;
+    _mm256_cmpgt_epi8 => _mm_cmpgt_epi8;
+    _mm256_madd_epi16 => _mm_madd_epi16;
+    _mm256_max_epi16 => _mm_max_epi16;
+    _mm256_min_epi16 => _mm_min_epi16;
+    _mm256_sad_epu8 => _mm_sad_epu8;
+    _mm256_shuffle_epi8 => _mm_shuffle_epi8;
+    _mm256_packs_epi32 => _mm_packs_epi32;
+    _mm256_packus_epi16 => _mm_packus_epi16;
+    _mm256_packus_epi32 => _mm_packus_epi32;
+    _mm256_maddubs_epi16 => _mm_maddubs_epi16;
+    _mm256_unpacklo_epi8 => _mm_unpacklo_epi8;
+    _mm256_unpackhi_epi8 => _mm_unpackhi_epi8;
+    _mm256_unpacklo_epi16 => _mm_unpacklo_epi16;
+    _mm256_unpackhi_epi16 => _mm_unpackhi_epi16;
+    _mm256_unpacklo_epi32 => _mm_unpacklo_epi32;
+    _mm256_unpackhi_epi32 => _mm_unpackhi_epi32;
+    _mm256_unpacklo_epi64 => _mm_unpacklo_epi64;
+    _mm256_unpackhi_epi64 => _mm_unpackhi_epi64;
+    _mm256_and_si256 => _mm_and_si128;
+    _mm256_or_si256 => _mm_or_si128;
+    _mm256_xor_si256 => _mm_xor_si128;
+    _mm256_subs_epu8 => _mm_subs_epu8;
+    _mm256_add_epi8 => _mm_add_epi8;
+    _mm256_sub_epi8 => _mm_sub_epi8;
+    _mm256_cmpeq_epi16 => _mm_cmpeq_epi16;
+    _mm256_cmpeq_epi32 => _mm_cmpeq_epi32;
+    _mm256_cmpgt_epi16 => _mm_cmpgt_epi16;
+    _mm256_cmpgt_epi32 => _mm_cmpgt_epi32;
+    _mm256_max_epu8 => _mm_max_epu8;
+    _mm256_max_epu16 => _mm_max_epu16;
+    _mm256_max_epu32 => _mm_max_epu32;
+    _mm256_min_epu8 => _mm_min_epu8;
+    _mm256_min_epu16 => _mm_min_epu16;
+    _mm256_min_epu32 => _mm_min_epu32;
+    _mm256_andnot_si256 => _mm_andnot_si128;
+    _mm256_mulhi_epu16 => _mm_mulhi_epu16;
+}
+
+macro_rules! i256_halves_binary {
+    ($feat:literal: $($name:ident => $op:ident);* $(;)?) => {$(
+        #[inline]
+        #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = $feat))]
+        pub fn $name(a: __m256i, b: __m256i) -> __m256i {
+            unsafe {
+                let [al, ah] = i_halves(a);
+                let [bl, bh] = i_halves(b);
+                i_join($op(al, bl), $op(ah, bh))
+            }
+        }
+    )*};
+}
+
+i256_halves_binary! { "avx2":
+    _mm256_hadds_epi16 => _mm_hadds_epi16;
+    _mm256_hsubs_epi16 => _mm_hsubs_epi16;
+    _mm256_packs_epi16 => _mm_packs_epi16;
+    _mm256_sign_epi8 => _mm_sign_epi8;
+    _mm256_sign_epi32 => _mm_sign_epi32;
+    _mm256_mulhrs_epi16 => _mm_mulhrs_epi16;
+}
+
+macro_rules! i256_shift {
+    ($feat:literal: $($name:ident => $op:ident);* $(;)?) => {$(
+        #[inline]
+        #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = $feat))]
+        pub fn $name(a: __m256i, count: __m128i) -> __m256i {
+            unsafe {
+                let [lo, hi] = i_halves(a);
+                i_join($op(lo, count), $op(hi, count))
+            }
+        }
+    )*};
+}
+
+i256_shift! { "avx2":
+    _mm256_sll_epi16 => _mm_sll_epi16;
+    _mm256_sll_epi32 => _mm_sll_epi32;
+    _mm256_sll_epi64 => _mm_sll_epi64;
+    _mm256_srl_epi32 => _mm_srl_epi32;
+    _mm256_srl_epi64 => _mm_srl_epi64;
+    _mm256_sra_epi16 => _mm_sra_epi16;
+    _mm256_sra_epi32 => _mm_sra_epi32;
+}
+
+macro_rules! ps256_binary {
+    ($feat:literal: $($name:ident => $op:ident);* $(;)?) => {$(
+        #[inline]
+        #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = $feat))]
+        pub fn $name(a: __m256, b: __m256) -> __m256 {
+            unsafe { ps_join($op(ps_lo(&a), ps_lo(&b)), $op(ps_hi(&a), ps_hi(&b))) }
+        }
+    )*};
+}
+
+ps256_binary! { "avx":
+    _mm256_add_ps => _mm_add_ps;
+    _mm256_sub_ps => _mm_sub_ps;
+    _mm256_mul_ps => _mm_mul_ps;
+    _mm256_div_ps => _mm_div_ps;
+    _mm256_min_ps => _mm_min_ps;
+    _mm256_and_ps => _mm_and_ps;
+    _mm256_or_ps => _mm_or_ps;
+    _mm256_xor_ps => _mm_xor_ps;
+    _mm256_unpacklo_ps => _mm_unpacklo_ps;
+    _mm256_unpackhi_ps => _mm_unpackhi_ps;
+}
+
+macro_rules! pd256_binary {
+    ($feat:literal: $($name:ident => $op:ident;)*) => {$(
+        #[inline]
+        #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = $feat))]
+        pub fn $name(a: __m256d, b: __m256d) -> __m256d {
+            unsafe {
+                pd_join($op(pd_lo(&a), pd_lo(&b)), $op(pd_hi(&a), pd_hi(&b)))
+            }
+        }
+    )*};
+}
+
+pd256_binary! { "avx":
+    _mm256_add_pd => _mm_add_pd;
+    _mm256_sub_pd => _mm_sub_pd;
+    _mm256_mul_pd => _mm_mul_pd;
+    _mm256_div_pd => _mm_div_pd;
+    _mm256_min_pd => _mm_min_pd;
+    _mm256_max_pd => _mm_max_pd;
+    _mm256_and_pd => _mm_and_pd;
+    _mm256_andnot_pd => _mm_andnot_pd;
+    _mm256_or_pd => _mm_or_pd;
+    _mm256_xor_pd => _mm_xor_pd;
+    _mm256_addsub_pd => _mm_addsub_pd;
+    _mm256_hadd_pd => _mm_hadd_pd;
+    _mm256_hsub_pd => _mm_hsub_pd;
+    _mm256_unpackhi_pd => _mm_unpackhi_pd;
+    _mm256_unpacklo_pd => _mm_unpacklo_pd;
+}
+
+macro_rules! x86_const_half_bin {
+    ($($feat:literal: $name:ident $v:ident => $halves:ident $join:ident $op:ident);* $(;)?) => {$(
+        #[inline]
+        #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = $feat))]
+        pub const fn $name(a: $v, b: $v) -> $v {
+            unsafe {
+                let [al, ah] = $halves(a);
+                let [bl, bh] = $halves(b);
+                $join($op(al, bl), $op(ah, bh))
+            }
+        }
+    )*};
+}
+
+x86_const_half_bin! {
+    "avx": _mm256_addsub_ps __m256 => ps_halves ps_join _mm_addsub_ps;
+    "avx": _mm256_hadd_ps __m256 => ps_halves ps_join _mm_hadd_ps;
+    "avx": _mm256_hsub_ps __m256 => ps_halves ps_join _mm_hsub_ps;
+    "avx2": _mm256_mul_epi32 __m256i => i_halves i_join _mm_mul_epi32;
+    "avx2": _mm256_hadd_epi16 __m256i => i_halves i_join _mm_hadd_epi16;
+    "avx2": _mm256_hadd_epi32 __m256i => i_halves i_join _mm_hadd_epi32;
+    "avx2": _mm256_hsub_epi16 __m256i => i_halves i_join _mm_hsub_epi16;
+    "avx2": _mm256_hsub_epi32 __m256i => i_halves i_join _mm_hsub_epi32;
+    "avx2": _mm256_mulhi_epi16 __m256i => i_halves i_join _mm_mulhi_epi16;
+}
+
+macro_rules! x86_half_bin_imm {
+    ($($feat:literal: $name:ident $v:ident $imm:ident => $join:ident $op:ident $lo:ident $hi:ident);* $(;)?) => {$(
+        #[inline]
+        #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = $feat))]
+        #[rustc_legacy_const_generics(2)]
+        pub fn $name<const $imm: i32>(a: $v, b: $v) -> $v {
+            unsafe { $join($op::<$imm>($lo(&a), $lo(&b)), $op::<$imm>($hi(&a), $hi(&b))) }
+        }
+    )*};
+}
+
+x86_half_bin_imm! {
+    "avx": _mm256_cmp_pd __m256d IMM5 => pd_join _mm_cmp_pd pd_lo pd_hi;
+    "avx": _mm256_cmp_ps __m256 IMM5 => ps_join _mm_cmp_ps ps_lo ps_hi;
+    "avx2": _mm256_alignr_epi8 __m256i IMM8 => i_join _mm_alignr_epi8 i_lo i_hi;
+}
+
+macro_rules! x86_half_un {
+    ($feat:literal: $($name:ident $v:ident => $join:ident $op:ident $lo:ident $hi:ident);* $(;)?) => {$(
+        #[inline]
+        #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = $feat))]
+        pub fn $name(a: $v) -> $v {
+            unsafe { $join($op($lo(&a)), $op($hi(&a))) }
+        }
+    )*};
+}
+
+x86_half_un! { "avx":
+    _mm256_sqrt_pd __m256d => pd_join _mm_sqrt_pd pd_lo pd_hi;
+    _mm256_floor_pd __m256d => pd_join _mm_floor_pd pd_lo pd_hi;
+    _mm256_ceil_pd __m256d => pd_join _mm_ceil_pd pd_lo pd_hi;
+    _mm256_sqrt_ps __m256 => ps_join _mm_sqrt_ps ps_lo ps_hi;
+    _mm256_floor_ps __m256 => ps_join _mm_floor_ps ps_lo ps_hi;
+    _mm256_ceil_ps __m256 => ps_join _mm_ceil_ps ps_lo ps_hi;
+}
+
+macro_rules! x86_half_un_imm {
+    ($($feat:literal: $name:ident $v:ident $imm:ident => $join:ident $op:ident $lo:ident $hi:ident);* $(;)?) => {$(
+        #[inline]
+        #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = $feat))]
+        #[rustc_legacy_const_generics(1)]
+        pub fn $name<const $imm: i32>(a: $v) -> $v {
+            unsafe { $join($op::<$imm>($lo(&a)), $op::<$imm>($hi(&a))) }
+        }
+    )*};
+}
+
+x86_half_un_imm! {
+    "avx": _mm256_round_pd __m256d ROUNDING => pd_join _mm_round_pd pd_lo pd_hi;
+    "avx": _mm256_round_ps __m256 ROUNDING => ps_join _mm_round_ps ps_lo ps_hi;
+    "avx2": _mm256_slli_epi32 __m256i IMM8 => i_join _mm_slli_epi32 i_lo i_hi;
+    "avx2": _mm256_srai_epi16 __m256i IMM8 => i_join _mm_srai_epi16 i_lo i_hi;
+    "avx2": _mm256_srai_epi32 __m256i IMM8 => i_join _mm_srai_epi32 i_lo i_hi;
+    "avx2": _mm256_srli_epi16 __m256i IMM8 => i_join _mm_srli_epi16 i_lo i_hi;
+    "avx2": _mm256_srli_epi32 __m256i IMM8 => i_join _mm_srli_epi32 i_lo i_hi;
+}
+
+macro_rules! x86_half_ternary {
+    ($($feat:literal: $name:ident $v:ident $c:ident => $join:ident $op:ident $lo:ident $hi:ident);* $(;)?) => {$(
+        #[inline]
+        #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = $feat))]
+        pub fn $name(a: $v, b: $v, $c: $v) -> $v {
+            unsafe {
+                $join($op($lo(&a), $lo(&b), $lo(&$c)), $op($hi(&a), $hi(&b), $hi(&$c)))
+            }
+        }
+    )*};
+}
+
+x86_half_ternary! {
+    "avx": _mm256_blendv_pd __m256d c => pd_join _mm_blendv_pd pd_lo pd_hi;
+    "avx": _mm256_blendv_ps __m256 mask => ps_join _mm_blendv_ps ps_lo ps_hi;
+    "avx2": _mm256_blendv_epi8 __m256i mask => i_join _mm_blendv_epi8 i_lo i_hi;
+    "fma": _mm256_fmaddsub_pd __m256d c => pd_join _mm_fmaddsub_pd pd_lo pd_hi;
+    "fma": _mm256_fmsubadd_pd __m256d c => pd_join _mm_fmsubadd_pd pd_lo pd_hi;
 }

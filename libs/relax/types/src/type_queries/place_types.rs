@@ -139,7 +139,7 @@ impl Tcx {
         let lifetimes = self.generic_indices_of(prog, td).lifetimes.len();
         let regions = tys.intern_region_args(&vec![crate::types::RegionId::ERASED; lifetimes]);
         let args = self.complete_args(prog, td, &compact, regions);
-        let goal = crate::next_solver::Goal { param_env: cx.typing_env.param_env, predicate: crate::next_solver::collect::trait_predicate(td, args) };
+        let goal = crate::next_solver::Goal { param_env: cx.typing_env.param_env, predicate: crate::next_solver::collect::trait_predicate(tys, td, &args) };
         match cx.infcx {
             Some(infcx) => infcx.evaluate_obligation(prog, goal),
             None => crate::infer::InferCtxt::for_item(self, prog, cx.typing_env.mode, owner).evaluate_obligation(prog, goal),

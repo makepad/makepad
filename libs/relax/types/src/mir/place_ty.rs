@@ -78,16 +78,16 @@ impl PlaceTy {
 
 impl Place {
     pub fn ty_normalized(&self, body: &Body, prog: &Program, tcx: &Tcx, env: TypingEnv) -> Option<PlaceTy> {
-        let mut ty = PlaceTy::from_ty(body.local_decls.get(self.local.0 as usize)?.ty);
+        let mut ty = PlaceTy::from_ty(body.local_decls.get_ty(self.local.0 as usize)?);
         if !tcx.tys.contains(ty.ty) { return None; }
-        for elem in &self.projection { ty = ty.projection_ty_normalized(prog, tcx, env, elem)?; }
+        for elem in body.projs.elems(self.proj) { ty = ty.projection_ty_normalized(prog, tcx, env, elem)?; }
         Some(ty)
     }
 
     pub fn ty(&self, body: &Body, tcx: &Tcx) -> Option<PlaceTy> {
-        let mut ty = PlaceTy::from_ty(body.local_decls.get(self.local.0 as usize)?.ty);
+        let mut ty = PlaceTy::from_ty(body.local_decls.get_ty(self.local.0 as usize)?);
         if !tcx.tys.contains(ty.ty) { return None; }
-        for elem in &self.projection { ty = ty.projection_ty(tcx, elem)?; }
+        for elem in body.projs.elems(self.proj) { ty = ty.projection_ty(tcx, elem)?; }
         Some(ty)
     }
 }

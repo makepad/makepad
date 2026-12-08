@@ -14,9 +14,10 @@ use super::body::{self, BodyKind as OwnerKind, CheckedBody};
 use super::borrow_set::BorrowSet;
 use super::diagnostics::region_name::{ExternalName, InputInfo, OutputInfo, UniversalNames};
 use super::diagnostics::{self, DiagCx};
+use super::fast_path::{self, BailReason, BodyClass, CpuTimer, FastPathOutcome, Mode, NllPhaseNs};
 use super::field_views::{self, FieldViews, FvBodies, FvBody, SummaryCx};
-use super::infer_ctxt::BorrowckInferCtxt;
-use super::mir_nll::{type_check_body, MirNllInput, MirTypeck};
+use super::infer_ctxt::{BorrowckInferCtxt, GroupBorrowckEnv};
+use super::mir_nll::{type_check_body_with_phases, MirNllInput, MirTypeck};
 use super::root_cx::{BorrowCheckRootCtxt, RootBody, RootBodyOps};
 use super::type_check::ClauseOwner;
 use super::universal_regions::{Identity, SignatureRegions};
@@ -26,8 +27,9 @@ use crate::mir::move_paths::MoveData;
 use crate::mir::build::driver::{closure_children, BuildProvider};
 use crate::mir::transform::{mir_promoted, qualifs::Blocked};
 use crate::mir::{Body, BodyKind, ClosureId, Span};
-// has_loans: rustc passes `borrow_set.len() != 0`, built from the renumbered body; type_check_body renumbers
-// inside, so the driver passes `true` (always compute liveness for loans) -- a perf difference, not a verdict one.
+// has_loans: rustc passes `borrow_set.len() != 0` under Polonius and nothing under NLL (no Polonius context).
+// Loan liveness has one reader, Polonius: the driver asks for it where Polonius can run on the body (the
+// crate's relaxed `polonius` feature, or the verification sample) and the body borrows at all.
 use crate::program::{DefId, Program};
 use crate::tcx::{EvalCx, Tcx, TypingEnv};
 use crate::typeck;
@@ -61,21 +63,21 @@ fn closure_extent(ast: &crate::ast::Ast, c: u32) -> (u32, u32) {
         let b = ast.block(crate::ast::BlockId(c & !crate::tcx::ASYNC_FN_BODY));
         (b.lo, b.hi)
     } else {
-        let e = ast.expr(crate::ast::ExprId(c));
+        let (lo, hi) = ast.expr_span(crate::ast::ExprId(c));
         // (a macro-expanded body can carry a span that ends before it starts: it ends where it ends)
-        if e.lo > e.hi { (e.hi, e.hi) } else { (e.lo, e.hi) }
+        (lo.min(hi), hi)
     }
 }
 
 /// The inline constants a body (and its promoted bodies) uses: constant operands of their definitions.
 fn created_inline_consts(prog: &Program, mir: &Body, out: &mut Vec<u32>) {
-    use crate::mir::{Const, Location, Operand};
+    use crate::mir::{Const, Location, Operand, ProjTable};
     struct V<'a> { prog: &'a Program, out: &'a mut Vec<u32> }
     impl crate::mir::visit::Visitor for V<'_> {
-        fn visit_operand(&mut self, op: &Operand, _: Location) {
+        fn visit_operand(&mut self, _: &ProjTable, op: &Operand, _: Location) {
             if let Operand::Constant(c) = op {
                 if let Const::Unevaluated { def, promoted: None, .. } = &c.const_ {
-                    if let Some((_, relax_front::def_collector::NodeId::InlineConst(e))) = self.prog.def_id_to_node_id.get(def) { self.out.push(e.0); }
+                    if let Some((_, relax_front::def_collector::NodeId::InlineConst(e))) = self.prog.def_node(*def) { self.out.push(e.0); }
                 }
             }
         }
@@ -109,6 +111,89 @@ impl std::fmt::Display for RootName<'_> {
 
 /// Check one typeck root. See the module doc.
 pub fn check_root(cx: &EvalCx<'_>, prog: &Program, tcx: &Tcx, typeck: &typeck::Body, fv_cache: Option<&Rc<SummaryCx>>) -> Verdict {
+    let mut fast = FastCheck::new(Mode::from_env());
+    check_root_with(cx, prog, tcx, typeck, fv_cache, &mut fast)
+}
+
+/// Per-root thread CPU. The opt-in timers cover early returns without including
+/// classification in either phase. Groups of nested owners accrue to the same root.
+struct RootTimings {
+    start: u64,
+    mir_ns: std::cell::Cell<u64>,
+    nll_ns: std::cell::Cell<u64>,
+    collect_phases: bool,
+    pub phases: NllPhaseNs,
+    class: std::cell::Cell<BodyClass>,
+}
+
+impl RootTimings {
+    fn new() -> Self {
+        Self { start: relax_session::clock::cpu_ns(), mir_ns: 0.into(), nll_ns: 0.into(),
+            collect_phases: fast_path::phase_stats_enabled(), phases: NllPhaseNs::default(), class: BodyClass::Other.into() }
+    }
+
+    fn phases(&self) -> Option<&NllPhaseNs> { self.collect_phases.then_some(&self.phases) }
+}
+
+/// Verification observes the full driver's own lint candidates, including when its
+/// output sink is disabled. Only the authoritative run publishes diagnostics.
+pub(super) struct FastCheck {
+    mode: Mode,
+    pub(super) tier: usize,
+    bail: Option<BailReason>,
+    expected: Vec<(u32, u32, crate::program::Sym)>,
+    observed: Vec<(u32, u32, crate::program::Sym)>,
+}
+
+impl FastCheck {
+    pub(super) fn new(mode: Mode) -> Self {
+        Self { mode, tier: 2, bail: None, expected: Vec::new(), observed: Vec::new() }
+    }
+
+    fn certified(&mut self, tier: usize, outcome: FastPathOutcome) -> bool {
+        match outcome {
+            FastPathOutcome::Certified { unused_mut_spans } => {
+                self.tier = tier;
+                self.bail = None;
+                self.expected = unused_mut_spans;
+                self.mode == Mode::Fast
+            }
+            FastPathOutcome::Bail(reason) => {
+                self.bail = Some(reason);
+                false
+            }
+        }
+    }
+
+    fn verifying(&self) -> bool { self.mode == Mode::Verify && self.tier < 2 }
+}
+
+pub(super) fn check_root_with(cx: &EvalCx<'_>, prog: &Program, tcx: &Tcx, typeck: &typeck::Body, fv_cache: Option<&Rc<SummaryCx>>, fast: &mut FastCheck) -> Verdict {
+    let before = (fast.mode == Mode::Verify).then(crate::infer::diagnostics::DiagCtxt::thread_emitted);
+    let stats = fast_path::stats_enabled().then(RootTimings::new);
+    let count = fast.mode != Mode::Off || stats.is_some();
+    let v = run_root(cx, prog, tcx, typeck, fv_cache, fast, stats.as_ref());
+    if let Some(t) = stats {
+        fast_path::record_stats(t.class.get(), relax_session::clock::cpu_ns().saturating_sub(t.start),
+            t.mir_ns.get(), t.nll_ns.get(), fast.bail, t.phases());
+    }
+    if count { fast_path::FAST_PATH_STATS[fast.tier].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+    if fast.verifying() {
+        fast.expected.sort_unstable();
+        fast.observed.sort_unstable();
+        if !(v.bodies == 1 && v.errors.is_empty() && v.unchecked.is_empty() && v.unsupported.is_empty()
+            && v.fv_only.is_empty() && v.fv_records.is_empty() && v.relaxed_records.is_empty()
+            && before == Some(crate::infer::diagnostics::DiagCtxt::thread_emitted()) && fast.expected == fast.observed) {
+            fast_path::verify_fail(format!("{} {}: {} checked, errors {:?}, unchecked {:?}, unsupported {:?}, unused_mut {:?} vs MIR {:?}",
+                ["tier0", "tier1a"][fast.tier], prog.def_path(typeck.def), v.bodies, v.errors, v.unchecked, v.unsupported, fast.expected, fast.observed));
+        }
+    } else if fast.tier < 2 {
+        fast_path::emit(prog, typeck.def, &fast.expected);
+    }
+    v
+}
+
+fn run_root(cx: &EvalCx<'_>, prog: &Program, tcx: &Tcx, typeck: &typeck::Body, fv_cache: Option<&Rc<SummaryCx>>, fast: &mut FastCheck, stats: Option<&RootTimings>) -> Verdict {
     let mut v = Verdict { errors: Vec::new(), unchecked: Vec::new(), unsupported: Vec::new(), fv_only: Vec::new(), fv_records: Vec::new(), relaxed_records: Vec::new(), bodies: 0 };
     let name = RootName { prog, def: typeck.def, text: Default::default() };
     let env = TypingEnv {
@@ -117,7 +202,29 @@ pub fn check_root(cx: &EvalCx<'_>, prog: &Program, tcx: &Tcx, typeck: &typeck::B
         mode: crate::tcx::TypingMode::borrowck(tcx, prog, typeck.def),
     };
     let eval = EvalCx::new(prog, tcx, env, cx.state);
-    let root = match BuildRoot::new(BuildCx { prog, tcx, env, eval: &eval }, typeck) {
+    let children = std::cell::OnceCell::new();
+    let anon_children = || children.get_or_init(|| body::const_children(prog, tcx, typeck));
+    if fast.mode != Mode::Off || stats.is_some() {
+        let eligible = fast_path::eligible_gate(prog, tcx, typeck).and_then(|()| {
+            if anon_children().is_empty() && closure_children(prog, tcx, typeck).is_empty() { Ok(()) }
+            else { Err(BailReason::NestedChildren) }
+        });
+        if let Err(reason) = eligible {
+            fast.bail = Some(reason);
+            fast.mode = Mode::Off;
+        } else if fast.mode != Mode::Off && fast.certified(0, fast_path::try_tier0_ast(prog, tcx, env, typeck)) {
+            // The certificate proves the simple signature and absence of Ref without building MIR.
+            if let Some(t) = stats { t.class.set(BodyClass::ASimple); }
+            v.bodies = 1;
+            tcx.potentially_region_dependent_goals.remove(&typeck.def);
+            return v;
+        }
+    }
+    let built = {
+        let _timer = stats.map(|t| CpuTimer::new(&t.mir_ns));
+        BuildRoot::new(BuildCx { prog, tcx, env, eval: &eval }, typeck)
+    };
+    let root = match built {
         Ok(r) => r,
         Err(why) => { v.unchecked.push(format!("{name}: {why}")); return v; }
     };
@@ -138,12 +245,15 @@ pub fn check_root(cx: &EvalCx<'_>, prog: &Program, tcx: &Tcx, typeck: &typeck::B
         return v;
     };
     owners.push(item);
-    let g = Group { cx, prog, tcx, typeck, env, root: &root, name: &name, fv_cache };
-    check_group(&g, &owners, false, &mut v);
-    for child in body::const_children(prog, tcx, typeck) {
-        check_group(&g, &[child], true, &mut v);
+    if let Some(t) = stats {
+        if item.kind == OwnerKind::Function && (owners.len() > 1 || !anon_children().is_empty()) { t.class.set(BodyClass::MultiFn); }
     }
-    tcx.potentially_region_dependent_goals.lock().unwrap_or_else(|e| e.into_inner()).remove(&typeck.def);
+    let g = Group { cx, prog, tcx, typeck, env, root: &root, name: &name, fv_cache, stats };
+    check_group(&g, &owners, false, &mut v, fast);
+    for &child in anon_children() {
+        check_group(&g, &[child], true, &mut v, fast);
+    }
+    tcx.potentially_region_dependent_goals.remove(&typeck.def);
     v
 }
 
@@ -158,12 +268,11 @@ fn publish_coroutine_witnesses(prog: &Program, tcx: &Tcx, env: TypingEnv, typeck
             let saved = crate::mir::transform::coroutine::locals_live_across_suspend_points(mir, movable);
             let mut tys: Vec<TyId> = Vec::new();
             for local in saved.iter() {
-                let decl = &mir.local_decls[local];
-                if matches!(decl.local_info, crate::mir::LocalInfo::StaticRef { is_thread_local: false, .. } | crate::mir::LocalInfo::FakeBorrow) { continue; }
-                let ty = tcx.tys.erase_regions(decl.ty);
+                if matches!(mir.local_decls.local_info_at(local), crate::mir::LocalInfo::StaticRef { is_thread_local: false, .. } | crate::mir::LocalInfo::FakeBorrow) { continue; }
+                let ty = tcx.tys.erase_regions(mir.local_decls.ty_at(local));
                 if !tys.contains(&ty) { tys.push(ty); }
             }
-            let needs_drop = saved.iter().any(|local| tcx.needs_drop(prog, env, mir.local_decls[local].ty));
+            let needs_drop = saved.iter().any(|local| tcx.needs_drop(prog, env, mir.local_decls.ty_at(local)));
             (tys, needs_drop)
         }));
         match witness {
@@ -181,7 +290,7 @@ fn publish_coroutine_witnesses(prog: &Program, tcx: &Tcx, env: TypingEnv, typeck
 /// that the witnesses are known (mode `borrowck`, regions ignored); what does not hold is a normal error.
 fn check_coroutine_obligations(prog: &Program, tcx: &Tcx, env: TypingEnv, typeck: &typeck::Body, v: &mut Verdict) {
     use crate::next_solver::fulfill::{ObligationCause, ObligationCtxt};
-    let goals = tcx.coroutine_stalled_predicates.lock().unwrap_or_else(|e| e.into_inner()).remove(&typeck.def);
+    let goals = tcx.coroutine_stalled_predicates.remove(&typeck.def);
     let Some(goals) = goals else { return };
     let infcx = crate::infer::InferCtxt::for_item(tcx, prog, env.mode, typeck.def);
     let mut ocx = ObligationCtxt::new(&infcx, prog);
@@ -230,7 +339,7 @@ fn report_fulfillment_errors(prog: &Program, tcx: &Tcx, infcx: &crate::infer::In
             crate::next_solver::PredicateKind::Clause(crate::next_solver::ClauseKind::Trait(p)) => {
                 let message = typeck::trait_error_message(prog, tcx, code, p, &mut |t| typeck::ty_to_diag_string(prog, tcx, t));
                 // rustc_on_unimplemented on `Send`/`Sync` for a future: "future cannot be sent between threads safely"
-                if message.ends_with("cannot be sent between threads safely") && matches!(p.trait_ref.args.first(), Some(crate::consts::GenericArg::Type(t)) if tcx.is_coroutine(*t)) {
+                if message.ends_with("cannot be sent between threads safely") && matches!(tcx.tys.list(p.trait_ref.args).first(), Some(crate::consts::GenericArg::Type(t)) if tcx.is_coroutine(*t)) {
                     "future cannot be sent between threads safely".to_string()
                 } else { message }
             }
@@ -310,12 +419,11 @@ pub(crate) fn coroutine_obligation_source(prog: &Program, tcx: &Tcx, current: &t
                 let movable = mir.coroutine.as_ref().is_some_and(|c| c.kind.movability() == crate::mir::Movability::Movable);
                 crate::mir::transform::coroutine::visit_suspend_points(&mir, movable, |saved, await_span| {
                     for local in saved.iter() {
-                        let decl = &mir.local_decls[local];
-                        if source.is_some() || matches!(decl.local_info, crate::mir::LocalInfo::StaticRef { is_thread_local: false, .. } | crate::mir::LocalInfo::FakeBorrow) { continue; }
-                        let ty = tcx.instantiate_ty(prog, def, &full, decl.ty);
+                        if source.is_some() || matches!(mir.local_decls.local_info_at(local), crate::mir::LocalInfo::StaticRef { is_thread_local: false, .. } | crate::mir::LocalInfo::FakeBorrow) { continue; }
+                        let ty = tcx.instantiate_ty(prog, def, &full, mir.local_decls.ty_at(local));
                         if matches(ty) {
-                            let name = mir.var_debug_info.iter().find(|v| v.place.local.0 as usize == local && v.place.projection.is_empty()).map_or_else(|| "temporary".to_string(), |v| format!("`{}`", v.name));
-                            source = Some((decl.source_info.span, Some(await_span), name, ty));
+                            let name = mir.var_debug_info.iter().find(|v| v.place.local.0 as usize == local && v.place.proj.is_empty()).map_or_else(|| "temporary".to_string(), |v| format!("`{}`", v.name));
+                            source = Some((mir.local_decls.source_info_at(local).span, Some(await_span), name, ty));
                         }
                     }
                 });
@@ -343,20 +451,23 @@ struct Group<'a, 'b> {
     typeck: &'a typeck::Body,
     env: TypingEnv,
     root: &'b BuildRoot<'b>,
+    stats: Option<&'b RootTimings>,
     name: &'b RootName<'b>,
     fv_cache: Option<&'a Rc<SummaryCx>>,
 }
 
 /// Borrow-check a group of bodies together (one inference context each, nested bodies first):
 /// the item with its closures, or one anonymous constant.
-fn check_group(g: &Group<'_, '_>, owners: &[CheckedBody], anon_const: bool, v: &mut Verdict) {
-    let Group { cx, prog, tcx, typeck, env, root, name, fv_cache } = *g;
-    let env = env;
+fn check_group(g: &Group<'_, '_>, owners: &[CheckedBody], anon_const: bool, v: &mut Verdict, fast: &mut FastCheck) {
+    let Group { prog, tcx, typeck, env, root, name, stats, .. } = *g;
     let errors_before = v.errors.len();
     let provider = BuildProvider { prog, tcx, memo: Default::default() };
 
     // S3/S4 build, S5 promote. Any stop unchecks the root (see the module doc).
     let mut built: Vec<(CheckedBody, Box<Body>)> = Vec::new();
+    // A failed build (including any child group) classifies the entire root as Other.
+    let prior = stats.map(|t| t.class.replace(BodyClass::Other));
+    let build_timer = stats.map(|t| CpuTimer::new(&t.mir_ns));
     for &owner in owners.iter() {
         crate::preempt::point();
         let mir = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::memstat::tagged(crate::memstat::Tag::Mir, || build_mir(&root, owner)))) {
@@ -374,9 +485,18 @@ fn check_group(g: &Group<'_, '_>, owners: &[CheckedBody], anon_const: bool, v: &
         };
         built.push((owner, Box::new(mir)));
     }
+    drop(build_timer);
     for (owner, mir) in &mut built {
-        match crate::memstat::tagged(crate::memstat::Tag::Mir, || mir_promoted(prog, tcx, env, &provider, &mut **mir)) {
+        let promoted = {
+            let _timer = stats.map(|t| CpuTimer::new(&t.mir_ns));
+            crate::memstat::tagged(crate::memstat::Tag::Mir, || mir_promoted(prog, tcx, env, &provider, &mut **mir))
+        };
+        match promoted {
             Ok(pre) => {
+                if fast.verifying() && fast.tier == 0 && mir.basic_blocks.iter().flat_map(|bb| &bb.statements)
+                    .any(|s| matches!(s.kind, crate::mir::StatementKind::BackwardIncompatibleDropHint { .. })) {
+                    fast_path::verify_fail(format!("tier0 {name}: promoted MIR contains BackwardIncompatibleDropHint"));
+                }
                 if crate::lint::enabled() {
                     // (a lint of the promoted MIR, rustc runs it at the end of mir_promoted)
                     let closure = matches!(owner.kind, OwnerKind::Closure(_));
@@ -394,6 +514,34 @@ fn check_group(g: &Group<'_, '_>, owners: &[CheckedBody], anon_const: bool, v: &
         }
     }
 
+    if let (Some(t), Some(class)) = (stats, prior) {
+        let class = match built.as_slice() {
+            [(CheckedBody { kind: OwnerKind::Function, .. }, mir)] if class != BodyClass::MultiFn =>
+                fast_path::classify_fn_body(prog, tcx, typeck, mir),
+            _ => class,
+        };
+        t.class.set(class);
+    }
+    if fast.mode != Mode::Off && fast.tier == 2 && v.errors.is_empty() {
+        if let [(CheckedBody { kind: OwnerKind::Function, .. }, mir)] = built.as_mut_slice() {
+            if fast.certified(1, fast_path::try_tier1a_zero_loan(prog, tcx, env, mir)) {
+                v.bodies += 1;
+                return;
+            }
+        }
+    }
+
+    if let Some(phases) = stats.and_then(RootTimings::phases) {
+        check_group_nll::<true>(g, built, anon_const, v, fast, errors_before, Some(phases));
+    } else {
+        check_group_nll::<false>(g, built, anon_const, v, fast, errors_before, None);
+    }
+}
+
+fn check_group_nll<const PHASES: bool>(g: &Group<'_, '_>, mut built: Vec<(CheckedBody, Box<Body>)>,
+    anon_const: bool, v: &mut Verdict, fast: &mut FastCheck, errors_before: usize, phases: Option<&NllPhaseNs>) {
+    let Group { cx, prog, tcx, typeck, env, name, fv_cache, stats, .. } = *g;
+    let _nll_timer = stats.map(|t| CpuTimer::new(&t.nll_ns));
     // Nesting from the MIR itself (which body aggregates which closure), not from source extents: macro
     // expansions give nested closures equal spans. Inner bodies come first, as do_mir_borrowck requires.
     let mut creator: crate::fxhash::HashMap<u32, Option<u32>> = Default::default();
@@ -416,6 +564,7 @@ fn check_group(g: &Group<'_, '_>, owners: &[CheckedBody], anon_const: bool, v: &
 
     // MoveData, signature regions, inference contexts, MIR type check.
     let mut prepared: Vec<Prepared<'_>> = Vec::new();
+    let signature_timer = CpuTimer::phase::<PHASES>(phases, |p| &p.setup_renumber_ns);
     let item_sig = if anon_const { Some(SignatureRegions::anon_const(tcx, prog, typeck.def)) } else { SignatureRegions::function(tcx, prog, typeck.def) };
     // an instance (RELAX_BORROWCK_INSTANCES): its signature is substituted as its body and
     // environment are, or the generic signature meets a concrete environment
@@ -445,13 +594,13 @@ fn check_group(g: &Group<'_, '_>, owners: &[CheckedBody], anon_const: bool, v: &
         let sigs = match (typeck.closure_sigs.get(&c), mir.coroutine.as_ref()) {
             (Some(sigs), _) => sigs,
             (None, Some(co)) => {
-                let bound = tcx.tys.intern(crate::types::TyKind::FnPtr(tcx.tys.mk_list(&[co.resume_ty]), mir.local_decls[0].ty, crate::types::FnHeader::RUST, 0));
+                let bound = tcx.tys.intern(crate::types::TyKind::FnPtr(tcx.tys.mk_list(&[co.resume_ty]), mir.local_decls.ty_at(0), crate::types::FnHeader::RUST, 0));
                 synthesized = typeck::ClosureSignatures { bound, liberated: bound, annotation_eq: None };
                 &synthesized
             }
             (None, None) => { v.unchecked.push(format!("{name}: closure without a signature")); return; }
         };
-        let env_ty = mir.local_decls.get(1).map_or(tcx.tys.unit, |d| d.ty);
+        let env_ty = mir.local_decls.get_ty(1).unwrap_or(tcx.tys.unit);
         let plan = super::universal_regions::coroutine_closure_upvars(typeck, c);
         let Some(sig) = SignatureRegions::closure_in(tcx, prog, typeck.def, c, sigs, plan.as_ref().map(|p| (p, env_ty)), parent) else {
             v.unchecked.push(format!("{name}: closure signature is not a function pointer")); return;
@@ -459,6 +608,11 @@ fn check_group(g: &Group<'_, '_>, owners: &[CheckedBody], anon_const: bool, v: &
         closure_sigs.insert(c, sig.with_closure_env(tcx, typeck.def, c, env_ty));
     }
     let mut item_sig = Some(item_sig);
+    drop(signature_timer);
+    let group_env = {
+        let _timer = CpuTimer::phase::<PHASES>(phases, |p| &p.setup_renumber_ns);
+        GroupBorrowckEnv::new(tcx, prog, typeck.def, &typeck.args)
+    };
     for (owner, mut mir) in built {
         let (sig, key, nested) = match owner.kind {
             OwnerKind::Closure(e) => {
@@ -469,16 +623,24 @@ fn check_group(g: &Group<'_, '_>, owners: &[CheckedBody], anon_const: bool, v: &
             }
             OwnerKind::InlineConst(e) => {
                 let Some(sig) = closure_sigs.remove(&e.0) else { v.unchecked.push(format!("{name}: inline const without universal regions")); return; };
-                let Some(&def) = prog.node_id_to_def_id.get(&(typeck.file, relax_front::def_collector::NodeId::InlineConst(e))) else { v.unchecked.push(format!("{name}: inline const definition")); return; };
+                let Some(def) = prog.node_def_in_owner(Some(typeck.def), typeck.file, relax_front::def_collector::NodeId::InlineConst(e)) else { v.unchecked.push(format!("{name}: inline const definition")); return; };
                 (sig, ClauseOwner::Def(def), true)
             }
             _ => (item_sig.take().unwrap(), ClauseOwner::Def(typeck.def), false),
         };
-        let moves = MoveData::gather_moves(&mir, prog, tcx, env, &|_| true);
-        let mut infcx = BorrowckInferCtxt::new(tcx, prog, typeck.def, typeck.def, &typeck.args);
+        let moves = {
+            let _timer = CpuTimer::phase::<PHASES>(phases, |p| &p.moves_ns);
+            MoveData::gather_moves(&mut mir, prog, tcx, env, &|_| true)
+        };
+        let mut infcx = {
+            let _timer = CpuTimer::phase::<PHASES>(phases, |p| &p.setup_renumber_ns);
+            BorrowckInferCtxt::with_group_env(tcx, prog, typeck.def, &group_env)
+        };
         infcx.root_typeck = Some(typeck);
-        let input = MirNllInput { sig: &sig, nested, def_span: mir.span, moves: &moves, has_loans: true };
-        let tc = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| type_check_body(tcx, prog, &mut infcx, &mut *mir, &input))) {
+        let has_loans = (super::check::relaxed_feature(prog, &mir, "polonius") || super::check::verify_polonius_enabled()) && body_has_borrows(&mir);
+        let input = MirNllInput { sig: &sig, nested, def_span: mir.span, moves: &moves, has_loans };
+        let tc = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
+            type_check_body_with_phases::<PHASES>(tcx, prog, &mut infcx, &mut *mir, &input, phases))) {
             Ok(tc) => tc,
             Err(p) => {
                 if crate::preempt::is_cancelled(&*p) { std::panic::resume_unwind(p); }
@@ -486,11 +648,15 @@ fn check_group(g: &Group<'_, '_>, owners: &[CheckedBody], anon_const: bool, v: &
                 return;
             }
         };
+        #[cfg(test)]
+        if matches!(owner.kind, OwnerKind::Closure(_)) {
+            super::check::chk1_tests::record_closure_copy_hits(typeck.def, infcx.fast_hits.get().0);
+        }
         prepared.push(Prepared { owner, key, nested, mir, moves, sig, infcx, typeck: Some(tc) });
     }
     // A failing type op asks for the root's potentially region-dependent goals (a query: once per root).
     if prepared.iter().any(|p| p.infcx.type_op_failed.get()) {
-        let goals = tcx.potentially_region_dependent_goals.lock().unwrap_or_else(|e| e.into_inner()).remove(&typeck.def);
+        let goals = tcx.potentially_region_dependent_goals.remove(&typeck.def);
         if let Some(goals) = goals { check_potentially_region_dependent_goals(prog, tcx, env, typeck, goals, v); }
     }
 
@@ -534,7 +700,8 @@ fn check_group(g: &Group<'_, '_>, owners: &[CheckedBody], anon_const: bool, v: &
         }).collect();
         let views = FieldViews::new(prog, env, cx.state, fv_cache, &bodies_of, relaxed, closure_bodies);
         let ctxt = BorrowCheckRootCtxt { tcx, prog };
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ctxt.do_mir_borrowck_fv(root_bodies, Some(&views)))) {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
+            ctxt.do_mir_borrowck_with_phases::<PHASES>(root_bodies, Some(&views), phases))) {
             Ok(r) => r,
             Err(p) => {
                 if crate::preempt::is_cancelled(&*p) { std::panic::resume_unwind(p); }
@@ -551,8 +718,23 @@ fn check_group(g: &Group<'_, '_>, owners: &[CheckedBody], anon_const: bool, v: &
             v.unchecked.push(format!("{name}: {why}"));
             continue;
         }
-        if crate::lint::enabled() && checked.result.accepted() && matches!(p.owner.kind, OwnerKind::Function | OwnerKind::Closure(_)) {
-            lint_unused_mut(prog, typeck.def, &p.mir, &checked.result.used_mut);
+        if fast.verifying() && !(checked.result.accepted() && checked.regions.regioncx.advisory_failures.is_empty()
+            && checked.deferred_opaque_type_errors.is_empty()) {
+            fast_path::verify_fail(format!("{} {name}: {:?}\n{}", ["tier0", "tier1a"][fast.tier], checked.result,
+                crate::mir::pretty::print_body(prog, tcx, &name.to_string(), &p.mir)));
+        }
+        if (crate::lint::enabled() || fast.verifying()) && checked.result.accepted() && matches!(p.owner.kind, OwnerKind::Function | OwnerKind::Closure(_)) {
+            unused_mut_bindings(prog, typeck.def, &p.mir, &checked.result.used_mut, |span, pat, binding| {
+                if fast.verifying() {
+                    let sym = prog.syms.intern_late(binding);
+                    if fast_path::simple_mut_span(prog, span.file, span.lo, sym) != Some(pat) {
+                        fast_path::verify_fail(format!("{} {name}: unused_mut attribute scope for {binding}, span {span:?}, pattern {pat:?}",
+                            ["tier0", "tier1a"][fast.tier]));
+                    }
+                    fast.observed.push((span.file, span.lo, sym));
+                }
+                if crate::lint::enabled() { emit_unused_mut(prog, typeck.def, span, pat, binding); }
+            });
         }
         // `report_opaque_type_errors`: only when the region inference found no error (those would explain them).
         let opaque_errors = checked.regions.regioncx.errors.is_empty() && !checked.deferred_opaque_type_errors.is_empty();
@@ -561,7 +743,10 @@ fn check_group(g: &Group<'_, '_>, owners: &[CheckedBody], anon_const: bool, v: &
         let r = &checked.result;
         let advisory_warnings = crate::lint::enabled() && !checked.regions.regioncx.advisory_failures.is_empty();
         if !r.errors.is_empty() || !r.region_errors.is_empty() || !r.fv_only.is_empty() || opaque_errors || advisory_warnings {
-            let borrows = BorrowSet::build(tcx, &p.mir, matches!(p.mir.source.kind, BodyKind::Fn | BodyKind::Closure(_)), &p.moves);
+            let borrows = {
+                let _timer = CpuTimer::phase::<PHASES>(phases, |p| &p.dataflow_ns);
+                BorrowSet::build(tcx, &p.mir, matches!(p.mir.source.kind, BodyKind::Fn | BodyKind::Closure(_)), &p.moves)
+            };
             let names = universal_names(tcx, prog, p);
             let mut dcx = DiagCx::new(tcx, prog, p.owner.owner, &p.mir, &p.moves, &checked.regions, &borrows, &names);
             dcx.coroutine_kinds = checked.coroutine_kinds.clone();
@@ -655,7 +840,7 @@ fn universal_names(tcx: &Tcx, prog: &Program, p: &Prepared<'_>) -> UniversalName
     let mut names = UniversalNames::default();
     let uni_vid = |r| p.typeck_vid(r);
     for (i, u) in p.sig.regions.iter().enumerate() {
-        let vid = match u.identity { Identity::Region(_, r) => uni_vid(r), _ => Some(i) };
+        let vid = match u.identity { Identity::Region(_, r) => uni_vid(r), _ => Some(i as super::constraints::RegionVid) };
         let Some(vid) = vid else { continue };
         let ext = match u.identity {
             Identity::Static => ExternalName::Static,
@@ -673,10 +858,10 @@ fn universal_names(tcx: &Tcx, prog: &Program, p: &Prepared<'_>) -> UniversalName
         names.regions.push((vid, ext));
     }
     // The signature's types name its universal regions by their variables, as the region names are looked up.
-    let by_vid = |ty| tcx.tys.map_regions(ty, &|r, _| match uni_vid(r) { Some(v) => tcx.tys.intern_region(crate::types::RegionKind::ReVar(v as u32)), None => r }, 0);
+    let by_vid = |ty| tcx.tys.map_regions(ty, &|r, _| match uni_vid(r) { Some(v) => tcx.tys.intern_region(crate::types::RegionKind::ReVar(v)), None => r }, 0);
     for (i, &ty) in p.sig.inputs.iter().enumerate() {
         let ty = by_vid(ty);
-        let span = p.mir.local_decls.get(i + 1).map_or(Span::default(), |d| d.source_info.span);
+        let span = if i + 1 < p.mir.local_decls.len() { p.mir.local_decls.source_info_at(i + 1).span } else { Span::default() };
         names.inputs.push(InputInfo { ty, ty_span: span, ref_span: matches!(tcx.tys.kind(ty), crate::types::TyKind::Ref(..)).then_some(span) });
     }
     names.output = Some(OutputInfo { ty: by_vid(p.sig.output), span: p.mir.span, ref_span: None, description: "" });
@@ -689,8 +874,8 @@ fn universal_names(tcx: &Tcx, prog: &Program, p: &Prepared<'_>) -> UniversalName
 
 impl Prepared<'_> {
     /// The region variable of the universal region named `r` (signature order = variable order).
-    fn typeck_vid(&self, r: crate::types::RegionId) -> Option<usize> {
-        self.sig.regions.iter().position(|u| matches!(u.identity, Identity::Region(_, x) if x == r))
+    fn typeck_vid(&self, r: crate::types::RegionId) -> Option<super::constraints::RegionVid> {
+        self.sig.regions.iter().position(|u| matches!(u.identity, Identity::Region(_, x) if x == r)).map(|i| i as super::constraints::RegionVid)
     }
 }
 
@@ -748,20 +933,32 @@ pub fn check_anon_const(cx: &EvalCx<'_>, prog: &Program, tcx: &Tcx, body: &typec
 /// rustc_borrowck lib.rs lint_unused_mut: a user binding or argument declared `mut` that no write or
 /// mutable borrow needed -- `unused_mut`. The lint points at the binding's own span (`local_decl.source_info.span`,
 /// lib.rs:2752): `mut v` in `Some(mut v)`, not the whole pattern; the whole pattern's span finds the attributes.
-fn lint_unused_mut(prog: &Program, owner: DefId, mir: &Body, used: &crate::mir::dataflow::BitSet) {
+pub(super) fn unused_mut_bindings(prog: &Program, owner: DefId, mir: &Body, used: &crate::mir::dataflow::BitSet, mut found: impl FnMut(Span, Span, &str)) {
     use crate::mir::{BindingForm, ByRef, LocalInfo, LocalKind, Mutability, VarBindingForm};
     if crate::lint::generated(prog, owner) { return; }
-    for (i, decl) in mir.local_decls.iter().enumerate() {
+    for i in 0..mir.local_decls.len() {
         // (the resume argument of a coroutine is `_task_context`: a name with a leading underscore is never linted)
         if mir.coroutine.is_some() && i == 2 { continue; }
-        if decl.mutability != Mutability::Mut || used.contains(i) || !matches!(decl.kind, LocalKind::UserVar | LocalKind::Arg) { continue; }
-        let LocalInfo::User(BindingForm::Var(VarBindingForm { binding_mode: crate::mir::BindingMode(ByRef::No, Mutability::Mut), pat_span, .. })) = &decl.local_info else { continue };
-        let Some(name) = mir.var_debug_info.iter().find(|v| v.place.local.0 as usize == i && v.place.projection.is_empty()).map(|v| v.name.as_str()) else { continue };
-        let span = decl.source_info.span;
+        let flags = mir.local_decls.flags_at(i);
+        if flags.mutability() != Mutability::Mut || used.contains(i) || !matches!(flags.kind(), LocalKind::UserVar | LocalKind::Arg) { continue; }
+        let LocalInfo::User(BindingForm::Var(var)) = mir.local_decls.local_info_at(i) else { continue };
+        let VarBindingForm { binding_mode: crate::mir::BindingMode(ByRef::No, Mutability::Mut), pat_span, .. } = &**var else { continue };
+        let Some(name) = mir.var_debug_info.iter().find(|v| v.place.local.0 as usize == i && v.place.proj.is_empty()).map(|v| v.name.as_str()) else { continue };
+        let span = mir.local_decls.source_info_at(i).span;
         if name.starts_with('_') || crate::lint::external(prog, span.file, span.lo) { continue; }
         // (under the attributes of the binding's statement, arm or parameter: its name is in the span)
-        let around = crate::lint::attrs_at(prog, owner, pat_span.file, pat_span.lo, pat_span.hi);
-        crate::lint::emit_in(prog, owner, &around, &crate::lint::UNUSED_MUT, span.file, span.lo,
-            &format!("variable does not need to be mutable -- help: remove this `mut` (`{}`)", name));
+        found(span, *pat_span, name);
     }
+}
+
+pub(super) fn emit_unused_mut(prog: &Program, owner: DefId, span: Span, pat_span: Span, name: &str) {
+    let around = crate::lint::attrs_at(prog, owner, pat_span.file, pat_span.lo, pat_span.hi);
+    crate::lint::emit_in(prog, owner, &around, &crate::lint::UNUSED_MUT, span.file, span.lo,
+        &format!("variable does not need to be mutable -- help: remove this `mut` (`{}`)", name));
+}
+
+/// Whether the body takes a reference anywhere: every loan of its borrow set is one of these statements.
+fn body_has_borrows(body: &Body) -> bool {
+    body.basic_blocks.iter().flat_map(|b| &b.statements)
+        .any(|s| matches!(&s.kind, crate::mir::StatementKind::Assign(_, crate::mir::Rvalue::Ref(..))))
 }

@@ -34,7 +34,7 @@
 
 use crate::jit::Unit;
 use relax_backend::rir::Sym;
-use crate::sandbox::{initial_bytes, provenance_words};
+use crate::sandbox::initial_bytes;
 use crate::syms::SymKind;
 use std::collections::HashSet;
 use relax_session::sync::Mutex;
@@ -67,10 +67,16 @@ pub(crate) fn const_copy(u: &Unit, addr: u64) -> u64 {
 /// of the static pointed at zeroed blocks (a game's kit read each event payload's
 /// FieldDefs as zeros: no names). `rehome` does the same for constants.
 pub(crate) fn capture_static(u: &Unit, sym: Sym) {
-    crate::sandbox::capture_initial_data(u, sym);
-    let Ok(bytes) = initial_bytes(u, sym.id) else { return };
+    capture_static_image(u, sym, None);
+}
+
+pub(crate) fn capture_static_sized(u: &Unit, sym: Sym, size: usize) {
+    capture_static_image(u, sym, Some(size));
+}
+
+fn capture_static_image(u: &Unit, sym: Sym, size: Option<usize>) {
     let mut seen = HashSet::new();
-    for w in bytes.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap())) {
+    for w in crate::sandbox::capture_initial_data_sized(u, sym, size) {
         if let Some(rw) = u.syms.rw_sym_at(w) {
             capture_rw(u, rw.id, &mut seen);
         }
@@ -85,12 +91,9 @@ fn capture_rw(u: &Unit, id: u32, seen: &mut HashSet<u32>) {
         return;
     }
     let sym = Sym::new(id);
-    crate::sandbox::capture_initial_data(u, sym);
-    if let Ok(bytes) = initial_bytes(u, id) {
-        for w in bytes.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap())) {
-            if let Some(rw) = u.syms.rw_sym_at(w) {
-                capture_rw(u, rw.id, seen);
-            }
+    for w in crate::sandbox::capture_initial_data_sized(u, sym, None) {
+        if let Some(rw) = u.syms.rw_sym_at(w) {
+            capture_rw(u, rw.id, seen);
         }
     }
     materialize(u, sym);
@@ -504,22 +507,52 @@ fn offset_of(u: &Unit, s: Sym) -> Option<u64> {
     }
 }
 
+/// Access the original bytes under the image lock. Symbol resolution and recursion run
+/// after it is released. The domain owns the destination or has stopped its mutators.
+/// `fresh_zero`: the destination is fresh zero pages (a new domain's block), so an all-zero image
+/// needs no copy (nor a fault of its pages). `initial_meta` spares an all-zero image's comparison
+/// the image's own pages, and an image without domain addresses the scan for them.
+fn scan_initial(u: &Unit, sym: u32, at: u64, copy: bool, fresh_zero: bool) -> Option<(bool, Vec<(usize, u64)>)> {
+    let meta = u.syms.initial_meta(sym);
+    let images = u.syms.initial_data.lock().unwrap_or_else(|e| e.into_inner());
+    let bytes = images.get(&sym)?;
+    if meta & crate::syms::INITIAL_ALL_ZERO != 0 {
+        if copy {
+            if !fresh_zero {
+                unsafe { std::ptr::write_bytes(at as *mut u8, 0, bytes.len()) };
+            }
+            return Some((false, Vec::new()));
+        }
+        let live = unsafe { std::slice::from_raw_parts(at as *const u8, bytes.len()) };
+        return Some((!crate::syms::Syms::is_all_zero(live), Vec::new()));
+    }
+    let changed = if copy {
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
+        false
+    } else {
+        unsafe { std::slice::from_raw_parts(at as *const u8, bytes.len()) != bytes.as_slice() }
+    };
+    let mut words = Vec::new();
+    if meta & crate::syms::INITIAL_NO_DOMAIN_PTR == 0 {
+        crate::sandbox::domain_words(u, bytes, |off, word| words.push((off, word)));
+    }
+    Some((changed, words))
+}
+
 /// Writes the initial image of `sym` (and of the writable data it points to) into the block at
 /// `base`, its in-block pointers rebased. `seen`: what this call already did.
-fn materialize_in(u: &Unit, base: u64, sym: u32, seen: &mut HashSet<u32>) {
-    if !seen.insert(sym) {
-        return;
-    }
+fn materialize_in(u: &Unit, base: u64, sym: u32, seen: &mut HashSet<u32>, fresh_zero: bool) {
     let Some(own) = offset_of(u, Sym::new(sym)) else { return };
+    if !seen.insert(sym) { return; }
     // no declared initializer: a block lowering fills by code when it runs stays zero
-    let Ok(bytes) = initial_bytes(u, sym) else { return };
     let at = base + own;
-    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
-    for (o, t) in provenance_words(u, &bytes) {
+    let Some((_, words)) = scan_initial(u, sym, at, true, fresh_zero) else { return };
+    for (o, w) in words {
+        let Some(t) = crate::syms::domain_target_at(u, w) else { continue };
         if let Some(to) = offset_of(u, t) {
             unsafe { crate::syms::write_ptr(u, at + o as u64, base + to) };
             if !matches!(u.syms.kind(t.id), Some(SymKind::Static(_) | SymKind::Rw(_))) {
-                materialize_in(u, base, t.id, seen);
+                materialize_in(u, base, t.id, seen, fresh_zero);
             }
         }
     }
@@ -550,13 +583,12 @@ fn changed_in(u: &Unit, sym: u32, seen: &mut HashSet<u32>, syms: &mut Vec<u32>) 
         return false;
     }
     let Some(own) = offset_of(u, Sym::new(sym)) else { return false };
-    let Ok(bytes) = initial_bytes(u, sym) else { return false };
-    let now = unsafe { std::slice::from_raw_parts((u.syms.dom0() + own) as *const u8, bytes.len()) };
-    let mut changed = now != &bytes[..];
+    let Some((mut changed, words)) = scan_initial(u, sym, u.syms.dom0() + own, false, false) else { return false };
     if changed {
         syms.push(sym);
     }
-    for (_, t) in provenance_words(u, &bytes) {
+    for (_, w) in words {
+        let Some(t) = crate::syms::domain_target_at(u, w) else { continue };
         if !matches!(u.syms.kind(t.id), Some(SymKind::Static(_))) {
             changed |= changed_in(u, t.id, seen, syms);
         }
@@ -587,8 +619,10 @@ pub fn create(u: &Unit) -> u64 {
     let base = if crate::web32::on() { crate::web32::alloc(BLOCK_SIZE) } else { crate::os::mem::alloc_rw(BLOCK_SIZE) };
     let ids: Vec<u32> = u.syms.initial_data.lock().unwrap_or_else(|e| e.into_inner()).keys().copied().collect();
     let mut seen = HashSet::new();
+    // (alloc_rw's block is fresh zero pages; a wasm32 window's may be reused)
+    let fresh_zero = !crate::web32::on();
     for id in ids {
-        materialize_in(u, base, id, &mut seen);
+        materialize_in(u, base, id, &mut seen, fresh_zero);
     }
     {
         let _kept = crate::zone_alloc::kept();
@@ -623,7 +657,7 @@ pub(crate) fn materialize(u: &Unit, sym: Sym) {
     let blocks = BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
     for &(base, owner) in blocks.iter() {
         if owner == u.syms.dom0() {
-            materialize_in(u, base, sym.id, &mut HashSet::new());
+            materialize_in(u, base, sym.id, &mut HashSet::new(), false);
         }
     }
 }
@@ -1821,6 +1855,7 @@ fn start_prepared(up: *mut Unit, spec: AppSpec, id: DomainId) -> Result<DomainId
             return fail(id, vec![error]);
         }
     };
+    let t_linked = std::time::Instant::now();
     if let Err(error) = crate::owner::call(crate::owner::Class::Program, || crate::run::bind_native_callbacks(unsafe { &*(upn as *const Unit) }, &callbacks, Some(id))) {
         eprintln!("relax domain: {error}");
         return fail(id, vec![error]);
@@ -1833,6 +1868,8 @@ fn start_prepared(up: *mut Unit, spec: AppSpec, id: DomainId) -> Result<DomainId
         let _ = crate::run_threads::spawn("run-trim", crate::memstat::trim);
     }
     if compile_phase(id, "main").is_err() { return Ok(id); }
+    let t_bound = std::time::Instant::now();
+    let mut t_main = t_bound;
     let prepared = crate::owner::call(crate::owner::Class::Program, || unsafe {
         if cancelled(id) { return Err("domain compilation cancelled".into()); }
         let u = &mut *(upn as *mut Unit);
@@ -1850,9 +1887,14 @@ fn start_prepared(up: *mut Unit, spec: AppSpec, id: DomainId) -> Result<DomainId
         // program, with whatever allocator, runs as it does without provided crates, and its
         // allocator shims check nothing (Unit::routes_allocator).
         let probe = u.routes_allocator;
+        t_main = std::time::Instant::now();
         Ok::<_, String>((target, arg, create(u), allocator, probe))
     });
-    if crate::preload::trace() { eprintln!("boot-trace: domain {id} main prepared at t={:.1} ms", crate::clock::ms_since_start()); }
+    if crate::preload::trace() {
+        let ms = |a: std::time::Instant, b: std::time::Instant| b.saturating_duration_since(a).as_secs_f64() * 1e3;
+        eprintln!("boot-trace: domain {id} main prepared at t={:.1} ms (libraries {:.1}, callbacks {:.1}, main {:.1}, statics {:.1} ms)", crate::clock::ms_since_start(),
+            ms(t2, t_linked), ms(t_linked, t_bound), ms(t_bound, t_main), ms(t_main, std::time::Instant::now()));
+    }
     let (target, arg, base, allocator, probe) = match prepared {
         Ok(x) => x,
         Err(e) => return fail(id, vec![e]),
@@ -1877,7 +1919,7 @@ fn start_prepared(up: *mut Unit, spec: AppSpec, id: DomainId) -> Result<DomainId
     }
     if cancelled(id) { return Ok(id); }
     if crate::run::app_domain() == Some(id) {
-        crate::reload::domain_loaded(live_inputs);
+        crate::reload::domain_loaded(live_inputs.map(crate::reload::PendingInputs::finish));
         // a restarted run's app is in, its state handed over: the restart completed
         crate::hot_failure::restored();
     }
@@ -2391,7 +2433,9 @@ mod tests {
             static mut CELL: u64 = 1;
             static PCELL: *mut u64 = unsafe { &CELL as *const u64 as *mut u64 };
             static mut LATE: u64 = 40;
+            static mut ZEROS: [u64; 4] = [0; 4];
             fn bump(out: *mut u64) { unsafe { COUNTER += 1; *out = COUNTER; } }
+            fn zeros(out: *mut u64) { unsafe { ZEROS[1] += 3; *out = ZEROS[1] + ZEROS[3]; } }
             fn through(out: *mut u64) { unsafe { *PCELL += 10; *out = CELL; } }
             fn late(out: *mut u64) { unsafe { LATE += 1; *out = LATE; } }
         "#).unwrap();
@@ -2401,8 +2445,8 @@ mod tests {
         tcx.collect(&prog);
         let mut u = Unit::new(prog, tcx, 0);
         let def = |u: &Unit, name: &str| DefId(u.prog.defs.iter().position(|d| u.prog.syms.str(d.name) == name).unwrap() as u32);
-        let (bump, through, late) = (def(&u, "bump"), def(&u, "through"), def(&u, "late"));
-        let (counter, cell, pcell, late_static) = (def(&u, "COUNTER"), def(&u, "CELL"), def(&u, "PCELL"), def(&u, "LATE"));
+        let (bump, through, late, zeros) = (def(&u, "bump"), def(&u, "through"), def(&u, "late"), def(&u, "zeros"));
+        let (counter, cell, pcell, late_static, zeros_static) = (def(&u, "COUNTER"), def(&u, "CELL"), def(&u, "PCELL"), def(&u, "LATE"), def(&u, "ZEROS"));
         let up = &mut *u as *mut Unit;
         let entry = |u: &mut Unit, d: DefId| { let id = u.fn_id(FnKey::Inst(d, Vec::new())); u.entry(id) };
         let call = |base: u64, entry: u64| -> u64 {
@@ -2418,16 +2462,26 @@ mod tests {
         let registered = |base: u64| unsafe { crate::domain_threads::data(crate::jit::tls_block()) }.registrations.iter().any(|r| r.0 == base);
         assert!(!registered(dom0), "this thread starts outside the unit's domain");
         // the statics exist (and have offsets) before the second domain is made
-        for d in [counter, cell, pcell] {
+        for d in [counter, cell, pcell, zeros_static] {
             let s = u.static_sym(d);
             assert!(u.syms.value(s) > 0 && u.syms.value(s) < BLOCK_SIZE as u64, "an offset, not an address");
             assert_eq!(u.syms.addr(s), dom0 + u.syms.value(s));
         }
         // their initializers ran in dom0 on this thread, each registering it for its call only
         assert!(!registered(dom0), "an initializer's call left this thread registered in the unit's domain");
-        let (e_bump, e_through) = (entry(&mut u, bump), entry(&mut u, through));
+        let (e_bump, e_through, e_zeros) = (entry(&mut u, bump), entry(&mut u, through), entry(&mut u, zeros));
+        // what capture found: an all-zero image (its domain copy skipped on fresh zero pages), one
+        // with no domain address, one holding a static's address
+        let (zs, counter_sym, pcell_sym) = (u.static_sym(zeros_static).id, u.static_sym(counter).id, u.static_sym(pcell).id);
+        use crate::syms::{INITIAL_ALL_ZERO, INITIAL_NO_DOMAIN_PTR};
+        assert_eq!(u.syms.initial_meta(zs), INITIAL_ALL_ZERO | INITIAL_NO_DOMAIN_PTR);
+        assert_eq!(u.syms.initial_meta(counter_sym), INITIAL_NO_DOMAIN_PTR);
+        assert_eq!(u.syms.initial_meta(pcell_sym) & INITIAL_NO_DOMAIN_PTR, 0, "PCELL holds CELL's address");
         assert_eq!(call(dom0, e_bump), 6);
+        assert_eq!(call(dom0, e_zeros), 3);
         let b = create(&u);
+        // the all-zero static starts zero in the new domain (its fresh pages, not a copy)
+        assert_eq!(call(b, e_zeros), 3);
         assert_ne!(b, dom0);
         // the new domain starts from the INITIAL image (5), not the running state (6)
         assert_eq!(call(b, e_bump), 6);
@@ -2454,6 +2508,14 @@ mod tests {
         assert_eq!(call(b, e_late), 41);
         assert_eq!(call(b, e_late), 42);
         assert_eq!(call(dom0, e_late), 42);
+        // a changed all-zero static is found changed, and goes back to zero (changed_statics,
+        // restore_initial: a live test session's rerun)
+        let (_, changed) = changed_statics(&u, |d| d == zeros_static || d == counter);
+        assert!(changed.contains(&zs) && changed.contains(&counter_sym), "both changed in dom0");
+        restore_initial(&u, &changed);
+        assert!(!changed_statics(&u, |d| d == zeros_static).1.contains(&zs), "restored to zero");
+        assert_eq!(call(dom0, e_zeros), 3);
+        assert_eq!(call(dom0, e_bump), 6, "COUNTER restored to its initial 5");
         // the thread is back in the domain it was in
         assert_eq!(current(), start);
         assert_eq!(enter(b), start);

@@ -42,7 +42,7 @@ fn machine_control_route(method: &str, path: &str) -> bool {
 }
 
 fn blob_route(method: &str, path: &str) -> bool {
-    method == "GET" && path.starts_with(crate::peer_serve::BLOB_PATH_PREFIX)
+    method == "GET" && path.starts_with(crate::protocol::BLOB_PATH_PREFIX)
 }
 
 /// Whether `peer` may reach `method path`. `edge` (the internet front)

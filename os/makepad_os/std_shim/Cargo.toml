@@ -1,0 +1,29 @@
+# Standalone workspace: the C library layer of MakepadOS's resident JIT image. It defines the
+# C symbols the prebuilt Linux std, the Relax compiler and JIT-compiled programs call, on top
+# of the kernel's KernelPalTable. Linked only into os/makepad_os/jit_host.
+[workspace]
+
+[package]
+name = "makepad-os-std-shim"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS C library layer for the resident JIT image"
+publish = false
+
+[lib]
+name = "makepad_os_std_shim"
+path = "src/lib.rs"
+test = false
+bench = false
+doctest = false
+
+[dependencies]
+makepad-os-core = { path = "../core" }
+
+# One object: every exported C function stays in the link through HOST_SYMBOLS.
+[profile.release]
+panic = "abort"
+opt-level = 2
+codegen-units = 1
+debug = false

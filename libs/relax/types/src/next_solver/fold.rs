@@ -1,7 +1,7 @@
 // ported from N:rustc_type_ir/src/fold.rs @8d1a764
 // ported from N:rustc_type_ir/src/predicate_kind.rs @8d1a764
 use super::*;
-use crate::types::{Types, DebruijnIndex};
+use crate::types::{DebruijnIndex, List, TyId, Types};
 use crate::types::fold::TypeFolder;
 
 pub fn fold_arg(tys: &Types, arg: GenericArg, f: &mut dyn TypeFolder, depth: DebruijnIndex) -> GenericArg {
@@ -12,6 +12,31 @@ pub fn fold_arg(tys: &Types, arg: GenericArg, f: &mut dyn TypeFolder, depth: Deb
     }
 }
 
+/// Folds an argument list; an unchanged list is returned as is (not interned again), and up to
+/// eight arguments fold on the stack.
+pub fn fold_generic_args(tys: &Types, list: List<GenericArg>, f: &mut dyn TypeFolder, depth: DebruijnIndex) -> List<GenericArg> {
+    let old = tys.list(list);
+    let mut i = 0;
+    let first = loop {
+        let Some(&a) = old.get(i) else { return list };
+        let n = fold_arg(tys, a, f, depth);
+        if n != a { break n; }
+        i += 1;
+    };
+    if old.len() <= 8 {
+        let mut buf = [GenericArg::Type(TyId(0)); 8];
+        buf[..i].copy_from_slice(&old[..i]);
+        buf[i] = first;
+        for j in i + 1..old.len() { buf[j] = fold_arg(tys, old[j], f, depth); }
+        return tys.mk_list(&buf[..old.len()]);
+    }
+    let mut v = Vec::with_capacity(old.len());
+    v.extend_from_slice(&old[..i]);
+    v.push(first);
+    for &a in &old[i + 1..] { v.push(fold_arg(tys, a, f, depth)); }
+    tys.mk_list(&v)
+}
+
 pub fn fold_term(tys: &Types, term: Term, f: &mut dyn TypeFolder, depth: u32) -> Term {
     match term {
         Term::Ty(ty) => Term::Ty(f.fold_ty(tys, ty, depth)),
@@ -20,13 +45,9 @@ pub fn fold_term(tys: &Types, term: Term, f: &mut dyn TypeFolder, depth: u32) ->
 }
 
 fn fold_alias(tys: &Types, alias: &AliasTerm, f: &mut dyn TypeFolder, depth: u32) -> AliasTerm {
-    match alias {
-        AliasTerm::Ty(ty) => AliasTerm::Ty(crate::types::fold::super_fold_ty(tys, *ty, f, depth)),
-        AliasTerm::Const(alias) => {
-            let mut args = Vec::with_capacity(alias.args.len());
-            for &arg in &*alias.args { args.push(fold_arg(tys, arg, f, depth)); }
-            AliasTerm::Const(AliasConst { kind: alias.kind, args: args.into() })
-        }
+    match *alias {
+        AliasTerm::Ty(ty) => AliasTerm::Ty(crate::types::fold::super_fold_ty(tys, ty, f, depth)),
+        AliasTerm::Const { tag, def_id, args } => AliasTerm::Const { tag, def_id, args: fold_generic_args(tys, args, f, depth) },
     }
 }
 
@@ -34,8 +55,7 @@ pub fn fold_predicate_kind(tys: &Types, predicate: &PredicateKind, f: &mut dyn T
     match predicate {
         PredicateKind::Clause(clause) => PredicateKind::Clause(match clause {
             ClauseKind::Trait(clause) => {
-                let mut args = Vec::with_capacity(clause.trait_ref.args.len());
-                for &arg in &clause.trait_ref.args { args.push(fold_arg(tys, arg, f, depth)); }
+                let args = fold_generic_args(tys, clause.trait_ref.args, f, depth);
                 ClauseKind::Trait(TraitClause { trait_ref: TraitRef { def_id: clause.trait_ref.def_id, args }, polarity: clause.polarity })
             }
             ClauseKind::Projection(p) => ClauseKind::Projection(ProjectionClause { projection_term: fold_alias(tys, &p.projection_term, f, depth), term: fold_term(tys, p.term, f, depth) }),
@@ -55,8 +75,8 @@ pub fn fold_predicate_kind(tys: &Types, predicate: &PredicateKind, f: &mut dyn T
 }
 
 pub fn fold_predicate(tys: &Types, predicate: &Predicate, f: &mut dyn TypeFolder) -> Predicate {
-    if f.fold_flags().is_some_and(|flags| predicate.flags(tys) & flags.bits() == 0) { return predicate.clone(); }
-    Predicate { kind: fold_predicate_kind(tys, &predicate.kind, f, 1), bound_vars: predicate.bound_vars.clone() }
+    if f.fold_flags().is_some_and(|flags| predicate.flags(tys) & flags.bits() == 0) { return *predicate; }
+    Predicate { kind: fold_predicate_kind(tys, &predicate.kind, f, 1), bound_vars: predicate.bound_vars }
 }
 
 pub fn fold_param_env(tcx: &crate::tcx::Tcx, env: ParamEnvId, f: &mut dyn TypeFolder) -> ParamEnvId {
@@ -81,10 +101,9 @@ pub fn fold_response(tcx: &crate::tcx::Tcx, response: &Response, f: &mut dyn Typ
         };
         external_constraints.region_constraints.push((constraint, visible));
     }
-    for (key, ty) in &response.external_constraints.opaque_types {
-        let mut args = Vec::with_capacity(key.args.len());
-        for &arg in &*key.args { args.push(fold_arg(tys, arg, f, 0)); }
-        external_constraints.opaque_types.push((crate::infer::opaque_types::OpaqueTypeKey { def_id: key.def_id, args: args.into() }, f.fold_ty(tys, *ty, 0)));
+    for &(key, ty) in &response.external_constraints.opaque_types {
+        let args = fold_generic_args(tys, key.args, f, 0);
+        external_constraints.opaque_types.push((crate::infer::opaque_types::OpaqueTypeKey { def_id: key.def_id, args }, f.fold_ty(tys, ty, 0)));
     }
     for (source, goal) in &response.external_constraints.normalization_nested_goals {
         external_constraints.normalization_nested_goals.push((*source, fold_goal(tcx, goal, f)));

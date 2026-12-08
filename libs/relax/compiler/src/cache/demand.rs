@@ -105,10 +105,8 @@ impl DemandWriter for Images<'_> {
             // SAFETY: the readers are dropped here. self.main owns the verified mapping.
             let b: &'static [u8] = unsafe { std::slice::from_raw_parts(b.as_ptr(), b.len()) };
             let r = Reader::new(b)?;
-            let source = r.slice::<u8>(0, 1)?.starts_with(src);
-            let tokens = r.slice::<u32>(1, 2).and_then(crate::packed::PackedToks::mapped)
-                .is_some_and(|packed| packed.len() >= toks.len() && packed.iter().take(toks.len()).eq(toks.iter().copied()));
-            Some((source, tokens))
+            // (in whichever form the image keeps them: raw, LZ4-framed or on the disk; compact)
+            Some((crate::front::image_matches_src(&r, src), crate::front::image_matches_toks(&r, toks)))
         });
         let (same_src, same_toks) = matches.unwrap_or_default();
         let src_hash = crate::crate_image::file_hash("", src);
@@ -174,6 +172,50 @@ impl<'a> ReadImages<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file image that keeps its source LZ4-framed and its tokens compact still serves a demand
+    /// surface: both slices name the file's own image, and nothing is written again.
+    #[test]
+    fn surface_reuses_phase5b2_lz4_and_compact_toks() {
+        let dir = std::env::temp_dir().join(format!("relax-demand-5b2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = "front_run-00000000005b2c0d.rcs";
+        let sess = &Arc::new(crate::Session::default());
+        let cfg = crate::cfg::CfgSet::host(sess, &[]);
+        let path = "demand_5b2.rs";
+        let mut text = String::from("#![allow(unused)]\n");
+        for i in 0..80u32 {
+            text.push_str(&format!("pub fn plain_{i}(a: u32, b: u32) -> u32 {{ let s = a + b + {i}; s * 2 }}\n"));
+        }
+        let ctx = std::rc::Rc::new(crate::builtins::FileCtx::new("test", path, "test", &cfg));
+        let table = Arc::new(crate::macros::MacroTable::default());
+        let (mut cold, _) = crate::parser::parse_owned_ctx(sess, text.as_bytes().to_vec(), None, 2021, Some(crate::macros::MacroScope::new(table)), "test", Some(ctx), true).unwrap();
+        crate::program::prepare_file(&mut cold, &cfg);
+        let image = crate::front::encode(&cold);
+        {
+            let mapped: &'static [u8] = Box::leak(image.clone().into_boxed_slice());
+            let r = Reader::new(mapped).unwrap();
+            assert!(r.slice::<u8>(0, 1).is_none() && r.slice::<u32>(1, 2).is_none(), "the image holds neither raw source nor raw tokens");
+        }
+        let src = cold.src.to_vec();
+        let toks: Vec<Tok> = cold.toks.iter().collect();
+        let hash = crate::crate_image::file_hash(path, &src[..cold.src_len as usize]);
+        let key = Cache::front_key(path, hash);
+        crate::store::append(&dir.join(name), vec![NewEntry { key, kind: KIND_FRONT, payload: image }], false).unwrap();
+        let stores = OpenStores::new();
+        let mut images = Images::open(&dir, name.into(), &stores).unwrap();
+        let (source, tokens) = images.surface(path, hash, &src, &toks).unwrap();
+        assert_eq!((source.image, tokens.image), (key, key), "same_src and same_toks: both slices are the file's own image");
+        assert_eq!(images.reused_src, src.len());
+        assert!(images.pending.is_empty() && images.written == 0, "no duplicate KIND_FRONT bytes");
+        // a token stream that is not the image's still gets its own
+        let (source, tokens) = images.surface(path, hash, &src, &toks[1..]).unwrap();
+        assert_eq!(source.image, key);
+        assert_ne!(tokens.image, key);
+        drop(images);
+        drop(stores);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// One open for a whole job, however many crates ask; a key committed after that open is found.
     #[test]

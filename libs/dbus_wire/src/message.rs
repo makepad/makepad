@@ -15,6 +15,8 @@ pub enum MessageType {
 /// Validated body bytes. Typed code can borrow strings and arrays via `reader`.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Body {
+    #[cfg(unix)]
+    descriptors: Descriptors,
     signature: String,
     bytes: Vec<u8>,
     endian: Endian,
@@ -29,6 +31,8 @@ impl Body {
         reader.skip(signature)?;
         reader.finish()?;
         Ok(Self {
+            #[cfg(unix)]
+            descriptors: Descriptors::default(),
             signature: signature.to_owned(),
             bytes,
             endian,
@@ -50,7 +54,14 @@ impl Body {
         &self.bytes
     }
     pub fn reader(&self) -> Reader<'_> {
-        Reader::new(&self.bytes, self.endian)
+        let reader = Reader::new(&self.bytes, self.endian);
+        #[cfg(unix)]
+        if let Some(fds) = &self.descriptors.0 {
+            let mut reader = reader;
+            reader.fd_count = Some(fds.len() as u32);
+            return reader;
+        }
+        reader
     }
     pub fn values(&self) -> Result<Vec<Value>> {
         self.reader().values(&self.signature)
@@ -122,6 +133,20 @@ impl Header {
     }
 }
 
+#[cfg(unix)]
+#[derive(Clone, Debug, Default)]
+struct Descriptors(Option<std::sync::Arc<[std::os::fd::OwnedFd]>>);
+#[cfg(unix)]
+impl PartialEq for Descriptors {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
     pub header: Header,
@@ -129,6 +154,22 @@ pub struct Message {
 }
 
 impl Message {
+    #[cfg(unix)]
+    pub fn fds(&self) -> &[std::os::fd::OwnedFd] {
+        self.body.descriptors.0.as_deref().unwrap_or_default()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn attach_fds(&mut self, fds: Vec<std::os::fd::OwnedFd>) -> Result<()> {
+        if self.header.unix_fds as usize != fds.len() {
+            return Err(Error::invalid("Unix descriptor count differs from header"));
+        }
+        if !fds.is_empty() {
+            self.body.descriptors.0 = Some(fds.into());
+        }
+        Ok(())
+    }
+
     pub fn method_call(
         destination: &str,
         path: &str,
@@ -325,7 +366,18 @@ impl Message {
         let mut reader = Reader::new(bytes, endian);
         reader.pos = fields_end;
         reader.align(8)?;
-        let body = Body::from_bytes(&signature, bytes[reader.pos..].to_vec(), endian)?;
+        let bytes = bytes[reader.pos..].to_vec();
+        let mut reader = Reader::new(&bytes, endian);
+        reader.fd_count = Some(header.unix_fds);
+        reader.skip(&signature)?;
+        reader.finish()?;
+        let body = Body {
+            #[cfg(unix)]
+            descriptors: Descriptors::default(),
+            signature,
+            bytes,
+            endian,
+        };
         Ok(Self { header, body })
     }
 }

@@ -227,6 +227,63 @@ pub struct SolverScratch {
     set_ccd: Vec<SetCcdScratch>,
     yield_groups: YieldGroups,
     yield_scratch: YieldScratch,
+    /// collide()'s merged (contact_id, manifold_count) spec updates, sorted by contact id.
+    pub(crate) spec_updates: Vec<(i32, i32)>,
+}
+
+/// The most awake islands with removed constraints that one step splits.
+pub const MAX_ISLAND_SPLITS_PER_STEP: usize = 8;
+
+/// Pick the awake islands to split at the start of the next step: those with removed
+/// constraints, most removals first, the smaller island id on a tie. The scan is serial
+/// over the awake set, so the pick does not depend on the worker count.
+fn collect_split_islands(world: &mut World) {
+    let mut ids = [NULL_INDEX; MAX_ISLAND_SPLITS_PER_STEP];
+    let mut removes = [0i32; MAX_ISLAND_SPLITS_PER_STEP];
+    let mut count = 0usize;
+    for island_sim in &world.solver_sets[AWAKE_SET as usize].island_sims {
+        let island_id = island_sim.island_id;
+        let remove_count = world.islands[island_id as usize].constraint_remove_count;
+        if remove_count <= 0 {
+            continue;
+        }
+        let mut slot = count;
+        while slot > 0 && (removes[slot - 1] < remove_count || (removes[slot - 1] == remove_count && ids[slot - 1] > island_id)) {
+            slot -= 1;
+        }
+        if slot == MAX_ISLAND_SPLITS_PER_STEP {
+            continue;
+        }
+        count = (count + 1).min(MAX_ISLAND_SPLITS_PER_STEP);
+        for k in (slot + 1..count).rev() {
+            ids[k] = ids[k - 1];
+            removes[k] = removes[k - 1];
+        }
+        ids[slot] = island_id;
+        removes[slot] = remove_count;
+    }
+    world.split_island_ids = ids;
+    world.split_island_count = count;
+}
+
+/// Split the islands picked by the previous step. An entry is skipped when its island
+/// has since slept, merged away or been destroyed, or no longer has a removed constraint.
+fn split_collected_islands(world: &mut World) {
+    let count = world.split_island_count;
+    if count == 0 {
+        return;
+    }
+    let ticks = get_ticks();
+    world.split_island_count = 0;
+    for k in 0..count {
+        let island_id = world.split_island_ids[k];
+        world.split_island_ids[k] = NULL_INDEX;
+        let Some(island) = world.islands.get(island_id as usize) else { continue };
+        if island.set_index == AWAKE_SET && island.constraint_remove_count > 0 {
+            crate::island::split_island(world, island_id);
+        }
+    }
+    world.profile.split_islands += get_milliseconds(ticks);
 }
 
 #[derive(Clone, Copy)]
@@ -1386,7 +1443,6 @@ fn finalize_bodies_range(ctx: &FinalizeCtx, start_index: i32, end_index: i32, wo
             (body.island_id, body.sleep_time)
         };
         let island_local_index = ctx.world.islands[island_id as usize].local_index;
-        let island_constraint_remove_count = ctx.world.islands[island_id as usize].constraint_remove_count;
         if sleep_time < TIME_TO_SLEEP {
             // keep island awake
             // SAFETY: worker_index is exclusive per task.
@@ -1394,20 +1450,9 @@ fn finalize_bodies_range(ctx: &FinalizeCtx, start_index: i32, end_index: i32, wo
                 &mut unsafe { ctx.task_contexts.get_mut(worker_index as usize) }.awake_island_bit_set,
                 island_local_index as u32,
             );
-        } else if island_constraint_remove_count > 0 {
-            // Body wants to sleep but its island needs splitting first. Track the sleepiest candidate.
-            // Break sleep time ties using the island id to ensure determinism. The cross worker reduction
-            // breaks ties the same way.
-            // SAFETY: worker_index is exclusive per task.
-            let task_context = unsafe { ctx.task_contexts.get_mut(worker_index as usize) };
-            if sleep_time > task_context.split_sleep_time
-                || (sleep_time == task_context.split_sleep_time && island_id > task_context.split_island_id)
-            {
-                // pick the sleepiest candidate
-                task_context.split_island_id = island_id;
-                task_context.split_sleep_time = sleep_time;
-            }
         }
+        // A sleepy body in an island with removed constraints waits for the split:
+        // collect_split_islands picks such islands at the end of the step.
 
         // Update shapes AABBs
         let transform = sim.transform;
@@ -2314,15 +2359,13 @@ pub fn solve(world: &mut World, step_context: &mut StepContext) {
         let mesh_blocks = init_blocks(&mut step_context.blocks, mesh_prepare_dim, contact_count, SolverBlockType::Contact, u8::MAX);
         let joint_blocks = init_blocks(&mut step_context.blocks, joint_prepare_dim, joint_count, SolverBlockType::Joint, u8::MAX);
 
-        // Split an awake island. This modifies:
+        // Split awake islands. This modifies:
         // - world island array and solver set
         // - island indices on bodies, contacts, and joints
         // C enqueues this as a task that may run concurrent with the constraint solve
         // (but never with FinalizeBodies); the serial port runs it inline here, which
         // matches the C fallback path when the task queue is full.
-        if world.split_island_id != NULL_INDEX {
-            crate::island::split_island_task(world);
-        }
+        split_collected_islands(world);
 
         // Prepare graph work blocks. Each color gets joint blocks followed by
         // wide contact blocks followed by contact blocks, appended contiguously
@@ -2557,8 +2600,6 @@ pub fn solve(world: &mut World, step_context: &mut StepContext) {
         world.profile.apply_restitution += solve_profile.apply_restitution;
         world.profile.store_impulses += solve_profile.store_impulses;
 
-        world.split_island_id = NULL_INDEX;
-
         world.profile.constraints = get_milliseconds_and_reset(&mut constraint_ticks);
 
         // === Update transforms ===
@@ -2571,8 +2612,6 @@ pub fn solve(world: &mut World, step_context: &mut StepContext) {
             task_context.sensor_hits.clear();
             set_bit_count_and_clear(&mut task_context.enlarged_sim_bit_set, awake_body_count as u32);
             set_bit_count_and_clear(&mut task_context.awake_island_bit_set, awake_island_count as u32);
-            task_context.split_island_id = NULL_INDEX;
-            task_context.split_sleep_time = 0.0;
         }
 
         // Finalize bodies. Must happen after the constraint solver and after island splitting.
@@ -3092,25 +3131,7 @@ pub fn solve(world: &mut World, step_context: &mut StepContext) {
     if world.enable_sleep {
         let sleep_ticks = get_ticks();
 
-        // Collect split island candidate for the next time step. No need to split if sleeping is disabled.
-        b3_assert!(world.split_island_id == NULL_INDEX);
-        let mut split_island_id = world.split_island_id;
-        let mut split_sleep_timer = 0.0f32;
-        for i in 0..world.worker_count {
-            let task_context = &world.task_contexts[i as usize];
-            if task_context.split_island_id != NULL_INDEX && task_context.split_sleep_time >= split_sleep_timer {
-                b3_assert!(task_context.split_sleep_time > 0.0);
-
-                // Tie breaking for determinism. Largest island id wins. Needed due to work stealing.
-                if task_context.split_sleep_time == split_sleep_timer && task_context.split_island_id < split_island_id {
-                    continue;
-                }
-
-                split_island_id = task_context.split_island_id;
-                split_sleep_timer = task_context.split_sleep_time;
-            }
-        }
-        world.split_island_id = split_island_id;
+        b3_assert!(world.split_island_count == 0);
 
         let mut awake_island_bit_set = std::mem::take(&mut world.task_contexts[0].awake_island_bit_set);
         for i in 1..world.worker_count {
@@ -3131,6 +3152,10 @@ pub fn solve(world: &mut World, step_context: &mut StepContext) {
         }
 
         world.task_contexts[0].awake_island_bit_set = awake_island_bit_set;
+
+        // Collect the split islands for the next time step, after the sleeping islands
+        // left the awake set. No need to split if sleeping is disabled.
+        collect_split_islands(world);
 
         crate::physics_world::validate_solver_sets(world);
 

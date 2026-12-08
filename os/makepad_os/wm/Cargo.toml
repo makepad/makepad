@@ -1,0 +1,15 @@
+[package]
+name = "makepad-os-wm"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS window manager: software compositor, tiling, focus and evdev input translation, pure Rust; also compiled on the device as the makepad_wm domain"
+publish = false
+
+[lib]
+name = "makepad_os_wm"
+path = "src/lib.rs"
+
+# Zero dependencies, by rule: the same sources are compiled on the device from the store,
+# where nothing but Relax's std is there. (No dev-dependencies either.)
+[dependencies]

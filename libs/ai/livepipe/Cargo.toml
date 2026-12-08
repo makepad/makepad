@@ -9,4 +9,10 @@ description = "A live picture pipe to the ai-hub fleet: camera or still in, per-
 makepad-widgets-core = { path = "../../../widgets/core" }
 makepad-video = { package = "makepad-platform-video", path = "../../../platform/video" }
 makepad-ai-hub = { path = "../hub", default-features = false }
+makepad-network = { path = "../../../platform/network" }
+makepad-strict-json = { path = "../../strict_json" }
+makepad-zune-jpeg = { path = "../../zune/zune-jpeg" }
+makepad-zune-core = { path = "../../zune/zune-core" }
+jpeg-encoder = { path = "../../jpeg-encoder" }
+makepad-base64 = { path = "../../base64" }
 

@@ -1,5 +1,5 @@
 //! The CUDA backend of `nn::Graph`: every op's forward and backward on
-//! device buffers (kernels in libs/ai/cuda/kernels/train.cu), GEMMs on
+//! device buffers (kernels in libs/ai/cuda/kernels/splash/train.splash), GEMMs on
 //! TF32 tensor cores. Nothing comes back to the host but what a caller reads.
 
 use crate::dsp::{window, Stft};

@@ -5,13 +5,108 @@
 
 use crate::numeric::NumericValue;
 use crate::opcode::*;
+use crate::parser::ConstScalar;
 use crate::pod::{ScriptPodTy, ScriptPodVec};
 use crate::value::*;
 use crate::trap::ScriptTrapOn;
 use crate::vm::ScriptVm;
 use crate::*;
 
+/// The type of exact 64-bit integer arithmetic: a `u64` or `i64` scalar pod
+/// (`0xffff_ffff_ffff_ffffu64`), whose value no f64 holds exactly.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wide {
+    U64,
+    I64,
+}
+
 impl<'a> ScriptVm<'a> {
+    /// `Opcode::PUSH_CONST`: the body's literal the argument indexes, all of
+    /// its bits in a scalar pod (an unsuffixed integer that f64 holds exactly
+    /// stays a plain number).
+    pub(crate) fn handle_push_const(&mut self, opargs: OpcodeArgs) {
+        let ip = self.bx.threads.cur_ref().trap.ip;
+        let c = {
+            let bodies = self.bx.code.bodies.borrow();
+            bodies.get(ip.body as usize).and_then(|body| body.parser.const_scalar(opargs.to_u32()))
+        };
+        let Some(c) = c else {
+            return self.bail("PUSH_CONST: no such constant in this body");
+        };
+        let pods = &self.bx.code.builtins.pod;
+        let (ty, bits) = match c {
+            ConstScalar::U8(v) => (pods.pod_u8, v as u64),
+            ConstScalar::I8(v) => (pods.pod_i8, v as u64),
+            ConstScalar::U16(v) => (pods.pod_u16, v as u64),
+            ConstScalar::I16(v) => (pods.pod_i16, v as u64),
+            ConstScalar::U64(v) => (pods.pod_u64, v),
+            ConstScalar::I64(v) => (pods.pod_i64, v as u64),
+            ConstScalar::AbstractU64(v) if v <= 1 << 53 => {
+                self.bx.threads.cur().push_stack_unchecked(ScriptValue::from_f64(v as f64));
+                self.bx.threads.cur().trap.goto_next();
+                return;
+            }
+            ConstScalar::AbstractU64(v) => (pods.pod_u64, v),
+        };
+        let pod = self.bx.heap.new_scalar_pod(ty, bits);
+        self.bx.threads.cur().push_stack_unchecked(pod.into());
+        self.bx.threads.cur().trap.goto_next();
+    }
+
+    /// The bits and type of a `u64` or `i64` scalar pod.
+    fn wide_pod(&self, v: ScriptValue) -> Option<(u64, Wide)> {
+        if let Some(u) = self.bx.heap.pod_scalar_u64(v) {
+            return Some((u, Wide::U64));
+        }
+        self.bx.heap.pod_scalar_i64(v).map(|i| (i as u64, Wide::I64))
+    }
+
+    /// A whole number exactly: a wide pod, an inline integer, a whole f64 or
+    /// a smaller scalar pod.
+    fn exact_int(&self, v: ScriptValue) -> Option<i128> {
+        if let Some((bits, ty)) = self.wide_pod(v) {
+            return Some(if ty == Wide::U64 { bits as i128 } else { bits as i64 as i128 });
+        }
+        let f = v.as_number().or_else(|| self.bx.heap.pod_scalar_number(v))?;
+        (f.fract() == 0.0 && f.abs() < 1.0e38).then_some(f as i128)
+    }
+
+    /// Both operands the same wide type: their bits and that type.
+    fn wide_same(&self, a: ScriptValue, b: ScriptValue) -> Option<(u64, u64, Wide)> {
+        let ((x, tx), (y, ty)) = (self.wide_pod(a)?, self.wide_pod(b)?);
+        (tx == ty).then_some((x, y, tx))
+    }
+
+    fn push_wide(&mut self, bits: u64, ty: Wide) {
+        let pods = &self.bx.code.builtins.pod;
+        let pod_ty = if ty == Wide::U64 { pods.pod_u64 } else { pods.pod_i64 };
+        let pod = self.bx.heap.new_scalar_pod(pod_ty, bits);
+        self.bx.threads.cur().push_stack_unchecked(pod.into());
+        self.bx.threads.cur().trap.goto_next();
+    }
+
+    /// `a op b` exactly when both are `u64` pods or both `i64` pods
+    /// (wrapping, as the GPU does); false leaves the other paths to it.
+    fn wide_arith(&mut self, a: ScriptValue, b: ScriptValue, f: impl FnOnce(u64, u64, Wide) -> u64) -> bool {
+        let Some((x, y, ty)) = self.wide_same(a, b) else { return false };
+        self.push_wide(f(x, y, ty), ty);
+        true
+    }
+
+    /// Exact integer `/` (`rem` false) or `%`: a zero divisor gives 0 and
+    /// `i64::MIN / -1` wraps, as `int_div_rem` does for 32 bits.
+    fn wide_div_rem(x: u64, y: u64, ty: Wide, rem: bool) -> u64 {
+        if y == 0 {
+            return 0;
+        }
+        match (ty, rem) {
+            (Wide::U64, false) => x / y,
+            (Wide::U64, true) => x % y,
+            (Wide::I64, false) => (x as i64).wrapping_div(y as i64) as u64,
+            (Wide::I64, true) => (x as i64).wrapping_rem(y as i64) as u64,
+        }
+    }
+
     // ARITHMETIC handlers
 
     pub(crate) fn handle_not(&mut self) {
@@ -36,6 +131,9 @@ impl<'a> ScriptVm<'a> {
                 .push_stack_unchecked(ScriptValue::from_f64(-f));
             self.bx.threads.cur().trap.goto_next();
             return;
+        }
+        if let Some(i) = self.bx.heap.pod_scalar_i64(value) {
+            return self.push_wide(i.wrapping_neg() as u64, Wide::I64);
         }
         let ip = self.bx.threads.cur_ref().trap.ip;
         let num = NumericValue::from_script_value_heap(&self.bx.heap, value, ip);
@@ -77,6 +175,10 @@ impl<'a> ScriptVm<'a> {
                 .cur()
                 .push_stack_unchecked(ScriptValue::from_f64_traced_nan(fa + fb, ip));
             self.bx.threads.cur().trap.goto_next();
+            return;
+        }
+
+        if self.wide_arith(a, b, |x, y, _| x.wrapping_add(y)) {
             return;
         }
 
@@ -241,14 +343,48 @@ impl<'a> ScriptVm<'a> {
     where
         F: FnOnce(u64, u64) -> u64,
     {
+        self.handle_bits_op(args, f, None);
+    }
+
+    /// `>>`: arithmetic on an `i64` pod left operand (`-8i64 >> 1u64` is
+    /// `-4`), logical on everything else.
+    pub(crate) fn handle_shr(&mut self, args: OpcodeArgs) {
+        let shr = |a: u64, b: u64| u32::try_from(b).ok().and_then(|b| a.checked_shr(b)).unwrap_or(0);
+        let sar = |a: i64, b: u64| u32::try_from(b).ok().and_then(|b| a.checked_shr(b)).unwrap_or(a >> 63);
+        self.handle_bits_op(args, shr, Some(sar));
+    }
+
+    /// `&`, `|`, `^`, `<<`, `>>`. With a `u64` or `i64` pod operand the
+    /// operation is exact on all 64 bits and its result a pod of that type
+    /// (`u64` wins over `i64`); otherwise the plain f64 path.
+    fn handle_bits_op<F>(&mut self, args: OpcodeArgs, f: F, signed: Option<fn(i64, u64) -> i64>)
+    where
+        F: FnOnce(u64, u64) -> u64,
+    {
         let ip = self.bx.threads.cur_ref().trap.ip;
-        let ub = if args.is_u32() {
-            args.to_u32() as u64
+        let b = if args.is_u32() {
+            ScriptValue::from_f64(args.to_u32() as f64)
         } else {
-            let b = self.bx.threads.cur().pop_stack_resolved(&self.bx.heap);
-            self.bx.heap.cast_to_f64(b, ip) as u64
+            self.bx.threads.cur().pop_stack_resolved(&self.bx.heap)
         };
         let a = self.bx.threads.cur().pop_stack_resolved(&self.bx.heap);
+        let (wa, wb) = (self.wide_pod(a).map(|w| w.1), self.wide_pod(b).map(|w| w.1));
+        if wa.is_some() || wb.is_some() {
+            let ty = if wa == Some(Wide::U64) || wb == Some(Wide::U64) { Wide::U64 } else { Wide::I64 };
+            // `>>` takes its signedness from the left operand: `(-8i64) >> 1u64` is `-4i64`.
+            let ty = if signed.is_some() { wa.unwrap_or(ty) } else { ty };
+            let bits = |vm: &Self, v: ScriptValue| match vm.exact_int(v) {
+                Some(i) => i as u64,
+                None => vm.bx.heap.cast_to_f64(v, ip) as u64,
+            };
+            let (ua, ub) = (bits(self, a), bits(self, b));
+            let out = match (signed, ty) {
+                (Some(sf), Wide::I64) => sf(ua as i64, ub) as u64,
+                _ => f(ua, ub),
+            };
+            return self.push_wide(out, ty);
+        }
+        let ub = self.bx.heap.cast_to_f64(b, ip) as u64;
         let ua = self.bx.heap.cast_to_f64(a, ip) as u64;
         self.bx
             .threads
@@ -262,13 +398,23 @@ impl<'a> ScriptVm<'a> {
         F: FnOnce(f64, f64) -> bool,
     {
         let ip = self.bx.threads.cur_ref().trap.ip;
-        let fb = if args.is_u32() {
-            args.to_u32() as f64
+        let b = if args.is_u32() {
+            ScriptValue::from_f64(args.to_u32() as f64)
         } else {
-            let b = self.bx.threads.cur().pop_stack_resolved(&self.bx.heap);
-            self.bx.heap.cast_to_f64(b, ip)
+            self.bx.threads.cur().pop_stack_resolved(&self.bx.heap)
         };
         let a = self.bx.threads.cur().pop_stack_resolved(&self.bx.heap);
+        // A wide pod against a whole number compares exactly: the ordering,
+        // as -1, 0 or 1 against 0, decides `<`, `>`, `<=` and `>=` alike.
+        if self.wide_pod(a).is_some() || self.wide_pod(b).is_some() {
+            if let (Some(x), Some(y)) = (self.exact_int(a), self.exact_int(b)) {
+                let order = x.cmp(&y) as i8 as f64;
+                self.bx.threads.cur().push_stack_unchecked(ScriptValue::from_bool(f(order, 0.0)));
+                self.bx.threads.cur().trap.goto_next();
+                return;
+            }
+        }
+        let fb = self.bx.heap.cast_to_f64(b, ip);
         let fa = self.bx.heap.cast_to_f64(a, ip);
         self.bx
             .threads
@@ -292,6 +438,10 @@ impl<'a> ScriptVm<'a> {
                 .cur()
                 .push_stack_unchecked(ScriptValue::from_f64_traced_nan(fa * fb, ip));
             self.bx.threads.cur().trap.goto_next();
+            return;
+        }
+
+        if self.wide_arith(a, b, |x, y, _| x.wrapping_mul(y)) {
             return;
         }
 
@@ -398,6 +548,9 @@ impl<'a> ScriptVm<'a> {
             self.bx.threads.cur().pop_stack_resolved(&self.bx.heap)
         };
         let a = self.bx.threads.cur().pop_stack_resolved(&self.bx.heap);
+        if self.wide_arith(a, b, |x, y, ty| Self::wide_div_rem(x, y, ty, true)) {
+            return;
+        }
         if let Some(v) = self.int_div_rem(a, b, true) {
             self.bx.threads.cur().push_stack_unchecked(v);
             self.bx.threads.cur().trap.goto_next();
@@ -416,6 +569,10 @@ impl<'a> ScriptVm<'a> {
             self.bx.threads.cur().pop_stack_resolved(&self.bx.heap)
         };
         let a = self.bx.threads.cur().pop_stack_resolved(&self.bx.heap);
+
+        if self.wide_arith(a, b, |x, y, ty| Self::wide_div_rem(x, y, ty, false)) {
+            return;
+        }
 
         if let Some(v) = self.int_div_rem(a, b, false) {
             self.bx.threads.cur().push_stack_unchecked(v);
@@ -465,6 +622,10 @@ impl<'a> ScriptVm<'a> {
                 .cur()
                 .push_stack_unchecked(ScriptValue::from_f64_traced_nan(fa - fb, ip));
             self.bx.threads.cur().trap.goto_next();
+            return;
+        }
+
+        if self.wide_arith(a, b, |x, y, _| x.wrapping_sub(y)) {
             return;
         }
 

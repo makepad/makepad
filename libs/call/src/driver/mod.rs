@@ -17,6 +17,7 @@ pub mod cue;
 mod decode;
 mod encode;
 mod handoff;
+mod bridge;
 mod net;
 pub mod share_audio;
 mod sound;
@@ -39,11 +40,19 @@ use synth::Synth;
 pub use share_audio::{ShareSoundSource, SoundRecord, ShareSound, ShareSoundCounts};
 use sound::{SoundJob, SoundWorker};
 use voice::{AudioLevels, VoiceMarks};
-pub use voice::{SourceLevel, TapFrame, TranscriptTap};
+pub use voice::{PeerTranscriptTap, SourceLevel, TapFrame, TranscriptTap};
 use crate::wire::stream;
 
 /// The caller's name for a participant (Town: an index of the linked device).
 pub type PeerId = u64;
+
+/// How a web guest reaches the other participants in a call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GuestMediaMode {
+    #[default]
+    HostBridged,
+    DirectMesh,
+}
 
 /// Starts one long-lived worker thread: a name and the loop it runs.
 pub type Spawn = Arc<dyn Fn(&'static str, Box<dyn FnOnce() + Send>) + Send + Sync>;
@@ -272,11 +281,17 @@ impl Drop for SharePicture {
 enum NetCommand {
     Join {
         join: Join, call_id: Option<[u8; 16]>, voice: bool, watching: bool,
+        media_mode: Option<GuestMediaMode>,
         shaped: Option<Sender<(Instant, Vec<u8>)>>,
         marks: Arc<VoiceMarks>, levels: Arc<AudioLevels>,
     },
     PeerVoice { peer: PeerId, on: bool },
+    PeerMediaMode { peer: PeerId, mode: Option<GuestMediaMode> },
+    ShareRelay { source: PeerId, viewers: Vec<(PeerId, bool)> },
     VoiceSource(voice::VoiceFrames),
+    /// Some: hand each remote voice's transcript tap to this sender, now and as voices arrive.
+    /// None: switch every remote tap off.
+    RemoteTranscriptTaps(Option<Sender<(PeerId, voice::PeerTranscriptTap)>>),
     Rekey { peer: PeerId, key_id: u8, send: [u8; 32], recv: [u8; 32] },
     Leave(PeerId),
     Voice(Option<voice::MixControl>),
@@ -437,6 +452,10 @@ struct Shared {
     key_wanted: AtomicBool,
     camera_on: AtomicBool,
     muted: Arc<AtomicBool>,
+    soft_muted: Arc<AtomicBool>,
+    /// The call-wide switch of remote transcript taps, set by the UI thread and read by the sound
+    /// worker before each voice frame: off stops every tap at once, before net hears of it.
+    remote_taps: AtomicBool,
     /// Published by the encoder for each link's padding goal. Zero while the camera is off.
     camera_demand_bps: AtomicU64,
     /// Published by the encoder for the stats: its rung (`usize::MAX`: none yet), ask and counts.
@@ -458,6 +477,8 @@ impl Shared {
             key_wanted: AtomicBool::new(true),
             camera_on: AtomicBool::new(camera_on),
             muted: Arc::new(AtomicBool::new(false)),
+            soft_muted: Arc::default(),
+            remote_taps: AtomicBool::new(false),
             camera_demand_bps: AtomicU64::new(0),
             rung: AtomicUsize::new(usize::MAX),
             asked_kbps: AtomicU64::new(0),
@@ -543,8 +564,11 @@ pub struct Call {
     signal: Arc<dyn Fn() + Send + Sync>,
     voice_stop: Option<Arc<AtomicBool>>,
     sharing: bool,
+    // A guest's first network tick must already use the configured routing policy.
+    peer_media_modes: std::collections::BTreeMap<PeerId, GuestMediaMode>,
     // An announced window keeps its session even while its panel is closed.
     peer_shares: std::collections::BTreeSet<PeerId>,
+    relay_viewers: std::collections::BTreeMap<PeerId, Vec<(PeerId, bool)>>,
     has_camera: bool,
     shares: std::collections::BTreeMap<PeerId, SharePicture>,
     views: std::collections::VecDeque<(PeerId, View)>,
@@ -556,6 +580,10 @@ pub struct Call {
     listen_generation: u64,
     listeners: std::collections::BTreeMap<PeerId, (u64, Option<Arc<ShareSound>>)>,
     recycle: Sender<Arc<Picture>>,
+    // The camera's encode worker opens on first use: a voice call carries no camera cost.
+    codecs: Arc<dyn Codecs>,
+    encoded: Sender<encode::Encoded>,
+    recycled: Option<Receiver<Arc<Picture>>>,
     voice_in: Option<voice::VoiceIn>,
     transcript_tap: Option<TranscriptTap>,
     voice_out: Option<voice::VoiceOut>,
@@ -576,8 +604,7 @@ impl Call {
             Some(VideoConfig { caps, source: VideoSource::Encoded(source) }) => (None, Some((caps, source))),
             camera => (camera, None),
         };
-        let has_camera = camera.is_some();
-        let shared = Arc::new(Shared::new(config.clock, has_camera));
+        let shared = Arc::new(Shared::new(config.clock, false));
         let Inlet { tx: inlet, rx: inlet_rx } = config.inlet.take().unwrap_or_default();
         let (commands, commands_rx) = channel();
         let (ui_tx, ui) = channel();
@@ -593,18 +620,6 @@ impl Call {
         spawn_worker(&config.spawn, "call network", shared.clone(), ui_tx.clone(), signal.clone(), move || net.run());
         spawned += 1;
 
-        let mut video_in = None;
-        if let Some(video) = camera {
-            let (camera_tx, camera_rx) = sync_channel(CAMERA_QUEUE);
-            let spare = Arc::new(std::sync::Mutex::new(Vec::new()));
-            if matches!(video.source, VideoSource::Feed) {
-                video_in = Some(VideoIn { frames: camera_tx, spare: spare.clone(), clock: config.clock });
-            }
-            let encode = encode::Encode::new(video, config.codecs.clone(), shared.clone(), camera_rx, spare, video_tx, inlet.clone(), recycle_rx, ui_tx.clone(), signal.clone());
-            spawn_worker(&config.spawn, "call encode", shared.clone(), ui_tx.clone(), signal.clone(), move || encode.run());
-            spawned += 1;
-        }
-
         let me = Tile {
             who: None,
             picture: None,
@@ -613,7 +628,7 @@ impl Call {
             talking: false,
             level: 0.0,
             muted: false,
-            camera_off: !has_camera,
+            camera_off: true,
             state: TileState::Live,
             marks: my_marks,
             levels: Arc::default(),
@@ -626,7 +641,7 @@ impl Call {
             render_ref: (config.echo_cancel == EchoCancelMode::Software).then_some(config.render_ref),
             render_ref_overflows: 0,
             render_ref_overflow_logged_us: None,
-            spawn: config.spawn, ui_tx, signal, voice_stop: None, sharing: false, peer_shares: Default::default(), has_camera,
+            spawn: config.spawn, ui_tx, signal, voice_stop: None, sharing: false, peer_media_modes: Default::default(), peer_shares: Default::default(), relay_viewers: Default::default(), has_camera: false,
             shares: Default::default(), views: Default::default(), peer_views: Default::default(),
             sound_worker,
             sound_viewers: Default::default(), listen_generation: 0, listeners: Default::default(),
@@ -635,20 +650,53 @@ impl Call {
             commands,
             ui,
             recycle,
+            codecs: config.codecs,
+            encoded: video_tx,
+            recycled: Some(recycle_rx),
             voice_in: None,
             transcript_tap: None,
             voice_out: None,
-            video_in,
+            video_in: None,
             tiles: vec![me],
             stats: CallStats::default(),
             spawned,
             done: 0,
             stopped: false,
         };
+        if let Some(video) = camera { call.enable_camera(video); }
         call.add_voice(config.voice);
         if let Some((caps, source)) = share { call.add_share(caps, source); }
         call
     }
+
+    /// Turn this device's camera on in a running call. The first call opens the encode worker
+    /// (and, for [`VideoSource::Feed`], [`Call::video_in`]); a voice call pays nothing for the
+    /// camera before it. Later calls turn the same worker back on. Peers' camera pictures are
+    /// decoded whether or not this device sends its own.
+    pub fn enable_camera(&mut self, video: VideoConfig) {
+        if self.stopped { return }
+        if !self.has_camera {
+            if matches!(video.source, VideoSource::Encoded(_)) {
+                eprintln!("call: an encoded source is a share, not a camera; use add_share");
+                return;
+            }
+            let Some(recycled) = self.recycled.take() else { return };
+            let (camera_tx, camera_rx) = sync_channel(CAMERA_QUEUE);
+            let spare = Arc::new(std::sync::Mutex::new(Vec::new()));
+            if matches!(video.source, VideoSource::Feed) {
+                self.video_in = Some(VideoIn { frames: camera_tx, spare: spare.clone(), clock: self.shared.clock });
+            }
+            let encode = encode::Encode::new(video, self.codecs.clone(), self.shared.clone(), camera_rx, spare,
+                self.encoded.clone(), self.inlet.clone(), recycled, self.ui_tx.clone(), self.signal.clone());
+            spawn_worker(&self.spawn, "call encode", self.shared.clone(), self.ui_tx.clone(), self.signal.clone(), move || encode.run());
+            self.spawned += 1;
+            self.has_camera = true;
+        }
+        self.set_camera(true);
+    }
+
+    /// Whether this device's camera is on (enabled and not turned off).
+    pub fn camera_on(&self) -> bool { self.has_camera && !self.tiles[0].camera_off }
 
     /// Where every participant's link puts this call's datagrams (0xE2), with the sender's address.
     pub fn inlet(&self) -> SyncSender<Received> {
@@ -674,7 +722,7 @@ impl Call {
             self.render_ref_overflows = ring.overflows();
             self.render_ref_overflow_logged_us = None;
         }
-        let (input, mut frames) = voice::voice_in_with_aec(clock, muted, marks, self.render_ref.clone());
+        let (input, mut frames) = voice::voice_in_gated(clock, muted, marks, self.render_ref.clone(), self.shared.soft_muted.clone());
         let (output, mix) = voice::voice_out();
         self.transcript_tap = frames.transcript_tap();
         self.voice_out = Some(output);
@@ -719,7 +767,7 @@ impl Call {
     }
 
     fn stop_if_idle(&mut self) {
-        if self.voice_stop.is_none() && !self.has_camera && !self.sharing && self.peer_shares.is_empty() {
+        if self.voice_stop.is_none() && !self.has_camera && !self.sharing && self.peer_shares.is_empty() && self.relay_viewers.is_empty() {
             self.stop();
         }
     }
@@ -850,6 +898,23 @@ impl Call {
         self.transcript_tap.take()
     }
 
+    /// Enable or disable per-peer 16 kHz transcript taps for all current and future voice peers.
+    /// On: every remote voice already heard, and each one heard later, arrives on the returned
+    /// receiver with its tap switched on (a voice that reconnects arrives again with a new tap).
+    /// Off: every remote tap stops at once and the receiver of the last `on` closes; returns None.
+    /// A call that never turns this on allocates no tap and decimates nothing.
+    pub fn set_remote_transcript_taps(&mut self, on: bool) -> Option<Receiver<(PeerId, PeerTranscriptTap)>> {
+        let on = on && !self.stopped;
+        self.shared.remote_taps.store(on, Ordering::Release);
+        if !on {
+            if !self.stopped { self.send(NetCommand::RemoteTranscriptTaps(None)); }
+            return None;
+        }
+        let (tx, rx) = channel();
+        self.send(NetCommand::RemoteTranscriptTaps(Some(tx)));
+        Some(rx)
+    }
+
     /// Playback gain and mute for a participant's stream, once its first frame arrived.
     pub fn source_level(&self, peer: PeerId, stream: u8) -> Option<Arc<SourceLevel>> {
         self.tiles.iter().find(|tile| tile.who == Some(peer))?.levels.slot(stream)?.get().cloned()
@@ -878,6 +943,35 @@ impl Call {
     /// Changes voice participation while the peer's other media keep flowing.
     pub fn set_peer_voice(&mut self, peer: PeerId, on: bool) {
         self.send(NetCommand::PeerVoice { peer, on });
+    }
+
+    /// Mark a peer whose only media path to the other participants is through this host.
+    pub fn set_peer_bridged(&mut self, peer: PeerId, bridged: bool) {
+        if self.stopped { return; }
+        if bridged { self.set_peer_media_mode(peer, GuestMediaMode::HostBridged); }
+        else if self.peer_media_modes.remove(&peer).is_some() { self.send(NetCommand::PeerMediaMode { peer, mode: None }); }
+    }
+
+    /// May be set before joining so admitting the peer and installing its mode are atomic on the network worker.
+    pub fn set_peer_media_mode(&mut self, peer: PeerId, mode: GuestMediaMode) {
+        if self.stopped || self.peer_media_modes.insert(peer, mode) == Some(mode) { return }
+        if self.tiles.iter().any(|tile| tile.who == Some(peer)) {
+            self.send(NetCommand::PeerMediaMode { peer, mode: Some(mode) });
+        }
+    }
+
+    /// Forward a peer's encoded share to each viewer, including sound where requested.
+    /// An empty list releases the relay.
+    pub fn set_share_relay(&mut self, source: PeerId, mut viewers: Vec<(PeerId, bool)>) {
+        if self.stopped { return; }
+        viewers.retain(|&(viewer, _)| viewer != source);
+        if viewers.is_empty() {
+            if self.relay_viewers.remove(&source).is_none() { return; }
+        } else {
+            if self.relay_viewers.get(&source) == Some(&viewers) { return; }
+            self.relay_viewers.insert(source, viewers.clone());
+        }
+        self.send(NetCommand::ShareRelay { source, viewers });
     }
 
     fn join_link(&mut self, join: Join, call_id: Option<[u8; 16]>, voice: bool) {
@@ -911,7 +1005,7 @@ impl Call {
         });
         let tile = self.tiles.iter().find(|t| t.who == Some(id)).unwrap();
         self.send(NetCommand::Join {
-            join, shaped, call_id, voice, watching: self.shares.contains_key(&id),
+            join, shaped, call_id, voice, watching: self.shares.contains_key(&id), media_mode: self.peer_media_modes.get(&id).copied(),
             marks: tile.marks.clone(), levels: tile.levels.clone(),
         });
         if let Some(&view) = self.peer_views.get(&id) { self.send(NetCommand::PeerView(id, view)); }
@@ -929,7 +1023,13 @@ impl Call {
     }
 
     pub fn leave(&mut self, peer: PeerId) {
+        self.peer_media_modes.remove(&peer);
         let offered = self.peer_shares.remove(&peer);
+        self.relay_viewers.remove(&peer);
+        self.relay_viewers.retain(|_, viewers| {
+            viewers.retain(|&(id, _)| id != peer);
+            !viewers.is_empty()
+        });
         self.shares.remove(&peer);
         self.views.retain(|(id, _)| *id != peer);
         self.peer_views.remove(&peer);
@@ -952,13 +1052,23 @@ impl Call {
         self.tiles[0].muted = muted;
     }
 
+    /// Meter the microphone locally and bypass transcription, encoding and transmission.
+    pub fn set_soft_muted(&self, on: bool) {
+        self.shared.soft_muted.store(on, Ordering::Release);
+    }
+
+    /// Duration of locally metered standby input. A stalled input does not advance this clock.
+    pub fn standby_capture_us(&self) -> u64 { self.tiles[0].marks.standby_us.load(Ordering::Relaxed) }
+
     /// Request a fresh software echo path when a capture or playback device reopens or changes.
     pub fn reset_echo_cancel(&self) {
         if let Some(ring) = self.active_render_ref() { ring.request_reset(); }
     }
 
-    /// Stops or restarts encoding; with it off no encoder stays open.
+    /// Stops or restarts encoding; with it off no encoder stays open. Before
+    /// [`Call::enable_camera`] there is no camera to turn on.
     pub fn set_camera(&mut self, on: bool) {
+        let on = on && self.has_camera;
         self.shared.camera_on.store(on, Ordering::Relaxed);
         self.tiles[0].camera_off = !on;
         if !on {
@@ -3033,7 +3143,7 @@ mod tests {
     }
 
     /// B and C keep speaking throughout. Only A knows which links have voice permission.
-    fn exercise_voice_links(c_voice: &[bool]) {
+    fn exercise_voice_links(c_voice: &[bool], guest_mode: Option<GuestMediaMode>) {
         use crate::session::{Event, ReceiveOutcome};
         use crate::wire::Voice;
 
@@ -3043,6 +3153,7 @@ mod tests {
         let mut remotes = Vec::new();
         for (id, cid, hz, voice) in [(2, [1; 16], 500.0, true), (3, [2; 16], 1200.0, c_voice[0])] {
             let (join, remote, packets) = peer_link(id, device(id), &cid, 0);
+            if let Some(mode) = guest_mode { a.set_peer_media_mode(join.peer, mode); }
             a.join_peer(join, cid, voice);
             // Both tones have a whole number of periods in this 20 ms frame.
             let mut samples = [0.0; voice::VOICE_FRAME];
@@ -3054,10 +3165,12 @@ mod tests {
         a.add_share(caps, Box::new(OnePicture { packet: Some(picture), ..Default::default() }));
         a.set_peer_view(3, View { width: 16, height: 16, fps: 1 });
         let mut mic_frame = [0.0; 960];
+        let mut down_decoders = [(); 2].map(|_| makepad_opus::Decoder::new(makepad_opus::Channels::Mono));
         tone(&mut mic_frame, &mut 0.0, 800.0, 48_000.0);
         for (phase, &enabled) in c_voice.iter().enumerate() {
             if phase > 0 { a.set_peer_voice(3, enabled); }
             let mut heard = [0; 2];
+            let mut down_pcm = [Vec::new(), Vec::new()];
             let mut pictures = [0; 2];
             let mut mix = Vec::new();
             for frame in 0..12 {
@@ -3084,6 +3197,11 @@ mod tests {
                             match event {
                                 Event::Voice { stream: stream::VOICE, payload, .. } => {
                                     assert!(!payload.is_empty(), "peer {} must receive A's microphone tone", i + 2);
+                                    if guest_mode == Some(GuestMediaMode::DirectMesh) {
+                                        let mut decoded = [0.; 960];
+                                        assert_eq!(down_decoders[i].decode(&payload, &mut decoded), Ok(960));
+                                        if frame >= 7 { down_pcm[i].extend_from_slice(&decoded); }
+                                    }
                                 }
                                 Event::Video { stream: stream::SHARE, frame } => {
                                     assert_eq!(frame.data, b"shared picture", "the viewer must open the original share");
@@ -3114,6 +3232,15 @@ mod tests {
             }
             assert_eq!(heard, [12, if enabled { 12 } else { 0 }], "wrong number of microphone packets in phase {phase}");
             assert_eq!(pictures, [0, usize::from(phase == 0)], "C must receive the offered picture even with voice disabled");
+            if guest_mode == Some(GuestMediaMode::DirectMesh) {
+                for pcm in &down_pcm {
+                    let host = tone_power(pcm, 800., 48_000.);
+                    assert!(host > 0.01, "the guest hears the host's microphone");
+                    for hz in [500., 1200.] {
+                        assert!(tone_power(pcm, hz, 48_000.) < host * 0.001, "guest tone {hz} on a host downlink");
+                    }
+                }
+            }
             let b = tone_power(&mix, 500.0, 48_000.0);
             let c = tone_power(&mix, 1200.0, 48_000.0);
             assert!(b > 0.01, "B's tone must remain audible in phase {phase}, power {b}");
@@ -3128,12 +3255,93 @@ mod tests {
 
     #[test]
     fn per_peer_call_id_mixes_two_peers_with_distinct_keys() {
-        exercise_voice_links(&[true]);
+        exercise_voice_links(&[true], None);
+    }
+
+    #[test]
+    fn voice_bridge_direct_mesh_does_not_funnel_guest_a_to_guest_b() {
+        exercise_voice_links(&[true], Some(GuestMediaMode::DirectMesh));
+    }
+
+    mod bridge {
+        use super::*;
+        use crate::{session::Event, wire::{stream, Voice}};
+
+        #[test]
+        fn voice_bridge_one_to_one_skips_transcoding() {
+            let (mut call, ticks, sound, panics) = clocked_call(1, VoiceSource::Feed);
+            let (join, mut remote, down) = peer_link(2, device(2), &[7; 16], 0);
+            call.join(join);
+            call.set_peer_bridged(2, true);
+            let mut mic = call.voice_in().unwrap();
+            let (mut reference, reference_frames) = voice::voice_in(Instant::now(), Arc::default(), Arc::default());
+            let mut pcm = [0.; 320];
+            tone(&mut pcm, &mut 0., 500., 16_000.);
+            let mut heard = 0;
+            for frame in 1..=4 {
+                let at = frame * 20_000;
+                mic.push_mono(16_000., &pcm);
+                reference.push_mono(16_000., &pcm);
+                ticks.at(at);
+                let mut events = Vec::new();
+                for d in down.try_iter() { remote.receive(at, &d, &mut events); }
+                for e in events {
+                    if let Event::Voice { seq, flags, payload, .. } = e {
+                        let mut expected = Vec::new();
+                        let f = reference_frames.pop(&mut expected).unwrap();
+                        assert_eq!((seq, flags, payload), (f.seq, f.flags, expected), "unchanged microphone packet");
+                        heard += 1;
+                    }
+                }
+            }
+            assert_eq!(heard, 4);
+            ticks.at(200_000);
+            assert!(down.try_iter().all(|d| crate::wire::Header::parse(&d).unwrap().0.stream != stream::VOICE),
+                "one-to-one has no bridge cadence");
+            stop_clocked_call(call, (ticks, sound), &panics);
+        }
+
+        #[test]
+        fn share_relay_forwards_exact_annex_b_bytes_and_pli_without_local_watch() {
+            let (mut call, ticks, sound, panics) = clocked_call(1, VoiceSource::Off);
+            let (a, mut source, upstream) = peer_link(2, device(2), &[5; 16], 0);
+            let (b, mut viewer, downstream) = peer_link(3, device(3), &[6; 16], 0);
+            call.join_peer(a, [5; 16], false);
+            call.join_peer(b, [6; 16], false);
+            viewer.receive_sound(true);
+            call.set_share_relay(2, vec![(3, true)]);
+            ticks.at(1_000);
+            let mut events = Vec::new();
+            for d in upstream.try_iter() { source.receive(1_000, &d, &mut events); }
+            let initial = source.stats.share_requests_received;
+            let mut packets = Vec::new();
+            viewer.request_key(stream::SHARE);
+            viewer.poll(2_000, &mut packets);
+            for d in packets.drain(..) { deliver(&call, d); }
+            ticks.at(2_000);
+            for d in upstream.try_iter() { source.receive(2_000, &d, &mut events); }
+            assert_eq!(source.stats.share_requests_received, initial + 1, "viewer PLI reached source before the opening retry");
+            let au = [0,0,0,1,0x67,0x64,0,0x1f,0,0,1,0x68,0x80,0,0,0,1,0x65,0x88];
+            source.send_video(3_000, stream::SHARE, &au, true, 123, &mut packets).unwrap();
+            source.poll(4_000, &mut packets);
+            let mut group = Vec::new();
+            share_audio::write_payload(&[&[0xf8, 0xff, 0xfe][..]; 2], &mut group);
+            packets.push(source.send_share_sound(3_000, &Voice { seq: 17, flags: 1, capture_us: 456, payload: &group }, false).unwrap());
+            for d in packets { deliver(&call, d); }
+            ticks.at(5_000);
+            ticks.at(15_000);
+            for d in downstream.try_iter() { viewer.receive(15_000, &d, &mut events); }
+            assert!(events.iter().any(|e| matches!(e, Event::Video { stream: stream::SHARE, frame } if frame.key && frame.capture_us == 123 && frame.data == au)));
+            assert!(events.iter().any(|e| matches!(e, Event::ShareSound { seq: 17, flags: 1, capture_us: 456, payload } if *payload == group)));
+            call.poll();
+            assert_eq!(call.spawned, 1, "only the network worker is running on the relay");
+            stop_clocked_call(call, (ticks, sound), &panics);
+        }
     }
 
     #[test]
     fn share_only_peer_receives_no_voice_and_cannot_inject_voice() {
-        exercise_voice_links(&[false, true, false]);
+        exercise_voice_links(&[false, true, false], None);
     }
 
     #[test]
@@ -3933,6 +4141,96 @@ mod tests {
         }
     }
 
+    /// Remote transcription taps. Two voices decoded side by side reach their own taps as 20 ms
+    /// frames of 320 samples at 16 kHz, each keeping its pitch and none of the other's. In a call,
+    /// a voice heard while taps are on arrives with its tap; off stops every tap at once and closes
+    /// the receiver, and on again hands the voice back with a fresh reader.
+    #[test]
+    fn call_remote_transcript_tap_decimates_48k_to_16k_and_stops_immediately() {
+        use voice::{PeerTap, PeerTranscriptTap, TapWrite, VoiceDecoder, VoiceEncoder, VOICE_FRAME};
+        let rate = 16_000.0;
+        let pitches = [500.0, 1_500.0];
+        let taps: Vec<_> = pitches.iter().map(|_| Arc::new(PeerTap::new())).collect();
+        let readers: Vec<_> = taps.iter().map(PeerTranscriptTap::open).collect();
+        let mut senders: Vec<_> = pitches.iter().map(|_| (VoiceEncoder::new(), VoiceDecoder::default(),
+            makepad_teamtalk::jitter::JitterRing::new(), 0.0)).collect();
+        let (mut pcm, mut payload) = ([0f32; VOICE_FRAME], Vec::new());
+        let mut send = |frames: u32, first: u32, senders: &mut Vec<_>| {
+            for seq in first..first + frames {
+                for (i, (encoder, decoder, ring, phase)) in senders.iter_mut().enumerate() {
+                    let (encoder, decoder, ring): (&mut VoiceEncoder, &mut VoiceDecoder, &makepad_teamtalk::jitter::JitterRing) = (encoder, decoder, ring);
+                    tone(&mut pcm, phase, pitches[i], rate);
+                    let flags = encoder.encode(&pcm, 0, &mut payload);
+                    let tap: &PeerTap = &taps[i];
+                    let write = tap.is_on().then_some(TapWrite { tap, now_us: u64::from(seq) * 20_000 });
+                    decoder.insert_with_tap(ring, None, write, seq, flags, &payload);
+                    ring.publish_read_seq(seq + 1);
+                }
+            }
+        };
+        send(25, 0, &mut senders);
+        let mut samples = Vec::new();
+        for (i, reader) in readers.iter().enumerate() {
+            let mut heard = Vec::new();
+            let mut frames = 0;
+            while let Some(frame) = reader.pop(&mut samples) {
+                assert!(!frame.silent && samples.len() == VOICE_FRAME, "voice {i}: every decoded 960-sample frame becomes 320 samples");
+                assert_eq!(frame.talk_start, frames == 0, "voice {i}: only the first frame starts the talk");
+                assert_eq!(frame.capture_us, frames * 20_000, "voice {i}: stamped when decoded");
+                frames += 1;
+                heard.extend_from_slice(&samples);
+            }
+            assert_eq!(frames, 25, "voice {i}: one tap frame per voice frame");
+            let steady = &heard[4 * VOICE_FRAME..];
+            let (own, other) = (tone_power(steady, pitches[i], rate), tone_power(steady, pitches[1 - i], rate));
+            assert!(own > 0.005, "voice {i}: its {} Hz survives decimation at power {own}", pitches[i]);
+            assert!(other * 1_000.0 < own, "voice {i}: no cross-bleed of {} Hz ({other} against {own})", pitches[1 - i]);
+            assert_eq!(reader.dropped(), 0);
+        }
+        readers[0].set_on(false);
+        send(5, 25, &mut senders);
+        assert!(readers[0].pop(&mut samples).is_none(), "a tap switched off is written no more");
+        assert_eq!(std::iter::from_fn(|| readers[1].pop(&mut samples)).count(), 5, "and the other voice's tap goes on");
+
+        let (mut a, mut b, panicked) = pair(false, Arc::new(TestCodecs), 256, 0);
+        let receiver = b.set_remote_transcript_taps(true).expect("switching on returns the taps' receiver");
+        let mut out = b.voice_out().unwrap();
+        let mut tap: Option<PeerTranscriptTap> = None;
+        let mut heard = Vec::new();
+        run_until("a second of a's voice in b's transcript tap", &mut a, &mut b, &mut out, &panicked, |_, _, _, _| {
+            if let Ok((peer, t)) = receiver.try_recv() {
+                assert!(peer == 1 && tap.is_none(), "a's voice arrives once, as peer 1");
+                tap = Some(t);
+            }
+            while let Some(frame) = tap.as_ref().and_then(|t| t.pop(&mut samples)) {
+                if !frame.silent { assert_eq!(samples.len(), VOICE_FRAME); heard.extend_from_slice(&samples); }
+            }
+            heard.len() >= 16_000
+        });
+        let tap = tap.unwrap();
+        let (own, b_tone) = (tone_power(&heard, 440.0, rate), tone_power(&heard, 660.0, rate));
+        assert!(own > 0.005 && b_tone * 100.0 < own, "b's tap of a holds a's 440 Hz ({own}), not b's own 660 Hz ({b_tone})");
+
+        assert!(b.set_remote_transcript_taps(false).is_none(), "switching off returns no receiver");
+        let straggler = std::iter::from_fn(|| tap.pop(&mut samples)).count();
+        assert!(straggler <= 1, "off stops the taps at once: at most the frame being decoded lands ({straggler})");
+        let (_, loud) = run(&mut a, &mut b, &mut out, Duration::from_millis(300), |_, _| false);
+        assert!(loud > 0, "b still plays a's voice");
+        assert!(tap.pop(&mut samples).is_none(), "no frame reaches the tap after off");
+        assert!(receiver.try_recv().is_err() && matches!(receiver.try_recv(), Err(TryRecvError::Disconnected)), "off closes the receiver");
+
+        drop(tap);
+        let again = b.set_remote_transcript_taps(true).unwrap();
+        let mut fresh = None;
+        run_until("a's voice back in a fresh tap", &mut a, &mut b, &mut out, &panicked, |_, _, _, _| {
+            if fresh.is_none() { fresh = again.try_recv().ok(); }
+            fresh.as_ref().is_some_and(|(_, t): &(PeerId, PeerTranscriptTap)| t.pop(&mut samples).is_some())
+        });
+        assert_eq!(fresh.as_ref().unwrap().0, 1, "a voice already heard is handed over when taps turn on");
+        drop(fresh);
+        stop_both(a, b, &panicked);
+    }
+
     struct Counting {
         encoders: AtomicUsize,
         decoders: AtomicUsize,
@@ -3965,6 +4263,49 @@ mod tests {
         assert!(frames.is_empty(), "a voice-only call shows no pictures");
         let (e, d) = (codecs.encoders.load(Ordering::Relaxed), codecs.decoders.load(Ordering::Relaxed));
         assert_eq!((e, d), (0, 0), "a voice-only call must open no encoder or decoder, opened {e} and {d}");
+        stop_both(a, b, &panicked);
+    }
+
+    /// A voice call starts with no camera worker and no codec. Turning the camera on mid-call
+    /// opens the encode worker once and b shows a's pictures in a's tile; off and on again
+    /// reuses that worker, and before `enable_camera` turning the camera on does nothing.
+    #[test]
+    fn call_enables_camera_mid_voice_call_and_delivers_remote_tile() {
+        let codecs = Arc::new(Counting { encoders: AtomicUsize::new(0), decoders: AtomicUsize::new(0) });
+        let (mut a, mut b, panicked) = pair(false, codecs.clone(), 256, 0);
+        let mut out = b.voice_out().unwrap();
+        a.set_camera(true);
+        assert!(!a.camera_on() && a.tiles()[0].camera_off, "set_camera alone cannot open a camera a voice call never enabled");
+        let (frames, _) = run_until("ten loud blocks at b before the camera", &mut a, &mut b, &mut out, &panicked, |_, _, _, l| l >= 10);
+        assert!(frames.is_empty(), "a voice call shows no pictures before the camera is on: {frames:?}");
+        assert_eq!(codecs.encoders.load(Ordering::Relaxed), 0, "a voice call opens no encoder before the camera");
+
+        let camera = || VideoConfig {
+            caps: VideoCaps { width: 320, height: 180, fps: 30, content: Content::Camera },
+            source: VideoSource::Synthetic(Synth::Bands),
+        };
+        let before = a.spawned;
+        a.enable_camera(camera());
+        assert_eq!(a.spawned, before + 1, "the camera adds exactly its encode worker");
+        assert!(a.camera_on() && !a.tiles()[0].camera_off, "a's own tile shows its camera");
+        let (frames, loud) = run_until("five of a's pictures at b after the camera came on", &mut a, &mut b, &mut out, &panicked,
+            |_, _, f, l| f >= 5 && l >= 5);
+        assert!(frames.windows(2).all(|w| w[0] < w[1]), "a's pictures arrive in order: {frames:?}");
+        assert!(loud >= 5, "voice keeps playing while the camera runs");
+        let tile = b.tiles().iter().find(|t| t.who == Some(1)).expect("a's tile at b");
+        assert!(tile.picture.is_some() && tile.state == TileState::Live, "b shows a's camera in a's tile");
+        assert!(codecs.decoders.load(Ordering::Relaxed) >= 1, "b decodes a's camera although b sends none");
+        assert!(a.tiles()[0].picture.is_some(), "a sees its own camera in its self tile");
+
+        a.set_camera(false);
+        assert!(!a.camera_on() && a.tiles()[0].picture.is_none(), "turning the camera off clears the self tile");
+        run(&mut a, &mut b, &mut out, Duration::from_millis(300), |_, _| false);
+        let (after, _) = run(&mut a, &mut b, &mut out, Duration::from_millis(300), |_, _| false);
+        assert!(after.len() <= 1, "with a's camera off b gets no more pictures, got {after:?}");
+        let before = a.spawned;
+        a.enable_camera(camera());
+        assert_eq!(a.spawned, before, "turning the camera on again reuses the worker");
+        run_until("a's pictures at b again", &mut a, &mut b, &mut out, &panicked, |_, _, f, _| f >= 2);
         stop_both(a, b, &panicked);
     }
 

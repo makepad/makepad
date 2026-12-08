@@ -42,7 +42,7 @@ impl InferCtxt<'_> {
 
     /// rustc_trait_selection/src/infer.rs:89-107.
     pub fn type_implements_trait(&self, prog: &Program, param_env: ParamEnvId, trait_ref: TraitRef) -> EvaluationResult {
-        self.evaluate_obligation(prog, Goal { param_env, predicate: collect::trait_predicate(trait_ref.def_id, trait_ref.args) })
+        self.evaluate_obligation(prog, Goal { param_env, predicate: trait_ref.to_predicate() })
     }
 }
 
@@ -51,13 +51,24 @@ impl Tcx {
     /// owner builds its own (rustc_ty_utils/src/common_traits.rs:47-57); free regions
     /// are erased.
     pub fn type_implements_trait(&self, prog: &Program, typing_env: TypingEnv, mut trait_ref: TraitRef) -> EvaluationResult {
-        for arg in &mut trait_ref.args {
-            *arg = match *arg {
-                GenericArg::Type(t) => GenericArg::Type(self.tys.erase_regions(t)),
-                GenericArg::Const(c) => GenericArg::Const(self.tys.expect_const(self.tys.erase_regions(self.tys.intern(crate::types::TyKind::Const(c))))),
-                GenericArg::Lifetime(_) => GenericArg::Lifetime(RegionId::ERASED),
-            };
+        if let [GenericArg::Type(ty)] = self.tys.list(trait_ref.args) {
+            if adt_summary::eligible_env(self, typing_env.mode, typing_env.param_env) {
+                if let Some(d) = adt_summary::adt_trait_fast_eval(self, prog, trait_ref.def_id, *ty, typing_env.limit.0, true) {
+                    if self.queries.solver.verify {
+                        let infcx = InferCtxt::new(self, typing_env.mode, typing_env.limit);
+                        let goal = Goal { param_env: typing_env.param_env, predicate: trait_ref.to_predicate() };
+                        infcx.verify_summary(prog, &goal, d);
+                    }
+                    return EvaluationResult::EvaluatedToOk;
+                }
+            }
         }
+        let erased: Vec<GenericArg> = self.tys.list(trait_ref.args).iter().map(|&arg| match arg {
+            GenericArg::Type(t) => GenericArg::Type(self.tys.erase_regions(t)),
+            GenericArg::Const(c) => GenericArg::Const(self.tys.expect_const(self.tys.erase_regions(self.tys.intern(crate::types::TyKind::Const(c))))),
+            GenericArg::Lifetime(_) => GenericArg::Lifetime(RegionId::ERASED),
+        }).collect();
+        trait_ref.args = self.tys.mk_list(&erased);
         let _scratch = self.tys.enter_scratch_if_none();
         let infcx = InferCtxt::new(self, typing_env.mode, typing_env.limit);
 
@@ -67,6 +78,6 @@ impl Tcx {
     /// rustc_ty_utils/src/common_traits.rs:11-13,47-57 (is_copy_raw / is_trait_raw).
     pub fn is_copy_modulo_regions(&self, prog: &Program, typing_env: TypingEnv, ty: TyId) -> bool {
         let Some(copy) = self.lang_items.get(crate::lang_items::LangItem::Copy) else { return false };
-        self.type_implements_trait(prog, typing_env, TraitRef { def_id: copy, args: vec![GenericArg::Type(ty)] }).must_apply_modulo_regions()
+        self.type_implements_trait(prog, typing_env, TraitRef::new(&self.tys, copy, &[GenericArg::Type(ty)])).must_apply_modulo_regions()
     }
 }

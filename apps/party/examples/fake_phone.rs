@@ -135,7 +135,7 @@ mod phone {
         if !makepad_hal::stream_encode::hal_stream_encoder_offscreen_device() {
             return Err("no Vulkan device for the encoder".into());
         }
-        let options = VideoStreamEncoderOptions { codec: StreamVideoCodec::H264, width, height, fps: FPS, bitrate_kbps: 2_000, keyint: 0, low_latency: true, full_chroma: false };
+        let options = VideoStreamEncoderOptions { codec: StreamVideoCodec::H264, width, height, fps: FPS, bitrate_kbps: 2_000, keyint: 0, low_latency: true, full_chroma: false, constrained_baseline: false };
         let mut encoder = VideoStreamEncoder::new(options).map_err(|e| format!("encoder: {e:?}"))?;
         eprintln!("fake_phone: encoder {}", encoder.description());
 

@@ -107,10 +107,10 @@ fn gather(u: &Unit, c: &mut Crate, file: u32, iid: ItemId, module: u32) -> Resul
     let mut templates = Vec::new();
     for &e in &exprs[..spec.templates as usize] {
         let ex = f.ast.expr(e);
-        if !matches!(ex.kind, ExprKind::Lit(..)) {
+        if !matches!(ex.kind(), ExprKind::Lit(..)) {
             return Err("a template must be a string literal (or a macro that makes one)".to_string());
         }
-        templates.push(crate::lit::unescape_str(&String::from_utf8_lossy(f.bytes(ex.lo, ex.hi))));
+        templates.push(crate::lit::unescape_str(&String::from_utf8_lossy(f.bytes(ex.lo, f.ast.expr_hi(e)))));
     }
     let ops: Vec<AsmOp> = f.ast.list(spec.ops).to_vec();
     if c.blocks.is_empty() {
@@ -552,14 +552,14 @@ pub(crate) fn fn_addr(u: &Unit, d: DefId) -> Result<u64, String> {
 fn sym_addr(u: &Unit, file: u32, module: u32, x: ExprId) -> Result<SymTarget, String> {
     let prog = &u.prog;
     let f = &prog.files[file as usize];
-    let ExprKind::Path(p) = &f.ast.expr(x).kind else { return Err("a `sym` operand must be a path".to_string()) };
+    let ExprKind::Path(p) = &f.ast.expr(x).kind() else { return Err("a `sym` operand must be a path".to_string()) };
     let segs = crate::program::path_segs(prog, file, p);
     let d = if segs.len() == 1 && !p.global() {
         prog.lookup_in_scope(module, segs[0].1, false)
     } else {
         prog.resolve_mod_path(module, p.global(), &segs[..segs.len() - 1], false, false).and_then(|c| prog.lookup_in_container(c, segs[segs.len() - 1].1, false))
     };
-    let d = d.ok_or_else(|| format!("cannot find `{}`", String::from_utf8_lossy(f.bytes(f.ast.expr(x).lo, f.ast.expr(x).hi))))?;
+    let d = d.ok_or_else(|| format!("cannot find `{}`", String::from_utf8_lossy(f.bytes(f.ast.expr(x).lo, f.ast.expr_hi(x)))))?;
     match prog.def(d).kind {
         DefKind::ForeignFn | DefKind::ForeignStatic => Ok(SymTarget::Foreign(u.link_name(d))),
         DefKind::Fn => fn_addr(u, d).map(SymTarget::Addr),
@@ -570,7 +570,7 @@ fn sym_addr(u: &Unit, file: u32, module: u32, x: ExprId) -> Result<SymTarget, St
 
 /// A `const` operand: an integer literal (possibly negated).
 fn const_int(f: &crate::parser::ParsedFile, x: ExprId) -> Result<i128, String> {
-    let text = String::from_utf8_lossy(f.bytes(f.ast.expr(x).lo, f.ast.expr(x).hi)).replace('_', "");
+    let text = String::from_utf8_lossy(f.bytes(f.ast.expr(x).lo, f.ast.expr_hi(x))).replace('_', "");
     let (neg, t) = match text.strip_prefix('-') {
         Some(r) => (true, r.trim().to_string()),
         None => (false, text.trim().to_string()),

@@ -259,7 +259,7 @@ fn added_and_removed_names(u: &Unit, versions: &[(crate::program::FileVersion, P
         for &(j, at) in &plan.added {
             // a fn added to a trait impl names nothing new: the code that reaches the trait's
             // method calls it through the instances that resolve to it (after the commit)
-            if matches!(at, Err(imp) if u.tcx.impl_trait.contains_key(&imp)) {
+            if matches!(at, Err(imp) if u.tcx.impl_trait(&u.prog, imp).is_some()) {
                 continue;
             }
             let it = &na.items[j as usize];
@@ -339,12 +339,12 @@ fn edited_trait_names(u: &mut Unit, versions: &[(crate::program::FileVersion, Pl
         if let Some(&d) = gone.iter().find(|&&d| u.prog.associated_types_for_impl_traits.get(&d).is_some_and(|v| !v.is_empty())) {
             restart.push(format!("`{}` returns `impl Trait` or a future: removing or replacing it in a trait is not applied live yet -- restart the app", u.prog.def_path(d)));
         }
-        let subs: Vec<DefId> = u.tcx.trait_closure.iter().filter(|(k, v)| **k != td && v.contains(&td)).map(|(k, _)| *k).collect();
+        let subs: Vec<DefId> = u.tcx.traits.closures().filter(|(k, v)| *k != td && v.contains(&td)).map(|(k, _)| k).collect();
         let lowered = u.vtables.snapshot();
         let mut held = false;
         for (&(src, dy), _) in &lowered {
             if let crate::types::TyKind::Dyn(p, ..) = u.tcx.tys.kind(dy) {
-                if *p == td || u.tcx.trait_closure.get(p).is_some_and(|v| v.contains(&td)) {
+                if *p == td || u.tcx.trait_closure(&u.prog, *p).is_some_and(|v| v.contains(&td)) {
                     restart.push(format!("trait `{}` changes its methods, and trait objects of it (`{}` as `{}`) the running code made hold its old method table -- restart the app", u.prog.def_path(td), crate::syms::stable_ty(u, src), crate::syms::stable_ty(u, dy)));
                     held = true;
                     break;
@@ -427,7 +427,7 @@ fn removed_impl_callers(u: &mut Unit, versions: &[(crate::program::FileVersion, 
         };
         let self_adts = |u: &Unit, imp: DefId| -> Vec<DefId> {
             let mut a = Vec::new();
-            if let Some(&t) = u.tcx.impl_self.get(&imp) { ty_adts(u, t, &mut a, 0); }
+            if let Some(t) = u.tcx.impl_self(&u.prog, imp) { ty_adts(u, t, &mut a, 0); }
             a
         };
         let mut adts: Vec<DefId> = Vec::new();
@@ -700,6 +700,7 @@ pub(super) fn select_slots(u: &mut Unit, body_defs: &[DefId], consts_hit: &[DefI
     let n0 = u.fns.len();
     let mut slots: Vec<u32> = Vec::new();
     let mut fresh: Vec<u32> = Vec::new(); // slots of changed defs never compiled: compiled now too
+    let mut flagged: Vec<u32> = Vec::new();
     {
         let readers = u.const_readers.lock().unwrap_or_else(|e| e.into_inner());
         for id in u.slots_of_defs(body_defs.iter().chain(consts_hit.iter()).copied()) {
@@ -711,7 +712,7 @@ pub(super) fn select_slots(u: &mut Unit, body_defs: &[DefId], consts_hit: &[DefI
         if !layout_defs.is_empty() {
             let is_it = |t: TyId| matches!(u.tcx.tys.kind(t), crate::types::TyKind::Adt(d, _, _) if layout_defs.contains(d));
             for (i, f) in u.fns.iter().enumerate() {
-            trace_count("slot_visits", 1);
+                trace_count("slot_visits", 1);
                 let hit = match &f.key {
                     FnKey::Glue(k, t) => *k == crate::jit::GLUE_DROP && is_it(*t),
                     _ => false,
@@ -721,6 +722,9 @@ pub(super) fn select_slots(u: &mut Unit, body_defs: &[DefId], consts_hit: &[DefI
                         slots.push(i as u32);
                     } else if f.rir.is_some() {
                         fresh.push(i as u32);
+                    } else {
+                        // Its hosts still contain the old glue after its own RIR was swept.
+                        flagged.push(i as u32);
                     }
                 }
             }
@@ -745,7 +749,7 @@ pub(super) fn select_slots(u: &mut Unit, body_defs: &[DefId], consts_hit: &[DefI
     // The slots whose own body changes (these and their twins) get their patch flags set at the
     // install: a frame running a copy inlined before calls the new body at the copy's next run
     // (jit::set_patched); the callers that only inlined them are rebuilt for their next call.
-    let mut flagged: Vec<u32> = slots.iter().chain(fresh.iter()).copied().collect();
+    flagged.extend(slots.iter().chain(fresh.iter()).copied());
     let mut inlining_callers: Vec<u32> = Vec::new();
     let mut work: Vec<u32> = flagged.clone();
     let mut twins_walked: Vec<u32> = Vec::new();

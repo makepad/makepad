@@ -192,3 +192,124 @@ fn future_message_types_are_skipped_and_protocol_errors_poison_connection() {
     assert!(client.pop_message().is_none());
     assert!(client.send(call()).is_err());
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn linux_dbus_wire_unix_fd_negotiation() {
+    use std::{
+        ffi::c_void,
+        io::{BufRead, BufReader, IoSlice, Read},
+        mem,
+        os::fd::AsRawFd,
+        ptr,
+    };
+
+    #[repr(C)]
+    struct Msg<'a> {
+        name: *const c_void,
+        name_len: u32,
+        iov: *const IoSlice<'a>,
+        iov_len: usize,
+        control: *const c_void,
+        control_len: usize,
+        flags: i32,
+    }
+    #[repr(C)]
+    struct Rights {
+        len: usize,
+        level: i32,
+        kind: i32,
+        fd: i32,
+    }
+    extern "C" {
+        fn sendmsg(fd: i32, msg: *const Msg<'_>, flags: i32) -> isize;
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+
+    for agree in [false, true] {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let peer = std::thread::spawn(move || {
+            let mut reader = BufReader::new(server.try_clone().unwrap());
+            let mut line = Vec::new();
+            reader.read_until(b'\n', &mut line).unwrap();
+            assert!(line.starts_with(b"\0AUTH EXTERNAL "));
+            server
+                .write_all(b"OK 0123456789abcdef0123456789abcdef\r\n")
+                .unwrap();
+            line.clear();
+            reader.read_until(b'\n', &mut line).unwrap();
+            assert_eq!(line, b"NEGOTIATE_UNIX_FD\r\n");
+            server
+                .write_all(if agree {
+                    b"AGREE_UNIX_FD\r\n"
+                } else {
+                    b"ERROR unsupported\r\n"
+                })
+                .unwrap();
+            line.clear();
+            reader.read_until(b'\n', &mut line).unwrap();
+            assert_eq!(line, b"BEGIN\r\n");
+
+            let mut req = call();
+            req.header.serial = 9;
+            let mut reply = Message::method_return(&req, Body::default());
+            reply.header.serial = 2;
+            server.write_all(&reply.encode().unwrap()).unwrap();
+            if agree {
+                let (read, mut write) = std::io::pipe().unwrap();
+                write.write_all(b"pipe payload").unwrap();
+                drop(write);
+                reply.header.serial = 3;
+                reply.header.unix_fds = 1;
+                reply.body = Body::from_values(&[Value::UnixFd(0)]).unwrap();
+                let bytes = reply.encode().unwrap();
+                let rights = Rights {
+                    len: mem::size_of::<usize>() + 12,
+                    level: 1,
+                    kind: 1,
+                    fd: read.as_raw_fd(),
+                };
+                let first_byte = IoSlice::new(&bytes[..1]);
+                let msg = Msg {
+                    name: ptr::null(),
+                    name_len: 0,
+                    iov: &first_byte,
+                    iov_len: 1,
+                    control: (&rights as *const Rights).cast(),
+                    control_len: mem::size_of_val(&rights),
+                    flags: 0,
+                };
+                assert_eq!(unsafe { sendmsg(server.as_raw_fd(), &msg, 0) }, 1);
+                server.write_all(&bytes[1..]).unwrap();
+            }
+        });
+        let mut bus =
+            Connection::authenticate_stream(client, Duration::from_secs(5), true).unwrap();
+        assert_eq!(bus.supports_unix_fds(), agree);
+        peer.join().unwrap();
+        assert_eq!(bus.read_ready().unwrap(), if agree { 2 } else { 1 });
+        assert!(bus.pop_message().unwrap().fds().is_empty());
+        if agree {
+            let reply = bus.pop_message().unwrap();
+            assert_eq!(reply.body.values().unwrap(), [Value::UnixFd(0)]);
+            let flags = unsafe {
+                fcntl(reply.fds()[0].as_raw_fd(), 1 /* F_GETFD */)
+            };
+            assert!(
+                flags >= 0 && flags & 1 != 0,
+                "received fd must be close-on-exec"
+            );
+            let mut file = std::fs::File::from(reply.fds()[0].try_clone().unwrap());
+            let mut bytes = vec![];
+            file.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, b"pipe payload");
+            let mut invalid = reply;
+            invalid.body =
+                Body::from_values(&[Value::Variant(Box::new(Value::UnixFd(1)))]).unwrap();
+            assert!(
+                Message::decode(&invalid.encode().unwrap()).is_err(),
+                "nested handle outside the descriptor table"
+            );
+        }
+    }
+}

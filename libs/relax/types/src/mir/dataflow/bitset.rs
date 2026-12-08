@@ -7,6 +7,79 @@ pub struct BitSet {
     words: Vec<u64>,
 }
 
+/// Immutable view of a bit set or one row of a row-major matrix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BitRow<'a> {
+    size: usize,
+    words: &'a [u64],
+}
+
+impl<'a> BitRow<'a> {
+    #[inline] pub fn domain_size(self) -> usize { self.size }
+    #[inline] pub fn words(self) -> &'a [u64] { self.words }
+    #[inline] pub fn contains(self, bit: usize) -> bool {
+        assert!(bit < self.size);
+        self.words[bit / 64] & (1 << (bit % 64)) != 0
+    }
+    #[inline] pub fn is_empty(self) -> bool { self.words.iter().all(|&word| word == 0) }
+    #[inline] pub fn count(self) -> usize { self.words.iter().map(|word| word.count_ones() as usize).sum() }
+    #[inline] pub fn iter(self) -> BitIter<'a> { BitIter::new(self.words) }
+    #[inline] pub fn copy_into(self, dst: &mut BitSet) {
+        assert_eq!(dst.size, self.size);
+        dst.words.copy_from_slice(self.words);
+    }
+    #[inline] pub fn to_bitset(self) -> BitSet { BitSet { size: self.size, words: self.words.to_vec() } }
+}
+
+/// Exclusive view used to join directly into a matrix row.
+#[derive(Debug)]
+pub struct BitRowMut<'a> {
+    size: usize,
+    words: &'a mut [u64],
+}
+
+impl<'a> BitRowMut<'a> {
+    #[inline] pub fn domain_size(&self) -> usize { self.size }
+    #[inline] pub fn words(&self) -> &[u64] { self.words }
+    /// Word-wise updates must leave unused bits in the last word zero.
+    #[inline] pub fn words_mut(&mut self) -> &mut [u64] { self.words }
+
+    #[inline] pub fn insert(&mut self, bit: usize) -> bool {
+        assert!(bit < self.size);
+        let word = &mut self.words[bit / 64];
+        let old = *word;
+        *word |= 1 << (bit % 64);
+        old != *word
+    }
+
+    #[inline] pub fn remove(&mut self, bit: usize) -> bool {
+        assert!(bit < self.size);
+        let word = &mut self.words[bit / 64];
+        let old = *word;
+        *word &= !(1 << (bit % 64));
+        old != *word
+    }
+
+    #[inline] pub fn union(&mut self, other: &BitSet) -> bool { self.combine(other, SetOp::Union) }
+    #[inline] pub fn intersect(&mut self, other: &BitSet) -> bool { self.combine(other, SetOp::Intersect) }
+    #[inline] pub fn subtract(&mut self, other: &BitSet) -> bool { self.combine(other, SetOp::Subtract) }
+
+    fn combine(&mut self, other: &BitSet, op: SetOp) -> bool {
+        assert_eq!(self.size, other.size);
+        let mut changed = 0;
+        for (dst, &src) in self.words.iter_mut().zip(&other.words) {
+            let old = *dst;
+            *dst = match op {
+                SetOp::Union => old | src,
+                SetOp::Intersect => old & src,
+                SetOp::Subtract => old & !src,
+            };
+            changed |= old ^ *dst;
+        }
+        changed != 0
+    }
+}
+
 impl BitSet {
     pub fn new_empty(size: usize) -> Self {
         Self { size, words: vec![0; size.div_ceil(64)] }
@@ -20,26 +93,13 @@ impl BitSet {
 
     pub fn domain_size(&self) -> usize { self.size }
 
-    pub fn contains(&self, bit: usize) -> bool {
-        assert!(bit < self.size);
-        self.words[bit / 64] & (1 << (bit % 64)) != 0
-    }
+    #[inline] pub fn as_row(&self) -> BitRow<'_> { BitRow { size: self.size, words: &self.words } }
+    #[inline] pub fn words(&self) -> &[u64] { &self.words }
+    fn as_row_mut(&mut self) -> BitRowMut<'_> { BitRowMut { size: self.size, words: &mut self.words } }
 
-    pub fn insert(&mut self, bit: usize) -> bool {
-        assert!(bit < self.size);
-        let word = &mut self.words[bit / 64];
-        let old = *word;
-        *word |= 1 << (bit % 64);
-        old != *word
-    }
-
-    pub fn remove(&mut self, bit: usize) -> bool {
-        assert!(bit < self.size);
-        let word = &mut self.words[bit / 64];
-        let old = *word;
-        *word &= !(1 << (bit % 64));
-        old != *word
-    }
+    pub fn contains(&self, bit: usize) -> bool { self.as_row().contains(bit) }
+    pub fn insert(&mut self, bit: usize) -> bool { self.as_row_mut().insert(bit) }
+    pub fn remove(&mut self, bit: usize) -> bool { self.as_row_mut().remove(bit) }
 
     /// rustc_index/src/bit_set.rs:260 (DenseBitSet::first_set_at_or_after).
     pub fn first_set_at_or_after(&self, bit: usize) -> Option<usize> {
@@ -63,39 +123,41 @@ impl BitSet {
         }
     }
 
-    pub fn is_empty(&self) -> bool {
-        for word in &self.words {
-            if *word != 0 { return false; }
+    pub fn is_empty(&self) -> bool { self.as_row().is_empty() }
+    pub fn count(&self) -> usize { self.as_row().count() }
+    pub fn union(&mut self, other: &Self) -> bool { self.as_row_mut().union(other) }
+    pub fn intersect(&mut self, other: &Self) -> bool { self.as_row_mut().intersect(other) }
+    pub fn subtract(&mut self, other: &Self) -> bool { self.as_row_mut().subtract(other) }
+    pub fn iter(&self) -> BitIter<'_> { self.as_row().iter() }
+
+    /// Maximal inclusive runs of set bits, in point order.
+    pub fn iter_runs(&self) -> BitRunIter<'_> { BitRunIter { set: self, next: 0 } }
+}
+
+pub struct BitRunIter<'a> {
+    set: &'a BitSet,
+    next: usize,
+}
+
+impl Iterator for BitRunIter<'_> {
+    type Item = (usize, usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.next >= self.set.size { return None; }
+        let lo = self.set.first_set_at_or_after(self.next)?;
+        let mut end = lo;
+        loop {
+            let offset = end % 64;
+            let shifted = self.set.words[end / 64] >> offset;
+            let ones = (!shifted).trailing_zeros() as usize;
+            end += ones;
+            if ones < 64 - offset || end >= self.set.size { break; }
         }
-        true
+        let hi = end - 1;
+        debug_assert!(hi < self.set.size);
+        self.next = end;
+        Some((lo, hi))
     }
-
-    pub fn count(&self) -> usize {
-        let mut count = 0;
-        for word in &self.words { count += word.count_ones() as usize; }
-        count
-    }
-
-    pub fn union(&mut self, other: &Self) -> bool { self.combine(other, SetOp::Union) }
-    pub fn intersect(&mut self, other: &Self) -> bool { self.combine(other, SetOp::Intersect) }
-    pub fn subtract(&mut self, other: &Self) -> bool { self.combine(other, SetOp::Subtract) }
-
-    fn combine(&mut self, other: &Self, op: SetOp) -> bool {
-        assert_eq!(self.size, other.size);
-        let mut changed = 0;
-        for i in 0..self.words.len() {
-            let old = self.words[i];
-            self.words[i] = match op {
-                SetOp::Union => old | other.words[i],
-                SetOp::Intersect => old & other.words[i],
-                SetOp::Subtract => old & !other.words[i],
-            };
-            changed |= old ^ self.words[i];
-        }
-        changed != 0
-    }
-
-    pub fn iter(&self) -> BitIter<'_> { BitIter::new(&self.words) }
 }
 
 enum SetOp { Union, Intersect, Subtract }
@@ -138,7 +200,14 @@ pub struct BitMatrix {
 
 impl BitMatrix {
     pub fn new(rows: usize, columns: usize) -> Self {
-        Self { rows, columns, words: vec![0; rows * columns.div_ceil(64)] }
+        let len = rows.checked_mul(columns.div_ceil(64)).expect("bit matrix too large");
+        Self { rows, columns, words: vec![0; len] }
+    }
+
+    /// Initialize all rows in a single allocation, including nonempty lattice bottoms.
+    pub fn new_from_row(rows: usize, bottom: &BitSet) -> Self {
+        if bottom.is_empty() { return Self::new(rows, bottom.size); }
+        Self { rows, columns: bottom.size, words: bottom.words.repeat(rows) }
     }
 
     fn start(&self, row: usize) -> usize {
@@ -146,17 +215,30 @@ impl BitMatrix {
         row * self.columns.div_ceil(64)
     }
 
+    #[inline] pub fn row(&self, row: usize) -> BitRow<'_> {
+        let start = self.start(row);
+        BitRow { size: self.columns, words: &self.words[start..start + self.columns.div_ceil(64)] }
+    }
+
+    #[inline] pub fn row_mut(&mut self, row: usize) -> BitRowMut<'_> {
+        let start = self.start(row);
+        BitRowMut { size: self.columns, words: &mut self.words[start..start + self.columns.div_ceil(64)] }
+    }
+
+    #[inline] pub fn copy_row_from(&mut self, row: usize, src: &BitSet) {
+        assert_eq!(self.columns, src.size);
+        self.row_mut(row).words.copy_from_slice(src.words());
+    }
+
+    #[inline] pub fn copy_row_into(&self, row: usize, dst: &mut BitSet) { self.row(row).copy_into(dst); }
+    #[inline] pub fn row_eq(&self, row: usize, other: &BitSet) -> bool { self.row(row) == other.as_row() }
+
     pub fn contains(&self, row: usize, column: usize) -> bool {
-        assert!(column < self.columns);
-        self.words[self.start(row) + column / 64] & (1 << (column % 64)) != 0
+        self.row(row).contains(column)
     }
 
     pub fn insert(&mut self, row: usize, column: usize) -> bool {
-        assert!(column < self.columns);
-        let i = self.start(row) + column / 64;
-        let old = self.words[i];
-        self.words[i] |= 1 << (column % 64);
-        old != self.words[i]
+        self.row_mut(row).insert(column)
     }
 
     pub fn union_rows(&mut self, read: usize, write: usize) -> bool {
@@ -172,19 +254,10 @@ impl BitMatrix {
     }
 
     pub fn union_row_with(&mut self, read: &BitSet, write: usize) -> bool {
-        assert_eq!(read.size, self.columns);
-        let dst = self.start(write);
-        let mut changed = 0;
-        for i in 0..read.words.len() {
-            let old = self.words[dst + i];
-            self.words[dst + i] |= read.words[i];
-            changed |= old ^ self.words[dst + i];
-        }
-        changed != 0
+        self.row_mut(write).union(read)
     }
 
     pub fn iter(&self, row: usize) -> BitIter<'_> {
-        let start = self.start(row);
-        BitIter::new(&self.words[start..start + self.columns.div_ceil(64)])
+        self.row(row).iter()
     }
 }

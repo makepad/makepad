@@ -114,12 +114,16 @@ pub(super) fn carry_gandalf(u: &Unit, from: u64, visible: &[bool], files: Option
     let src = u.front.checker_id;
     let prog = &u.prog;
     crate::borrowck::lazy::carry_epoch(src, from, u.tcx.collect_epoch.load(std::sync::atomic::Ordering::SeqCst), &|d: DefId| {
+        // (a body-local owner, a constant of a lazily parsed body, goes with its skeleton owner:
+        // its file and text are the owner's, and its own id may name no definition now)
+        let s = d.skeleton();
+        if (s.0 as usize) >= prog.defs.len() { return Carry::Drop; }
         let kept = match files {
-            Some(files) => !files.contains(&prog.def(d).file),
-            None => gandalf_keeps(prog, visible, d),
+            Some(files) => !files.contains(&prog.def(s).file),
+            None => gandalf_keeps(prog, visible, s),
         };
         if kept { Carry::Keep }
-        else if (d.0 as usize) >= prog.defs.len() || changed.contains(&d) || !prog.is_current_version(prog.def(d).file) { Carry::Drop }
+        else if changed.contains(&d) || changed.contains(&s) || !prog.is_current_version(prog.def(s).file) { Carry::Drop }
         else { Carry::Again { keyed: files.is_some() } }
     });
 }
@@ -138,6 +142,7 @@ pub(crate) fn gandalf_carries<'a>(changes: &[Change], _plans: impl Iterator<Item
 /// (`visible`: crates_seeing_edit); owners of the edited crates and of every crate depending
 /// on them are checked again.
 pub(crate) fn gandalf_keeps(prog: &Program, visible: &[bool], d: DefId) -> bool {
+    let d = d.skeleton();
     (d.0 as usize) < prog.defs.len() && !visible.get(prog.def(d).krate as usize).copied().unwrap_or(true)
 }
 

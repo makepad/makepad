@@ -573,3 +573,83 @@ fn a_workspace_archive_holds_the_closure_and_a_workspace_that_builds_it() {
     let head = c.commit();
     assert!(workspace_archive(&c.dir, &head, &roots(&["makepad-amp"]), "amp", "amp").is_err());
 }
+
+/// The commercial repository cloned into this checkout (`apps/commercial`) as its working tree
+/// stands: a commit of its tracked files, written through a copy of its index so the checkout's
+/// own index, branch and files are untouched. `None` where it is not cloned: nothing to slice.
+fn commercial_checkout(name: &str) -> Option<(PathBuf, Source, String)> {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/commercial");
+    let slices = fs::read_to_string(repo.join("slices.json")).ok();
+    let index = git(&repo, &["rev-parse", "--path-format=absolute", "--git-path", "index"], None, &[]);
+    let (Some(slices), Ok(real)) = (slices, index) else {
+        eprintln!("{name}: no commercial repository checked out at {}: nothing sliced", repo.display());
+        return None;
+    };
+    let real = PathBuf::from(text(real).unwrap());
+    let index = std::env::temp_dir().join(format!("source-slice-{name}-index-{}", std::process::id()));
+    fs::copy(&real, &index).unwrap();
+    let env = [ENV, &[("GIT_INDEX_FILE", index.to_str().unwrap())]].concat();
+    git(&repo, &["add", "-u"], None, &env).unwrap();
+    let tree = text(git(&repo, &["write-tree"], None, &env).unwrap()).unwrap();
+    let commit = text(git(&repo, &["commit-tree", "--no-gpg-sign", "-m", "working tree", &tree], None, &env).unwrap()).unwrap();
+    fs::remove_file(&index).unwrap();
+    let source = Source::load(&repo, &commit).unwrap();
+    Some((repo, source, slices))
+}
+
+/// The root packages `slices.json` gives `app`.
+fn slice_roots(slices: &str, app: &str) -> Vec<String> {
+    let rest = slices.split_once(&format!("\"{app}\"")).unwrap_or_else(|| panic!("slices.json has no {app}")).1;
+    let list = rest.split_once('[').unwrap().1.split_once(']').unwrap().0;
+    list.split('"').skip(1).step_by(2).map(str::to_owned).collect()
+}
+
+fn slice_files(repo: &Path, commit: &str) -> Vec<String> {
+    text(git(repo, &["ls-tree", "-r", "--name-only", commit], None, &[]).unwrap()).unwrap().lines().map(str::to_owned).collect()
+}
+
+/// Town's licensed slice is its crates under `town/` and the web files its core embeds: nothing
+/// of another commercial product ships with it, and nothing it references is left behind.
+#[test]
+fn town_slice_closure_is_strictly_town_and_web() {
+    let Some((repo, source, slices)) = commercial_checkout("town") else { return };
+    let roots = slice_roots(&slices, "town");
+    assert_eq!(roots, ["makepad-town"]);
+    let slice = source.slice(&repo, "town", &roots, &[]).unwrap();
+    assert_eq!(
+        slice.crates,
+        [
+            ("makepad-town".to_owned(), "town/app".to_owned()),
+            ("makepad-town-core".to_owned(), "town/core".to_owned()),
+            ("makepad-town-ui".to_owned(), "town/ui".to_owned()),
+            ("makepad-town-wasm-pack".to_owned(), "town/wasm_pack".to_owned()),
+        ]
+    );
+    let files = slice_files(&repo, &slice.commit);
+    let own = ["town/app/", "town/core/", "town/ui/", "town/wasm_pack/", "town/web/"];
+    for dir in own {
+        assert!(files.iter().any(|f| f.starts_with(dir)), "the slice has nothing of {dir}");
+    }
+    for other in ["scope/", "stage/", "sandbox/", "runner/", "intake/", "engine/", "libs/effects/"] {
+        let leaked: Vec<&String> = files.iter().filter(|f| f.starts_with(other)).collect();
+        assert!(leaked.is_empty(), "files of {other} in Town's slice: {leaked:?}");
+    }
+    let outside: Vec<&String> = files.iter().filter(|f| !own.iter().any(|dir| f.starts_with(dir)) && *f != "Cargo.toml" && *f != "src/lib.rs").collect();
+    assert!(outside.is_empty(), "besides the generated members package, only Town's crates and web files ship: {outside:?}");
+    let findings = source.lint(&repo, &roots, &[]).unwrap();
+    assert!(findings.is_empty(), "references the slice does not ship:\n{}", findings.iter().map(|f| f.to_string()).collect::<Vec<_>>().join("\n"));
+}
+
+/// No other product's slice carries a file of Town: Scope's has none under `town/`.
+#[test]
+fn scope_slice_never_includes_town() {
+    let Some((repo, source, slices)) = commercial_checkout("scope") else { return };
+    let roots = slice_roots(&slices, "scope");
+    assert_eq!(roots, ["makepad-scope"]);
+    let slice = source.slice(&repo, "scope", &roots, &[]).unwrap();
+    assert!(slice.crates.iter().chain(&slice.placeholders).all(|(name, dir)| !name.contains("town") && !under(dir, "town")), "{:?}", slice.crates);
+    let files = slice_files(&repo, &slice.commit);
+    assert!(files.iter().any(|f| f.starts_with("scope/")), "Scope's own files are there");
+    let town: Vec<&String> = files.iter().filter(|f| f.starts_with("town/")).collect();
+    assert!(town.is_empty(), "files of Town in Scope's slice: {town:?}");
+}

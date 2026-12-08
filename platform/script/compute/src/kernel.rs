@@ -241,13 +241,13 @@ pub struct KernelBody {
     /// What each element counts by itself; its loops count at run time
     /// (ctx `K_WORK`).
     element_work: u64,
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(all(feature = "native-jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
     native: Option<crate::native::Code>,
     /// Vector code and its lanes, 4 or 8 elements per iteration (element-local kernels only).
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(all(feature = "native-jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
     vector: Option<(crate::native::Code, u32)>,
     /// The eight-lane code a four-lane install moves to once hot ([`Wide`]).
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(all(feature = "native-jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
     wide: Wide,
     /// Admission's worst-case element estimate, computed on first admit
     /// (the job path stays allocation-free).
@@ -446,22 +446,21 @@ fn install_lowered(lowered: kl::KernelLowered, source: &str, #[cfg(not(target_ar
     }
     let shared = initial_shared(&lowered, ctx_words)?;
     let flat = lowered.flat;
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(all(feature = "native-jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
     let native = if backend == Backend::Native {
         let writable = lowered.buffers.iter().enumerate().fold(0u64, |m, (k, b)| if b.access != Access::Read && k < 64 { m | 1 << k } else { m });
         crate::native::compile_with(&flat, writable)
     } else {
         None
     };
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(all(feature = "native-jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
     let (install, upgrade) = crate::native_vec::install_lanes();
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(all(feature = "native-jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
     let vector = if native.is_some() && lowered.parallel_safe { crate::native_vec::compile_at(&flat, install) } else { None };
     // four-lane code at install on an eight-lane host: eight lanes once hot (not when the frame
     // is too large for eight)
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(all(feature = "native-jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
     let upgrade = upgrade && vector.as_ref().is_some_and(|v| v.1 == 4) && flat.frame_words <= crate::native_vec::MAX_FRAME_WORDS_X8;
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let _ = backend;
     let live_values: Box<[AtomicU32]> = lowered.live.iter().map(|p| AtomicU32::new(lowered.params[p.param as usize].default.to_bits())).collect();
     let live_param: Box<[u32]> = lowered.live.iter().map(|p| p.param).collect();
@@ -471,10 +470,12 @@ fn install_lowered(lowered: kl::KernelLowered, source: &str, #[cfg(not(target_ar
     // Kernel hands them out only for the length of a borrow of itself.
     let param_views: Box<[ParamInfoView<'static>]> = params.iter().map(|p| ParamInfoView { name: unsafe { forever(p.name.as_str()) }, default: p.default, min: p.min, max: p.max }).collect();
     let buffer_views: Box<[BufferInfoView<'static>]> = buffers.iter().map(|b| BufferInfoView { name: unsafe { forever(b.name.as_str()) }, access: b.access, stride: b.stride }).collect();
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    let simd = vector.is_some();
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    let simd = false;
+    #[allow(unused_mut)]
+    let mut simd = false;
+    #[cfg(all(feature = "native-jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        simd |= vector.is_some();
+    }
     let cells = Box::new(KernelCells { speed: AtomicU32::new(0), simd: AtomicU8::new(simd as u8) });
     let kernel = Arc::new_cyclic(|body| {
         let head = Kernel {
@@ -503,11 +504,11 @@ fn install_lowered(lowered: kl::KernelLowered, source: &str, #[cfg(not(target_ar
             program: lowered.program,
             flat,
             element_work: lowered.element_work,
-            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            #[cfg(all(feature = "native-jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
             native,
-            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            #[cfg(all(feature = "native-jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
             vector,
-            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            #[cfg(all(feature = "native-jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
             wide: Wide { code: std::sync::Arc::new(std::sync::OnceLock::new()), elements: std::sync::atomic::AtomicU64::new(if upgrade { 0 } else { u64::MAX }), compiling: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)) },
             admission: std::sync::OnceLock::new(),
             slice_ops: std::sync::OnceLock::new(),
@@ -829,7 +830,7 @@ impl KernelBody {
     }
 
     pub fn backend(&self) -> Backend {
-        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        #[cfg(all(feature = "native-jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
         if self.native.is_some() {
             return Backend::Native;
         }
@@ -845,26 +846,32 @@ impl KernelBody {
 
     /// Its eight-lane compile (the kernel went hot) is running now, on a thread of its own.
     pub fn wide_compiling(&self) -> bool {
-        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-        return self.wide.compiling.load(std::sync::atomic::Ordering::Acquire);
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        #[cfg(all(feature = "native-jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            return self.wide.compiling.load(std::sync::atomic::Ordering::Acquire);
+        }
+        #[allow(unreachable_code)]
         false
     }
 
     /// The lanes of the vector code that runs now (4 or 8; 0: none).
     pub fn vector_lanes(&self) -> u32 {
-        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-        return self.wide.code.get().or(self.vector.as_ref()).map_or(0, |c| c.1);
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        #[cfg(all(feature = "native-jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            return self.wide.code.get().or(self.vector.as_ref()).map_or(0, |c| c.1);
+        }
+        #[allow(unreachable_code)]
         0
     }
 
     /// The scalar and vector machine code as instruction words (for
     /// disassembly; empty where the kernel has none).
     pub fn code_words(&self) -> (&[u32], &[u32]) {
-        #[cfg(target_arch = "aarch64")]
-        return (self.native.as_ref().map_or(&[][..], |c| c.words()), self.vector.as_ref().map_or(&[][..], |c| c.0.words()));
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(all(feature = "native-jit", target_arch = "aarch64"))]
+        {
+            return (self.native.as_ref().map_or(&[][..], |c| c.words()), self.vector.as_ref().map_or(&[][..], |c| c.0.words()));
+        }
+        #[allow(unreachable_code)]
         (&[], &[])
     }
 
@@ -1010,7 +1017,7 @@ impl KernelBody {
         if mode != Mode::Interp && self.run_wasm(ctx, table, n, mode) {
             return;
         }
-        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        #[cfg(all(feature = "native-jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
         if let (Mode::Vector, Some((code, lanes)), Some(_)) = (mode, self.wide.code.get().or(self.vector.as_ref()), &self.native) {
             if n >= *lanes as usize {
                 self.wide.count(n, &self.flat);
@@ -1036,7 +1043,7 @@ impl KernelBody {
             }
         }
         let interp = mode == Mode::Interp;
-        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        #[cfg(all(feature = "native-jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
         if !interp {
             if let Some(code) = &self.native {
                 let mut state = [0u32; 1];
@@ -1355,7 +1362,7 @@ pub fn wasm_module_into(kernels: &[&Kernel], target: crate::wasm::Target, simd: 
 /// upgrade) and the eight-lane code once compiled. The kernel that passes
 /// [`crate::native_vec::HOT_ELEMENTS`] compiles it once, on a thread of its own; runs take it
 /// from then on (the same bits as the four-lane code).
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(all(feature = "native-jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 struct Wide {
     code: std::sync::Arc<std::sync::OnceLock<(crate::native::Code, u32)>>,
     elements: std::sync::atomic::AtomicU64,
@@ -1363,7 +1370,7 @@ struct Wide {
     compiling: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(all(feature = "native-jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 impl Wide {
     fn count(&self, n: usize, flat: &Program) {
         use std::sync::atomic::Ordering;

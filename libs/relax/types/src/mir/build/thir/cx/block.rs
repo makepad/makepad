@@ -57,7 +57,7 @@ impl Cx<'_> {
                 let super_ = row.is_super();
                 let pat_span = self.pat_span(pat);
                 let span = match init.get() {
-                    Some(init) => self.span(pat_span.lo, self.ast().expr(init).hi.max(pat_span.hi)),
+                    Some(init) => self.span(pat_span.lo, self.ast().expr_hi(init).max(pat_span.hi)),
                     None => pat_span,
                 };
                 let remainder_scope = self.node_scope_data(Node::Block(b.0), ScopeData::Remainder(index as u32), span)?;

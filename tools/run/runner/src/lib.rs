@@ -630,23 +630,41 @@ fn run(raw_args: Vec<Vec<u8>>, installation_start: bool) {
         Some(w) if !w.starts_with('-') && !help::COMMANDS.contains(&w) => std::process::exit(help::unknown(w)),
         _ => {}
     }
-    // `run <package>` in a checkout: the package's run-env (the program's values)
-    if args.get(1).map(String::as_str) == Some("run") {
-        if let (Some(pkg), Ok(cwd)) = (run_package(&args[2..]), std::env::current_dir()) {
-            if let Err(e) = apply_run_env(&cwd.display().to_string(), &pkg) {
-                eprintln!("{tool}: {e}", tool = relax_compiler::tool_name());
-                std::process::exit(2);
-            }
-        }
-    }
-    provided();
-    let sess = match relax_compiler::session_from_env(&args) {
+    // The provided crates register while the session is made (neither reads the other's).
+    // The main-thread run host first: `provided` registers it too, and the preflight below asks
+    // for it.
+    (host().run_host)();
+    let sess = std::thread::scope(|s| {
+        let prov = s.spawn(provided);
+        let sess = relax_compiler::session_from_env(&args);
+        prov.join().unwrap();
+        sess
+    });
+    let sess = match sess {
         Ok(s) => s,
         Err(e) => {
             eprintln!("{tool}: {e}", tool = relax_compiler::tool_name());
             std::process::exit(2);
         }
     };
+    // `run <package>` in a checkout: the package's run-env (the program's values; neither the
+    // session nor the unit graph reads them). The boot's unit graph, resolved once the provided
+    // crates are registered (feature unification reads them), names the package's folder.
+    if args.get(1).map(String::as_str) == Some("run") {
+        if let Some(pkg) = run_package(&args[2..]) {
+            let applied = match relax_compiler::run::preflight_hosted(&sess, &args[2..]) {
+                Some(dir) => apply_run_env_dir(&dir, &pkg),
+                None => match std::env::current_dir() {
+                    Ok(cwd) => apply_run_env(&cwd.display().to_string(), &pkg),
+                    Err(_) => Ok(()),
+                },
+            };
+            if let Err(e) = applied {
+                eprintln!("{tool}: {e}", tool = relax_compiler::tool_name());
+                std::process::exit(2);
+            }
+        }
+    }
     relax_compiler::cli_main(&sess);
 }
 
@@ -709,6 +727,11 @@ fn apply_run_env(workspace: &str, package: &str) -> Result<(), String> {
     // (manifest discovery does not evaluate target predicates)
     let discovery = std::sync::Arc::new(relax_compiler::Session::default());
     let Ok(dir) = relax_compiler::resolve::package_dir(&discovery, workspace, package) else { return Ok(()) };
+    apply_run_env_dir(&dir, package)
+}
+
+/// `apply_run_env` for the package whose manifest is in `dir`.
+fn apply_run_env_dir(dir: &str, package: &str) -> Result<(), String> {
     let manifest = format!("{dir}/Cargo.toml");
     let Ok(text) = relax_compiler::vfs::read_to_string(&manifest) else { return Ok(()) };
     let values = relax_compiler::resolve::run_env(&text).map_err(|e| format!("{manifest}: {e}"))?;

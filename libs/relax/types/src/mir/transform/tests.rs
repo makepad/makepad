@@ -4,7 +4,8 @@ use crate::types::AliasTyKind;
 use crate::types::{AliasTy};
 use super::*;
 use super::elaborate_drops::elaborate_drops;
-use super::elaborate_drop::{integer, project};
+use super::elaborate_drop::integer;
+use crate::mir::place_table::fixture::project;
 use crate::mir::shim::build_drop_shim;
 use crate::types::{TyKind};
 use std::collections::{HashMap, HashSet};
@@ -93,7 +94,7 @@ fn valid(p: &Provider, b: &Body) {
     assert!(validate::validate(b, &p.tcx).is_empty(), "{:?}\n{}", validate::validate(b, &p.tcx), pretty::print_body(&p.prog, &p.tcx, "test", b));
 }
 fn local(n: u32) -> Place { Place::local(Local(n)) }
-fn field(place: &Place, i: u32, ty: TyId) -> Place { project(place, PlaceElem::Field(FieldIdx(i), ty)) }
+fn field(place: &Place, i: u32, ty: TyId) -> Place { project(*place, PlaceElem::Field(FieldIdx(i), ty)) }
 fn stmt(lhs: Place, value: Rvalue) -> Statement { Statement { source_info: SourceInfo::default(), kind: StatementKind::Assign(lhs, value) } }
 fn block(statements: Vec<Statement>, kind: TerminatorKind) -> BasicBlockData {
     BasicBlockData { statements, is_cleanup: false, terminator: Some(Terminator { source_info: SourceInfo::default(), kind }) }
@@ -101,6 +102,7 @@ fn block(statements: Vec<Statement>, kind: TerminatorKind) -> BasicBlockData {
 fn body(p: &Provider, types: &[TyId], args: u32, blocks: Vec<BasicBlockData>) -> Body {
     let mut b = p.shim(p.tcx.tys.unit);
     b.phase = MirPhase::Built; b.source.kind = BodyKind::Fn; b.local_decls.clear(); b.arg_count = args; b.basic_blocks = blocks;
+    b.projs = crate::mir::place_table::fixture::projs();
     for (i, &ty) in types.iter().enumerate() {
         b.local_decls.push(LocalDecl { ty, source_info: SourceInfo::default(), mutability: Mutability::Mut,
             user_ty: Vec::new(), local_info: LocalInfo::Boring,
@@ -140,11 +142,11 @@ impl<'a> Walker<'a> {
         assert!(self.live_allocations.insert(inner.into()));
         self.memory.insert(format!("{name}.0"), Value::Ptr(Address::new(inner, meta)));
     }
-    fn address(&self, place: &Place, locals: &[Value], frame: usize) -> Address {
+    fn address(&self, projs: &ProjTable, place: &Place, locals: &[Value], frame: usize) -> Address {
         let mut addr = match &locals[place.local.0 as usize] {
             Value::Object(a) => a.clone(), _ => Address::new(&format!("f{frame}_{}", place.local.0), 0),
         };
-        for (i, elem) in place.projection.iter().enumerate() {
+        for (i, elem) in projs.elems(place.proj).iter().enumerate() {
             match elem {
                 PlaceElem::Deref => {
                     let value = if i == 0 { locals[place.local.0 as usize].clone() } else { self.read(&addr) };
@@ -174,10 +176,10 @@ impl<'a> Walker<'a> {
         addr
     }
     fn read(&self, addr: &Address) -> Value { self.memory.get(&addr.name).cloned().unwrap_or(Value::Object(addr.clone())) }
-    fn op(&self, op: &Operand, locals: &[Value], frame: usize) -> Value {
+    fn op(&self, projs: &ProjTable, op: &Operand, locals: &[Value], frame: usize) -> Value {
         match op {
             Operand::Copy(p) | Operand::Move(p) => {
-                if p.projection.is_empty() { locals[p.local.0 as usize].clone() } else { self.read(&self.address(p, locals, frame)) }
+                if p.proj.is_empty() { locals[p.local.0 as usize].clone() } else { self.read(&self.address(projs, p, locals, frame)) }
             }
             Operand::Constant(c) => match &c.const_ {
                 Const::Val(ConstValue::Scalar(Scalar::Int { bits, .. }), _) => Value::Int(*bits),
@@ -199,10 +201,10 @@ impl<'a> Walker<'a> {
             for s in &block.statements {
                 let StatementKind::Assign(dest, rv) = &s.kind else { continue; };
                 let value = match rv {
-                    Rvalue::Use(op) => self.op(op, &locals, frame),
-                    Rvalue::Ref(_, _, p) | Rvalue::RawPtr(_, p) => Value::Ptr(self.address(p, &locals, frame)),
+                    Rvalue::Use(op) => self.op(&b.projs, op, &locals, frame),
+                    Rvalue::Ref(_, _, p) | Rvalue::RawPtr(_, p) => Value::Ptr(self.address(&b.projs, p, &locals, frame)),
                     Rvalue::Cast(kind, op, _) => {
-                        let mut val = self.op(op, &locals, frame);
+                        let mut val = self.op(&b.projs, op, &locals, frame);
                         if matches!(kind, CastKind::PointerCoercion(PointerCoercion::Unsize, _)) {
                             let (Operand::Move(p) | Operand::Copy(p)) = op else { panic!() };
                             let t = p.ty(b, &self.p.tcx).unwrap().ty;
@@ -213,25 +215,25 @@ impl<'a> Walker<'a> {
                         val
                     }
                     Rvalue::UnaryOp(UnOp::PtrMetadata, op) => {
-                        let Value::Ptr(a) = self.op(op, &locals, frame) else { panic!() }; Value::Int(a.meta as u128)
+                        let Value::Ptr(a) = self.op(&b.projs, op, &locals, frame) else { panic!() }; Value::Int(a.meta as u128)
                     }
                     Rvalue::BinaryOp(op, operands) => {
-                        let Value::Int(a) = self.op(&operands.0, &locals, frame) else { panic!() };
-                        let Value::Int(c) = self.op(&operands.1, &locals, frame) else { panic!() };
+                        let Value::Int(a) = self.op(&b.projs, &operands.0, &locals, frame) else { panic!() };
+                        let Value::Int(c) = self.op(&b.projs, &operands.1, &locals, frame) else { panic!() };
                         Value::Int(match op { BinOp::Add => a + c, BinOp::Eq => (a == c) as u128, _ => panic!() })
                     }
                     Rvalue::Discriminant(p) => {
-                        let mut a = self.address(p, &locals, frame); a.name.push_str(".disc"); self.read(&a)
+                        let mut a = self.address(&b.projs, p, &locals, frame); a.name.push_str(".disc"); self.read(&a)
                     }
                     _ => panic!("unsupported walker rvalue {rv:?}"),
                 };
-                if dest.projection.is_empty() { locals[dest.local.0 as usize] = value; }
-                else { self.memory.insert(self.address(dest, &locals, frame).name, value); }
+                if dest.proj.is_empty() { locals[dest.local.0 as usize] = value; }
+                else { self.memory.insert(self.address(&b.projs, dest, &locals, frame).name, value); }
             }
             let (result, target, unwind) = match &block.terminator.as_ref().unwrap().kind {
                 TerminatorKind::Goto { target } => { bb = *target; continue; }
                 TerminatorKind::SwitchInt { discr, targets } => {
-                    let Value::Int(n) = self.op(discr, &locals, frame) else { panic!("uninitialized flag") };
+                    let Value::Int(n) = self.op(&b.projs, discr, &locals, frame) else { panic!("uninitialized flag") };
                     bb = targets.otherwise;
                     for (i, &v) in targets.values.iter().enumerate() { if v == n { bb = targets.targets[i]; break; } }
                     continue;
@@ -241,7 +243,7 @@ impl<'a> Walker<'a> {
                 TerminatorKind::UnwindTerminate(_) => return Exit::Abort,
                 TerminatorKind::Drop { place, target, unwind, .. } => {
                     let ty = place.ty(b, &self.p.tcx).unwrap().ty;
-                    let addr = self.address(place, &locals, frame);
+                    let addr = self.address(&b.projs, place, &locals, frame);
                     (self.drop_value(ty, addr), Some(*target), *unwind)
                 }
                 TerminatorKind::Call { func, args, target, unwind, destination, .. } => {
@@ -254,7 +256,7 @@ impl<'a> Walker<'a> {
                             locals[destination.local.0 as usize] = Value::Object(Address::new("produced", 0)); Exit::Return
                         }
                     } else {
-                        let Value::Ptr(addr) = self.op(&args[0], &locals, frame) else { panic!() };
+                        let Value::Ptr(addr) = self.op(&b.projs, &args[0], &locals, frame) else { panic!() };
                         if *def == self.p.def("glue") { self.drop_value(tys[0], addr) }
                         else {
                             // A Drop trait call, resolved by Self rather than impl parameter order.
@@ -373,7 +375,7 @@ fn owned_box_contents_then_deallocation_including_unwind() {
 fn moved_box_pointee_retains_exactly_one_deallocation() {
     let p = Provider::new(); let inner = p.adt("Pair", vec![]); let heap = p.adt("Heap", vec![inner]);
     for whole in [false, true] {
-        let pointee = project(&local(1), PlaceElem::Deref);
+        let pointee = project(local(1), PlaceElem::Deref);
         let moved = if whole { pointee } else { field(&pointee, 0, p.d()) };
         let mut b = body(&p, &[p.tcx.tys.unit, heap, if whole { inner } else { p.d() }], 1, vec![
             block(vec![stmt(local(2), Rvalue::Use(Operand::Move(moved)))], drop(local(1), 1)),
@@ -516,7 +518,7 @@ fn call_return_flag_is_only_set_on_success_and_not_on_a_shared_edge() {
 #[test]
 fn untracked_index_replacement_is_unconditional() {
     let p = Provider::new(); let array = p.tcx.tys.intern(TyKind::Array(p.d(), p.tcx.tys.const_usize(3)));
-    let place = project(&local(1), PlaceElem::Index(Local(2)));
+    let place = project(local(1), PlaceElem::Index(Local(2)));
     let mut b = body(&p, &[p.tcx.tys.unit, array, p.tcx.tys.usize_], 2, vec![
         block(vec![], TerminatorKind::Drop { place, target: BasicBlock(1), unwind: UnwindAction::Continue, replace: true }),
         block(vec![], TerminatorKind::Return),
@@ -530,7 +532,7 @@ fn untracked_index_replacement_is_unconditional() {
 #[test]
 fn partially_moved_array_uses_reference_partition_order_and_cleanup() {
     let p = Provider::new(); let array = p.tcx.tys.intern(TyKind::Array(p.d(), p.tcx.tys.const_usize(5)));
-    let moved = project(&local(1), PlaceElem::ConstantIndex { offset: 2, min_length: 5, from_end: false });
+    let moved = project(local(1), PlaceElem::ConstantIndex { offset: 2, min_length: 5, from_end: false });
     let mut b = body(&p, &[p.tcx.tys.unit, array, p.d()], 1, vec![
         block(vec![stmt(local(2), Rvalue::Use(Operand::Move(moved)))], drop(local(1), 1)),
         block(vec![], TerminatorKind::Return),
@@ -548,7 +550,7 @@ fn partially_moved_array_uses_reference_partition_order_and_cleanup() {
 #[test]
 fn enum_body_partial_move_and_untracked_variant_fallback() {
     let p = Provider::new(); let ty = p.adt("Choice", vec![]);
-    let variant = project(&local(1), PlaceElem::Downcast(None, VariantIdx(0)));
+    let variant = project(local(1), PlaceElem::Downcast(None, VariantIdx(0)));
     let mut b = body(&p, &[p.tcx.tys.unit, ty, p.tcx.tys.u8_, p.d()], 1, vec![
         block(vec![stmt(local(2), Rvalue::Discriminant(local(1)))], TerminatorKind::SwitchInt {
             discr: Operand::Copy(local(2)), targets: SwitchTargets { values: vec![253], targets: vec![BasicBlock(1)], otherwise: BasicBlock(2) } }),
@@ -603,7 +605,7 @@ fn conditional_owned_box_partial_move_preserves_master_flag() {
     let mut b = body(&p, &[p.tcx.tys.unit, heap, p.tcx.tys.bool_, heap, p.d()], 2, vec![
         block(vec![], branch(Operand::Copy(local(2)), 1, 2)),
         block(vec![stmt(local(3), Rvalue::Use(Operand::Move(local(1))))], go(3)),
-        block(vec![stmt(local(4), Rvalue::Use(Operand::Move(field(&project(&local(1), PlaceElem::Deref), 0, p.d()))))], go(3)),
+        block(vec![stmt(local(4), Rvalue::Use(Operand::Move(field(&project(local(1), PlaceElem::Deref), 0, p.d()))))], go(3)),
         block(vec![], drop(local(1), 4)), block(vec![], TerminatorKind::Return),
     ]);
     elaborate(&p, &mut b);

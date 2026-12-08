@@ -9,19 +9,30 @@ use super::*;
 pub(super) fn const_code_using(u: &Unit, d: DefId, gone: &[u32], names: &[&[u8]], visible: &[bool], changes: &[Change]) -> Option<String> {
     use crate::def_collector::NodeId;
     let prog = &u.prog;
+    // the skeleton's definitions, then the constants of the lazily parsed bodies (body-local): of
+    // the bodies opened, and of those whose text names a field (opened here)
+    let mut lazy = Vec::new();
     for i in 0..prog.defs.len() {
-        let c = DefId(i as u32);
+        let owner = DefId(i as u32);
+        if !prog.fn_is_lazy(owner) || !visible.get(prog.def(owner).krate as usize).copied().unwrap_or(true) { continue; }
+        if prog.body_defs.get(owner).is_none() && !lazy_item_mentions(prog, owner, names) { continue; }
+        let Ok(b) = relax_front::def_collector::ensure_body_defs(prog, owner) else { continue };
+        lazy.extend(b.defs.iter().enumerate().filter(|(_, d)| d.kind == DefKind::AnonConst).map(|(k, _)| DefId::body_local(owner, k as u16)));
+    }
+    for c in (0..prog.defs.len()).map(|i| DefId(i as u32)).chain(lazy) {
         let def = prog.def(c);
         if !visible.get(def.krate as usize).copied().unwrap_or(true) {
             continue;
         }
         let konst_fn = matches!(def.kind, DefKind::Fn | DefKind::AssocFn) && matches!(prog.files[def.file as usize].ast.item(def.item).kind, crate::ast::ItemKind::Fn(sig, _, _) if prog.files[def.file as usize].ast.fn_sig(sig).konst);
         let text_names = match def.kind {
-            DefKind::AnonConst => match prog.def_id_to_node_id.get(&c) {
-                Some(&(file, NodeId::AnonConst(e) | NodeId::InlineConst(e))) => {
+            DefKind::AnonConst => match prog.def_node(c) {
+                Some((file, NodeId::AnonConst(e) | NodeId::InlineConst(e))) => {
                     let pf = &prog.files[file as usize];
                     let x = pf.ast.expr(e);
-                    toks(pf, x.lo, x.hi, &[]).iter().any(|t| names.contains(t))
+                    // (a lazily parsed body's constant: its text may lie inside one skeleton token)
+                    if c.is_body_local() { raw_span_mentions(pf, x.lo, pf.ast.expr_hi(e), names) }
+                    else { toks(pf, x.lo, pf.ast.expr_hi(e), &[]).iter().any(|t| names.contains(t)) }
                 }
                 _ => true,
             },
@@ -89,7 +100,7 @@ pub(super) fn layout_edit(u: &Unit, d: DefId, fresh: &crate::tcx::AdtT, running_
 /// field keeps its type and place, a field whose name changed being a rename (its old name gone,
 /// its new one new). (Names of tuple fields are their positions.)
 pub(super) fn struct_change(u: &Unit, old: &crate::tcx::AdtT, fresh: &crate::tcx::AdtT) -> Option<String> {
-    let repr = |a: &crate::tcx::AdtT| (a.is_union, a.repr_c, a.repr_int, a.repr_align, a.repr_packed, a.valid_start, a.valid_end, a.no_niche, a.flags);
+    let repr = |a: &crate::tcx::AdtT| (a.is_union, a.repr_c, a.repr_int, a.repr_align, a.repr_packed, a.valid_start(), a.valid_end(), a.no_niche, a.flags);
     if repr(old) != repr(fresh) {
         return Some("its repr changed".to_string());
     }
@@ -219,7 +230,7 @@ pub(super) fn enum_place(u: &mut Unit, d: DefId, old: &crate::tcx::AdtT, fresh: 
         Ok(at) if running.len() == old.variants.len() && after.len() == fresh.variants.len() => at,
         _ => return Err(restart("the tags its running values hold are not known")),
     };
-    let old_tags: Vec<u128> = old.tag_pin.as_ref().map_or_else(|| running.to_vec(), |p| p.tags.clone());
+    let old_tags: Vec<u128> = old.tag_pin().map_or_else(|| running.to_vec(), |p| p.tags.clone());
     let reach = enum_reach(u, d);
     trace_sub("enum_reach");
     let is_inst: Vec<bool> = reach.iter().map(|(t, _)| matches!(u.tcx.tys.kind(*t), crate::types::TyKind::Adt(a, _, _) if *a == d)).collect();
@@ -227,7 +238,7 @@ pub(super) fn enum_place(u: &mut Unit, d: DefId, old: &crate::tcx::AdtT, fresh: 
     let tagged = reach.iter().zip(&is_inst).any(|((_, l), &i)| i && l.enc == crate::layout::TagEnc::Direct);
     if tagged && !fresh.repr_c && fresh.repr_int.is_none() && fresh.n_generics == 0 {
         let ptr = u.tcx.tys.ptr_bytes;
-        let (bytes, signed) = match &old.tag_pin {
+        let (bytes, signed) = match old.tag_pin() {
             Some(p) => (p.bytes, p.signed),
             None => {
                 let v: Vec<i128> = running.iter().map(|&x| crate::tcx::Discr { val: x, ty: crate::program::Prim::Isize, bytes: ptr }.signed_value()).collect();
@@ -237,7 +248,7 @@ pub(super) fn enum_place(u: &mut Unit, d: DefId, old: &crate::tcx::AdtT, fresh: 
         for below in [false, true] {
             if let Some(tags) = pinned_tags(&old_tags, &at, fresh.variants.len(), bytes, signed, below, ptr) {
                 let mut c = fresh.clone();
-                c.tag_pin = Some(crate::tcx::TagPin { bytes, signed, tags });
+                c.set_tag_pin(Some(crate::tcx::TagPin { bytes, signed, tags }));
                 cands.push(c);
             }
         }
@@ -247,7 +258,7 @@ pub(super) fn enum_place(u: &mut Unit, d: DefId, old: &crate::tcx::AdtT, fresh: 
     let mut why: Option<String> = None;
     let mut taken = None;
     for c in cands {
-        let tags_now: Vec<u128> = c.tag_pin.as_ref().map_or_else(|| after.to_vec(), |p| p.tags.clone());
+        let tags_now: Vec<u128> = c.tag_pin().map_or_else(|| after.to_vec(), |p| p.tags.clone());
         u.tcx.adts.insert(d, c.clone());
         let Some(lays) = probe_layouts(u, &reach) else {
             why.get_or_insert_with(|| "a type holding it cannot be laid out again to check it (a coroutine's frame or a closure's captures are not known here)".to_string());
@@ -567,7 +578,7 @@ pub(super) fn ty_holds(u: &Unit, t: TyId, s: &[DefId], depth: u32) -> bool {
         Ref(_, x, _) | Ptr(_, x) | Slice(x) | Array(x, _) => ty_holds(u, x, s, depth + 1),
         Tuple(v) => any(v),
         FnPtr(ps, r, _, _) => any(ps) || ty_holds(u, r, s, depth + 1),
-        FnDef(d, args, _) => any(args) || u.tcx.fn_item_sig(&u.prog, d).is_some_and(|g| g.params.iter().chain([&g.ret]).any(|p| ty_holds(u, *p, s, depth + 1))),
+        FnDef(d, args, _) => any(args) || u.tcx.fn_item_sig(&u.prog, d).is_some_and(|g| g.params(&u.tcx.tys).iter().chain([&g.ret]).any(|p| ty_holds(u, *p, s, depth + 1))),
         // (a closure's `parent_args` is its owner fn as a FnDef: its generic arguments are the
         // closure's, its signature is not -- an owner returning the closure, `-> impl Fn`, leads
         // back to it, and the depth cap answered that cycle with a holder)
@@ -637,9 +648,9 @@ pub(super) fn moved_coroutine(u: &Unit, def: DefId, file: u32, expr: u32) -> Opt
     }
     // (the same bytes: the expression at the same offset from the item's start)
     let x = was.ast.expr(e);
-    let (lo, hi) = (x.lo - ia.lo + ib.lo, x.hi - ia.lo + ib.lo);
+    let (lo, hi) = (x.lo - ia.lo + ib.lo, was.ast.expr_hi(e) - ia.lo + ib.lo);
     (0..body.expr_ty.len()).map(|i| body.expr_at(i)).find(|&n| {
-        is.ast.has_expr(n) && { let y = is.ast.expr(n); y.lo == lo && y.hi == hi && std::mem::discriminant(&y.kind) == std::mem::discriminant(&x.kind) }
+        is.ast.has_expr(n) && { let y = is.ast.expr(n); y.lo == lo && is.ast.expr_hi(n) == hi && std::mem::discriminant(&y.kind()) == std::mem::discriminant(&x.kind()) }
     }).map(|n| (now, n.0))
 }
 
@@ -764,7 +775,7 @@ pub(super) fn stored_vtable_holds(u: &Unit, a: u64, s: &[DefId]) -> bool {
                     sl = *p;
                 }
                 FnKey::Sandbox(p) | FnKey::Plain(p) | FnKey::Ctfe(p) => sl = *p,
-                FnKey::Inst(f, args) => break args.iter().any(held) || !owner && u.tcx.fn_sig(&u.prog, *f).is_some_and(|g| g.params.first().is_some_and(held)),
+                FnKey::Inst(f, args) => break args.iter().any(held) || !owner && u.tcx.fn_sig(&u.prog, *f).is_some_and(|g| g.params(&u.tcx.tys).first().is_some_and(held)),
                 FnKey::Glue(k, t) => break *k != crate::jit::GLUE_UNNAMED && held(t),
                 FnKey::Shim(sh) => break sh.args.iter().any(held),
             }
@@ -796,7 +807,7 @@ pub(super) fn value_reads_layout(u: &Unit, c: DefId, s: &[DefId]) -> Option<DefI
 /// type.
 pub(super) fn body_holds(u: &Unit, f: DefId, s: &[DefId]) -> Option<TyId> {
     let held = |t: &TyId| ty_holds(u, *t, s, 0);
-    if let Some(t) = u.tcx.fn_sig(&u.prog, f).and_then(|g| g.params.iter().chain([&g.ret]).copied().find(held)) {
+    if let Some(t) = u.tcx.fn_sig(&u.prog, f).and_then(|g| g.params(&u.tcx.tys).iter().chain([&g.ret]).copied().find(held)) {
         return Some(t);
     }
     let body = u.tcx.typeck(&u.prog, f);
@@ -885,10 +896,10 @@ pub(super) fn enum_numbers_read(u: &Unit, d: DefId, versions: &[(crate::program:
         if imp == crate::program::NO_DEF || prog.def(imp).kind != DefKind::Impl || !relax_types::lint::is_automatically_derived(prog, imp) {
             return None;
         }
-        if !u.tcx.impl_self.get(&imp).is_some_and(|&t| is_it(t)) {
+        if !u.tcx.impl_self(&u.prog, imp).is_some_and(|t| is_it(t)) {
             return None;
         }
-        let tr = prog.syms.str(prog.def(*u.tcx.impl_trait.get(&imp)?).name);
+        let tr = prog.syms.str(prog.def(u.tcx.impl_trait(&u.prog, imp)?).name);
         Some(["PartialEq", "PartialOrd", "Ord", "Hash"].into_iter().find(|k| *k == tr).unwrap_or("other"))
     };
     // `at_it`: the instance's type arguments name the enum
@@ -909,7 +920,7 @@ pub(super) fn enum_numbers_read(u: &Unit, d: DefId, versions: &[(crate::program:
         let bpf = &prog.files[body.file as usize];
         (0..body.expr_ty.len()).any(|i| {
             let e = body.expr_at(i);
-            match bpf.ast.expr(e).kind {
+            match bpf.ast.expr(e).kind() {
                 crate::ast::ExprKind::Cast(x, _) => cast && body.has_expr(x) && is_it(body.ty(x)),
                 crate::ast::ExprKind::Call(callee, xs) if call => {
                     let named = matches!(body.res.get(&callee.0), Some(relax_types::typeck::Res::Def(c)) if matches!(prog.syms.str(prog.def(*c).name), "discriminant_value" | "discriminant"));
@@ -960,6 +971,23 @@ pub(super) fn enum_numbers_read(u: &Unit, d: DefId, versions: &[(crate::program:
         }
     }
     None
+}
+
+/// Whether the text `lo..hi` of `pf` has one of `names` as a word (raw bytes: a skeleton lex's
+/// lazily parsed body is one token, its identifiers unlexed; comments and strings count too).
+/// Text the file does not hold whole: yes.
+pub(super) fn raw_span_mentions(pf: &crate::parser::ParsedFile, lo: u32, hi: u32, names: &[&[u8]]) -> bool {
+    let bytes = pf.bytes(lo, hi);
+    if bytes.is_empty() && hi > lo { return true; }
+    bytes.split(|b| !(*b == b'_' || b.is_ascii_alphanumeric())).any(|w| !w.is_empty() && names.contains(&w))
+}
+
+/// item_mentions of a lazily parsed fn: by its raw text (its body may be one skeleton token).
+pub(super) fn lazy_item_mentions(prog: &crate::program::Program, d: DefId, names: &[&[u8]]) -> bool {
+    let def = prog.def(d);
+    let pf = &prog.files[def.file as usize];
+    let it = pf.ast.item(def.item);
+    raw_span_mentions(pf, it.lo, it.hi, names)
 }
 
 pub(super) fn item_mentions(prog: &crate::program::Program, d: DefId, names: &[&[u8]]) -> bool {

@@ -54,7 +54,7 @@ impl TypeFolder for ImplTraitInTraitFinder<'_> {
                         kind: PredicateKind::Clause(ClauseKind::Projection(crate::next_solver::ProjectionClause {
                             projection_term: AliasTerm::Ty(shifted), term: Term::Ty(default),
                         })),
-                        bound_vars: self.bound_vars.clone().into(),
+                        bound_vars: tys.mk_bound_vars(&self.bound_vars.clone()),
                     });
                     let args = self.tcx.complete_args(self.prog, def_id, tys.list(alias.args), alias.regions);
                     for bound in self.tcx.item_bounds(self.prog, def_id) {
@@ -75,7 +75,7 @@ pub(super) fn add_default_body_rpitit_clauses(prog: &Program, tcx: &Tcx, def: De
         bound_vars: vec![crate::next_solver::BoundVariableKind::Region(crate::types::BoundRegionKind::Anon); sig.bound_regions as usize],
         seen: Vec::new(), failed: false,
     };
-    for &ty in &sig.params { finder.fold_ty(&tcx.tys, ty, 0); }
+    for &ty in sig.params(&tcx.tys) { finder.fold_ty(&tcx.tys, ty, 0); }
     finder.fold_ty(&tcx.tys, sig.ret, 0);
     !finder.failed
 }
@@ -88,7 +88,7 @@ pub(crate) fn param_env(tcx: &Tcx, prog: &Program, def: DefId) -> ParamEnv {
     loop {
         let child = match prog.def(root).kind {
             DefKind::Closure => true,
-            DefKind::AnonConst => matches!(prog.def_id_to_node_id.get(&root),
+            DefKind::AnonConst => matches!(prog.def_node(root),
                 Some((_, relax_front::def_collector::NodeId::InlineConst(_)))),
             _ => false,
         };
@@ -100,8 +100,8 @@ pub(crate) fn param_env(tcx: &Tcx, prog: &Program, def: DefId) -> ParamEnv {
     let mut clauses = tcx.clauses_of(prog, def);
     if prog.def(def).kind == DefKind::AssocFn && prog.def(prog.def(def).parent).kind == DefKind::Trait {
         let d = prog.def(def);
-        let ast = &prog.files[d.file as usize].ast;
-        if matches!(ast.item(d.item).kind, crate::ast::ItemKind::Fn(_, body, _) if body.is_some()) || prog.fn_body(d.file, d.item).ok().flatten().is_some() {
+        // (a lazily parsed default body is not opened to answer)
+        if prog.fn_has_body(d.file, d.item) {
             if let Some(sig) = tcx.fn_sig(prog, def) {
                 if !add_default_body_rpitit_clauses(prog, tcx, def, &sig, &mut clauses) {
                     infcx.errors.report(infcx.cause, "invalid return-position impl Trait in default trait body".into());

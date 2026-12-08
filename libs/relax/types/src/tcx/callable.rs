@@ -32,7 +32,7 @@ impl Tcx {
 
     pub fn callable_signatures(&self, prog: &crate::program::Program, item: DefId) -> Vec<CallableSignature> {
         let Some(sig) = self.fn_item_sig(prog, item) else { return vec![]; };
-        sig.region_contract.callable_signatures.iter().filter_map(|bound| {
+        sig.region_contract().callable_signatures.iter().filter_map(|bound| {
             let mut bound = bound.clone();
             if self.async_callable_trait(bound.trait_def) {
                 let future = self.lang_items.get(LangItem::CallOnceFuture)?;
