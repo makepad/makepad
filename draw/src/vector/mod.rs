@@ -6,6 +6,8 @@ pub use makepad_svg::tessellate::*;
 
 pub(crate) mod bands;
 pub(crate) mod feather;
+pub mod gradient;
 pub use feather::FeatherSide;
+pub use gradient::*;
 mod triangulate;
 pub use triangulate::*;

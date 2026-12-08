@@ -97,6 +97,7 @@ pub const SCRIPT_MOD_STEPS: &[(&str, fn(&mut ScriptVm) -> ScriptValue)] = &[
     ("draw_cube", crate::shader::draw_cube::script_mod),
     ("glyph_coverage", makepad_script::glyph_coverage::script_mod),
     ("draw_glyph", crate::shader::draw_glyph::script_mod),
+    ("draw_text_platform", crate::shader::draw_text::platform_text_override::script_mod),
     ("draw_text", crate::shader::draw_text::script_mod),
     ("draw_rotated_text", crate::shader::draw_rotated_text::script_mod),
     ("draw_sploded_hairline", crate::shader::draw_sploded_hairline::script_mod),
