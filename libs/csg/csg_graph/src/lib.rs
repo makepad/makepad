@@ -60,11 +60,21 @@ pub enum Path3 {
     Helix { radius: f64, pitch: f64, turns: f64 },
 }
 
-/// One section of a loft: one outline, `at` along the plane's normal.
+/// Optional explicit 3D frame (`origin`, unit `u`, unit `v`) for a loft section in script
+/// space (Y up, Z front), enabling lofts across non-parallel 3D workplanes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoftFrame {
+    pub origin: P3,
+    pub u: P3,
+    pub v: P3,
+}
+
+/// One section of a loft: one outline, `at` along the plane's normal (or on its own 3D `frame`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct LoftSection {
     pub sketch: Sketch,
     pub at: f64,
+    pub frame: Option<LoftFrame>,
 }
 
 /// A planar ring with points in its (u, v) frame about `origin`, star-shaped about it
@@ -542,6 +552,12 @@ impl Graph {
                 for s in sections {
                     h.sketch(&s.sketch);
                     h.f(s.at);
+                    if let Some(fr) = &s.frame {
+                        h.u(1);
+                        h.p3(fr.origin);
+                        h.p3(fr.u);
+                        h.p3(fr.v);
+                    }
                 }
                 h.u(*plane as u64);
             }
