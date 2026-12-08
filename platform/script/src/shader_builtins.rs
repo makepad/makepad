@@ -1801,6 +1801,9 @@ pub fn type_table_builtin(
                 {
                     return t1;
                 }
+                if (t1 == vec2h_t || t1 == vec3h_t || t1 == vec4h_t) && t3 == f16_t {
+                    return t1;
+                }
             }
             script_err_type_mismatch!(trap, "shader builtin 'mix' requires matching float types for x,y and compatible alpha, got {}, {}, {}", fmt_ty(t1), fmt_ty(t2), fmt_ty(t3));
             return builtins.pod_void;

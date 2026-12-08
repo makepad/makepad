@@ -342,8 +342,11 @@ fn textures(cx: &TextCx, bindings: &[GlslTextureBinding], slots: &[TextureSlot],
     }
 }
 
-/// An integer varying's qualifier: GLSL requires it flat.
+/// A varying's interpolation qualifier: GLSL requires integers and `IrInterp::Flat` to be flat.
 fn flat(m: &IrModule, io: &IrEntryIo) -> &'static str {
+    if m.io_interp(io) == IrInterp::Flat {
+        return "flat ";
+    }
     match m.scalar_of(io.ty) {
         Some(IrScalar::I32 | IrScalar::U32) => "flat ",
         _ => "",

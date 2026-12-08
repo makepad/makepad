@@ -442,11 +442,20 @@ pub enum Builtin {
     Dot4U8,
     /// `atomic_add(buffer[i], v)`: returns the old value (u32 / i32).
     AtomicAdd,
+    /// `atomic_sub(buffer[i], v)`: returns the old value (u32 / i32).
+    AtomicSub,
     /// `atomic_min(buffer[i], v)` / `atomic_max(buffer[i], v)`: returns the old value (u32 / i32).
     AtomicMin,
     AtomicMax,
-    /// Write-only 2D storage image: image, uint2 coordinate, scalar/vec4 texel.
+    /// Bitwise / load / store atomics (u32 / i32).
+    AtomicAnd,
+    AtomicOr,
+    AtomicXor,
+    AtomicLoad,
+    AtomicStore,
+    /// Write-only / read-write 2D storage image operations.
     StorageTextureWrite,
+    StorageTextureRead,
     /// Compute-only operations; load/store's first argument is a place.
     CooperativeLoad,
     CooperativeStore,
@@ -512,7 +521,8 @@ impl Builtin {
             | F32ToBf16Rn | F32ToBf16Trunc | PackBf16x2 | UnpackBf16x2 | UnpackF8E4M3x2
             | PackF8E4M3x2 | UnpackF4E2M1x2 | PackF4E2M1x2 => true,
             Barrier | WorkgroupBarrier | SubgroupAdd | SubgroupMin | SubgroupMax | SubgroupShuffle | SubgroupShuffleXor
-            | SubgroupFirst | AtomicAdd | AtomicMin | AtomicMax | StorageTextureWrite | CooperativeLoad
+            | SubgroupFirst | AtomicAdd | AtomicSub | AtomicMin | AtomicMax | AtomicAnd | AtomicOr
+            | AtomicXor | AtomicLoad | AtomicStore | StorageTextureWrite | StorageTextureRead | CooperativeLoad
             | CooperativeStore | CooperativeMulAdd | CooperativeScale | SubgroupShuffleDown | SubgroupShuffleUp
             | SubgroupBallot | SubgroupAny | SubgroupAll | SubgroupBarrier | AtomicCas | AtomicExch
             | AsyncCopy16 | AsyncCopy8 | AsyncCommit | AsyncWait | AsyncWaitAll
@@ -527,8 +537,9 @@ impl Builtin {
     pub fn place_arg(self, i: usize) -> bool {
         use Builtin::*;
         match self {
-            AtomicAdd | AtomicCas | AtomicExch | AtomicMin | AtomicMax | CooperativeLoad
-            | CooperativeStore | StorageTextureWrite => i == 0,
+            AtomicAdd | AtomicSub | AtomicCas | AtomicExch | AtomicMin | AtomicMax
+            | AtomicAnd | AtomicOr | AtomicXor | AtomicLoad | AtomicStore | CooperativeLoad
+            | CooperativeStore | StorageTextureWrite | StorageTextureRead => i == 0,
             AsyncCopy16 | AsyncCopy8 => i < 2,
             _ => false,
         }
@@ -617,8 +628,15 @@ impl Builtin {
             id!(extract_bits) => Builtin::ExtractBits,
             id!(dot4_u8) => Builtin::Dot4U8,
             id!(atomic_add) => Builtin::AtomicAdd,
+            id!(atomic_sub) => Builtin::AtomicSub,
             id!(atomic_min) => Builtin::AtomicMin,
             id!(atomic_max) => Builtin::AtomicMax,
+            id!(atomic_and) => Builtin::AtomicAnd,
+            id!(atomic_or) => Builtin::AtomicOr,
+            id!(atomic_xor) => Builtin::AtomicXor,
+            id!(atomic_load) => Builtin::AtomicLoad,
+            id!(atomic_store) => Builtin::AtomicStore,
+            id!(storage_texture_read) => Builtin::StorageTextureRead,
             id!(coopmat_load) => Builtin::CooperativeLoad,
             id!(coopmat_store) => Builtin::CooperativeStore,
             id!(coopmat_mul_add) => Builtin::CooperativeMulAdd,
@@ -687,6 +705,8 @@ pub enum SampleKind {
     Implicit,
     /// Explicit lod in `lod`.
     Lod,
+    /// Implicit lod with an additive bias in `lod`.
+    Bias,
     /// Explicit gradients in `dx`, `dy`.
     Grad,
     /// A depth comparison at lod 0 against `reference`.
@@ -825,11 +845,22 @@ pub enum IrBuiltinIo {
     InstanceIndex,
     ViewIndex,
     FrontFacing,
+    PointSize,
+    PointCoord,
     FragDepth,
     /// FragDepth with the promise depth >= the rasterised depth (conservative).
     FragDepthGreater,
     /// FragDepth with the promise depth <= the rasterised depth (conservative).
     FragDepthLess,
+}
+
+#[relax_api(plain)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash)]
+pub enum IrInterp {
+    #[default]
+    Perspective,
+    Flat,
+    Linear,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -978,6 +1009,11 @@ pub struct IrModule {
     /// sqrt where the backend offers them), so a kernel can match a CPU
     /// reference bit for bit.
     pub precise: bool,
+    /// When true, Metal emits dynamic `sampler _s{i} [[sampler({i})]]` parameters
+    /// instead of `constexpr sampler _s{i}(...)` declarations.
+    pub dynamic_samplers: bool,
+    /// Per-varying location interpolation overrides (defaults to `IrInterp::Perspective`).
+    pub location_interp: HashMap<u32, IrInterp>,
 }
 
 pub const TY_VOID: TyId = 0;
@@ -1014,6 +1050,8 @@ impl IrModule {
             workgroup: [1, 1, 1],
             min_blocks_per_sm: 0,
             precise: false,
+            dynamic_samplers: false,
+            location_interp: HashMap::new(),
         };
         m.ty(IrTy::Void);
         m.ty(IrTy::Scalar(IrScalar::Bool));
@@ -1031,6 +1069,21 @@ impl IrModule {
         m.ty(IrTy::Scalar(IrScalar::I64));
         m.ty(IrTy::Scalar(IrScalar::U64));
         m
+    }
+
+    pub fn set_location_interp(&mut self, location: u32, interp: IrInterp) {
+        if interp == IrInterp::Perspective {
+            self.location_interp.remove(&location);
+        } else {
+            self.location_interp.insert(location, interp);
+        }
+    }
+
+    pub fn io_interp(&self, io: &IrEntryIo) -> IrInterp {
+        match io.binding {
+            IrIoBinding::Location(loc) => self.location_interp.get(&loc).copied().unwrap_or(IrInterp::Perspective),
+            IrIoBinding::Builtin(_) => IrInterp::Perspective,
+        }
     }
 
     pub fn ty(&mut self, ty: IrTy) -> TyId {

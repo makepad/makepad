@@ -99,4 +99,5 @@ hub.set_run_items([
     RunStudioRelease{name: "makepad-example-xr"}
     RunStudioRelease{name: "makepad-example-cad"}
     RunStudioRelease{name: "makepad-example-screen-span"}
+    RunStudioRelease{name: "makepad-app-makepados-installer"}
 ])

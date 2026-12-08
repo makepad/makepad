@@ -12,9 +12,14 @@ pub fn compute_text(m: &IrModule, entry: FuncId, layout: &ComputeLayout) -> Resu
     if metal {
         out.push_str("#include <metal_stdlib>\nusing namespace metal;\n");
         if layout.precise_math { out.push_str("#pragma clang fp contract(off)\n"); }
-        let mut declared = vec![false; m.structs.len()];
-        for binding in &layout.buffers {
-            metal_buffer_struct(&cx, m.globals[binding.global as usize].ty, &mut declared, &mut out);
+    }
+    let mut declared = vec![false; m.structs.len()];
+    for binding in &layout.buffers {
+        metal_buffer_struct(&cx, m.globals[binding.global as usize].ty, &mut declared, &mut out);
+    }
+    for (ti, t) in m.types.iter().enumerate() {
+        if matches!(t, IrTy::Struct(_)) {
+            metal_buffer_struct(&cx, ti as TyId, &mut declared, &mut out);
         }
     }
     let mut fields = String::from("    uint _mp_iter;\n");
@@ -58,24 +63,36 @@ pub fn compute_text(m: &IrModule, entry: FuncId, layout: &ComputeLayout) -> Resu
                     let stride = round_up(size, align);
                     let place = if m.lanes(*elem) == 1 { format!("{name}[off / {stride}u]") }
                         else { format!("{name}[off / {stride}u][(off % {stride}u) / 4u]") };
-                    for (prefix, intrinsic) in [("", "Add"), ("min_", "Min"), ("max_", "Max")] {
+                    for (prefix, intrinsic) in [("", "Add"), ("min_", "Min"), ("max_", "Max"), ("and_", "And"), ("or_", "Or"), ("xor_", "Xor"), ("exch_", "Exchange")] {
                         writeln!(out, "{ty} _mp_atomic_{prefix}{name}(uint off, {ty} value) {{ {ty} old; Interlocked{intrinsic}({place}, value, old); return old; }}").ok();
                     }
+                    writeln!(out, "{ty} _mp_atomic_sub_{name}(uint off, {ty} value) {{ {ty} old; InterlockedAdd({place}, ({ty})(0 - value), old); return old; }}").ok();
+                    writeln!(out, "{ty} _mp_atomic_load_{name}(uint off) {{ {ty} old; InterlockedOr({place}, ({ty})0, old); return old; }}").ok();
+                    writeln!(out, "void _mp_atomic_store_{name}(uint off, {ty} value) {{ {ty} old; InterlockedExchange({place}, value, old); }}").ok();
+                    writeln!(out, "{ty} _mp_atomic_cas_{name}(uint off, {ty} expected, {ty} desired) {{ {ty} old; InterlockedCompareExchange({place}, expected, desired, old); return old; }}").ok();
                 }
             }
         }
     }
+    let uses_storage_read = m.reachable(entry).into_iter().any(|fi| {
+        m.functions[fi as usize].exprs.iter().any(|e| matches!(e.kind, ExprKind::Builtin(Builtin::StorageTextureRead, _)))
+    });
     for tex in &layout.storage_textures {
         let name = cx.plain_global_name(tex.global);
-        let scalar = if tex.format.scalar() == IrScalar::U32 { "uint" } else { "float" };
+        let scalar = match tex.format.scalar() {
+            IrScalar::U32 => "uint",
+            IrScalar::I32 => "int",
+            _ => "float",
+        };
         if metal {
-            let decl = format!("texture2d<{scalar}, access::write> {name}");
+            let access = if uses_storage_read { "access::read_write" } else { "access::write" };
+            let decl = format!("texture2d<{scalar}, {access}> {name}");
             writeln!(fields, "    {decl};").ok();
             resources.push(format!("{decl} [[texture({})]]", tex.index));
             writeln!(fill, "    _mp.{name} = {name};").ok();
         } else {
-            let unorm = if matches!(tex.format, StorageTextureFormat::R8unorm | StorageTextureFormat::Rgba8unorm) { "unorm " } else { "" };
-            let lanes = if tex.format.channels() == 4 { "4" } else { "" };
+            let unorm = if matches!(tex.format, StorageTextureFormat::R8unorm | StorageTextureFormat::Rgba8unorm | StorageTextureFormat::Bgra8unorm) { "unorm " } else { "" };
+            let lanes = match tex.format.channels() { 4 => "4", 2 => "2", _ => "" };
             writeln!(out, "RWTexture2D<{unorm}{scalar}{lanes}> {name} : register(u{});", tex.index).ok();
         }
     }
@@ -94,9 +111,15 @@ pub fn compute_text(m: &IrModule, entry: FuncId, layout: &ComputeLayout) -> Resu
     }
     for (i, smp) in layout.samplers.iter().enumerate() {
         if metal {
-            let filter = if smp.filter == 0 { "nearest" } else { "linear" };
-            let address = match smp.address { 0 => "repeat", 1 => "clamp_to_edge", 2 => "clamp_to_zero", _ => "mirrored_repeat" };
-            writeln!(out, "constexpr sampler _s{i}(filter::{filter}, mip_filter::linear, address::{address}, coord::normalized);").ok();
+            if m.dynamic_samplers {
+                writeln!(fields, "    sampler _s{i};").ok();
+                resources.push(format!("sampler _s{i} [[sampler({i})]]"));
+                writeln!(fill, "    _mp._s{i} = _s{i};").ok();
+            } else {
+                let filter = if smp.filter == 0 { "nearest" } else { "linear" };
+                let address = match smp.address { 0 => "repeat", 1 => "clamp_to_edge", 2 => "clamp_to_zero", _ => "mirrored_repeat" };
+                writeln!(out, "constexpr sampler _s{i}(filter::{filter}, mip_filter::linear, address::{address}, coord::normalized);").ok();
+            }
         } else {
             writeln!(out, "SamplerState _s{i} : register(s{i});").ok();
         }
@@ -144,18 +167,33 @@ pub fn compute_text(m: &IrModule, entry: FuncId, layout: &ComputeLayout) -> Resu
     }
     out.push_str("uint _mp_extract_bits(uint x, uint off, uint count) { if (off >= 32u || count == 0u) return 0u; uint n = min(count, 32u - off); return (x >> off) & (0xffffffffu >> (32u - n)); }\n");
     out.push_str("uint _mp_dot4_u8(uint a, uint b) { return (a & 255u)*(b & 255u) + ((a >> 8u)&255u)*((b >> 8u)&255u) + ((a >> 16u)&255u)*((b >> 16u)&255u) + (a >> 24u)*(b >> 24u); }\n");
+    let mut fn_out = String::new();
     for f in callees_first(m, &[entry]) {
-        if f != entry { cx.function(f, &mut out); }
+        if f != entry { cx.function(f, &mut fn_out); }
     }
     if !metal {
-        writeln!(out, "[numthreads({}, {}, {})]", layout.workgroup[0], layout.workgroup[1], layout.workgroup[2]).ok();
+        writeln!(fn_out, "[numthreads({}, {}, {})]", layout.workgroup[0], layout.workgroup[1], layout.workgroup[2]).ok();
     }
-    writeln!(out, "{}void kernel_main({}) {{", if metal { "kernel " } else { "" }, resources.join(",\n    ")).ok();
-    if metal { out.push_str("    Mp _mp;\n    _mp._mp_iter = 0u;\n"); }
-    else { out.push_str("    _mp_iter = 0u;\n"); }
-    out.push_str(&fill);
-    cx.stmts(&m.functions[entry as usize], &m.functions[entry as usize].body, 1, &mut out);
-    out.push_str("}\n");
+    writeln!(fn_out, "{}void kernel_main({}) {{", if metal { "kernel " } else { "" }, resources.join(",\n    ")).ok();
+    if metal { fn_out.push_str("    Mp _mp;\n    _mp._mp_iter = 0u;\n"); }
+    else { fn_out.push_str("    _mp_iter = 0u;\n"); }
+    fn_out.push_str(&fill);
+    cx.stmts(&m.functions[entry as usize], &m.functions[entry as usize].body, 1, &mut fn_out);
+    fn_out.push_str("}\n");
+    if !metal {
+        for &s in &cx.hlsl_ctors {
+            let name = cx.struct_name(s);
+            let sty = m.types.iter().position(|t| *t == IrTy::Struct(s)).unwrap_or(0) as TyId;
+            let mut params = Vec::new();
+            let mut sets = String::new();
+            for (i, fd) in m.structs[s as usize].fields.iter().enumerate() {
+                params.push(cx.decl(fd.ty, &format!("p{i}")));
+                write!(sets, " r.{} = p{i};", cx.field_name(sty, i as u32)).ok();
+            }
+            writeln!(out, "{name} _mp_make_{name}({}) {{ {name} r;{sets} return r; }}", params.join(", ")).ok();
+        }
+    }
+    out.push_str(&fn_out);
     Ok(out)
 }
 
@@ -549,5 +587,12 @@ pub fn hlsl_buffer_declaration(cx: &TextCx, b: &ComputeBufferBinding, out: &mut 
             let lower = op.to_lowercase();
             writeln!(out, "{ty} _mp_atomic_{lower}_{name}(uint off, {ty} value) {{ {ty} old; {name}.Interlocked{op}(off, value, old); return old; }}").ok();
         }
+        writeln!(out, "{ty} _mp_atomic_sub_{name}(uint off, {ty} value) {{ uint old; {name}.InterlockedAdd(off, 0u - asuint(value), old); return {result}; }}").ok();
+        for (lower, op) in [("and", "And"), ("or", "Or"), ("xor", "Xor"), ("exch", "Exchange")] {
+            writeln!(out, "{ty} _mp_atomic_{lower}_{name}(uint off, {ty} value) {{ uint old; {name}.Interlocked{op}(off, asuint(value), old); return {result}; }}").ok();
+        }
+        writeln!(out, "{ty} _mp_atomic_load_{name}(uint off) {{ uint old; {name}.InterlockedOr(off, 0u, old); return {result}; }}").ok();
+        writeln!(out, "void _mp_atomic_store_{name}(uint off, {ty} value) {{ uint old; {name}.InterlockedExchange(off, asuint(value), old); }}").ok();
+        writeln!(out, "{ty} _mp_atomic_cas_{name}(uint off, {ty} expected, {ty} desired) {{ uint old; {name}.InterlockedCompareExchange(off, asuint(expected), asuint(desired), old); return {result}; }}").ok();
     }
 }

@@ -107,10 +107,17 @@ pub fn metal_draw(output: &ShaderOutput, types: &impl crate::shader_types::Shade
             has[kind] = true;
         }
     }
-    sampler_decls(output, &mut out);
+    if !ir.dynamic_samplers {
+        sampler_decls(output, &mut out);
+    }
 
     // The invocation's state.
     out.push_str("struct Mp {\n    uint _mp_iter;\n");
+    if ir.dynamic_samplers {
+        for idx in 0..output.samplers.len() {
+            writeln!(out, "    sampler _s{idx};").ok();
+        }
+    }
     for b in &info.storage_buffers {
         let IrTy::Array(elem, _) = ir.get(ir.globals[b.global as usize].ty) else { unreachable!() };
         writeln!(out, "    const device {} *{};", cx.ty_name(*elem), cx.plain_global_name(b.global)).ok();
@@ -186,7 +193,17 @@ pub fn metal_draw(output: &ShaderOutput, types: &impl crate::shader_types::Shade
             t += 1;
         }
     }
+    if ir.dynamic_samplers {
+        for idx in 0..output.samplers.len() {
+            write!(resources, ",\n    sampler _s{idx} [[sampler({idx})]]").ok();
+        }
+    }
     let mut fill = String::from("    Mp _mp;\n    _mp._mp_iter = 0u;\n");
+    if ir.dynamic_samplers {
+        for idx in 0..output.samplers.len() {
+            writeln!(fill, "    _mp._s{idx} = _s{idx};").ok();
+        }
+    }
     for b in &info.storage_buffers {
         let name = cx.plain_global_name(b.global);
         writeln!(fill, "    _mp.{name} = {name};").ok();
@@ -233,9 +250,18 @@ pub fn metal_draw(output: &ShaderOutput, types: &impl crate::shader_types::Shade
     for io in &ve.outputs {
         match io.binding {
             IrIoBinding::Builtin(IrBuiltinIo::Position) => writeln!(out, "    float4 {} [[position]];", io.name).ok(),
-            // The instance id: an integer varying is flat.
-            _ if io.ty == TY_U32 => writeln!(out, "    {} [[flat]];", cx.decl(io.ty, &io.name)).ok(),
-            _ => writeln!(out, "    {};", cx.decl(io.ty, &io.name)).ok(),
+            IrIoBinding::Builtin(IrBuiltinIo::PointSize) => writeln!(out, "    float {} [[point_size]];", io.name).ok(),
+            _ => {
+                let interp = ir.io_interp(io);
+                let is_int = matches!(ir.scalar_of(io.ty), Some(IrScalar::I32 | IrScalar::U32 | IrScalar::Bool));
+                let attr = match interp {
+                    IrInterp::Flat => " [[flat]]",
+                    IrInterp::Linear => " [[center_no_perspective]]",
+                    IrInterp::Perspective if is_int => " [[flat]]",
+                    IrInterp::Perspective => "",
+                };
+                writeln!(out, "    {}{};", cx.decl(io.ty, &io.name), attr).ok()
+            }
         };
     }
     out.push_str("};\n");
@@ -284,6 +310,17 @@ pub fn metal_draw(output: &ShaderOutput, types: &impl crate::shader_types::Shade
     }
     let ret_struct = if pick_out { "PickOut" } else { "FragmentOut" };
     write!(out, "fragment {} fragment_main(\n    VertexOut input [[stage_in]],\n    constant uint *_mp_geom [[buffer(0)]],\n    constant uint *_mp_inst [[buffer(1)]]", ret_struct).ok();
+    for io in &fe.inputs {
+        match io.binding {
+            IrIoBinding::Builtin(IrBuiltinIo::FrontFacing) => {
+                write!(out, ",\n    bool {} [[front_facing]]", io.name).ok();
+            }
+            IrIoBinding::Builtin(IrBuiltinIo::PointCoord) => {
+                write!(out, ",\n    float2 {} [[point_coord]]", io.name).ok();
+            }
+            _ => {}
+        }
+    }
     out.push_str(&resources);
     let ntex = output.io.iter().filter(|io| matches!(io.kind, ShaderIoKind::Texture(_))).count();
     if pick {

@@ -85,18 +85,51 @@ pub struct ComputeCompileOptions {
 #[relax_api(plain)]
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum StorageTextureFormat { R16f, R8unorm, R32f, R32uint, Rgba8unorm, Rgba16f }
+pub enum StorageTextureFormat {
+    R16f,
+    R8unorm,
+    R32f,
+    R32uint,
+    Rgba8unorm,
+    Rgba16f,
+    Rgba32f,
+    Rgba32uint,
+    Rgba32sint,
+    R32sint,
+    Rg32f,
+    Bgra8unorm,
+}
 
 impl StorageTextureFormat {
     pub fn channels(self) -> u32 {
-        match self { Self::Rgba8unorm | Self::Rgba16f => 4, _ => 1 }
+        match self {
+            Self::Rgba8unorm | Self::Bgra8unorm | Self::Rgba16f | Self::Rgba32f
+            | Self::Rgba32uint | Self::Rgba32sint => 4,
+            Self::Rg32f => 2,
+            Self::R16f | Self::R8unorm | Self::R32f | Self::R32uint | Self::R32sint => 1,
+        }
     }
     pub fn scalar(self) -> IrScalar {
-        if self == Self::R32uint { IrScalar::U32 } else { IrScalar::F32 }
+        match self {
+            Self::R32uint | Self::Rgba32uint => IrScalar::U32,
+            Self::R32sint | Self::Rgba32sint => IrScalar::I32,
+            _ => IrScalar::F32,
+        }
     }
     pub fn spirv_format(self) -> u32 {
-        match self { Self::Rgba16f => 2, Self::R32f => 3, Self::Rgba8unorm => 4,
-            Self::R16f => 9, Self::R8unorm => 15, Self::R32uint => 33 }
+        match self {
+            Self::Rgba32f => 1,
+            Self::Rgba16f => 2,
+            Self::R32f => 3,
+            Self::Rgba8unorm | Self::Bgra8unorm => 4,
+            Self::R16f => 9,
+            Self::Rg32f => 11,
+            Self::R8unorm => 15,
+            Self::Rgba32sint => 21,
+            Self::R32sint => 24,
+            Self::Rgba32uint => 30,
+            Self::R32uint => 33,
+        }
     }
 }
 

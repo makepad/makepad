@@ -406,7 +406,7 @@ impl<'a> TextCx<'a> {
 
     pub fn param_name(&self, f: &IrFunction, i: u32) -> String {
         let p = &f.params[i as usize];
-        if p.inout || p.name == id!(self) {
+        if p.name == id!(self) {
             return "_self".to_string();
         }
         format!("p_{}", lid(p.name))
@@ -722,6 +722,8 @@ impl<'a> TextCx<'a> {
                         IrIoBinding::Builtin(IrBuiltinIo::Position) => "gl_FragCoord".to_string(),
                         IrIoBinding::Builtin(IrBuiltinIo::InstanceIndex) => "uint(gl_InstanceID)".to_string(),
                         IrIoBinding::Builtin(IrBuiltinIo::VertexIndex) => "uint(gl_VertexID)".to_string(),
+                        IrIoBinding::Builtin(IrBuiltinIo::FrontFacing) => "gl_FrontFacing".to_string(),
+                        IrIoBinding::Builtin(IrBuiltinIo::PointCoord) => "gl_PointCoord".to_string(),
                         _ => io.name.clone(),
                     }
                 } else {
@@ -732,7 +734,12 @@ impl<'a> TextCx<'a> {
                 let entry = f.entry.as_ref().unwrap();
                 let io = &entry.outputs[*i as usize];
                 if glsl {
-                    io.name.clone()
+                    match io.binding {
+                        IrIoBinding::Builtin(IrBuiltinIo::Position) => "gl_Position".to_string(),
+                        IrIoBinding::Builtin(IrBuiltinIo::PointSize) => "gl_PointSize".to_string(),
+                        IrIoBinding::Builtin(IrBuiltinIo::FragDepth | IrBuiltinIo::FragDepthGreater | IrBuiltinIo::FragDepthLess) => "gl_FragDepth".to_string(),
+                        _ => io.name.clone(),
+                    }
                 } else {
                     format!("out_data.{}", io.name)
                 }
@@ -1032,6 +1039,10 @@ impl<'a> TextCx<'a> {
                     format!("textureSampleLevel({}, {}, {}, {})", t, smp, coord, lod)
                 }
             }
+            SampleKind::Bias => {
+                let bias = self.expr(f, s.lod);
+                format!("textureSampleBias({}, {}, {}, {})", t, smp, coord, bias)
+            }
             SampleKind::Video => format!("textureSampleLevel({}, {}, {}, 0.0)", t, smp, coord),
             SampleKind::Grad => {
                 let dx = self.expr(f, s.dx);
@@ -1072,6 +1083,10 @@ impl<'a> TextCx<'a> {
                 let dx = self.expr(f, s.dx);
                 let dy = self.expr(f, s.dy);
                 format!("textureGrad({}, {}, {}, {})", t, c, dx, dy)
+            }
+            SampleKind::Bias => {
+                let bias = self.expr(f, s.lod);
+                format!("texture({}, {}, {})", t, c, bias)
             }
             SampleKind::Video => {
                 if self.glsl_oes_video {
@@ -1176,6 +1191,10 @@ impl<'a> TextCx<'a> {
                     SampleKind::Lod => {
                         let l = self.expr(f, smp.lod);
                         format!("{}.SampleLevel(_s{}, {}, {})", t, smp.sampler, c, l)
+                    }
+                    SampleKind::Bias => {
+                        let b = self.expr(f, smp.lod);
+                        format!("{}.SampleBias(_s{}, {}, {})", t, smp.sampler, c, b)
                     }
                     // D3D11 samples level 0 (no implicit derivatives), as
                     // the platform's textures have one level.
@@ -1502,23 +1521,41 @@ impl<'a> TextCx<'a> {
                 let arrayed = matches!(smp.tex_type, TextureType::Texture2dArray | TextureType::TextureDepthArray | TextureType::Texture1dArray);
                 let coord = if arrayed { format!("({}).xy, uint(({}).z + 0.5)", c, c) } else { c.clone() };
                 let depth = matches!(smp.tex_type, TextureType::TextureDepth | TextureType::TextureDepthArray);
+                let smp_ref = if self.m.dynamic_samplers {
+                    format!("_mp._s{}", smp.sampler)
+                } else {
+                    format!("_s{}", smp.sampler)
+                };
                 let r = match smp.kind {
                     SampleKind::CompareLevel0 => {
                         let r = self.expr(f, smp.reference);
-                        return Some(format!("{}.sample_compare(_s{}, {}, {})", t, smp.sampler, coord, r));
+                        return Some(format!("{}.sample_compare({}, {}, {})", t, smp_ref, coord, r));
                     }
                     SampleKind::Grad => {
                         let dx = self.expr(f, smp.dx);
                         let dy = self.expr(f, smp.dy);
-                        format!("{}.sample(_s{}, {}, gradient2d({}, {}))", t, smp.sampler, coord, dx, dy)
+                        let grad_fn = match smp.tex_type {
+                            TextureType::TextureCube | TextureType::TextureCubeArray => "gradientcube",
+                            TextureType::Texture3d | TextureType::Texture3dArray => "gradient3d",
+                            _ => "gradient2d",
+                        };
+                        format!("{}.sample({}, {}, {}({}, {}))", t, smp_ref, coord, grad_fn, dx, dy)
                     }
                     SampleKind::Lod => {
                         let l = self.expr(f, smp.lod);
-                        format!("{}.sample(_s{}, {}, level({}))", t, smp.sampler, coord, l)
+                        format!("{}.sample({}, {}, level({}))", t, smp_ref, coord, l)
+                    }
+                    SampleKind::Bias => {
+                        let b = self.expr(f, smp.lod);
+                        if self.compute.is_some() {
+                            format!("{}.sample({}, {}, level(0.0))", t, smp_ref, coord)
+                        } else {
+                            format!("{}.sample({}, {}, bias({}))", t, smp_ref, coord, b)
+                        }
                     }
                     // a kernel has no derivatives: an implicit sample reads the top level
-                    SampleKind::Implicit | SampleKind::Video if self.compute.is_some() => format!("{}.sample(_s{}, {}, level(0.0))", t, smp.sampler, coord),
-                    SampleKind::Implicit | SampleKind::Video => format!("{}.sample(_s{}, {})", t, smp.sampler, coord),
+                    SampleKind::Implicit | SampleKind::Video if self.compute.is_some() => format!("{}.sample({}, {}, level(0.0))", t, smp_ref, coord),
+                    SampleKind::Implicit | SampleKind::Video => format!("{}.sample({}, {})", t, smp_ref, coord),
                 };
                 // The pick variant: a 2D texture's sample also reads its twin.
                 let r = match (&f.exprs[smp.tex as usize].kind, smp.tex_type) {
@@ -1580,7 +1617,10 @@ impl<'a> TextCx<'a> {
                 let io = &entry.inputs[*i as usize];
                 match entry.stage {
                     IrStage::Vertex | IrStage::Compute => io.name.clone(),
-                    IrStage::Fragment => format!("input.{}", io.name),
+                    IrStage::Fragment => match io.binding {
+                        IrIoBinding::Builtin(IrBuiltinIo::FrontFacing | IrBuiltinIo::PointCoord) => io.name.clone(),
+                        _ => format!("input.{}", io.name),
+                    },
                 }
             }
             ExprKind::EntryOut(i) => {
@@ -2090,6 +2130,14 @@ impl<'a> TextCx<'a> {
             }
             return Some(format!("{tex}[{coord}] = {value}"));
         }
+        if op == Builtin::StorageTextureRead {
+            let tex = self.expr(f, args[0]);
+            let coord = self.expr(f, args[1]);
+            if metal {
+                return Some(format!("{tex}.read(uint2({coord}))"));
+            }
+            return Some(format!("{tex}[{coord}]"));
+        }
         let field = match op {
             Builtin::GlobalId => Some("global_id"), Builtin::LocalId => Some("local_id"),
             Builtin::GroupId => Some("group_id"), Builtin::GroupCount => Some("group_count"),
@@ -2112,28 +2160,55 @@ impl<'a> TextCx<'a> {
             return Some(if metal { "threadgroup_barrier(mem_flags::mem_threadgroup)" }
                 else { "GroupMemoryBarrierWithGroupSync()" }.into());
         }
-        if matches!(op, Builtin::AtomicAdd | Builtin::AtomicMin | Builtin::AtomicMax | Builtin::AtomicCas | Builtin::AtomicExch) {
-            let value = self.expr(f, args[1]);
+        if matches!(
+            op,
+            Builtin::AtomicAdd | Builtin::AtomicSub | Builtin::AtomicMin | Builtin::AtomicMax
+            | Builtin::AtomicAnd | Builtin::AtomicOr | Builtin::AtomicXor
+            | Builtin::AtomicLoad | Builtin::AtomicStore | Builtin::AtomicCas | Builtin::AtomicExch
+        ) {
             let (g, off) = self.memory_place(f, args[0], true).expect("atomic memory place");
-            let name = match op { Builtin::AtomicMin => "min", Builtin::AtomicMax => "max", _ => "add" };
+            let elem_ty = if op == Builtin::AtomicStore { f.ty_of(args[1]) } else { ty };
             if metal {
                 let workgroup = self.m.globals[g as usize].kind == IrGlobalKind::Io(IrIo::Workgroup);
                 let space = if workgroup { "threadgroup" } else { "device" };
                 let buffer = self.global_name(g);
-                if op == Builtin::AtomicAdd && ty == TY_F32 && workgroup {
+                if op == Builtin::AtomicAdd && elem_ty == TY_F32 && workgroup {
+                    let value = self.expr(f, args[1]);
                     let ptr = format!("(reinterpret_cast<threadgroup atomic_uint*>({buffer}) + (({off}) / 4u))");
                     return Some(format!("_mp_atomic_add_f32_tg({ptr}, {value})"));
                 }
-                let scalar = self.ty_name(ty);
+                let scalar = self.ty_name(elem_ty);
                 let ptr = format!("(reinterpret_cast<{space} atomic_{scalar}*>({buffer}) + (({off}) / 4u))");
                 return Some(match op {
-                    Builtin::AtomicCas => format!("_mp_atomic_cas({ptr}, {value}, {})", self.expr(f, args[2])),
-                    Builtin::AtomicExch => format!("atomic_exchange_explicit({ptr}, {value}, memory_order_relaxed)"),
-                    _ => format!("atomic_fetch_{name}_explicit({ptr}, {value}, memory_order_relaxed)"),
+                    Builtin::AtomicLoad => format!("atomic_load_explicit({ptr}, memory_order_relaxed)"),
+                    Builtin::AtomicStore => format!("atomic_store_explicit({ptr}, {}, memory_order_relaxed)", self.expr(f, args[1])),
+                    Builtin::AtomicCas => format!("_mp_atomic_cas({ptr}, {}, {})", self.expr(f, args[1]), self.expr(f, args[2])),
+                    Builtin::AtomicExch => format!("atomic_exchange_explicit({ptr}, {}, memory_order_relaxed)", self.expr(f, args[1])),
+                    Builtin::AtomicAdd => format!("atomic_fetch_add_explicit({ptr}, {}, memory_order_relaxed)", self.expr(f, args[1])),
+                    Builtin::AtomicSub => format!("atomic_fetch_sub_explicit({ptr}, {}, memory_order_relaxed)", self.expr(f, args[1])),
+                    Builtin::AtomicMin => format!("atomic_fetch_min_explicit({ptr}, {}, memory_order_relaxed)", self.expr(f, args[1])),
+                    Builtin::AtomicMax => format!("atomic_fetch_max_explicit({ptr}, {}, memory_order_relaxed)", self.expr(f, args[1])),
+                    Builtin::AtomicAnd => format!("atomic_fetch_and_explicit({ptr}, {}, memory_order_relaxed)", self.expr(f, args[1])),
+                    Builtin::AtomicOr => format!("atomic_fetch_or_explicit({ptr}, {}, memory_order_relaxed)", self.expr(f, args[1])),
+                    Builtin::AtomicXor => format!("atomic_fetch_xor_explicit({ptr}, {}, memory_order_relaxed)", self.expr(f, args[1])),
+                    _ => unreachable!(),
                 });
             }
-            let suffix = if name == "add" { String::new() } else { format!("{name}_") };
-            return Some(format!("_mp_atomic_{suffix}{}({off}, {value})", self.plain_global_name(g)));
+            let gname = self.plain_global_name(g);
+            return Some(match op {
+                Builtin::AtomicLoad => format!("_mp_atomic_load_{gname}({off})"),
+                Builtin::AtomicStore => format!("_mp_atomic_store_{gname}({off}, {})", self.expr(f, args[1])),
+                Builtin::AtomicCas => format!("_mp_atomic_cas_{gname}({off}, {}, {})", self.expr(f, args[1]), self.expr(f, args[2])),
+                Builtin::AtomicExch => format!("_mp_atomic_exch_{gname}({off}, {})", self.expr(f, args[1])),
+                Builtin::AtomicAdd => format!("_mp_atomic_{gname}({off}, {})", self.expr(f, args[1])),
+                Builtin::AtomicSub => format!("_mp_atomic_sub_{gname}({off}, {})", self.expr(f, args[1])),
+                Builtin::AtomicMin => format!("_mp_atomic_min_{gname}({off}, {})", self.expr(f, args[1])),
+                Builtin::AtomicMax => format!("_mp_atomic_max_{gname}({off}, {})", self.expr(f, args[1])),
+                Builtin::AtomicAnd => format!("_mp_atomic_and_{gname}({off}, {})", self.expr(f, args[1])),
+                Builtin::AtomicOr => format!("_mp_atomic_or_{gname}({off}, {})", self.expr(f, args[1])),
+                Builtin::AtomicXor => format!("_mp_atomic_xor_{gname}({off}, {})", self.expr(f, args[1])),
+                _ => unreachable!(),
+            });
         }
         let name = match op {
             Builtin::SubgroupAdd | Builtin::SubgroupMin | Builtin::SubgroupMax => {

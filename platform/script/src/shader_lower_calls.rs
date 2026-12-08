@@ -570,21 +570,26 @@ impl IrFnCompiler {
             return self.push(ShaderType::Pod(builtins.pod_void), n);
         }
         let mut concrete = Vec::new();
-        let has_float = {
-            let mut f = false;
-            for (ty, _) in &args {
-                match ty {
-                    ShaderType::Pod(pt) => {
-                        if vm.bx.heap.pod_types[pt.index as usize].ty.is_float_type() {
-                            f = true;
-                        }
+        let (mut has_float, mut has_f32, mut has_f16) = (false, false, false);
+        for (ty, _) in &args {
+            match ty {
+                ShaderType::Pod(pt) => {
+                    if *pt == builtins.pod_f16
+                        || *pt == builtins.pod_vec2h
+                        || *pt == builtins.pod_vec3h
+                        || *pt == builtins.pod_vec4h
+                    {
+                        has_float = true;
+                        has_f16 = true;
+                    } else if vm.bx.heap.pod_types[pt.index as usize].ty.is_float_type() {
+                        has_float = true;
+                        has_f32 = true;
                     }
-                    ShaderType::AbstractFloat => f = true,
-                    _ => {}
                 }
+                ShaderType::AbstractFloat => has_float = true,
+                _ => {}
             }
-            f
-        };
+        }
         // Abstract integers beside a concrete u32/i32 argument take its type
         // (`min(n_u32, 4)`), as the binary operators do.
         let int_peer = args.iter().find_map(|(ty, _)| match ty {
@@ -614,8 +619,13 @@ impl IrFnCompiler {
                 }
                 ShaderType::AbstractInt | ShaderType::AbstractFloat => {
                     if has_float {
-                        concrete.push(builtins.pod_f32);
-                        self.concretize(*e, IrScalar::F32);
+                        if has_f16 && !has_f32 {
+                            concrete.push(builtins.pod_f16);
+                            self.concretize(*e, IrScalar::F16);
+                        } else {
+                            concrete.push(builtins.pod_f32);
+                            self.concretize(*e, IrScalar::F32);
+                        }
                     } else {
                         concrete.push(ty.make_concrete(&builtins).unwrap_or(builtins.pod_void));
                         self.concretize_default(*e);

@@ -23,6 +23,15 @@ use crate::spirv::*;
 use makepad_live_id::{id, LiveId};
 use std::collections::HashSet;
 
+const BUILTIN_POINT_COORD: u32 = 16;
+const DECO_NOPERSPECTIVE: u32 = 13;
+const OP_IMAGE_READ: u32 = 98;
+const OP_ATOMIC_STORE: u32 = 228;
+const OP_ATOMIC_I_SUB: u32 = 235;
+const OP_ATOMIC_AND: u32 = 240;
+const OP_ATOMIC_OR: u32 = 241;
+const OP_ATOMIC_XOR: u32 = 242;
+
 /// The SPIR-V of entry function `entry` (an `IrFunction` with `entry` set).
 /// `xr`: the view-dependent pass matrices select by the view index.
 pub fn ir_to_spirv(m: &IrModule, entry: FuncId, xr: bool) -> Result<Vec<u32>, String> {
@@ -1369,8 +1378,13 @@ impl<'a> Gen<'a> {
                 // naga back/spv/writer.rs `write_varying`: no interpolation
                 // decorations on vertex inputs or fragment outputs.
                 let allowed = !(input && self.stage == IrStage::Vertex) && !(!input && self.stage == IrStage::Fragment);
-                if allowed && input && is_int {
-                    self.b.decorate(var, DECO_FLAT, &[]);
+                if allowed {
+                    match self.m.io_interp(io) {
+                        IrInterp::Flat => self.b.decorate(var, DECO_FLAT, &[]),
+                        IrInterp::Linear => self.b.decorate(var, DECO_NOPERSPECTIVE, &[]),
+                        IrInterp::Perspective if input && is_int => self.b.decorate(var, DECO_FLAT, &[]),
+                        IrInterp::Perspective => {}
+                    }
                 }
             }
             IrIoBinding::Builtin(bi) => {
@@ -1389,6 +1403,8 @@ impl<'a> Gen<'a> {
                         BUILTIN_VIEW_INDEX
                     }
                     IrBuiltinIo::FrontFacing => BUILTIN_FRONT_FACING,
+                    IrBuiltinIo::PointSize => BUILTIN_POINT_SIZE,
+                    IrBuiltinIo::PointCoord => BUILTIN_POINT_COORD,
                     IrBuiltinIo::FragDepth | IrBuiltinIo::FragDepthGreater | IrBuiltinIo::FragDepthLess => BUILTIN_FRAG_DEPTH,
                 };
                 self.b.decorate(var, DECO_BUILT_IN, &[builtin]);
@@ -1752,8 +1768,14 @@ impl<'a> Gen<'a> {
                 let scalar = self.scalar(format.scalar());
                 let image = self.b.type_storage_image(scalar, format.spirv_format());
                 let var = if self.global_ids[g as usize] != 0 { self.global_ids[g as usize] } else {
-                    // StorageImageExtendedFormats includes the narrow single-channel formats.
-                    if matches!(format, crate::shader_ir_compute::StorageTextureFormat::R16f | crate::shader_ir_compute::StorageTextureFormat::R8unorm) {
+                    // StorageImageExtendedFormats includes narrow/extended storage image formats.
+                    if matches!(
+                        format,
+                        crate::shader_ir_compute::StorageTextureFormat::R16f
+                            | crate::shader_ir_compute::StorageTextureFormat::R8unorm
+                            | crate::shader_ir_compute::StorageTextureFormat::Rg32f
+                            | crate::shader_ir_compute::StorageTextureFormat::R32sint
+                    ) {
                         self.b.capability(CAP_STORAGE_IMAGE_EXTENDED_FORMATS);
                     }
                     let p = self.b.type_pointer(SC_UNIFORM_CONSTANT, image);
@@ -1761,7 +1783,12 @@ impl<'a> Gen<'a> {
                     let index = self.m.globals[..g as usize].iter().filter(|g| matches!(g.kind, IrGlobalKind::StorageTexture(_))).count() as u32;
                     self.b.decorate(var, DECO_DESCRIPTOR_SET, &[0]);
                     self.b.decorate(var, DECO_BINDING, &[index]);
-                    self.b.decorate(var, DECO_NON_READABLE, &[]);
+                    let has_read = self.m.functions.iter().any(|f| {
+                        f.exprs.iter().any(|ex| matches!(ex.kind, ExprKind::Builtin(Builtin::StorageTextureRead, _)))
+                    });
+                    if !has_read {
+                        self.b.decorate(var, DECO_NON_READABLE, &[]);
+                    }
                     self.global_ids[g as usize] = var;
                     var
                 };
@@ -2933,6 +2960,11 @@ impl<'a> Gen<'a> {
                 self.emit(OP_IMAGE_WRITE, &[image, coord, value]);
                 0
             }
+            Builtin::StorageTextureRead => {
+                let image = self.value(args[0])?;
+                let coord = self.value(args[1])?;
+                self.ins_id(OP_IMAGE_READ, t, &[image, coord])
+            }
             Builtin::SubgroupAdd | Builtin::SubgroupMin | Builtin::SubgroupMax => {
                 self.b.capability(CAP_GROUP_NON_UNIFORM);
                 self.b.capability(CAP_GROUP_NON_UNIFORM_ARITHMETIC);
@@ -3011,7 +3043,9 @@ impl<'a> Gen<'a> {
                 };
                 self.ins_id(code, t, &[x, y, PACKED_VECTOR_FORMAT_4X8_BIT])
             }
-            Builtin::AtomicAdd | Builtin::AtomicMin | Builtin::AtomicMax | Builtin::AtomicCas | Builtin::AtomicExch => {
+            Builtin::AtomicAdd | Builtin::AtomicSub | Builtin::AtomicMin | Builtin::AtomicMax
+            | Builtin::AtomicAnd | Builtin::AtomicOr | Builtin::AtomicXor
+            | Builtin::AtomicLoad | Builtin::AtomicStore | Builtin::AtomicCas | Builtin::AtomicExch => {
                 let p = self.place(args[0])?;
                 let scope = match p.sc {
                     SC_WORKGROUP => SCOPE_WORKGROUP,
@@ -3023,8 +3057,15 @@ impl<'a> Gen<'a> {
                 }
                 let scope = self.b.const_u32(scope);
                 let sem = self.b.const_u32(0);
+                if op == Builtin::AtomicLoad {
+                    return Ok(self.ins(OP_ATOMIC_LOAD, p.ty, &[p.id, scope, sem]));
+                }
                 let v = self.value(args[1])?;
                 let v = self.convert(v, self.ety(args[1]), p.ty)?;
+                if op == Builtin::AtomicStore {
+                    self.emit(OP_ATOMIC_STORE, &[p.id, scope, sem, v]);
+                    return Ok(0);
+                }
                 let code = match op {
                     Builtin::AtomicCas => {
                         let desired = self.value(args[2])?;
@@ -3032,6 +3073,10 @@ impl<'a> Gen<'a> {
                         return Ok(self.ins(OP_ATOMIC_COMPARE_EXCHANGE, p.ty, &[p.id, scope, sem, sem, desired, v]));
                     }
                     Builtin::AtomicExch => OP_ATOMIC_EXCHANGE,
+                    Builtin::AtomicSub => OP_ATOMIC_I_SUB,
+                    Builtin::AtomicAnd => OP_ATOMIC_AND,
+                    Builtin::AtomicOr => OP_ATOMIC_OR,
+                    Builtin::AtomicXor => OP_ATOMIC_XOR,
                     Builtin::AtomicMin => if rs.is_signed() { OP_ATOMIC_S_MIN } else { OP_ATOMIC_U_MIN },
                     Builtin::AtomicMax => if rs.is_signed() { OP_ATOMIC_S_MAX } else { OP_ATOMIC_U_MAX },
                     _ if p.ty == TY_F32 => {
@@ -3243,6 +3288,15 @@ impl<'a> Gen<'a> {
             SampleKind::Lod => {
                 let lod = self.value(s.lod)?;
                 self.ins_id(OP_IMAGE_SAMPLE_EXPLICIT_LOD, v4, &[si, coord, IMAGE_OPERAND_LOD, lod])
+            }
+            SampleKind::Bias => {
+                if self.stage != IrStage::Fragment {
+                    let zero = self.b.const_f32(0.0);
+                    self.ins_id(OP_IMAGE_SAMPLE_EXPLICIT_LOD, v4, &[si, coord, IMAGE_OPERAND_LOD, zero])
+                } else {
+                    let bias = self.value(s.lod)?;
+                    self.ins_id(OP_IMAGE_SAMPLE_IMPLICIT_LOD, v4, &[si, coord, IMAGE_OPERAND_BIAS, bias])
+                }
             }
             SampleKind::Video => {
                 let zero = self.b.const_f32(0.0);
