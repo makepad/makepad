@@ -692,6 +692,8 @@ pub unsafe fn retire_unit(up: *mut Unit) {
         // unit: a unit allocated at its address later must not take them
         queue::retain(|job| !matches!(job, queue::Job::Spec(unit, _) | queue::Job::Reach(unit, _, _) | queue::Job::O2(unit, _, _) if *unit == up as usize));
         forget_unit_slots(up as usize);
+        // ... and what its fronts noted for the owner's drain (const_drain makes an item in its unit)
+        CONSTS_WANTED.lock().unwrap_or_else(|e| e.into_inner()).retain(|w| w.0 != up as usize);
         if UNIT == up {
             UNIT = std::ptr::null_mut();
         }

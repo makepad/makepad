@@ -138,7 +138,7 @@ impl Unit {
             // requests (const_drain) and the build's next take finds it
             if WANT_CONSTS.try_with(|w| w.get()).unwrap_or(false) {
                 let epoch = self.tcx.collect_epoch.load(Ordering::SeqCst);
-                want(Wanted::Const(d, args.clone()), epoch);
+                want(self, Wanted::Const(d, args.clone()), epoch);
             }
         }
         owner::call(owner::Class::Job, || unsafe { (&mut *self.self_ptr.0).const_addr(d, args) })
@@ -274,7 +274,7 @@ impl Unit {
             // warm run's disk-cache code initializes without publishing: core::heap::alloc & co
             // failed their fronts for the whole run, and their hot callers' O3 builds left them out)
             if WANT_CONSTS.try_with(|w| w.get()).unwrap_or(false) {
-                want(Wanted::Static(d), self.tcx.collect_epoch.load(Ordering::SeqCst));
+                want(self, Wanted::Static(d), self.tcx.collect_epoch.load(Ordering::SeqCst));
             }
             lower_ahead_needs_unit();
         }
@@ -1318,7 +1318,7 @@ pub(super) fn want_missing_body_consts(u: &Unit, body: &Body) -> bool {
     let mut missing = false;
     let mut note = |d: DefId, args: Vec<TyId>| {
         if u.front.consts.get(&(d, args.clone())).is_none() && seen.insert((d, args.clone())) {
-            want(Wanted::Const(d, args), epoch);
+            want(u, Wanted::Const(d, args), epoch);
             missing = true;
         }
     };
@@ -1353,10 +1353,11 @@ pub(super) fn want_missing_body_consts(u: &Unit, body: &Body) -> bool {
     missing
 }
 
-/// Notes `w` for the owner's const_drain (and for the O3 build that asked: BUILD_WANTS).
-pub(super) fn want(w: Wanted, epoch: u64) {
-    let _ = BUILD_WANTS.try_with(|b| if let Some(v) = b.borrow_mut().as_mut() { v.push(wanted_key(&w, epoch)) });
-    crate::zone_alloc::kept_with(|| CONSTS_WANTED.lock().unwrap_or_else(|e| e.into_inner()).push((w, epoch)));
+/// Notes `w` of unit `u` for the owner's const_drain (and for the O3 build that asked: BUILD_WANTS).
+pub(super) fn want(u: &Unit, w: Wanted, epoch: u64) {
+    let unit = u as *const Unit as usize;
+    let _ = BUILD_WANTS.try_with(|b| if let Some(v) = b.borrow_mut().as_mut() { v.push(wanted_key(unit, &w, epoch)) });
+    crate::zone_alloc::kept_with(|| CONSTS_WANTED.lock().unwrap_or_else(|e| e.into_inner()).push((unit, w, epoch)));
     let _ = WANT_NOTES.try_with(|n| n.set(n.get().wrapping_add(1)));
 }
 
@@ -1374,10 +1375,10 @@ impl Drop for WantConsts {
     }
 }
 
-/// Item `w` of epoch `epoch` as a left-out build waits on it (LeftOut::items): one of another
-/// epoch is another item.
-pub(super) fn wanted_key(w: &Wanted, epoch: u64) -> u64 {
-    std::hash::BuildHasher::hash_one(&crate::fxhash::FxBuild::default(), (w, epoch))
+/// Item `w` of unit `unit` and epoch `epoch` as a left-out build waits on it (LeftOut::items): one
+/// of another unit or epoch is another item.
+pub(super) fn wanted_key(unit: usize, w: &Wanted, epoch: u64) -> u64 {
+    std::hash::BuildHasher::hash_one(&crate::fxhash::FxBuild::default(), (unit, w, epoch))
 }
 
 /// What a background build's front found missing (CONSTS_WANTED)
@@ -1454,7 +1455,7 @@ pub(super) fn want_in_front(u: &Unit, body: Option<&Body>, w: impl FnOnce(Option
     if held.is_none() {
         return false;
     }
-    want(w(body.and(held)), u.tcx.collect_epoch.load(Ordering::SeqCst));
+    want(u, w(body.and(held)), u.tcx.collect_epoch.load(Ordering::SeqCst));
     true
 }
 
@@ -1467,23 +1468,28 @@ pub(crate) fn const_drain() {
     if want.is_empty() {
         return;
     }
-    let up = cur_unit();
-    if up.is_null() {
-        return;
-    }
     let _span = crate::inspect::timeline::span("owner const drain");
-    let u = unsafe { &mut *up };
-    let epoch = u.tcx.collect_epoch.load(Ordering::SeqCst);
-    let mut seen: crate::fxhash::HashSet<Wanted> = Default::default();
-    for (w, e) in want {
+    let mut seen: crate::fxhash::HashSet<(usize, Wanted)> = Default::default();
+    for (unit, w, e) in want {
         // (what it makes, or finds made, ends the waits of the left-out builds that asked for it;
         // an item of an earlier epoch is made by no drain)
-        let item = wanted_key(&w, e);
-        if e != epoch {
+        let item = wanted_key(unit, &w, e);
+        // made in the unit that noted it, never in the one this thread runs code of: a drain
+        // served inside a wait of a proc macro's call (the owner inside the macro world, its
+        // unit this thread's) took a program front's item, read its ids in the macro world's
+        // program and faulted in Unit::vtable / Unit::const_addr. An item of a unit that is gone
+        // (retire_unit) is made by no drain.
+        let up = unit as *mut Unit;
+        if !unit_live(up) {
             left_out_drained(item, false);
             continue;
         }
-        if !seen.insert(w.clone()) {
+        let u = unsafe { &mut *up };
+        if e != u.tcx.collect_epoch.load(Ordering::SeqCst) {
+            left_out_drained(item, false);
+            continue;
+        }
+        if !seen.insert((unit, w.clone())) {
             continue;
         }
         // each item's builds a caught panic left open are closed after it: the next item's

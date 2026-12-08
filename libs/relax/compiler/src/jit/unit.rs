@@ -143,7 +143,7 @@ pub(super) fn const_eval_to_valtree(context: usize, _env: crate::tcx::TypingEnv,
             return crate::valtrees::const_to_valtree(u, addr, ty);
         }
         if WANT_CONSTS.try_with(|w| w.get()).unwrap_or(false) {
-            want(Wanted::Const(def, compact.clone()), u.tcx.collect_epoch.load(Ordering::SeqCst));
+            want(u, Wanted::Const(def, compact.clone()), u.tcx.collect_epoch.load(Ordering::SeqCst));
         }
     }
     // a unit call: the value, and whether this evaluation (not an earlier one of the same
@@ -859,7 +859,7 @@ impl Unit {
             }
             if WANT_CONSTS.try_with(|w| w.get()).unwrap_or(false) {
                 let epoch = self.tcx.collect_epoch.load(Ordering::SeqCst);
-                want(Wanted::Tls(d), epoch);
+                want(self, Wanted::Tls(d), epoch);
             }
         }
         owner::call(owner::Class::Job, || unsafe { (&mut *self.self_ptr.0).thread_local_place(d) })
@@ -2561,7 +2561,7 @@ impl Unit {
             if LOWERING_AHEAD.try_with(|a| a.get()).unwrap_or(false) && WANT_CONSTS.try_with(|w| w.get()).unwrap_or(false) {
                 let key = if (id as usize) < self.fns.len() { Some(self.fns[id as usize].key.clone()) } else { lower_ahead_fn_key(id) };
                 if let Some(key) = key.filter(|k| self.closed_key(k)) {
-                    want(Wanted::Entry(key), self.tcx.collect_epoch.load(Ordering::SeqCst));
+                    want(self, Wanted::Entry(key), self.tcx.collect_epoch.load(Ordering::SeqCst));
                 }
             }
             lower_ahead_needs_unit();

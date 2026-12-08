@@ -627,7 +627,7 @@ pub(super) fn statics_ready(u: &Unit, body: &Body) -> bool {
                 if !want_them {
                     break;
                 }
-                want(Wanted::Static(*d), epoch);
+                want(u, Wanted::Static(*d), epoch);
             }
         }
     }
