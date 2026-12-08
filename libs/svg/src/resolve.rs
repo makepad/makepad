@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SVG 2 scene resolution utilities:
 //! - `SvgBudget` cycle & Billion-Laughs total-node guard across `<use>`, `<clipPath>`, `<mask>`, `<pattern>`, `<filter>`.
 //! - Spec-compliant `<use>` instantiation preserving shadow-tree style inheritance.
@@ -8,7 +9,7 @@ use crate::document::*;
 use crate::geometry::{flatten_path, point_in_subpaths, rect_to_path};
 use crate::parse::{resolve_unresolved_to_scene, SvgLimits};
 use crate::path::{FillRule, PathCmd};
-use crate::transform::{eval_transform_ops, parse_transform, Transform2d, TransformBox};
+use crate::transform::{eval_transform_ops, eval_transform_ops_4x4, parse_transform, SvgTransformOp, Transform2d, TransformBox};
 use crate::values::{parse_svg_view_fragment, viewbox_matrix, LenContext, SvgUnits};
 use std::collections::HashMap;
 
@@ -225,10 +226,12 @@ pub fn compose_node_transform(
     if let Some((sx, sy)) = st.scale {
         m = Transform2d::scale(sx, sy).then(&m);
     }
-    if !node.transform_ops.is_empty() {
-        let ops_xf = eval_transform_ops(&node.transform_ops, [ref_box[0], ref_box[1], ref_w, ref_h], ctx(ref_w));
+    let has_3d = node.transform_ops.iter().any(|op| matches!(op, SvgTransformOp::Matrix3d(_)));
+    let ops_box = [ref_box[0], ref_box[1], ref_w, ref_h];
+    if !has_3d && !node.transform_ops.is_empty() {
+        let ops_xf = eval_transform_ops(&node.transform_ops, ops_box, ctx(ref_w));
         m = ops_xf.then(&m);
-    } else if !node.transform.is_identity() {
+    } else if !has_3d && !node.transform.is_identity() {
         m = node.transform.then(&m);
     }
     let (ox, oy) = match st.transform_origin {
@@ -245,6 +248,18 @@ pub fn compose_node_transform(
             _ => (ref_box[0], ref_box[1]),
         },
     };
+    if has_3d {
+        // CSS Transforms 2 §6: origin, then the parent's perspective about its origin.
+        use crate::transform_3d::{flatten, from_2d, mul4, perspective4, translate4};
+        let ops4 = eval_transform_ops_4x4(&node.transform_ops, ops_box, ctx(ref_w));
+        let local = mul4(&from_2d(&m), &ops4);
+        let mut m4 = mul4(&translate4(ox, oy, 0.0), &mul4(&local, &translate4(-ox, -oy, 0.0)));
+        if let Some((d, px, py)) = st.parent_perspective {
+            let (px, py) = (px.resolve_ctx(ctx(default_box[2])), py.resolve_ctx(ctx(default_box[3])));
+            m4 = mul4(&translate4(px, py, 0.0), &mul4(&perspective4(d), &mul4(&translate4(-px, -py, 0.0), &m4)));
+        }
+        return flatten(&m4, ref_box[0] + ref_w * 0.5, ref_box[1] + ref_h * 0.5).validate_or_identity();
+    }
     if ox == 0.0 && oy == 0.0 {
         m.validate_or_identity()
     } else {
@@ -301,7 +316,7 @@ pub fn node_local_bbox(
             let h = height.map_or(vh, |l| l.resolve_ctx(ctx(vh))).max(0.0);
             Some([x0, y0, x0 + w, y0 + h])
         }
-        SvgSceneKind::Image { x, y, width, height, .. } | SvgSceneKind::ForeignObject { x, y, width, height } => {
+        SvgSceneKind::Image { x, y, width, height, .. } | SvgSceneKind::ForeignObject { x, y, width, height, .. } => {
             let (x0, y0) = (x.resolve_ctx(ctx(vw)), y.resolve_ctx(ctx(vh)));
             let (w, h) = (width.resolve_ctx(ctx(vw)).max(0.0), height.resolve_ctx(ctx(vh)).max(0.0));
             Some([x0, y0, x0 + w, y0 + h])

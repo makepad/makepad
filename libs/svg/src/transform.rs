@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Unified SVG 2 + CSS Transforms 2D affine matrix, transform operation list,
 //! `transform-box`, `transform-origin`, and individual `translate`/`rotate`/`scale` parsers.
 
@@ -151,6 +152,8 @@ pub enum SvgTransformOp {
     RotateAround(f32, f32, f32),
     SkewX(f32),
     SkewY(f32),
+    /// A CSS 3D transform function as its column-major 4x4 matrix (see `transform_3d`).
+    Matrix3d([f32; 16]),
 }
 
 /// Parses CSS `transform-box`.
@@ -369,7 +372,8 @@ fn parse_transform_fn(name: &str, arg_str: &str, css_mode: bool) -> Option<SvgTr
         "translatex" if css_mode && args.len() == 1 => SvgTransformOp::Translate(len(args[0])?, SvgLen::Px(0.0)),
         "translatey" if css_mode && args.len() == 1 => SvgTransformOp::Translate(SvgLen::Px(0.0), len(args[0])?),
         "translate3d" if css_mode && args.len() == 3 => match parse_css_len_pct(args[2])? {
-            SvgLen::Px(_) => SvgTransformOp::Translate(len(args[0])?, len(args[1])?),
+            SvgLen::Px(z) if z == 0.0 => SvgTransformOp::Translate(len(args[0])?, len(args[1])?),
+            SvgLen::Px(_) => SvgTransformOp::Matrix3d(crate::transform_3d::parse_3d_fn(name, &args)?),
             _ => return None,
         },
         "scale" => match args.as_slice() {
@@ -402,15 +406,32 @@ fn parse_transform_fn(name: &str, arg_str: &str, css_mode: bool) -> Option<SvgTr
             ]),
             _ => return None,
         },
+        _ if css_mode => SvgTransformOp::Matrix3d(crate::transform_3d::parse_3d_fn(name, &args)?),
         _ => return None,
     })
 }
 
+/// The 4x4 matrix of an operation list with 3D functions, evaluated like `eval_transform_ops`.
+pub fn eval_transform_ops_4x4(ops: &[SvgTransformOp], ref_box: [f32; 4], len_ctx: LenContext) -> crate::transform_3d::Mat4 {
+    use crate::transform_3d::{from_2d, mul4, IDENTITY4};
+    ops.iter().fold(IDENTITY4, |m, op| match op {
+        SvgTransformOp::Matrix3d(step) if step.iter().all(|v| v.is_finite()) => mul4(&m, step),
+        SvgTransformOp::Matrix3d(_) => m,
+        op => mul4(&m, &from_2d(&eval_transform_ops(std::slice::from_ref(op), ref_box, len_ctx))),
+    })
+}
+
 /// Evaluates an unresolved transform operation list against `ref_box = [x, y, width, height]`.
+/// A list with 3D functions gives the 2D map of its plane near the box centre.
 pub fn eval_transform_ops(ops: &[SvgTransformOp], ref_box: [f32; 4], len_ctx: LenContext) -> Transform2d {
+    if ops.iter().any(|op| matches!(op, SvgTransformOp::Matrix3d(_))) {
+        let m = eval_transform_ops_4x4(ops, ref_box, len_ctx);
+        return crate::transform_3d::flatten(&m, ref_box[0] + ref_box[2] * 0.5, ref_box[1] + ref_box[3] * 0.5).validate_or_identity();
+    }
     let mut m = Transform2d::identity();
     for &op in ops {
         let step = match op {
+            SvgTransformOp::Matrix3d(_) => continue,
             SvgTransformOp::Matrix(mat) => Transform2d::from_array(mat),
             SvgTransformOp::Translate(tx, ty) => Transform2d::translate(
                 tx.resolve_ctx(LenContext { basis: ref_box[2], ..len_ctx }),

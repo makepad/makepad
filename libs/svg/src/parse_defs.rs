@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Defs hoisting and unresolved-node resolution helpers for `crate::parse`.
 //! Hoists gradients, filters, clipPaths, masks, patterns, symbols, views, and `id="..."`
 //! nodes from ANY nesting depth, storing unresolved style properties for spec-compliant `<use>`.
@@ -60,6 +61,7 @@ pub(crate) fn build_unresolved_subtree(
             own_props,
             css_transform,
             text: el.text.clone(),
+            markup: el.raw_markup.clone(),
             children: Vec::new(),
             animations,
             animate_transforms,
@@ -246,6 +248,9 @@ pub(crate) fn resolve_unresolved_to_scene(
             y: unres.own_props.get("y").and_then(|s| parse_len(s)).unwrap_or(SvgLen::Px(0.0)),
             width: unres.own_props.get("width").and_then(|s| parse_len(s)).unwrap_or(SvgLen::Px(0.0)),
             height: unres.own_props.get("height").and_then(|s| parse_len(s)).unwrap_or(SvgLen::Px(0.0)),
+            markup: unres.markup.clone(),
+            overflow_visible: unres.own_props.get("overflow")
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "visible" | "auto")),
         },
         _ => return None,
     };

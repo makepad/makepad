@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Panic-free, iterative XML parser for SVG documents.
 //! Enforces strict depth and node caps, strips namespace prefixes cleanly,
 //! decodes XML character entities, and handles CDATA, comments, PIs, and DOCTYPE.
@@ -16,6 +17,9 @@ pub struct XmlArenaNode {
     pub children: Vec<usize>,
     pub text: String,
     pub depth: usize,
+    /// The source markup of a `<foreignObject>`, verbatim from its open tag through its close
+    /// tag (its attributes and HTML content, text order kept); empty for every other element.
+    pub raw_markup: String,
 }
 
 impl XmlArenaNode {
@@ -189,6 +193,8 @@ pub fn parse_xml_arena(src: &str, max_nodes: usize) -> XmlArena {
     let b = src.as_bytes();
     let mut i = 0usize;
     let mut stack: Vec<usize> = Vec::new();
+    // Where each open element's open tag starts in `src`, parallel to `stack`.
+    let mut open_at: Vec<usize> = Vec::new();
     let mut arena = XmlArena::default();
     let cap = max_nodes.max(1);
 
@@ -258,7 +264,12 @@ pub fn parse_xml_arena(src: &str, max_nodes: usize) -> XmlArena {
             let close_name = strip_ns_tag(src[name_start..name_end].trim());
             i = next_i;
             if let Some(pos) = stack.iter().rposition(|&idx| arena.nodes[idx].tag == close_name) {
+                let node = &mut arena.nodes[stack[pos]];
+                if node.tag == "foreignobject" {
+                    node.raw_markup = src[open_at[pos].min(i)..i].to_owned();
+                }
                 stack.truncate(pos);
+                open_at.truncate(pos);
                 if stack.is_empty() && arena.root.is_some() {
                     return arena;
                 }
@@ -267,6 +278,7 @@ pub fn parse_xml_arena(src: &str, max_nodes: usize) -> XmlArena {
         }
 
         // Open or self-closing tag
+        let tag_at = i;
         let mut j = i + 1;
         while j < b.len() && !b[j].is_ascii_whitespace() && b[j] != b'>' && b[j] != b'/' && b[j] != b'<' {
             j += 1;
@@ -382,6 +394,7 @@ pub fn parse_xml_arena(src: &str, max_nodes: usize) -> XmlArena {
             children: Vec::new(),
             text: String::new(),
             depth,
+            raw_markup: String::new(),
         });
         if let Some(p) = parent {
             arena.nodes[p].children.push(idx);
@@ -394,6 +407,7 @@ pub fn parse_xml_arena(src: &str, max_nodes: usize) -> XmlArena {
             }
         } else {
             stack.push(idx);
+            open_at.push(tag_at);
         }
     }
 

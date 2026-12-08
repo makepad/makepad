@@ -1,16 +1,18 @@
+#![forbid(unsafe_code)]
 //! Unified SVG 2 document model & backwards-compatible legacy scene types.
 //! Preserves all existing `SvgNode`, `SvgPaint`, `SvgFilter`, `SvgStyle`, `SvgGradient`,
 //! and `SvgAnimate*` APIs for downstream crates while providing full SVG 2 scene nodes,
 //! defs, unresolved `<use>` inheritance trees, masks, clips, patterns, filters, and views.
 
-use crate::animate::PreparedPathAnim;
-use crate::filter::{SvgFilterDef, SvgFilterStep};
+pub use crate::defs::*;
+use crate::filter::SvgFilterStep;
 use crate::paint::GradientStop;
 use crate::path::{FillRule, LineCap, LineJoin, VectorPath};
+pub use crate::scene::*;
 pub use crate::transform::Transform2d;
-use crate::transform::{SvgTransformOp, TransformBox};
+use crate::transform::TransformBox;
 pub use crate::values::SpreadMethod;
-use crate::values::{PreserveAspectRatio, SvgClipSpec, SvgLen, SvgUnits};
+use crate::values::{PreserveAspectRatio, SvgClipSpec, SvgLen};
 use std::collections::{HashMap, HashSet};
 
 // ---- Paint ----
@@ -116,6 +118,13 @@ pub struct SvgStyle {
     pub mask: Option<SvgMaskRef>,
     pub transform_origin: Option<(SvgLen, SvgLen)>,
     pub transform_box: TransformBox,
+    /// `perspective` (px, at least 1) and `perspective-origin` of this element: they apply to
+    /// its children's 3D transforms. Not inherited.
+    pub perspective: Option<f32>,
+    pub perspective_origin: (SvgLen, SvgLen),
+    /// The parent's `perspective` and `perspective-origin`, which this element's 3D
+    /// transform is seen through.
+    pub parent_perspective: Option<(f32, SvgLen, SvgLen)>,
     pub translate: Option<(SvgLen, SvgLen)>,
     pub rotate: Option<f32>,
     pub scale: Option<(f32, f32)>,
@@ -173,6 +182,9 @@ impl SvgStyle {
             mask: None,
             transform_origin: None,
             transform_box: TransformBox::ViewBox,
+            perspective: None,
+            perspective_origin: (SvgLen::Pct(50.0), SvgLen::Pct(50.0)),
+            parent_perspective: None,
             translate: None,
             rotate: None,
             scale: None,
@@ -534,216 +546,6 @@ impl SvgNode {
     }
 }
 
-// ---- Full SVG 2 Core v2 Scene Nodes ----
-
-#[derive(Clone, Debug)]
-pub struct SvgTextSpan {
-    pub text: String,
-    pub x: Option<SvgLen>,
-    pub y: Option<SvgLen>,
-    pub dx: Option<SvgLen>,
-    pub dy: Option<SvgLen>,
-    pub style: SvgStyle,
-}
-
-#[derive(Clone, Debug)]
-pub enum SvgSceneKind {
-    Group(Vec<SvgSceneNode>),
-    NestedSvg {
-        x: SvgLen,
-        y: SvgLen,
-        width: Option<SvgLen>,
-        height: Option<SvgLen>,
-        viewbox: Option<ViewBox>,
-        preserve_aspect_ratio: PreserveAspectRatio,
-        overflow_x_visible: bool,
-        overflow_y_visible: bool,
-        children: Vec<SvgSceneNode>,
-    },
-    Path { path: VectorPath },
-    Rect {
-        x: SvgLen,
-        y: SvgLen,
-        width: SvgLen,
-        height: SvgLen,
-        rx: Option<SvgLen>,
-        ry: Option<SvgLen>,
-    },
-    Circle { cx: SvgLen, cy: SvgLen, r: SvgLen },
-    Ellipse { cx: SvgLen, cy: SvgLen, rx: SvgLen, ry: SvgLen },
-    Line { x1: SvgLen, y1: SvgLen, x2: SvgLen, y2: SvgLen },
-    Polyline { points: Vec<(f32, f32)> },
-    Polygon { points: Vec<(f32, f32)> },
-    Use {
-        href: String,
-        x: SvgLen,
-        y: SvgLen,
-        width: Option<SvgLen>,
-        height: Option<SvgLen>,
-    },
-    Text {
-        x: SvgLen,
-        y: SvgLen,
-        dx: Option<SvgLen>,
-        dy: Option<SvgLen>,
-        text: String,
-        spans: Vec<SvgTextSpan>,
-    },
-    Image {
-        href: String,
-        x: SvgLen,
-        y: SvgLen,
-        width: SvgLen,
-        height: SvgLen,
-        preserve_aspect_ratio: PreserveAspectRatio,
-    },
-    ForeignObject {
-        x: SvgLen,
-        y: SvgLen,
-        width: SvgLen,
-        height: SvgLen,
-    },
-}
-
-#[derive(Clone, Debug)]
-pub struct SvgSceneNode {
-    pub id: Option<String>,
-    pub style: SvgStyle,
-    pub transform: Transform2d,
-    pub transform_ops: Vec<SvgTransformOp>,
-    pub kind: SvgSceneKind,
-    pub animations: Vec<SvgAnimate>,
-    pub animate_transforms: Vec<SvgAnimateTransform>,
-    pub prepared_path_anims: Vec<PreparedPathAnim>,
-}
-
-/// Unresolved element subtree stored in `defs.nodes_by_id` and `SvgSymbol` so `<use>`
-/// shadow instances inherit `fill`/`stroke`/`color` from their `<use>` host per SVG 2.
-#[derive(Clone, Debug, Default)]
-pub struct UnresolvedNode {
-    pub tag: String,
-    pub id: Option<String>,
-    pub attrs: Vec<(String, String)>,
-    pub own_props: HashMap<String, String>,
-    pub css_transform: Option<String>,
-    pub text: String,
-    pub children: Vec<UnresolvedNode>,
-    pub animations: Vec<SvgAnimate>,
-    pub animate_transforms: Vec<SvgAnimateTransform>,
-}
-
-impl Drop for UnresolvedNode {
-    fn drop(&mut self) {
-        if self.children.is_empty() { return; }
-        let mut stack = std::mem::take(&mut self.children);
-        while let Some(mut node) = stack.pop() {
-            stack.append(&mut node.children);
-        }
-    }
-}
-
-impl UnresolvedNode {
-    pub fn attr(&self, name_lc: &str) -> Option<&str> {
-        self.attrs.iter().find(|(k, _)| k == name_lc).map(|(_, v)| v.as_str())
-    }
-}
-
-// ---- Legacy Filter Compat ----
-
-#[derive(Clone, Debug)]
-pub struct SvgFilter {
-    pub id: String,
-    pub effects: Vec<SvgFilterEffect>,
-}
-
-#[derive(Clone, Debug)]
-pub enum SvgFilterEffect {
-    DropShadow {
-        dx: f32,
-        dy: f32,
-        std_dev: f32,
-        color: (f32, f32, f32, f32),
-    },
-}
-
-// ---- SVG 2 Defs Resources ----
-
-#[derive(Clone, Debug)]
-pub struct SvgClipPath {
-    pub id: String,
-    pub units: SvgUnits,
-    pub transform: Transform2d,
-    pub clip_path: Option<String>,
-    pub children: Vec<SvgSceneNode>,
-}
-
-#[derive(Clone, Debug)]
-pub struct SvgMaskDef {
-    pub id: String,
-    pub units: SvgUnits,
-    pub content_units: SvgUnits,
-    pub luminance: bool,
-    pub x: SvgLen,
-    pub y: SvgLen,
-    pub width: SvgLen,
-    pub height: SvgLen,
-    pub children: Vec<SvgSceneNode>,
-}
-
-#[derive(Clone, Debug)]
-pub struct SvgPattern {
-    pub id: String,
-    pub units: SvgUnits,
-    pub content_units: SvgUnits,
-    pub units_explicit: Option<SvgUnits>,
-    pub content_units_explicit: Option<SvgUnits>,
-    pub x: Option<SvgLen>,
-    pub y: Option<SvgLen>,
-    pub width: Option<SvgLen>,
-    pub height: Option<SvgLen>,
-    pub viewbox: Option<ViewBox>,
-    pub preserve_aspect_ratio: Option<PreserveAspectRatio>,
-    pub transform: Option<Transform2d>,
-    pub href: Option<String>,
-    pub children: Vec<SvgSceneNode>,
-}
-
-#[derive(Clone, Debug)]
-pub struct SvgSymbol {
-    pub id: String,
-    pub viewbox: Option<ViewBox>,
-    pub children: Vec<SvgNode>,
-    pub preserve_aspect_ratio: PreserveAspectRatio,
-    pub scene_children: Vec<SvgSceneNode>,
-    pub unresolved: Vec<UnresolvedNode>,
-}
-
-#[derive(Clone, Debug)]
-pub struct SvgDefNode {
-    pub id: String,
-    pub unresolved: UnresolvedNode,
-    pub scene: SvgSceneNode,
-}
-
-#[derive(Clone, Debug)]
-pub struct SvgView {
-    pub id: String,
-    pub viewbox: Option<ViewBox>,
-    pub preserve_aspect_ratio: Option<PreserveAspectRatio>,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct SvgDefs {
-    pub gradients: HashMap<String, SvgGradient>,
-    pub symbols: HashMap<String, SvgSymbol>,
-    pub filters: HashMap<String, SvgFilter>,
-    pub filter_defs: HashMap<String, SvgFilterDef>,
-    pub clip_paths: HashMap<String, SvgClipPath>,
-    pub masks: HashMap<String, SvgMaskDef>,
-    pub patterns: HashMap<String, SvgPattern>,
-    pub nodes_by_id: HashMap<String, SvgDefNode>,
-}
-
 // ---- ViewBox & Document ----
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -774,6 +576,9 @@ pub struct SvgDocument {
     pub nodes: Vec<SvgSceneNode>,
     pub views: HashMap<String, SvgView>,
     pub default_fill_black: bool,
+    /// The text of every `<style>` element, in document order: the stylesheet the HTML content
+    /// of `<foreignObject>`s is styled with.
+    pub style_css: String,
 }
 
 impl Default for SvgDocument {
@@ -796,6 +601,7 @@ impl Default for SvgDocument {
             nodes: Vec::new(),
             views: HashMap::new(),
             default_fill_black: false,
+            style_css: String::new(),
         }
     }
 }

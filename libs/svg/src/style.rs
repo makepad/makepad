@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SVG 2 presentation & CSS style application.
 //! Handles inheritance properly (non-inherited `opacity`, `filter`, `clip-path`, `mask`,
 //! `transform-*`), preserves inherited values on invalid tokens or `inherit`, and parses
@@ -37,6 +38,9 @@ pub fn apply_props_to_style(
     style.mask = None;
     style.transform_origin = None;
     style.transform_box = TransformBox::ViewBox;
+    style.parent_perspective = parent_style.perspective.map(|d| (d, parent_style.perspective_origin.0, parent_style.perspective_origin.1));
+    style.perspective = None;
+    style.perspective_origin = (SvgLen::Pct(50.0), SvgLen::Pct(50.0));
     style.translate = None;
     style.rotate = None;
     style.scale = None;
@@ -199,6 +203,12 @@ pub fn apply_props_to_style(
 
     if let Some(v) = props.get("transform-origin") {
         style.transform_origin = parse_transform_origin(v);
+    }
+    if let Some(v) = props.get("perspective") {
+        style.perspective = crate::transform_3d::parse_perspective_prop(v);
+    }
+    if let Some(origin) = props.get("perspective-origin").and_then(|v| parse_transform_origin(v)) {
+        style.perspective_origin = origin;
     }
     if let Some(v) = props.get("transform-box") {
         style.transform_box = parse_transform_box(v);

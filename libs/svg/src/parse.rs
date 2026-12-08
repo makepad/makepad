@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Zero-dependency, iterative SVG 2 parser building unified `SvgDocument` trees.
 //! - Uses `crate::xml::parse_xml_arena` and `crate::css` (no `makepad-html` / `makepad-live-id`).
 //! - Hoists `<defs>` and `id="..."` targets from ANY nesting depth via `crate::parse_defs`.
@@ -109,6 +110,10 @@ pub fn parse_svg_with(source: &str, opts: &SvgParseOptions) -> Result<SvgDocumen
     let root_el = &arena.nodes[root_idx];
     let mut doc = SvgDocument::default();
     doc.default_fill_black = opts.default_fill_black;
+    for node in arena.nodes.iter().filter(|n| n.tag == "style") {
+        doc.style_css.push_str(&node.text);
+        doc.style_css.push('\n');
+    }
 
     doc.viewbox = root_el.attr("viewbox").and_then(parse_viewbox);
     doc.width_len = root_el.attr("width").and_then(parse_len);

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Conformance, security, and regression tests for the unified `makepad-svg` Core (Slices 1 & 2).
 
 use makepad_svg::animate::{
@@ -552,7 +553,7 @@ fn svg2_defs_hoisting_gradients_filters_views_clip_hit_test_and_memo_bbox() {
     assert!(doc.defs.filters.get("just-blur").is_none());
     let f1 = doc.defs.filter_defs.get("f1").expect("filter def parsed");
     assert!(matches!(f1.prims[0].kind, PrimKind::Turbulence { kind: TurbulenceType::FractalNoise, num_octaves: 3, .. }));
-    assert!(matches!(f1.prims[1].kind, PrimKind::Lighting { surface_scale, light: LightSource::Point { x, y, z }, .. } if surface_scale == 2.5 && x == 10.0 && y == 20.0 && z == 30.0));
+    assert!(matches!(f1.prims[1].kind, PrimKind::Lighting { surface_scale, light: Some(LightSource::Point { x, y, z }), .. } if surface_scale == 2.5 && x == 10.0 && y == 20.0 && z == 30.0));
 
     // ClipPath hit testing on rounded rect & <path>
     let mut budget = SvgBudget::default();

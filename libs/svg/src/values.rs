@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SVG 2 value types & byte-safe parsers: lengths, units, viewBox, preserveAspectRatio,
 //! spread methods, paint specs, CSS basic-shape clip-paths, `#svgView(...)`, and durations.
 
@@ -188,6 +189,8 @@ pub enum SvgBasicShape {
     Circle { r: ShapeRadius, cx: SvgLen, cy: SvgLen },
     Ellipse { rx: ShapeRadius, ry: ShapeRadius, cx: SvgLen, cy: SvgLen },
     Polygon { even_odd: bool, points: Vec<(SvgLen, SvgLen)> },
+    /// `path([<fill-rule>,]? <string>)`: SVG path data in the reference box's coordinates.
+    Path { even_odd: bool, d: String },
 }
 
 /// Parsed `#svgView(...)` URI fragment parameters (SVG 2 §15.3.2).
@@ -585,6 +588,7 @@ pub fn parse_clip_path_spec(s: &str) -> Option<SvgClipSpec> {
         "ellipse" => parse_ellipse_shape(inner)?,
         "inset" => parse_inset_shape(inner)?,
         "polygon" => parse_polygon_shape(inner)?,
+        "path" => parse_path_shape(inner)?,
         _ => return None,
     };
     Some(SvgClipSpec::Shape { shape, box_kind })
@@ -671,6 +675,18 @@ fn parse_polygon_shape(inner: &str) -> Option<SvgBasicShape> {
         points.push((parse_len(t[0])?, parse_len(t[1])?));
     }
     (!points.is_empty()).then_some(SvgBasicShape::Polygon { even_odd, points })
+}
+
+/// The arguments of `path()`: an optional fill rule, then the path data as a string.
+fn parse_path_shape(inner: &str) -> Option<SvgBasicShape> {
+    let (even_odd, data) = match inner.split_once(',') {
+        Some((rule, d)) if rule.trim().eq_ignore_ascii_case("evenodd") => (true, d),
+        Some((rule, d)) if rule.trim().eq_ignore_ascii_case("nonzero") => (false, d),
+        _ => (false, inner),
+    };
+    let data = data.trim();
+    let quoted = data.len() >= 2 && (data.starts_with('"') && data.ends_with('"') || data.starts_with('\'') && data.ends_with('\''));
+    quoted.then(|| SvgBasicShape::Path { even_odd, d: data[1..data.len() - 1].to_owned() })
 }
 
 /// Parses an `#svgView(...)` URI fragment specification.
