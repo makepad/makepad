@@ -555,13 +555,13 @@ fn auto_native(build: bool) -> Result<String, String> {
 
 /// The native build to compare with (native=, the last one named, RELAX_INSPECT_NATIVE, else
 /// the package's own release build, started in the background when missing).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(dead_code))]
 pub(crate) fn native_for(req: &Req) -> Result<String, String> {
     native_path(req)
 }
 
 /// `with_native` for other commands (vsnative).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_vendor = "apple")), allow(dead_code))]
 pub(crate) fn with_native_bin<R>(path: &str, f: impl FnOnce(&NativeBin) -> R) -> Result<R, String> {
     with_native(path, f)
 }

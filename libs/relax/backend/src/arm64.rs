@@ -323,7 +323,7 @@ fn keeps_v0_7(f: &Func, i: &Inst) -> bool {
     use VW::*;
     match i {
         Inst::Iconst(..) | Inst::IBinI(..) | Inst::ICmpI(..) | Inst::ICmp(..) | Inst::IBin(..) | Inst::IBit(..) | Inst::INeg(..) | Inst::INot(..) => true,
-        Inst::SlotAddr(..) | Inst::Addr(..) | Inst::FnAddr(..) | Inst::Mov(..) | Inst::Load(..) | Inst::Store(..) | Inst::LoadX(..) | Inst::StoreX(..) => true,
+        Inst::SlotAddr(..) | Inst::Addr(..) | Inst::FnAddr(..) | Inst::TlsStatic(..) | Inst::Mov(..) | Inst::Load(..) | Inst::Store(..) | Inst::LoadX(..) | Inst::StoreX(..) => true,
         Inst::Fconst(..) | Inst::FBin(..) | Inst::FUnary(..) | Inst::FCmp(..) | Inst::FMulAdd(..) | Inst::Sel(..) | Inst::SelCmp(..) | Inst::Conv(..) | Inst::Copy(..) => true,
         Inst::VLoad(..) | Inst::VStore(..) | Inst::VLoadX(..) | Inst::VStoreX(..) | Inst::VConst(..) | Inst::VSplat(..) | Inst::VExtract(..) | Inst::VInsert(..) => true,
         Inst::VSel(..) | Inst::VFma(..) | Inst::VAny(..) | Inst::VGather(..) => true,
@@ -432,9 +432,19 @@ impl Env {
             Reloc::Thunk(id) => self.slots.callable(id),
             Reloc::Call(id) => self.slots.thunk(id),
             Reloc::Body(id) => self.slots.body(id),
-            // the TSD slot's byte offset (ldr x16, [x16, #offset]); under Relax on Android the
-            // two-load key as it is (`TLS_TWO_LOAD`)
-            Reloc::TlsKey => if TLS_TWO_LOAD { self.tls_key } else { self.tls_key * 8 },
+            // macOS / Android: TSD or bionic slot byte offset (`ldr x16, [x16, #offset]`);
+            // native Linux AArch64: signed i32 byte offset from tpidr_el0 (`TLS_BYTE_OFFSET`);
+            // under Relax on Android / Linux: the two-load key as-is (`TLS_TWO_LOAD`).
+            Reloc::TlsKey => {
+                if TLS_TWO_LOAD {
+                    self.tls_key
+                } else if TLS_BYTE_OFFSET {
+                    debug_assert!(i32::try_from(self.tls_key as i64).is_ok());
+                    self.tls_key as i32 as i64 as u64
+                } else {
+                    self.tls_key * 8
+                }
+            }
             Reloc::TlsSlow => self.tls_slow,
             Reloc::Resume => self.resume,
             Reloc::Value(v) => v,
@@ -2746,18 +2756,25 @@ impl<'a> Gen<'a> {
 
     /// x16 = this thread's thread-local block. Fast path: the block pointer sits in a word of
     /// the thread's slot array (macOS: pthread TSD slot `key` at tpidrro_el0; Android: bionic
-    /// TLS_SLOT_APP at tpidr_el0, os/tls.rs; under Relax on Android a word of the outermost
-    /// runtime's block, `TLS_TWO_LOAD`); a null slot or word calls `tls_slow`, which keeps every
-    /// register but x16/x17 (glue), so no saves here; lr is preserved by the frame record. With
-    /// `cold_tls` the read falls straight through and the call is in a stub after the body.
+    /// TLS_SLOT_APP at tpidr_el0; native Linux AArch64: signed i32 byte offset above tpidr_el0,
+    /// `TLS_BYTE_OFFSET`; under Relax on Android / Linux a word of the outermost runtime's block,
+    /// `TLS_TWO_LOAD`); a null slot or word calls `tls_slow`, which keeps every register but
+    /// x16/x17 (glue), so no saves here; lr is preserved by the frame record. With `cold_tls` the
+    /// read falls straight through and the call is in a stub after the body.
     fn tls_block_ip0(&mut self) {
-        // mrs x16, <thread slot base>; and x16, x16, #~7
         self.a.e(MRS_SLOT_BASE | IP0 as u32);
-        self.a.e(AND_SLOT_BASE);
+        if MASK_SLOT_BASE {
+            self.a.e(AND_SLOT_BASE);
+        }
         let none = if TLS_TWO_LOAD {
             // (a 64-bit key: from the pool)
             self.ldr_reloc(IP1, Reloc::TlsKey);
             Some(tls_two_loads(&mut self.a))
+        } else if TLS_BYTE_OFFSET {
+            self.ldr_reloc(IP1, Reloc::TlsKey);
+            // ldr x16, [x16, w17, sxtw]
+            self.a.e(0xF860_C800 | (IP1 as u32) << 16 | (IP0 as u32) << 5 | IP0 as u32);
+            None
         } else {
             let at = (self.a.pos() * 4) as u32;
             self.a.e(LDRX | (IP0 as u32) << 5 | IP0 as u32);
@@ -2911,6 +2928,18 @@ impl<'a> Gen<'a> {
         self.ldr_reloc(IP1, Reloc::Sym(off));
         let rd = self.def_i(d, S0);
         self.a.rrr(0x8B00_0000, rd, IP0, IP1);
+        self.fin_i(d, rd);
+    }
+
+    /// d = tpidr_el0 + sext32(off): static TLS address on Linux AArch64 (`os::tls::mod fixed`).
+    fn tls_static(&mut self, d: VReg, off: Sym) {
+        // mrs x16, tpidr_el0
+        self.a.e(MRS_TPIDR_EL0 | IP0 as u32);
+        // unit.rs stores `off as u32 as u64`; sxtw sign-extends w17 to handle signed i32 offsets.
+        self.ldr_reloc(IP1, Reloc::Sym(off));
+        let rd = self.def_i(d, S0);
+        // add xd, x16, w17, sxtw
+        self.a.e(0x8B20_C000 | (IP1 as u32) << 16 | (IP0 as u32) << 5 | rd as u32);
         self.fin_i(d, rd);
     }
 
@@ -5287,8 +5316,7 @@ impl<'a> Gen<'a> {
             }
             Inst::AtomicLoad(..) | Inst::AtomicStore(..) | Inst::AtomicRmw(..) | Inst::AtomicCas(..) | Inst::Fence(..) => self.atomic(i, options),
             Inst::TlsAddr(d, off) => self.tls_addr(*d, *off),
-            // static TLS is placed for x86-64 Linux only (compiler os/tls.rs)
-            Inst::TlsStatic(..) => unreachable!("arm64: no static TLS placement"),
+            Inst::TlsStatic(d, off) => self.tls_static(*d, *off),
             Inst::Cpuid(..) | Inst::Xgetbv(..) => unreachable!("x86 CPU query rejected before arm64 emission"),
             Inst::FpEnv(true, x) => {
                 // msr fpcr, xt
@@ -6950,10 +6978,16 @@ pub fn thunk(slot_addr: u64) -> Vec<u8> {
 pub fn entry_thunk(id: u32, tls: u32, key: u64, slow: u64, body: u64) -> Vec<u8> {
     let mut a = Asm { w: Vec::new(), flags: None };
     a.e(MRS_SLOT_BASE | IP0 as u32);
-    a.e(AND_SLOT_BASE);
+    if MASK_SLOT_BASE {
+        a.e(AND_SLOT_BASE);
+    }
     let none = if TLS_TWO_LOAD {
         a.mov_imm(IP1, key as i64);
         Some(tls_two_loads(&mut a))
+    } else if TLS_BYTE_OFFSET {
+        a.mov_imm(IP1, key as i32 as i64);
+        a.e(0xF860_C800 | (IP1 as u32) << 16 | (IP0 as u32) << 5 | IP0 as u32);
+        None
     } else {
         a.mov_imm(IP1, (key * 8) as i64);
         a.e(0xF860_6800 | (IP1 as u32) << 16 | (IP0 as u32) << 5 | IP0 as u32);
@@ -7191,14 +7225,16 @@ pub const TLS_SLOW_FRAME: u32 = 640;
 
 /// This thread's thread-local block in x16, preserving every other register JIT code may hold
 /// (x0-x15, q0-q31): the fast path `tls_addr` inlines (slot `key` of the thread's slot
-/// array, or under Relax on Android the word `TLS_TWO_LOAD` reads), and when the slot is still
-/// null `host() -> block`. `tls_addr` calls it after its own fast path found null; a prologue
+/// array, byte offset `key` from `tpidr_el0` on native Linux AArch64, or under Relax on
+/// Android / Linux the word `TLS_TWO_LOAD` reads), and when the slot is still null
+/// `host() -> block`. `tls_addr` calls it after its own fast path found null; a prologue
 /// that needs the domain base calls it directly.
 pub fn tls_slow(host: u64, key: u64) -> Vec<u8> {
     let mut a = Asm { w: Vec::new(), flags: None };
-    // mrs x16, <slot base>; and x16, x16, #~7
     a.e(MRS_SLOT_BASE | IP0 as u32);
-    a.e(AND_SLOT_BASE);
+    if MASK_SLOT_BASE {
+        a.e(AND_SLOT_BASE);
+    }
     if TLS_TWO_LOAD {
         // mov x17, #key; the two loads; cbz x16, slow; ret
         a.mov_imm(IP1, key as i64);
@@ -7208,6 +7244,13 @@ pub fn tls_slow(host: u64, key: u64) -> Vec<u8> {
         let slow = a.pos();
         a.patch(none, slow);
         a.patch(unset, slow);
+    } else if TLS_BYTE_OFFSET {
+        // mov x17, #sext32(key); ldr x16, [x16, w17, sxtw]
+        a.mov_imm(IP1, key as i32 as i64);
+        a.e(0xF860_C800 | (IP1 as u32) << 16 | (IP0 as u32) << 5 | IP0 as u32);
+        // cbz x16, +2 (past the ret): the block exists, return it
+        a.e(0xB400_0000 | 2 << 5 | IP0 as u32);
+        a.ret();
     } else {
         // mov x17, #key*8; ldr x16, [x16, x17]
         a.mov_imm(IP1, (key * 8) as i64);
@@ -7241,31 +7284,38 @@ pub fn tls_slow(host: u64, key: u64) -> Vec<u8> {
     words_to_bytes(&a.w)
 }
 
-/// `mrs xN, <register holding the thread's slot array>` (N or-ed in). macOS: tpidrro_el0 (the
-/// pthread TSD base; its low 3 bits carry the cpu number, masked off after). Android: tpidr_el0,
-/// bionic's thread pointer = its TLS slot array (bionic libc/platform/bionic/tls_defines.h).
-/// `and x16, x16, #~7` (mask 0xffff_ffff_ffff_fff8): the slot array's base without the low 3
-/// bits, which carry the cpu number in macOS's tpidrro_el0 (a no-op on Android, whose tpidr_el0
-/// is the slot array itself).
+/// `mrs xN, tpidr_el0` (N or-ed in): Linux / Android thread pointer.
+const MRS_TPIDR_EL0: u32 = 0xD53B_D040;
+/// `mrs xN, tpidrro_el0` (N or-ed in): Apple pthread TSD base (low 3 bits carry the CPU id).
+#[cfg(not(any(target_os = "android", target_os = "linux")))]
+const MRS_TPIDRRO_EL0: u32 = 0xD53B_D060;
+
+/// `and x16, x16, #~7` (mask 0xffff_ffff_ffff_fff8): clears macOS tpidrro_el0's low-3-bit CPU id.
+const MASK_SLOT_BASE: bool = !cfg!(any(target_os = "android", target_os = "linux"));
 const AND_SLOT_BASE: u32 = 0x927D_F000 | (IP0 as u32) << 5 | IP0 as u32;
 
 #[cfg(not(any(target_os = "android", target_os = "linux")))]
-const MRS_SLOT_BASE: u32 = 0xD53B_D060;
+const MRS_SLOT_BASE: u32 = MRS_TPIDRRO_EL0;
 #[cfg(any(target_os = "android", target_os = "linux"))]
-const MRS_SLOT_BASE: u32 = 0xD53B_D040;
+const MRS_SLOT_BASE: u32 = MRS_TPIDR_EL0;
 
-/// Under Relax on Android a runtime's block pointer is a word of the outermost runtime's block,
-/// which that runtime keeps in bionic's TLS_SLOT_APP: the key holds the slot's byte offset from
-/// tpidr_el0 in its high half and the word's offset in that block in its low half (os/tls.rs
-/// android `cell_key`), as `x64::TLS_TWO_LOAD`.
-pub const TLS_TWO_LOAD: bool = cfg!(target_os = "android") && cfg!(relax);
+/// Under Relax on Android and Linux a runtime's block pointer is a word of the outermost
+/// runtime's block: the key holds the outer cell's signed i32 byte offset from tpidr_el0 in its
+/// high half and the word's u32 byte offset in that block in its low half (os/tls.rs `cell_key`),
+/// as `x64::TLS_TWO_LOAD`.
+pub const TLS_TWO_LOAD: bool = cfg!(any(target_os = "android", target_os = "linux")) && cfg!(relax);
 
-/// With x16 = the thread's slot array and x17 = a two-load key (`TLS_TWO_LOAD`): x16 = the
+/// On native Linux AArch64 (`not(relax)`), `Env::tls_key` holds a signed i32 byte offset from
+/// `tpidr_el0` (not an 8-byte slot index), loaded via `Pool64` + `ldr x16, [x16, w17, sxtw]` so
+/// static TLS blocks larger than 32 KiB (e.g. with `PROGRAM_TLS`) stay in reach.
+pub const TLS_BYTE_OFFSET: bool = cfg!(target_os = "linux") && !TLS_TWO_LOAD;
+
+/// With x16 = the thread's slot/TP base and x17 = a two-load key (`TLS_TWO_LOAD`): x16 = the
 /// outermost runtime's block, then this runtime's word in it. Returns the `cbz` taken when the
 /// thread has no outermost block yet, for the caller to patch to its slow path.
 fn tls_two_loads(a: &mut Asm) -> usize {
-    // add x16, x16, x17, lsr #32; ldr x16, [x16]
-    a.e(0x8B40_8000 | (IP1 as u32) << 16 | (IP0 as u32) << 5 | IP0 as u32);
+    // add x16, x16, x17, asr #32; ldr x16, [x16]
+    a.e(0x8B80_8000 | (IP1 as u32) << 16 | (IP0 as u32) << 5 | IP0 as u32);
     a.e(0xF940_0000 | (IP0 as u32) << 5 | IP0 as u32);
     let none = a.cbz(IP0);
     // ldr x16, [x16, w17, uxtw]
@@ -7273,10 +7323,18 @@ fn tls_two_loads(a: &mut Asm) -> usize {
     none
 }
 
+/// `thread_pointer() -> u64`: returns `tpidr_el0` (`mrs x0, tpidr_el0; ret`), used by Linux
+/// AArch64 static TLS initialization (`os/tls.rs` `mod fixed`).
+pub fn thread_pointer_reader() -> Vec<u8> {
+    words_to_bytes(&[MRS_TPIDR_EL0, 0xD65F_03C0])
+}
+
 pub fn tsd_reader() -> Vec<u8> {
     let mut a = Asm { w: Vec::new(), flags: None };
     a.e(MRS_SLOT_BASE | IP0 as u32);
-    a.e(AND_SLOT_BASE);
+    if MASK_SLOT_BASE {
+        a.e(AND_SLOT_BASE);
+    }
     // ldr x0, [x16, x0, lsl #3]
     a.e(0xF860_7800 | (IP0 as u32) << 5);
     a.ret();
@@ -7288,9 +7346,11 @@ pub fn tsd_reader() -> Vec<u8> {
 pub fn tls2_reader() -> Vec<u8> {
     let mut a = Asm { w: Vec::new(), flags: None };
     a.e(MRS_SLOT_BASE | IP0 as u32);
-    a.e(AND_SLOT_BASE);
-    // add x16, x16, x0, lsr #32; ldr x16, [x16]; cbz x16, +3
-    a.e(0x8B40_8000 | (IP0 as u32) << 5 | IP0 as u32);
+    if MASK_SLOT_BASE {
+        a.e(AND_SLOT_BASE);
+    }
+    // add x16, x16, x0, asr #32; ldr x16, [x16]; cbz x16, +3
+    a.e(0x8B80_8000 | (IP0 as u32) << 5 | IP0 as u32);
     a.e(0xF940_0000 | (IP0 as u32) << 5 | IP0 as u32);
     a.e(0xB400_0000 | 3 << 5 | IP0 as u32);
     // ldr x0, [x16, w0, uxtw]; ret
@@ -7499,6 +7559,23 @@ mod tests {
         assert_eq!(keys.len(), 1);
         if TLS_TWO_LOAD {
             assert_eq!(keys[0].kind, RelocKind::Pool64);
+            assert_eq!(env.reloc_value(Reloc::TlsKey), env.tls_key);
+            return;
+        }
+        if TLS_BYTE_OFFSET {
+            assert_eq!(keys[0].kind, RelocKind::Pool64);
+            assert!(!body.relocs.iter().any(|r| r.kind == RelocKind::A64LdrUImm12X));
+            // ldr x16, [x16, w17, sxtw]
+            let code_words: Vec<u32> = body.code[..body.text_len as usize].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            assert!(code_words.contains(&0xF871_CA10), "expected ldr x16, [x16, w17, sxtw]");
+            let at = keys[0].at as usize;
+            for value in [0x9020u64, (-64i64) as u64] {
+                let env2 = Env { tls_key: value, ..env };
+                assert_eq!(env2.reloc_value(Reloc::TlsKey), value);
+                crate::rir::link(&mut body.code, 0, &keys, &|_| value).unwrap();
+                let word = u64::from_le_bytes(body.code[at..at + 8].try_into().unwrap());
+                assert_eq!(word, value);
+            }
             return;
         }
         assert_eq!(keys[0].kind, RelocKind::A64LdrUImm12X);
@@ -7510,6 +7587,37 @@ mod tests {
         }
         for value in [4, 32768] {
             assert!(crate::rir::link(&mut body.code, 0, &keys, &|_| value).is_err());
+        }
+    }
+
+    #[test]
+    fn a64_tls_static_uses_tpidr_and_sxtw() {
+        let mut f = Func::new("tls_static_addr".into(), 0);
+        let r = f.vreg(Cls::I);
+        f.rets.push(Cls::I);
+        block(&mut f, vec![Inst::TlsStatic(r, Sym::new(0))], Term::Ret(vec![r]));
+        let values = [0x9040u64];
+        let env = Env { syms: values.as_ptr() as u64, ..Env::standalone(true) };
+        let body = compile(&Default::default(), &f, &env).unwrap();
+        let code_words: Vec<u32> = body.code[..body.text_len as usize].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        // mrs x16, tpidr_el0
+        assert!(code_words.contains(&(MRS_TPIDR_EL0 | IP0 as u32)), "missing mrs x16, tpidr_el0");
+        // add xd, x16, w17, sxtw
+        assert!(code_words.iter().any(|&w| (w & !0x1f) == (0x8B20_C000 | (IP1 as u32) << 16 | (IP0 as u32) << 5)), "missing add xd, x16, w17, sxtw");
+        assert!(body.relocs.iter().any(|r| r.kind == RelocKind::Pool64 && r.target == Reloc::Sym(Sym::new(0))));
+        assert_eq!(thread_pointer_reader(), words_to_bytes(&[MRS_TPIDR_EL0, 0xD65F_03C0]));
+        // tls2_reader uses ASR #32 (0x8B80_8000 | x16 << 5 | x16)
+        let reader_words: Vec<u32> = tls2_reader().chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert!(reader_words.contains(&(0x8B80_8000 | (IP0 as u32) << 5 | IP0 as u32)), "tls2_reader must use asr #32");
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        {
+            let mut linked = body.code.clone();
+            crate::rir::link(&mut linked, 0, &body.relocs, &|r| env.reloc_value(r)).unwrap();
+            let code = crate::exec::Code::new(&linked).unwrap();
+            let addr_fn: extern "C" fn() -> u64 = unsafe { std::mem::transmute(code.ptr()) };
+            let tp_code = crate::exec::Code::new(&thread_pointer_reader()).unwrap();
+            let tp_fn: extern "C" fn() -> u64 = unsafe { std::mem::transmute(tp_code.ptr()) };
+            assert_eq!(addr_fn(), tp_fn().wrapping_add(0x9040));
         }
     }
 
@@ -7853,7 +7961,9 @@ mod tests {
             let immediates = of(RelocKind::A64MovzMovk);
             assert!(immediates.contains(&Reloc::Sym(Sym::new(0))) && immediates.contains(&Reloc::Sym(Sym::new(1))), "offsets in movz / movk ({case}): {immediates:?}");
             assert!(!immediates.contains(&Reloc::TlsKey), "no movz / movk for the TLS key ({case})");
-            assert_eq!(of(RelocKind::A64LdrUImm12X).contains(&Reloc::TlsKey), !TLS_TWO_LOAD);
+            let uses_uimm12x = !TLS_TWO_LOAD && !TLS_BYTE_OFFSET;
+            assert_eq!(of(RelocKind::A64LdrUImm12X).contains(&Reloc::TlsKey), uses_uimm12x);
+            assert_eq!(of(RelocKind::Pool64).contains(&Reloc::TlsKey), !uses_uimm12x);
             assert!(of(RelocKind::Pool64).contains(&Reloc::Sym(Sym::new(1).plus(-8))), "an address before its symbol keeps the pool word ({case})");
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             run_domain_leaf(args, body, env);

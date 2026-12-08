@@ -478,16 +478,45 @@ pub mod activity {
         static MINE: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
     }
 
-    /// A static string packed in a word: pointer (47 bits) and length (16 bits).
-    pub fn pack(s: &'static str) -> u64 {
-        (s.as_ptr() as u64 & ((1 << 47) - 1)) | ((s.len().min(0xffff) as u64) << 48)
+    pub(crate) const ADDRESS_MASK: u64 = (1 << 48) - 1;
+
+    pub(crate) fn pack_parts(ptr: u64, s: &str, max_len: usize) -> u64 {
+        if s.is_empty() || ptr == 0 || ptr & !ADDRESS_MASK != 0 {
+            return 0;
+        }
+        let mut n = s.len().min(max_len.min(0xffff));
+        while n > 0 && !s.is_char_boundary(n) {
+            n -= 1;
+        }
+        if n == 0 {
+            return 0;
+        }
+        ptr | ((n as u64) << 48)
     }
-    pub fn unpack(w: u64) -> &'static str {
-        let (p, n) = (w & ((1 << 47) - 1), (w >> 48) as usize);
+
+    /// Packs a static string into one word: 48-bit pointer in bits 0..48 and length (clamped to
+    /// `max_len` on a UTF-8 char boundary) in bits 48..64. Returns 0 for empty strings or
+    /// addresses that exceed 48 bits rather than truncating the pointer.
+    pub(crate) fn pack_with_limit(s: &'static str, max_len: usize) -> u64 {
+        pack_parts(s.as_ptr() as u64, s, max_len)
+    }
+
+    pub(crate) fn unpack_with_mask(w: u64, len_mask: u64) -> &'static str {
+        let (p, n) = (w & ADDRESS_MASK, ((w >> 48) & len_mask) as usize);
         if p == 0 || n == 0 {
             return "";
         }
+        // SAFETY: `pack_with_limit` only encodes `&'static str` addresses fitting in 48 bits
+        // with `n <= s.len()` on a valid UTF-8 char boundary.
         unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(p as *const u8, n)) }
+    }
+
+    /// A static string packed in a word: pointer (48 bits) and length (16 bits).
+    pub fn pack(s: &'static str) -> u64 {
+        pack_with_limit(s, 0xffff)
+    }
+    pub fn unpack(w: u64) -> &'static str {
+        unpack_with_mask(w, 0xffff)
     }
 
     pub struct Active(usize);
@@ -1458,4 +1487,42 @@ pub(crate) unsafe fn reset_statics() {
     reset(&PROVIDERS, relax_session::sync::Mutex::new(Vec::new()));
     reset(&SERVICES, Mutex::new(Vec::new()));
     reset(&ACTIVE_SERVICES, Mutex::new(Vec::new()));
+}
+
+#[cfg(test)]
+mod pack_tests {
+    use super::{activity, pstream};
+
+    #[test]
+    fn packed_static_str_uses_48_bits_respects_utf8_and_clears_site() {
+        // Bit 47 is inside ADDRESS_MASK (required for 48-bit VA Linux AArch64 PIE mappings).
+        assert_ne!(activity::ADDRESS_MASK & (1 << 47), 0);
+        assert_eq!(activity::ADDRESS_MASK & (1 << 48), 0);
+
+        let sample: &'static str = "relax-pack-roundtrip";
+        let packed = activity::pack(sample);
+        assert_eq!(activity::unpack(packed), sample);
+        assert_eq!(activity::pack(""), 0);
+        assert_eq!(activity::unpack(0), "");
+
+        // Multi-byte UTF-8 boundary: "é" is 2 bytes; clamping to 3 bytes backs off to 2 bytes.
+        let utf8: &'static str = "éé";
+        let clamped = activity::pack_with_limit(utf8, 3);
+        assert_eq!(activity::unpack(clamped), "é");
+        // Clamping a 2-byte char to 1 byte yields 0 rather than invalid UTF-8.
+        assert_eq!(activity::pack_with_limit("é", 1), 0);
+
+        // pstream::pack_str leaves bit 63 (SITE) clear even for strings longer than 0x7fff.
+        let long: &'static str = Box::leak("a".repeat(0x8005).into_boxed_str());
+        let ps = pstream::pack_str(long);
+        assert_eq!(ps & pstream::SITE, 0);
+        assert_eq!(pstream::unpack_str(ps).len(), 0x7fff);
+        assert_eq!(activity::unpack(ps).len(), 0x7fff);
+
+        // Bit 47 (48-bit Linux AArch64 PIE VA) is preserved verbatim; addresses past 48 bits fail closed to 0.
+        let hi47 = (1u64 << 47) | 0x1000;
+        assert_eq!(activity::pack_parts(hi47, "abcd", 0xffff), hi47 | (4u64 << 48));
+        assert_eq!(activity::pack_parts(1u64 << 48, "abcd", 0xffff), 0);
+        assert_eq!(activity::pack_parts(0, "abcd", 0xffff), 0);
+    }
 }

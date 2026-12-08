@@ -113,60 +113,43 @@ mod imp {
         TLS_BLOCK.with(|c| c.set(b as u64));
     }
 
-    /// This (native) runtime's block cell's offset from the thread pointer (fs:[0] holds the
-    /// thread pointer on x86-64 Linux).
-    #[cfg(all(not(relax), target_arch = "x86_64"))]
+    /// This (native) runtime's block cell's signed byte offset from the thread pointer (`fs:[0]`
+    /// on x86-64 Linux, `tpidr_el0` on AArch64 Linux).
+    #[cfg(all(not(relax), any(target_arch = "x86_64", target_arch = "aarch64")))]
     fn cell_offset() -> i64 {
         let tp: u64;
+        #[cfg(target_arch = "x86_64")]
         unsafe { core::arch::asm!("mov {}, qword ptr fs:[0]", out(reg) tp, options(nostack, readonly, preserves_flags)) };
+        #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("mrs {}, tpidr_el0", out(reg) tp, options(nomem, nostack, preserves_flags)) };
         TLS_BLOCK.with(|c| c as *const std::cell::Cell<u64> as u64).wrapping_sub(tp) as i64
     }
 
-    /// This (native) runtime's block cell's 8-byte slot index above `tpidr_el0` on AArch64 Linux
-    /// (Variant I static TLS places `.tdata`/`.tbss` at positive offsets above `tpidr_el0`).
-    #[cfg(all(not(relax), target_arch = "aarch64"))]
-    fn cell_slot() -> u64 {
-        let tp: u64;
-        unsafe { core::arch::asm!("mrs {}, tpidr_el0", out(reg) tp, options(nostack, readonly, preserves_flags)) };
-        let off = TLS_BLOCK.with(|c| c as *const std::cell::Cell<u64> as u64).wrapping_sub(tp);
-        if off % 8 != 0 || off / 8 >= 4096 {
-            eprintln!("relax: this runtime's thread-local block cell is {off:#x} above tpidr_el0, out of A64LdrUImm12X reach");
-            std::process::exit(2);
-        }
-        off / 8
-    }
-
     /// Linux: the block pointer lives in a static-TLS cell of this (executable) runtime, at a
-    /// fixed offset from the thread pointer that JIT code reads via `fs` (x86-64) or `tpidr_el0`
-    /// scaled 8-byte slot index (AArch64).
+    /// fixed signed i32 byte offset from the thread pointer that JIT code reads via `fs` (x86-64)
+    /// or `tpidr_el0` (AArch64).
     #[cfg(not(relax))]
     pub fn jit_offset(_key: u64, _emit: &dyn Fn(&[u8]) -> u64) -> u64 {
-        #[cfg(target_arch = "x86_64")]
-        {
-            let off = cell_offset();
-            if off < i32::MIN as i64 || off > i32::MAX as i64 {
-                // a plain error: nothing this run does moves the cell
-                eprintln!("relax: this runtime's thread-local block cell is {off:#x} from the thread pointer, out of the reach of JIT code");
-                std::process::exit(2);
-            }
-            off as u64
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            cell_slot()
-        }
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        let off = cell_offset();
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        {
-            compile_error!("the JIT does not build for Linux on this CPU: its thread-local fast path supports x86-64 and AArch64 on Linux");
+        let off: i64 = compile_error!("the JIT does not build for Linux on this CPU: its thread-local fast path supports x86-64 and AArch64 on Linux");
+        if off < i32::MIN as i64 || off > i32::MAX as i64 {
+            // a plain error: nothing this run does moves the cell
+            eprintln!("relax: this runtime's thread-local block cell is {off:#x} from the thread pointer, out of the reach of JIT code");
+            std::process::exit(2);
         }
+        off as u64
     }
 
     /// The key of word `off` of this runtime's thread-local block, for a runtime it runs under
-    /// Relax (jit.rs relax_tls_cell): this runtime's block cell (fs-relative, negative) in the
-    /// high half, `off` in the low half (x64::TLS_TWO_LOAD).
-    #[cfg(all(not(relax), target_arch = "x86_64"))]
+    /// Relax (jit/runtime.rs relax_tls_cell): this runtime's block cell's signed i32 offset from
+    /// the thread pointer in the high half, `off` in the low half (`TLS_TWO_LOAD`).
+    #[cfg(all(not(relax), any(target_arch = "x86_64", target_arch = "aarch64")))]
     pub fn cell_key(off: u32) -> u64 {
-        ((cell_offset() as i32 as u32 as u64) << 32) | off as u64
+        let cell = cell_offset();
+        assert!(i32::try_from(cell).is_ok(), "thread-local block cell offset {cell:#x} out of i32 range");
+        ((cell as i32 as u32 as u64) << 32) | off as u64
     }
 
     /// This runtime runs under Relax: the key of its word in the outermost runtime's thread-local
@@ -203,26 +186,29 @@ mod imp {
             eprintln!("relax: the runtime that runs this one hands out no thread-local block word (__relax_tls_cell), so JIT code cannot reach this runtime's thread-local block");
             std::process::exit(2);
         }
+        #[cfg(target_arch = "x86_64")]
         let reader = emit(&relax_backend::x64::tls2_reader());
+        #[cfg(target_arch = "aarch64")]
+        let reader = emit(&relax_backend::arm64::tls2_reader());
         let read: rt_fn_ty!(fn(u64) -> u64) = unsafe { std::mem::transmute(reader as usize) };
         let old = get(key);
         set(key, 0x5a5a_0000 as *mut u8);
         let seen = read(c);
         set(key, old);
         if seen != 0x5a5a_0000 {
-            panic!("thread-local fast path: block word {:#x} (fs:[{:#x}] + {:#x}) reads {:#x}", c, (c >> 32) as i32, c as u32, seen);
+            panic!("thread-local fast path: block word {:#x} (tp[{:#x}] + {:#x}) reads {:#x}", c, (c >> 32) as i32, c as u32, seen);
         }
         c
     }
 }
 
-/// Linux x86-64: the executable's static TLS that JIT programs' `#[thread_local]` statics share
-/// (jit.rs Unit::thread_local_place, `Inst::TlsStatic`): `RESERVE` bytes at one offset from the
-/// thread pointer on every thread (the executable's own static TLS, as `TLS_BLOCK`), zero when a
-/// thread starts (its TLS image is .tbss). Handed out once per process, never freed: a variable
-/// keeps its offset for the process. Not when this runtime itself runs under Relax: its
-/// thread-locals are the outer program's, which need not be at a fixed offset.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+/// Linux (x86-64 and AArch64): the executable's static TLS that JIT programs' `#[thread_local]`
+/// statics share (jit/unit.rs Unit::thread_local_place, `Inst::TlsStatic`): `RESERVE` bytes at
+/// one offset from the thread pointer on every thread (the executable's own static TLS, as
+/// `TLS_BLOCK`), zero when a thread starts (its TLS image is .tbss). Handed out once per process,
+/// never freed: a variable keeps its offset for the process. Not when this runtime itself runs
+/// under Relax: its thread-locals are the outer program's, which need not be at a fixed offset.
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod fixed {
     use std::cell::Cell;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -247,9 +233,12 @@ mod fixed {
             if cfg!(relax) {
                 return None;
             }
+            #[cfg(target_arch = "x86_64")]
             let reader = emit(&relax_backend::x64::fs_reader());
-            let fs_base: rt_fn_ty!(fn() -> u64) = unsafe { std::mem::transmute(reader as usize) };
-            let off = (reserve() as u64).wrapping_sub(fs_base()) as i64;
+            #[cfg(target_arch = "aarch64")]
+            let reader = emit(&relax_backend::arm64::thread_pointer_reader());
+            let thread_pointer: rt_fn_ty!(fn() -> u64) = unsafe { std::mem::transmute(reader as usize) };
+            let off = (reserve() as u64).wrapping_sub(thread_pointer()) as i64;
             (off >= i32::MIN as i64 && off + RESERVE as i64 <= i32::MAX as i64).then_some(off as i32)
         });
     }
@@ -307,7 +296,7 @@ mod fixed {
         }
     }
 }
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 mod fixed {
     pub fn static_tls_init(_emit: &dyn Fn(&[u8]) -> u64) {}
     pub fn static_tls_base() -> Option<i32> {
@@ -525,17 +514,17 @@ pub(crate) unsafe fn reset_statics() {
     NESTED_WORDS.lock().unwrap_or_else(|e| e.into_inner()).run_ended();
 }
 
-#[cfg(all(test, any(all(target_os = "linux", target_arch = "x86_64"), target_os = "android")))]
+#[cfg(all(test, any(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")), target_os = "android")))]
 mod tests {
     /// relax#263: runtimes nested under Relax at any depth each keep their thread's block pointer
     /// in a word of the outermost runtime's thread-local block. Four words, as four nested
     /// runtimes take them: on each of two threads the block pointers written at the words'
-    /// addresses read back through the two-load reader JIT code inlines (Linux x86-64: the block
-    /// cell at a negative fs offset, `sar`; Android arm64: bionic's TLS_SLOT_APP), each thread its
-    /// own, and lead to a variable of that runtime's block; a thread with no block, then a block
-    /// with no word set, reads nulls. Under Relax the same requests go through the forward. A
-    /// run's end frees the words a runtime handed out for its next runtimes, and a staying thread
-    /// reads them as nulls after clearing.
+    /// addresses read back through the two-load reader JIT code inlines (Linux x86-64: negative
+    /// fs offset; Linux arm64: positive Variant I tpidr_el0 offset; Android arm64: bionic's
+    /// TLS_SLOT_APP), each thread its own, and lead to a variable of that runtime's block; a
+    /// thread with no block, then a block with no word set, reads nulls. Under Relax the same
+    /// requests go through the forward. A run's end frees the words a runtime handed out for its
+    /// next runtimes, and a staying thread reads them as nulls after clearing.
     #[test]
     fn nested_runtimes_each_reach_their_word() {
         let keys: Vec<u64> = (0..4).map(|_| crate::jit::relax_tls_cell(0)).collect();
@@ -543,17 +532,19 @@ mod tests {
             assert_ne!(key, 0, "runtime {i} needs a nonzero key");
             assert!(!keys[..i].contains(&key), "runtime {i} shares key {key:#x} with an earlier runtime");
             let hi = (key >> 32) as i32;
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             assert!(hi < 0, "runtime {i}'s outer block cell needs a negative fs offset, got {hi}");
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            assert!(hi >= 16, "runtime {i}'s outer block cell needs a Variant I offset >= 16 above tpidr_el0, got {hi}");
             #[cfg(target_os = "android")]
             assert_eq!(hi, 16, "runtime {i}'s outer block must be bionic's TLS_SLOT_APP (byte 16 of the slot array)");
             assert_eq!(hi, (keys[0] >> 32) as i32, "runtime {i} must use the same outer block cell");
             assert_eq!((key as u32) % 8, 0, "runtime {i}'s word must be 8-byte aligned");
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(target_arch = "x86_64")]
         let reader = relax_backend::x64::tls2_reader();
-        #[cfg(target_os = "android")]
+        #[cfg(target_arch = "aarch64")]
         let reader = relax_backend::arm64::tls2_reader();
         let code = relax_backend::exec::Code::new(&reader).expect("executable memory");
         let read: rt_fn_ty!(fn(u64) -> u64) = unsafe { std::mem::transmute(code.ptr()) };

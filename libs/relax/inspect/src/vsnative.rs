@@ -21,7 +21,7 @@ pub fn cmd_vsnative(req: &Req, out: &mut Out) {
     imp::run(req, out);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod imp {
     use super::{Out, Req};
     use crate::inspect::short;
@@ -33,10 +33,7 @@ mod imp {
         fn munmap(a: *mut u8, len: usize) -> i32;
         fn close(fd: i32) -> i32;
     }
-    #[cfg(target_arch = "x86_64")]
     const SYS_PERF_EVENT_OPEN: i64 = 298;
-    #[cfg(target_arch = "aarch64")]
-    const SYS_PERF_EVENT_OPEN: i64 = 241;
     const PAGE: usize = 4096;
     const RING_PAGES: usize = 64;
 
@@ -152,10 +149,7 @@ mod imp {
 
     pub fn run(req: &Req, out: &mut Out) {
         if let Some(pid) = req.get("pid") {
-            #[cfg(target_arch = "x86_64")]
             return super::stacks::run(req, out, pid);
-            #[cfg(not(target_arch = "x86_64"))]
-            return out.err(&format!("vsnative pid={}: another process's stacks are walked on x86_64 Linux only", pid));
         }
         let secs = req.get("s").and_then(|v| v.parse::<f64>().ok()).unwrap_or(5.0).clamp(0.5, 60.0);
         let warm = req.num("warm_ms", 3000).min(120_000);
@@ -799,10 +793,14 @@ mod stacks {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 mod imp {
     use super::{Out, Req};
     pub fn run(_req: &Req, out: &mut Out) {
-        out.err("vsnative samples a second process: Linux only (macOS allows that only with privileges); on macOS give it the native app's own samples (`vsnative file=<the native app's prof raw= file>`), or compare statically with `asm top vs=rustc`");
+        if cfg!(target_vendor = "apple") {
+            out.err("vsnative samples a second process: Linux x86_64 only (macOS allows that only with privileges); on macOS give it the native app's own samples (`vsnative file=<the native app's prof raw= file>`), or compare statically with `asm top vs=rustc`");
+        } else {
+            out.err("vsnative live cross-process sampling is supported on Linux x86_64 only; pass `vsnative file=<the native app's prof raw= file>` to compare recorded samples, or compare statically with `asm top vs=rustc`");
+        }
     }
 }

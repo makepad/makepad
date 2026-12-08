@@ -135,14 +135,14 @@ pub extern "C" fn relax_tls_cell(key: u64) -> u64 {
         }
         unsafe { os::tls::__relax_tls_cell(key) }
     }
-    #[cfg(all(not(relax), any(all(target_os = "linux", target_arch = "x86_64"), target_os = "android")))]
+    #[cfg(all(not(relax), any(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")), target_os = "android")))]
     {
         if key == 0 {
             return os::tls::cell_key(tls_block_alloc(8, 8));
         }
         tls_block() + key as u32 as u64
     }
-    #[cfg(all(not(relax), not(any(all(target_os = "linux", target_arch = "x86_64"), target_os = "android"))))]
+    #[cfg(all(not(relax), not(any(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")), target_os = "android"))))]
     {
         let _ = key;
         0

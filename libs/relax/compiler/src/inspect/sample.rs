@@ -37,7 +37,7 @@ impl Ev {
     }
     /// The sampling period of a hardware event for about `hz` samples per second of a busy
     /// thread (~4 G cycles or instructions a second; misses far fewer). Linux only (perf_event).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(dead_code))]
     pub fn period(self, hz: u64) -> u64 {
         let per_s: u64 = match self {
             Ev::Cpu => 1_000_000_000,

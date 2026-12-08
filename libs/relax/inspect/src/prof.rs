@@ -47,12 +47,12 @@ pub fn collect_opts(secs: f64, hz: u64, ev: Ev, wall: bool, want: &dyn Fn(&super
 }
 
 /// Stack samples of threads `tids` of another process, walked by its CFI (`vsnative pid=`).
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub fn collect_foreign(tids: &[u64], secs: f64, hz: u64, ev: Ev, cfi: &super::cfi::Foreign, cancel: &dyn Fn() -> bool) -> (Vec<Sample>, u64, Vec<String>) {
     imp::collect_foreign(tids, secs, hz, ev, cfi, cancel)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod imp {
     use super::{Run, Sample};
     use crate::inspect::cfi::Regs;
@@ -410,15 +410,15 @@ mod imp {
     }
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", target_os = "android", all(target_os = "linux", not(target_arch = "x86_64"))))]
 mod imp {
     use super::{Run, Sample};
 
-    /// On a CPU right now (macOS: the Mach run state; Android: /proc's `R`).
+    /// On a CPU right now (macOS: the Mach run state; Android / Linux: /proc's `R`).
     fn on_cpu(t: &crate::inspect::threads::Thread) -> bool {
         #[cfg(target_vendor = "apple")]
         { crate::inspect::threads::running(t) }
-        #[cfg(target_os = "android")]
+        #[cfg(not(target_vendor = "apple"))]
         { t.state == "running" }
     }
 
@@ -434,6 +434,10 @@ mod imp {
         #[cfg(target_os = "android")]
         if ev != super::Ev::Cpu {
             notes.push(format!("{} cannot be sampled in an Android app (perf_event is closed to apps); CPU time instead", ev.name()));
+        }
+        #[cfg(target_os = "linux")]
+        if ev != super::Ev::Cpu {
+            notes.push(format!("{} cannot be sampled by the signal-capture profiler on this Linux architecture; CPU time instead", ev.name()));
         }
         #[cfg(target_vendor = "apple")]
         if ev != super::Ev::Cpu {

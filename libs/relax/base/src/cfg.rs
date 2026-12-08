@@ -197,6 +197,7 @@ impl CfgSet {
             "target_pointer_width=64",
             "target_endian=little",
             "target_env=gnu",
+            "target_abi=",
             "target_vendor=unknown",
             "target_has_atomic=8",
             "target_has_atomic=16",
@@ -620,4 +621,39 @@ pub fn cfg_attr_pred_end(p: Src, a: &Attr) -> usize {
         i += 1;
     }
     i
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CfgSet;
+
+    #[test]
+    fn linux_arm64_cfg_matches_target_model() {
+        let sess = std::sync::Arc::new(crate::Session::default());
+        let cfg = CfgSet::linux_arm64(&sess, &["demo".to_string()]);
+        assert_eq!(cfg.triple(), "aarch64-unknown-linux-gnu");
+        for expected in [
+            "unix",
+            "target_os=linux",
+            "target_family=unix",
+            "target_arch=aarch64",
+            "target_pointer_width=64",
+            "target_endian=little",
+            "target_env=gnu",
+            "target_abi=",
+            "target_vendor=unknown",
+            "target_feature=neon",
+            "target_has_atomic=8",
+            "target_has_atomic=16",
+            "target_has_atomic=32",
+            "target_has_atomic=64",
+            "target_has_atomic=ptr",
+            "panic=abort",
+            "feature=demo",
+        ] {
+            assert!(cfg.has(expected), "missing cfg {expected} in {:?}", cfg.set);
+        }
+        // Relax std does not provide AtomicU128/AtomicI128; match macos_arm64/ios_arm64/android_arm64.
+        assert!(!cfg.has("target_has_atomic=128"));
+    }
 }

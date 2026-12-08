@@ -170,8 +170,10 @@ pub fn capture(t: &Thread, raw: &mut Raw) -> Result<(), &'static str> {
     crate::inspect::activity::phase("running", 0);
     r
 }
+#[cfg(target_os = "linux")]
+pub use imp::Slot as HoldSlot;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub use imp::{stack_hi_of_self, walk_regs_with, Slot as HoldSlot};
+pub use imp::{stack_hi_of_self, walk_regs_with};
 
 /// The calling thread's own stack, every frame of it (host and JIT code, innermost first):
 /// return addresses, the first one into this fn's caller. std::backtrace's capture
@@ -256,18 +258,18 @@ pub fn capture_self_with(out: &mut Vec<u64>, _nowait: bool) -> Option<&'static s
 }
 
 /// Pause: holds thread `tid` in its handler until `release_hold` (Linux).
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(target_os = "linux")]
 pub fn hold_paused(tid: u64) -> Result<&'static HoldSlot, &'static str> {
     imp::hold(tid, imp::HOLD_PAUSE)
 }
 
 /// Whether thread `tid` stands still in its handler now. Linux.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(target_os = "linux")]
 pub fn is_held(tid: u64) -> bool {
     imp::held(tid).is_some()
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(target_os = "linux")]
 pub fn release_hold(s: &HoldSlot) {
     imp::release(s)
 }
@@ -657,8 +659,10 @@ mod imp {
     /// descriptor. None when the layout is not the expected one.
     pub fn tid_of_handle(h: u64) -> Option<u64> {
         static OFF: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-        #[cfg(not(target_os = "android"))]
+        #[cfg(all(not(target_os = "android"), target_arch = "x86_64"))]
         const OFFSETS: [u64; 4] = [0x2d0, 0x2d0 + 8, 0x2c0, 0x2e0];
+        #[cfg(all(not(target_os = "android"), target_arch = "aarch64"))]
+        const OFFSETS: [u64; 4] = [0xd0, 0xd8, 0xc8, 0xe0];
         #[cfg(target_os = "android")]
         const OFFSETS: [u64; 1] = [16];
         let off = (*OFF.get_or_init(|| {
@@ -822,11 +826,9 @@ mod imp {
             }
             #[cfg(target_arch = "aarch64")]
             {
-                // uc_mcontext at 176 (flags, link, stack, 128-byte sigmask): fault_address,
-                // x0..x30, sp, pc
-                let mc = uc.add(176) as *const u64;
-                for (k, g) in [33usize, 32, 30, 31].iter().enumerate() {
-                    slot.regs[k].store(*mc.add(*g), Relaxed);
+                let (pc, sp, fp, lr) = crate::os::fault::regs(uc);
+                for (k, v) in [pc, sp, fp, lr].into_iter().enumerate() {
+                    slot.regs[k].store(v, Relaxed);
                 }
             }
             slot.regs[8].store(pthread_self() as u64, Relaxed);
@@ -1852,5 +1854,67 @@ mod switch_tests {
         let below = names.iter().position(|n| n.contains("below_the_switch"));
         let above = names.iter().position(|n| n.contains("above_the_switch"));
         assert!(below.is_some() && above > below, "the walk does not cross the switch: {names:?}, stop {:?}", raw.stop);
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+mod linux_arm64_capture_tests {
+    use super::{capture, hold_paused, imp::BLOCKED_NO_FP, list, release_hold, self_os_id, Raw};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// On Linux AArch64, capturing a parked worker without signalling yields its syscall pc
+    /// with BLOCKED_NO_FP, while holding it via `hold_paused` captures full signal registers
+    /// (pc, sp, fp, lr, handle) and walks the frame chain.
+    #[test]
+    fn blocked_worker_gains_full_context_when_held() {
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn({
+            let stop = stop.clone();
+            move || {
+                tx.send(self_os_id()).unwrap();
+                while !stop.load(Ordering::Acquire) {
+                    std::thread::park();
+                }
+            }
+        });
+        let tid = rx.recv().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let thread = loop {
+            if let Some(t) = list().into_iter().find(|t| t.os_id == tid && t.state == "waiting" && t.syscall.is_some()) {
+                break Some(t);
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            std::thread::yield_now();
+        };
+        let mut blocked = Raw::new();
+        let mut held = Raw::new();
+        let outcome = thread.as_ref().map(|t| {
+            let unheld = capture(t, &mut blocked);
+            let paused = hold_paused(tid).and_then(|slot| {
+                let res = capture(t, &mut held);
+                release_hold(slot);
+                res
+            });
+            (unheld, paused)
+        });
+        stop.store(true, Ordering::Release);
+        worker.thread().unpark();
+        worker.join().unwrap();
+
+        let (unheld, paused) = outcome.expect("worker thread never entered waiting syscall state");
+        unheld.unwrap();
+        assert_eq!(blocked.stop, Some(BLOCKED_NO_FP));
+        assert_eq!(blocked.n, 1);
+        assert_eq!(blocked.lr, 0);
+        paused.unwrap();
+        assert_ne!(held.stop, Some(BLOCKED_NO_FP));
+        assert_ne!(held.handle, 0);
+        assert_ne!(held.sp, 0);
+        assert_ne!(held.lr, 0);
+        assert_ne!(held.frames()[0], 0);
     }
 }
