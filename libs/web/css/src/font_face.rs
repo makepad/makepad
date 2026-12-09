@@ -1,6 +1,8 @@
 //! Downloadable font descriptors and the font selection syntax shared with FontFaceSet.
+#![forbid(unsafe_code)]
 use crate::shorthand::{parse_font_family, trim};
 use crate::values::{parse_angle, split_commas, split_components, unit_to_px, LengthCtx};
+use crate::url_mod::UrlRequestSpec;
 use crate::{tokenize, FontFaceRule, Token};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,6 +59,53 @@ pub struct ParsedCssFont {
     pub size_px: f32,
 }
 
+/// The descriptors needed to select Ahem metrics, including later sources at equal weight.
+#[derive(Clone)]
+pub(crate) struct AhemFaceSpec {
+    family: String,
+    min: u16,
+    max: u16,
+    order: usize,
+}
+
+impl crate::RuleSet {
+    pub(crate) fn add_font_face(&mut self, rule: &FontFaceRule, order: usize) {
+        let Some(face) = parse_font_face_rule(rule) else { return };
+        let ahem = face.srcs.iter().any(|src| match src {
+            FontSrc::Url { url, .. } => url.as_bytes().windows(4).any(|s| s.eq_ignore_ascii_case(b"ahem")),
+            FontSrc::Local(local) => local.eq_ignore_ascii_case("ahem"),
+        });
+        let faces = if ahem { &mut self.ahem_font_faces } else { &mut self.other_font_faces };
+        faces.push(AhemFaceSpec { family: face.family, min: face.weight_min, max: face.weight_max, order });
+    }
+
+    pub(crate) fn is_ahem_family(&self, families: &[String], weight: u16) -> bool {
+        if self.ahem_font_faces.is_empty() && !families.iter().any(|f| f.eq_ignore_ascii_case("ahem")) {
+            return false;
+        }
+        const KNOWN: &[&str] = &[
+            "serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui",
+            "ui-serif", "ui-sans-serif", "ui-monospace", "ui-rounded",
+            "arial", "helvetica", "helvetica neue", "times", "times new roman",
+            "courier", "courier new", "georgia", "verdana", "tahoma", "trebuchet ms",
+            "dejavu sans", "dejavu serif", "dejavu sans mono", "liberation sans",
+            "liberation serif", "liberation mono", "noto sans", "roboto",
+        ];
+        for family in families {
+            if family.eq_ignore_ascii_case("ahem") { return true; }
+            let candidates = self.ahem_font_faces.iter().map(|f| (f, true))
+                .chain(self.other_font_faces.iter().map(|f| (f, false)));
+            if let Some((_, ahem)) = candidates.filter(|(f, _)| family.eq_ignore_ascii_case(&f.family))
+                .min_by_key(|(f, _)| (weight.abs_diff(weight.clamp(f.min, f.max)), std::cmp::Reverse(f.order)))
+            {
+                return ahem;
+            }
+            if KNOWN.iter().any(|name| family.eq_ignore_ascii_case(name)) { return false; }
+        }
+        false
+    }
+}
+
 fn name(tokens: &[Token]) -> Option<String> {
     match trim(tokens) {
         [Token::String(s)] if !s.is_empty() => Some(s.clone()),
@@ -81,24 +130,35 @@ fn function_args<'a>(tokens: &'a [Token], expected: &str) -> Option<&'a [Token]>
     }
 }
 
+/// One `src` entry with the request a `url()`/`src()` source carries (CSS Values 5 §4.5.4
+/// modifiers: `crossorigin()`, `integrity()`, `referrerpolicy()`); `None` for `local()`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FontSrcRequest {
+    pub src: FontSrc,
+    pub request: Option<UrlRequestSpec>,
+}
+
 pub fn parse_font_src_list(tokens: &[Token]) -> Vec<FontSrc> {
+    parse_font_src_requests(tokens).into_iter().map(|entry| entry.src).collect()
+}
+
+pub fn parse_font_src_requests(tokens: &[Token]) -> Vec<FontSrcRequest> {
     split_commas(tokens)
         .into_iter()
         .filter_map(|src| {
             let parts = split_components(src);
             let (first, rest) = parts.split_first()?;
-            let url = match *first {
-                [Token::Url(s)] => s.clone(),
+            let request = match *first {
+                [Token::Url(s)] => UrlRequestSpec { url: s.clone(), ..Default::default() },
                 [Token::Function(f), args @ .., Token::RightParen]
                     if f.eq_ignore_ascii_case("local") && rest.is_empty() =>
                 {
-                    return name(args).map(FontSrc::Local)
+                    return name(args).map(|local| FontSrcRequest { src: FontSrc::Local(local), request: None })
                 }
-                [Token::Function(f), args @ .., Token::RightParen] if f.eq_ignore_ascii_case("url") => match trim(args)
-                {
-                    [Token::String(s)] => s.clone(),
-                    _ => return None,
-                },
+                // A quoted URL may carry request modifiers (CSS Values 5 §4.5.4).
+                [Token::Function(f), ..] if f.eq_ignore_ascii_case("url") || f.eq_ignore_ascii_case("src") => {
+                    crate::url_mod::parse_url_request(first)?
+                }
                 _ => return None,
             };
             let (format, rest) = if let Some(args) = rest.first().and_then(|part| function_args(part, "format")) {
@@ -116,7 +176,8 @@ pub fn parse_font_src_list(tokens: &[Token]) -> Vec<FontSrc> {
                     if !matches!(s.to_ascii_lowercase().as_str(), "variations" | "features-opentype") { return None; }
                 }
             }
-            Some(FontSrc::Url { url, format })
+            let src = FontSrc::Url { url: request.url.clone(), format };
+            Some(FontSrcRequest { src, request: Some(request) })
         })
         .collect()
 }
@@ -312,5 +373,19 @@ mod tests {
         assert_eq!(parse_font_family_name("'Quoted Family'").as_deref(), Some("Quoted Family"));
         assert_eq!(parse_font_family_name("My   Font").as_deref(), Some("My Font"));
         assert!(parse_font_family_name("a,b").is_none());
+    }
+    #[test]
+    fn font_src_requests_keep_url_modifiers() {
+        let srcs = parse_font_src_requests(&tokenize(
+            r#"local(A), url("f.ttf" cross-origin(use-credentials) integrity("sha384-x")) format(truetype), url(g), url("h" foo(x))"#,
+        ));
+        assert_eq!(srcs.len(), 3, "the source with an unknown modifier is dropped");
+        assert_eq!(srcs[0], FontSrcRequest { src: FontSrc::Local("A".into()), request: None });
+        assert_eq!(srcs[1].src, FontSrc::Url { url: "f.ttf".into(), format: Some("truetype".into()) });
+        let request = srcs[1].request.as_ref().expect("url sources carry their request");
+        assert_eq!(request.modifiers_css(), r#"cross-origin(use-credentials) integrity("sha384-x")"#);
+        assert!(srcs[2].request.as_ref().is_some_and(|r| r.url == "g" && !r.has_modifiers()));
+        let list: Vec<FontSrc> = srcs.into_iter().map(|e| e.src).collect();
+        assert_eq!(parse_font_src_list(&tokenize(r#"local(A), url("f.ttf" cross-origin(use-credentials) integrity("sha384-x")) format(truetype), url(g)"#)), list);
     }
 }

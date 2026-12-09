@@ -1246,7 +1246,7 @@ impl<'a> Lcx<'a> {
                 }
                 v
             }
-            ExprKind::AddrOf(_, m, x) => {
+            ExprKind::AddrOf(raw, m, x) => {
                 // `&[T; N]` from an array literal, `&local`, `&expr`
                 // constant promotion (Reference destructors.md constant promotion, rustc
                 // promote_consts): `&<constant rvalue>` borrows a static; places (`&mut local`
@@ -1268,7 +1268,7 @@ impl<'a> Lcx<'a> {
                         return Val::L(r);
                     }
                 }
-                let a = self.place_addr(&pl, pt);
+                let a = if *raw { self.place_addr(&pl, pt) } else { self.ref_place_addr(&pl, pt) };
                 Val::L(SmallVRegs::single(a))
             }
             ExprKind::Call(f, args) => self.lower_call(e, *f, ast.list(*args), t),

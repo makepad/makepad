@@ -1,0 +1,36 @@
+[workspace]
+
+[package]
+name = "makepad-os-dho900-stage1"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "dho900_stage1"
+path = "src/lib.rs"
+doctest = false
+bench = false
+
+[[bin]]
+name = "makepados-stage1"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+makepad-os-core = { path = "../core" }
+makepad-os-rk3399-soc = { path = "../drivers/rk3399_soc" }
+makepad-os-driver-dho900-input = { path = "../drivers/dho900_input" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = false
+strip = "symbols"

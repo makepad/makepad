@@ -3,16 +3,23 @@
 //!   4 bare-metal DHO924S C-ABI bridge symbols (`dho900_bridge`).
 //! - `/mali/verify`: self-contained `Cx` + `MaliBackend` smoke render (`DrawQuad` + `DrawColor` +
 //!   `DrawText` compiled to Midgard VLIW and rendered on hardware Mali-T860 onto the live 1024x600
-//!   LCD), measuring and logging FPS.
+//!   LCD), measuring and logging FPS; then the native `f16` silicon micro-probes
+//!   (`mali_midgard::f16_probes`), each a 64x64 quad read back at its center pixel.
 //! - `/apps/dso`: launches the full Relax ARM64 JIT domain compiling and executing `/apps/dso`
 //!   against the registered `Hal::global()` (`MaliBackend`) and `dho900_bridge` host symbols.
+//!   When the commercial pack holds `/src/apps/commercial/dso/Cargo.toml`, the cached JIT boot
+//!   (`app_boot::boot_cached_jit_app`) runs `makepad-dso` from it instead.
 
-use crate::dho900_bridge;
-use crate::hal_mali::{self, LiveMaliBackend};
+use makepad_os_jit_host::hal_mali;
+pub use makepad_os_jit_host::init_mali_and_dho900;
+use makepad_hal::buffers::CmdWriter;
+use makepad_hal::types::{Attr, Id as HalId, PipelineDesc};
 use makepad_hal::{backend_id, dialect, Hal, OpenReq};
 use makepad_os_core::abi::KernelPalTable;
-use makepad_os_mali_midgard::binary::MaliDrawBinary;
-use makepad_platform::makepad_script::shader_compile::register_global_draw_dialect;
+use makepad_os_mali::desc::MaliFormat;
+use makepad_os_mali_midgard::binary::{MaliDrawBinary, MaliStageBinary, MaliVarying};
+use makepad_os_mali_midgard::f16_probes::{all_f16_probes, check_bgra8_within_1_lsb, F16ProbeSpec, F16ProbeStage};
+use makepad_os_mali_midgard::isa::VaryInterp;
 use makepad_widgets::*;
 use std::cell::RefCell;
 use std::path::Path;
@@ -27,19 +34,7 @@ const DSO_UNITS_JSON: &str = "/apps/dso/units.json";
 const DSO_MAIN_RS: &str = "/apps/dso/src/main.rs";
 const HOST_API_RS: &str = "/apps/host_api/src/lib.rs";
 
-static MALI_REGISTERED: Once = Once::new();
 static LEXER_REGISTERED: Once = Once::new();
-
-/// Register hardware `MaliBackend` on `Hal::global()`, register the global `dialect::MIDGARD`
-/// Midgard VLIW shader compiler, and initialize the bare-metal DHO924S FPGA/XDMA/UART0 bridge.
-pub fn init_mali_and_dho900(pal: &'static KernelPalTable) {
-    MALI_REGISTERED.call_once(|| {
-        LiveMaliBackend::register(Hal::global(), pal);
-        register_global_draw_dialect(dialect::MIDGARD, MaliDrawBinary::compile_dialect);
-        std::env::set_var("MAKEPAD_HAL_BACKEND", "mali");
-        dho900_bridge::init(pal);
-    });
-}
 
 fn prepare_relax_for_apps() {
     std::env::set_var("RELAX_STD", "/std");
@@ -142,10 +137,14 @@ impl VerifyApp {
     }
 }
 
-/// Run the `/mali/verify` hardware Mali-T860 smoke render and log measured FPS.
+/// Run the `/mali/verify` hardware Mali-T860 smoke render (logging measured FPS), then the
+/// native `f16` silicon micro-probes.
 pub fn mali_verify_main(pal: &'static KernelPalTable) -> bool {
     init_mali_and_dho900(pal);
-    match run_mali_verify() {
+    let verdict = run_mali_verify().and_then(|(smoke, fb_w, fb_h)| {
+        run_f16_probes(fb_w, fb_h).map(|probes| format!("{smoke} {probes}"))
+    });
+    match verdict {
         Ok(detail) => {
             println!("MAKEPADOS_MALI_VERIFY_PASS: {detail}");
             true
@@ -157,24 +156,11 @@ pub fn mali_verify_main(pal: &'static KernelPalTable) -> bool {
     }
 }
 
-fn run_mali_verify() -> Result<String, String> {
+fn run_mali_verify() -> Result<(String, u32, u32), String> {
     let app = Rc::new(RefCell::new(VerifyApp::default()));
     let events = app.clone();
     let mut cx = Cx::new(Box::new(move |cx, ev| events.borrow_mut().event(cx, ev)));
     cx.init_cx_os();
-
-    cx.provide_dependency(
-        "makepad_widgets/resources/IBMPlexSans-Text.ttf",
-        Rc::new(crate::cx_guest::FONT_IBM_PLEX_SANS_TEXT.to_vec()),
-    );
-    cx.provide_dependency(
-        "makepad_widgets/resources/NotoSans-Regular.ttf",
-        Rc::new(crate::cx_guest::FONT_NOTO_SANS_REGULAR.to_vec()),
-    );
-    cx.provide_dependency(
-        "makepad_widgets/resources/jetbrains_mono_variable.ttf",
-        Rc::new(crate::cx_guest::FONT_JETBRAINS_MONO.to_vec()),
-    );
     cx.set_shader_const_table_mode(false);
 
     let hal = Hal::global();
@@ -197,7 +183,7 @@ fn run_mali_verify() -> Result<String, String> {
     let sid = info.session;
     cx.hal_attach_session(info);
 
-    let result = (|| -> Result<String, String> {
+    let result = (|| -> Result<(String, u32, u32), String> {
         let deadline = Instant::now() + Duration::from_secs(30);
         // Wait for startup, shader compilation, and first completed hardware frame.
         while Instant::now() < deadline {
@@ -224,6 +210,9 @@ fn run_mali_verify() -> Result<String, String> {
         let start_stats = hal_mali::stats();
         let t0 = Instant::now();
         for i in 0..BENCH_FRAMES {
+            if hal_mali::stats().errors >= 2 {
+                break;
+            }
             app.borrow()
                 .ui
                 .label(&mut cx, ids!(status))
@@ -246,31 +235,361 @@ fn run_mali_verify() -> Result<String, String> {
         let draws = end_stats.draws.saturating_sub(start_stats.draws);
         let secs = elapsed.as_secs_f64().max(1e-6);
         let fps = (frames as f64) / secs;
+        let gpu_ns = end_stats.total_gpu_ns.saturating_sub(start_stats.total_gpu_ns);
+        let gpu_timing = if frames > 0 && gpu_ns > 0 {
+            let avg_ns = gpu_ns as f64 / frames as f64;
+            format!("gpu avg {:.2} ms (~{:.1} unpaced FPS)", avg_ns / 1e6, 1e9 / avg_ns)
+        } else {
+            "gpu timing unavailable".to_string()
+        };
 
         let px = hal
             .window_pixels(sid, None)
             .ok_or("Mali framebuffer readback returned None")?;
         let nonzero = px.rgba.chunks_exact(4).filter(|p| p[0] != 0 || p[1] != 0 || p[2] != 0).count();
+        let mut hist = std::collections::BTreeMap::<u32, usize>::new();
+        for p in px.rgba.chunks_exact(4) {
+            let k = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+            *hist.entry(k).or_insert(0) += 1;
+        }
+        let mut top: Vec<(u32, usize)> = hist.into_iter().collect();
+        top.sort_by(|a, b| b.1.cmp(&a.1));
+        let top_str: Vec<String> = top.iter().take(6).map(|(c, n)| format!("{c:#010x}:{n}")).collect();
 
         println!(
-            "[mali-verify] rendered {frames} hardware frames ({draws} draws) in {:.1} ms -> {:.1} FPS (fb {}x{}, {nonzero} lit pixels, errors={})",
+            "[mali-verify] rendered {frames} hardware frames ({draws} draws): wall {:.1} ms ({fps:.1} FPS, VSYNC-paced) | {gpu_timing} (fb {}x{}, {nonzero} lit pixels, unique_colors={}, top=[{}], errors={})",
             secs * 1000.0,
-            fps,
             px.w,
             px.h,
+            top.len(),
+            top_str.join(", "),
             end_stats.errors,
         );
+        // Compact 64x15 luminance preview of the hardware-rendered 1024x600 framebuffer.
+        const RAMP: &[u8] = b" .:-=+*#%@";
+        for gy in 0..15usize {
+            let y = gy * (px.h as usize) / 15 + (px.h as usize) / 30;
+            let mut row = String::with_capacity(64);
+            for gx in 0..64usize {
+                let x = gx * (px.w as usize) / 64 + (px.w as usize) / 128;
+                let off = (y * (px.w as usize) + x) * 4;
+                let lum = if off + 3 < px.rgba.len() {
+                    (px.rgba[off] as usize * 3 + px.rgba[off + 1] as usize * 6 + px.rgba[off + 2] as usize) / 10
+                } else {
+                    0
+                };
+                row.push(RAMP[(lum * (RAMP.len() - 1)) / 255] as char);
+            }
+            println!("[mali-fb] |{row}|");
+        }
         if end_stats.errors != 0 {
             return Err(format!("Mali hardware reported {} submit errors", end_stats.errors));
         }
-        Ok(format!(
-            "backend=mali dialect=midgard shaders=3 frames={frames} draws={draws} fps={fps:.1} fb={}x{}",
-            px.w, px.h
+        Ok((
+            format!(
+                "backend=mali dialect=midgard shaders=3 frames={frames} draws={draws} fps={fps:.1} fb={}x{}",
+                px.w, px.h
+            ),
+            px.w,
+            px.h,
         ))
     })();
 
     cx.hal_close_session();
     hal.close(sid);
+    result
+}
+
+// =================================================================================================
+// `/mali/verify`: native `f16` silicon micro-probes (`mali_midgard::f16_probes`)
+// =================================================================================================
+
+/// Side of each probe's quad, in framebuffer pixels.
+const PROBE_QUAD: u32 = 64;
+/// Horizontal pitch between probe quads, so a stale readback can never show another probe's pixel
+/// at this one's center.
+const PROBE_PITCH: u32 = 96;
+const PROBE_ANSWER: Duration = Duration::from_secs(5);
+
+const PROBE_WINDOW: HalId = HalId::new(0, 1);
+const PROBE_INDICES: HalId = HalId::new(1, 1);
+
+fn probe_pipe(index: u32) -> HalId {
+    HalId::new(16 + index, 1)
+}
+
+fn probe_vb(index: u32) -> HalId {
+    HalId::new(32 + index, 1)
+}
+
+/// A probe's raw Midgard stages as an MKPMAL1 pipeline: geometry is `[pos.xyzw, attr1.rgba]`
+/// (`LD_ATTR` 0 and 1), varyings follow the probe's descriptors, with an unused `f16` pad slot
+/// when the probe's record stride is wider than its varyings (`T_F16_VARY_16_MASKF`).
+fn probe_pipeline(spec: &F16ProbeSpec) -> Result<Vec<u8>, String> {
+    let stage = |s: &F16ProbeStage| MaliStageBinary {
+        first_tag: s.first_tag,
+        work_reg_count: s.work_reg_count,
+        uniform_reg_count: 0,
+        ubo_count: 0,
+        uses_discard: false,
+        reads_fragcoord: false,
+        code_bytes: s.code_bytes.clone(),
+    };
+    let mut varyings = Vec::with_capacity(spec.varying_meta.len() + 1);
+    for (k, v) in spec.varying_meta.iter().enumerate() {
+        let (lanes, is_f16) = (1..=4u8)
+            .flat_map(|n| [(n, false), (n, true)])
+            .find(|&(n, h)| MaliFormat::lanes_for(n, h) == v.format)
+            .ok_or_else(|| format!("{}: varying format {:?} has no lane count", spec.name, v.format))?;
+        if usize::from(v.slot) != k + 1 {
+            return Err(format!("{}: varying slots must run 1.. in order", spec.name));
+        }
+        // The `LD_VARY` word carries the interpolation mode; the backend never reads this field.
+        varyings.push(MaliVarying { slot: v.slot, lanes, interp: VaryInterp::Perspective, is_f16, byte_offset: v.byte_offset });
+    }
+    let mut bin = MaliDrawBinary {
+        vertex: stage(&spec.vertex),
+        fragment: stage(&spec.fragment),
+        geometry_words: 8,
+        instance_words: 0,
+        geometry: Vec::new(),
+        instance: Vec::new(),
+        varyings,
+        cbuf0_bytes: 0,
+        uniforms: Vec::new(),
+        textures: Vec::new(),
+    };
+    if !bin.varyings.is_empty() && bin.varying_stride_bytes() < spec.varying_stride {
+        let slot = bin.varyings.len() as u16 + 1;
+        let byte_offset = spec.varying_stride - 4;
+        bin.varyings.push(MaliVarying { slot, lanes: 2, interp: VaryInterp::Perspective, is_f16: true, byte_offset });
+    }
+    if bin.varying_stride_bytes() != spec.varying_stride && !bin.varyings.is_empty() {
+        return Err(format!("{}: varying stride {} != probe stride {}", spec.name, bin.varying_stride_bytes(), spec.varying_stride));
+    }
+    bin.encode().map_err(|e| format!("{}: MKPMAL1 encode: {e}", spec.name))
+}
+
+/// Four vertices `[x_px, y_px, z, 1/w, attr1.rgba]`: the probe VS stores attribute 0 straight to
+/// `gl_Position`, which on Midgard is already in window coordinates.
+fn probe_vertices(x0: u32, y0: u32, attr1: [f32; 4]) -> Vec<u8> {
+    let (x0, y0, side) = (x0 as f32, y0 as f32, PROBE_QUAD as f32);
+    let mut bytes = Vec::with_capacity(4 * 8 * 4);
+    for (x, y) in [(x0, y0), (x0 + side, y0), (x0 + side, y0 + side), (x0, y0 + side)] {
+        for v in [x, y, 0.5, 1.0].into_iter().chain(attr1) {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    bytes
+}
+
+struct ProbeSession<'a> {
+    hal: &'a Hal,
+    sid: u32,
+    store: makepad_hal::buffers::EventStore,
+    last_frame_done: u64,
+    ready: Vec<HalId>,
+    failed: Vec<HalId>,
+}
+
+impl ProbeSession<'_> {
+    fn pump(&mut self, what: &str, until: impl Fn(&Self) -> bool) -> Result<(), String> {
+        use makepad_hal::events::HalEvent;
+        let deadline = Instant::now() + PROBE_ANSWER;
+        while !until(self) {
+            if Instant::now() >= deadline {
+                return Err(format!("no {what} within {} ms (Mali stats {:?})", PROBE_ANSWER.as_millis(), hal_mali::stats()));
+            }
+            let mut buf = self.store.buf();
+            let n = self.hal.pump(20_000_000, &mut buf);
+            for (_, event) in self.store.reader(n, buf.arena_len) {
+                match event {
+                    HalEvent::FrameDone { frame, .. } => self.last_frame_done = self.last_frame_done.max(frame),
+                    HalEvent::PipelineReady { pipeline } => self.ready.push(pipeline),
+                    HalEvent::PipelineFailed { pipeline, .. } => self.failed.push(pipeline),
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The newest presented window frame, once its clear color carries `tag` in blue: the
+    /// readback follows the flip, so this proves it shows the frame just drawn.
+    fn fresh_pixels(&mut self, tag: u8) -> Result<makepad_hal::Pixels, String> {
+        let deadline = Instant::now() + PROBE_ANSWER;
+        loop {
+            if let Some(px) = self.hal.window_pixels(self.sid, Some(PROBE_WINDOW)) {
+                if px.rgba.get(2).is_some_and(|b| b.abs_diff(tag) <= 1) {
+                    return Ok(px);
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("no readback of the frame tagged {tag} within {} ms", PROBE_ANSWER.as_millis()));
+            }
+            self.hal.pump(5_000_000, &mut self.store.buf());
+        }
+    }
+
+    /// Each submission gets a distinct clear tag, including scans that reuse a quad.
+    fn sample(&mut self, k: u32, vb: HalId, center: [u32; 2]) -> Result<[u8; 4], String> {
+        use makepad_hal::types::{pass_kind, pass_load, target, Draw, FrameMeta, Inst, Pass};
+        if self.failed.contains(&probe_pipe(k)) {
+            return Err("pipeline failed to load".into());
+        }
+        let tag = 32 + 16 * k as u8;
+        let mut pass = Pass { kind: pass_kind::DRAW, samples: 1, dpi: 1.0, ..Default::default() };
+        pass.load[0] = pass_load::CLEAR;
+        pass.clear[0] = [0.0, 0.0, f32::from(tag) / 255.0, 1.0];
+        let frame = u64::from(k) + 1;
+        let mut w = CmdWriter::new(self.sid);
+        w.frame_begin(frame, FrameMeta::default());
+        w.pass(pass);
+        w.draw(Draw {
+            pipeline: probe_pipe(k),
+            vb,
+            ib: PROBE_INDICES,
+            index: [0, 6],
+            inst: Inst::none(1),
+            scissor: [f32::NAN; 4],
+            ..Default::default()
+        });
+        w.frame_end(PROBE_WINDOW, target::WINDOW);
+        self.hal.submit(&w.buf());
+        self.pump(&format!("FrameDone for probe frame {frame}"), |s| s.last_frame_done >= frame)?;
+        let px = self.fresh_pixels(tag)?;
+        let [cx, cy] = center;
+        let at = ((cy * px.w + cx) * 4) as usize;
+        let rgba = px.rgba.get(at..at + 4).ok_or("probe readback shorter than its framebuffer")?;
+        Ok([rgba[2], rgba[1], rgba[0], rgba[3]])
+    }
+
+    fn scan_formats(&mut self, first: u32, spec: &F16ProbeSpec, vb: HalId, center: [u32; 2]) -> Result<(), String> {
+        let mut control = spec.clone();
+        control.varying_meta[0].format = MaliFormat::Rgba32F;
+        control.varying_meta[1].format = MaliFormat::Rg32F;
+        control.varying_meta[1].byte_offset = 16;
+        control.varying_stride = 24;
+        let f32_code = probe_pipeline(&control)?;
+        let f16_code = probe_pipeline(spec)?;
+        for (k, base) in (first..).zip(std::iter::once(None).chain(hal_mali::F16_SCAN_BASES.map(Some))) {
+            let binding = base.map(u32::from);
+            let code = if base.is_some() { &f16_code } else { &f32_code };
+            let blob = CmdWriter::pipeline_blob(PipelineDesc::default(), code, binding.as_slice(), &[]);
+            let id = probe_pipe(k);
+            let mut w = CmdWriter::new(self.sid);
+            w.pipeline_create(id, dialect::MIDGARD, Attr::default(), &blob);
+            let before = hal_mali::stats().errors;
+            self.hal.submit(&w.buf());
+            let answer = self.pump("format diagnostic pipeline", |s| s.ready.contains(&id) || s.failed.contains(&id));
+            let observed = answer.and_then(|()| self.sample(k, vb, center));
+            let faults = hal_mali::stats().errors.saturating_sub(before);
+            let bgra = observed.map(|px| format!("{px:?}")).unwrap_or_else(|e| format!("unavailable ({e})"));
+            if let Some(base) = base {
+                println!("[mali-f16] fmt_scan base={base:#x}: bgra={bgra} errors={faults}");
+            } else {
+                println!("[mali-f16] fmt_control f32: bgra={bgra} expected={:?} errors={faults}", spec.expected_bgra8);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Run every `f16_probes::all_f16_probes()` probe on the Mali-T860, one frame each: its quad at its
+/// own spot on the cleared window, the center pixel read back as `[B, G, R, A]` and held to
+/// `|obs - exp| <= 1` with no new submit errors. At least one of the two mask probes must match
+/// the expected color to establish how `ST_VARY_16` counts its `mask4`.
+fn run_f16_probes(fb_w: u32, fb_h: u32) -> Result<String, String> {
+    use makepad_hal::types::{buffer_kind, window_kind};
+
+    let probes = all_f16_probes();
+    let n = probes.len() as u32;
+    let span = n * PROBE_PITCH - (PROBE_PITCH - PROBE_QUAD);
+    if fb_w < span || fb_h < PROBE_QUAD {
+        return Err(format!("framebuffer {fb_w}x{fb_h} cannot hold {n} probe quads"));
+    }
+    let (left, y0) = ((fb_w - span) / 2, (fb_h - PROBE_QUAD) / 2);
+
+    let hal = Hal::global();
+    let info = hal.open(&OpenReq { backend: backend_id::MALI, app_key: hal_mali::F16_PROBE_APP_KEY, flags: 0, dpi_hint: 1.0, parent: 0 });
+    if info.session == 0 || info.backend != backend_id::MALI || info.dialect != dialect::MIDGARD {
+        if info.session != 0 {
+            hal.close(info.session);
+        }
+        return Err(format!("f16 probe HAL session refused: session={} backend={}", info.session, info.backend));
+    }
+    let mut s = ProbeSession {
+        hal,
+        sid: info.session,
+        store: makepad_hal::buffers::EventStore::new(info.session, 64, 4096),
+        last_frame_done: 0,
+        ready: Vec::new(),
+        failed: Vec::new(),
+    };
+
+    let result = (|| -> Result<String, String> {
+        let mut w = CmdWriter::new(s.sid);
+        w.window_create(PROBE_WINDOW, window_kind::NORMAL, HalId::NONE, [0.0, 0.0, fb_w as f32, fb_h as f32], false);
+        let indices: Vec<u8> = [0u16, 1, 2, 0, 2, 3].iter().flat_map(|i| i.to_le_bytes()).collect();
+        w.buffer_create(PROBE_INDICES, buffer_kind::INDEX, indices.len() as u64, Attr::default());
+        w.buffer_update_owned(PROBE_INDICES, 0, indices);
+        for (k, spec) in (0..).zip(&probes) {
+            let code = probe_pipeline(spec)?;
+            let blob = CmdWriter::pipeline_blob(PipelineDesc::default(), &code, &[], &[]);
+            w.pipeline_create(probe_pipe(k), dialect::MIDGARD, Attr::default(), &blob);
+            let verts = probe_vertices(left + k * PROBE_PITCH, y0, spec.center_attr1);
+            w.buffer_create(probe_vb(k), buffer_kind::VERTEX, verts.len() as u64, Attr::default());
+            w.buffer_update_owned(probe_vb(k), 0, verts);
+        }
+        s.hal.submit(&w.buf());
+        s.pump("answer for every probe pipeline", |s| s.ready.len() + s.failed.len() >= probes.len())?;
+        let center = |k| [left + k * PROBE_PITCH + PROBE_QUAD / 2, y0 + PROBE_QUAD / 2];
+        let mut passed = Vec::new();
+        let mut samples_clean = true;
+        let mut failed_fmt = None;
+        for (k, spec) in (0..).zip(&probes) {
+            let errors_before = hal_mali::stats().errors;
+            let observed = s.sample(k, probe_vb(k), center(k));
+            let faults = hal_mali::stats().errors.saturating_sub(errors_before);
+            samples_clean &= faults == 0 && observed.is_ok();
+            let ok = faults == 0 && observed.as_ref().is_ok_and(|&px| check_bgra8_within_1_lsb(px, spec.expected_bgra8));
+            let bgra = observed.map(|px| format!("{px:?}")).unwrap_or_else(|e| format!("unavailable ({e})"));
+            println!(
+                "[mali-f16] {} {}: bgra {bgra} expected {:?} (|obs - exp| <= 1), submit errors {faults}",
+                spec.name,
+                if ok { "PASS" } else { "FAIL" },
+                spec.expected_bgra8,
+            );
+            if ok {
+                passed.push(spec.name);
+            } else if spec.name == "T_F16_VARY_FMT" {
+                failed_fmt = Some((k, spec));
+            }
+        }
+
+        if let Some((k, spec)) = failed_fmt {
+            s.scan_formats(n, spec, probe_vb(k), center(k))?;
+        }
+
+        let has = |name: &str| passed.contains(&name);
+        let mask4 = match (has("T_F16_VARY_16"), has("T_F16_VARY_16_MASKF")) {
+            (true, _) => "32-bit words",
+            (false, true) => "16-bit halves",
+            _ => "unknown",
+        };
+        println!("[mali-f16] ST_VARY_16 mask4 counts {mask4}");
+        let summary = format!("f16_probes={}/{} st_vary16_mask4={}", passed.len(), probes.len(), mask4.replace(' ', "-"));
+        let required_passed = probes.iter()
+            .filter(|p| !matches!(p.name, "T_F16_VARY_16" | "T_F16_VARY_16_MASKF"))
+            .all(|p| has(p.name));
+        if samples_clean && required_passed && mask4 != "unknown" {
+            Ok(summary)
+        } else {
+            Err(summary)
+        }
+    })();
+
+    hal.close(s.sid);
     result
 }
 
@@ -281,6 +600,10 @@ fn run_mali_verify() -> Result<String, String> {
 /// Compile and execute `/apps/dso` in the Relax ARM64 JIT against `Hal::global()` (`MaliBackend`)
 /// and the four registered `dho900_bridge` C-ABI host symbols.
 pub fn dso_app_main(pal: &'static KernelPalTable) -> bool {
+    // the commercial pack's makepad-dso: the cached JIT boot (app_boot)
+    if Path::new(crate::app_boot::AppTarget::rigol_dso().manifest_path).is_file() {
+        return crate::app_boot::boot_cached_jit_app(pal, crate::app_boot::AppTarget::rigol_dso());
+    }
     init_mali_and_dho900(pal);
     prepare_relax_for_apps();
 
@@ -350,6 +673,9 @@ fn run_dso_units_domain(session: &Arc<relax_compiler::Session>) -> Result<(), St
         if !cfg.set.iter().any(|x| x == "makepad_os") {
             cfg.set.push("makepad_os".to_string());
         }
+        if !cfg.set.iter().any(|x| x == "relax") {
+            cfg.set.push("relax".to_string());
+        }
         cfg.set.extend(g.cfgs[ci].iter().map(|x| x.replace('"', "")));
         let mut deps = std_deps.clone();
         for (d, n) in &c.deps {
@@ -378,15 +704,15 @@ fn run_dso_units_domain(session: &Arc<relax_compiler::Session>) -> Result<(), St
 
     let mut tcx = Tcx::new();
     tcx.collect(&prog);
-    let mut unit = Unit::new(prog, tcx, core);
-    let up = &mut *unit as *mut Unit;
-    // SAFETY: `unit` lives for the entire duration of the DSO domain execution below.
-    unsafe { jit::set_runtime_unit(up) };
-
+    let unit = Unit::new(prog, tcx, core);
     let main_def = (0..unit.prog.defs.len())
         .map(|i| DefId(i as u32))
         .find(|&d| unit.prog.def(d).krate == root_krate && unit.prog.name(d) == "main")
         .ok_or_else(|| format!("{DSO_UNITS_JSON} root crate defines no `main`"))?;
+    let unit = Box::leak(unit);
+    let up = unit as *mut Unit;
+    // SAFETY: detached app threads can use this unit for the life of the device.
+    unsafe { jit::set_runtime_unit(up) };
     let entry = owner::call(owner::Class::Program, || {
         let f = unit.fn_id(FnKey::Inst(main_def, vec![]));
         unit.entry(f)
@@ -397,13 +723,8 @@ fn run_dso_units_domain(session: &Arc<relax_compiler::Session>) -> Result<(), St
         started.elapsed().as_millis()
     );
 
-    let dom_base = domain::create(&unit);
-    if dom_base == 0 {
-        return Err("failed to allocate Relax domain static block for /apps/dso".into());
-    }
-    let ran = unsafe { jit::call_jit_in(up, dom_base, entry, 0) };
-    domain::destroy(dom_base);
-    ran.map(|_| ()).map_err(|p| format!("dso domain panicked: {} ({})", p.message, p.kind))
+    // SAFETY: entry is main_def's slot in the leaked unit.
+    unsafe { domain::run_boot_entry(up, "makepad-dso", root_krate, main_def, entry) }
 }
 
 fn run_dso_source_domain(session: &Arc<relax_compiler::Session>) -> Result<(), String> {
@@ -417,6 +738,9 @@ fn run_dso_source_domain(session: &Arc<relax_compiler::Session>) -> Result<(), S
     let mut cfg = relax_compiler::cfg::CfgSet::host(session, &[]);
     if !cfg.set.iter().any(|x| x == "makepad_os") {
         cfg.set.push("makepad_os".to_string());
+    }
+    if !cfg.set.iter().any(|x| x == "relax") {
+        cfg.set.push("relax".to_string());
     }
     let mut prog = Program::new(session);
     let (core, mut deps) = relax_compiler::load_std_crates(session, &mut prog)?;
@@ -433,15 +757,15 @@ fn run_dso_source_domain(session: &Arc<relax_compiler::Session>) -> Result<(), S
     }
     let mut tcx = Tcx::new();
     tcx.collect(&prog);
-    let mut unit = Unit::new(prog, tcx, core);
-    let up = &mut *unit as *mut Unit;
-    // SAFETY: `unit` lives for the entire duration of the DSO domain execution below.
-    unsafe { jit::set_runtime_unit(up) };
-
+    let unit = Unit::new(prog, tcx, core);
     let main_def = (0..unit.prog.defs.len())
         .map(|i| DefId(i as u32))
         .find(|&d| unit.prog.def(d).krate == krate_dso && unit.prog.name(d) == "main")
         .ok_or_else(|| format!("{DSO_MAIN_RS} defines no `main`"))?;
+    let unit = Box::leak(unit);
+    let up = unit as *mut Unit;
+    // SAFETY: detached app threads can use this unit for the life of the device.
+    unsafe { jit::set_runtime_unit(up) };
     let entry = owner::call(owner::Class::Program, || {
         let f = unit.fn_id(FnKey::Inst(main_def, vec![]));
         unit.entry(f)
@@ -451,11 +775,6 @@ fn run_dso_source_domain(session: &Arc<relax_compiler::Session>) -> Result<(), S
         started.elapsed().as_millis()
     );
 
-    let dom_base = domain::create(&unit);
-    if dom_base == 0 {
-        return Err("failed to allocate Relax domain static block for /apps/dso".into());
-    }
-    let ran = unsafe { jit::call_jit_in(up, dom_base, entry, 0) };
-    domain::destroy(dom_base);
-    ran.map(|_| ()).map_err(|p| format!("dso domain panicked: {} ({})", p.message, p.kind))
+    // SAFETY: entry is main_def's slot in the leaked unit.
+    unsafe { domain::run_boot_entry(up, "makepad-dso", krate_dso, main_def, entry) }
 }

@@ -4,12 +4,22 @@
 
 mod assoc;
 mod chunk;
+pub mod dcep;
+pub mod pr_sctp;
 #[cfg(test)]
 mod tests;
 
+pub use pr_sctp::SendPolicy;
+
 use assoc::*;
 use chunk::*;
+use dcep::PPID_DCEP;
 use makepad_network::tls::os_random;
+use pr_sctp::{
+    append_webrtc_init_params, decode_reconfig, encode_reconfig_outgoing_reset,
+    encode_reconfig_response, ForwardTsn, ReConfigParam, PARAM_FORWARD_TSN_SUPPORTED,
+    PARAM_SUPPORTED_EXTENSIONS, RECONFIG_RESULT_SUCCESS_PERFORMED,
+};
 use std::collections::VecDeque;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -20,6 +30,16 @@ pub enum SctpEvent {
         binary: bool,
         bytes: Vec<u8>,
     },
+    Closed(SctpClose),
+}
+
+/// Rich SCTP event stream for WebRTC DataChannels (includes DCEP PPID 50 and RFC 6525 stream resets).
+#[derive(Debug, PartialEq, Eq)]
+pub enum SctpRichEvent {
+    Open,
+    Dcep { stream: u16, bytes: Vec<u8> },
+    Message { stream: u16, binary: bool, bytes: Vec<u8> },
+    StreamReset { stream: u16 },
     Closed(SctpClose),
 }
 
@@ -44,27 +64,26 @@ pub struct Sctp {
     assoc: Option<Association>,
     reply: Option<Vec<u8>>,
     events: VecDeque<SctpEvent>,
+    rich_events: VecDeque<SctpRichEvent>,
+    webrtc_ext: bool,
+    reconfig_seq: u32,
     closed: bool,
     drops: u64,
     no_room: u64,
-    #[cfg(any(test, feature = "browser"))]
     opening: Option<Opening>,
 }
 
-#[cfg(any(test, feature = "browser"))]
 enum Opening {
     Init { peer_port: u16, tag: u32, tsn: u32, timer: T1 },
     Echo { cookie: Vec<u8>, assoc: Cookie, timer: T1 },
 }
 
-#[cfg(any(test, feature = "browser"))]
 #[derive(Default)]
 struct T1 {
     sent_at: Option<u64>,
     rto: u64,
 }
 
-#[cfg(any(test, feature = "browser"))]
 impl T1 {
     fn deadline(&self) -> u64 {
         self.sent_at.map_or(0, |at| at.saturating_add(self.rto))
@@ -80,7 +99,6 @@ impl T1 {
     }
 }
 
-#[cfg(any(test, feature = "browser"))]
 impl Opening {
     fn deadline(&self) -> u64 {
         match self {
@@ -88,11 +106,15 @@ impl Opening {
         }
     }
 
-    fn transmit(&mut self, local_port: u16, now: u64) -> Option<Vec<u8>> {
+    fn transmit(&mut self, local_port: u16, webrtc_ext: bool, now: u64) -> Option<Vec<u8>> {
         match self {
             Self::Init { peer_port, tag, tsn, timer } => {
                 if !timer.due(now) {
                     return None;
+                }
+                let mut params = Vec::new();
+                if webrtc_ext {
+                    append_webrtc_init_params(&mut params);
                 }
                 let init = Init {
                     tag: *tag,
@@ -100,7 +122,7 @@ impl Opening {
                     outbound: 1024,
                     inbound: 1024,
                     window: RECEIVE_WINDOW as u32,
-                    params: &[],
+                    params: &params,
                 };
                 Some(packet(local_port, *peer_port, 0, &[Chunk::Init(init)]))
             }
@@ -114,9 +136,8 @@ impl Opening {
     }
 }
 
-#[cfg(any(test, feature = "browser"))]
 impl Sctp {
-    /// The test browser's side of the association. Supply eight fresh random bytes per connection.
+    /// Initiator side of an SCTP association. Supply eight fresh random bytes per connection.
     pub fn initiator(local_port: u16, peer_port: u16, random: [u8; 8], now_ms: u64) -> Self {
         let mut sctp = Self::responder(local_port, [0; 32], now_ms);
         sctp.opening = Some(Opening::Init {
@@ -125,6 +146,20 @@ impl Sctp {
             tsn: u32_at(&random, 4),
             timer: T1::default(),
         });
+        sctp
+    }
+
+    /// Initiator side with WebRTC DataChannel extensions (DCEP PPID 50, PR-SCTP, RE-CONFIG).
+    pub fn initiator_webrtc(local_port: u16, peer_port: u16, random: [u8; 8], now_ms: u64) -> Self {
+        let mut sctp = Self::initiator(local_port, peer_port, random, now_ms);
+        sctp.webrtc_ext = true;
+        sctp
+    }
+
+    /// Responder side with WebRTC DataChannel extensions (DCEP PPID 50, PR-SCTP, RE-CONFIG).
+    pub fn responder_webrtc(local_port: u16, cookie_key: [u8; 32], now_ms: u64) -> Self {
+        let mut sctp = Self::responder(local_port, cookie_key, now_ms);
+        sctp.webrtc_ext = true;
         sctp
     }
 
@@ -147,7 +182,6 @@ impl Sctp {
                     self.reject();
                     return;
                 };
-                // Echo the opaque state in one SCTP packet carried by one DTLS record.
                 if cookie.value.is_empty() || 16 + ((cookie.value.len() + 3) & !3) > PATH_MTU {
                     self.reject();
                     return;
@@ -166,9 +200,14 @@ impl Sctp {
             (Some(Opening::Echo { assoc, .. }), Some(Chunk::CookieAck))
                 if pkt.src == assoc.peer_port && pkt.tag == assoc.local_tag && chunks.next().is_none() =>
             {
-                self.assoc = Some(Association::new(*assoc, now));
+                self.reconfig_seq = assoc.local_tsn;
+                self.assoc = Some(Association::new_with_ext(*assoc, now, self.webrtc_ext));
                 self.opening = None;
-                self.events.push_back(SctpEvent::Open);
+                if self.webrtc_ext {
+                    self.rich_events.push_back(SctpRichEvent::Open);
+                } else {
+                    self.events.push_back(SctpEvent::Open);
+                }
             }
             _ => self.reject(),
         }
@@ -183,10 +222,12 @@ impl Sctp {
             assoc: None,
             reply: None,
             events: VecDeque::new(),
+            rich_events: VecDeque::new(),
+            webrtc_ext: false,
+            reconfig_seq: 0,
             closed: false,
             drops: 0,
             no_room: 0,
-            #[cfg(any(test, feature = "browser"))]
             opening: None,
         }
     }
@@ -247,8 +288,13 @@ impl Sctp {
         };
         let mut params = Vec::new();
         put_tlv(&mut params, 7, &cookie.encode(&self.key));
+        if self.webrtc_ext {
+            append_webrtc_init_params(&mut params);
+        }
         for p in Records(init.params).flatten() {
-            if matches!(p.kind, 5 | 6 | 9 | 11 | 12) {
+            if matches!(p.kind, 5 | 6 | 9 | 11 | 12)
+                || (self.webrtc_ext && matches!(p.kind, PARAM_FORWARD_TSN_SUPPORTED | PARAM_SUPPORTED_EXTENSIONS))
+            {
                 continue;
             }
             if p.kind & 0x4000 != 0 {
@@ -292,8 +338,13 @@ impl Sctp {
                 return false;
             }
         } else {
-            self.assoc = Some(Association::new(cookie, now));
-            self.events.push_back(SctpEvent::Open);
+            self.reconfig_seq = cookie.local_tsn;
+            self.assoc = Some(Association::new_with_ext(cookie, now, self.webrtc_ext));
+            if self.webrtc_ext {
+                self.rich_events.push_back(SctpRichEvent::Open);
+            } else {
+                self.events.push_back(SctpEvent::Open);
+            }
         }
         self.reply = None;
         self.answer(pkt.src, cookie.peer_tag, Chunk::CookieAck);
@@ -301,7 +352,6 @@ impl Sctp {
     }
 
     pub fn receive(&mut self, bytes: &[u8], now_ms: u64) {
-        #[cfg(any(test, feature = "browser"))]
         if self.opening.is_some() {
             return self.receive_opening(bytes, now_ms);
         }
@@ -317,7 +367,10 @@ impl Sctp {
             return;
         }
         let mut chunks = pkt.chunks();
-        let first = chunks.next().unwrap();
+        let Some(first) = chunks.next() else {
+            self.reject();
+            return;
+        };
         if let Chunk::Init(init) = first {
             if pkt.tag == 0 && chunks.next().is_none() {
                 self.init(pkt.src, init, now_ms);
@@ -358,17 +411,49 @@ impl Sctp {
         }
         let mut had_data = false;
         for chunk in pkt.chunks().skip(usize::from(echo)) {
-            let a = self.assoc.as_mut().unwrap();
+            let Some(a) = self.assoc.as_mut() else {
+                return;
+            };
             match chunk {
                 Chunk::Data(d) => {
                     had_data = true;
-                    if a.rx.data(d, &mut self.events, &mut self.drops, &mut self.no_room).is_err() {
+                    if a.rx.data(d, &mut self.events, &mut self.rich_events, &mut self.drops, &mut self.no_room).is_err() {
                         if d.bytes.is_empty() {
                             self.abort_violation(9, &d.tsn.to_be_bytes());
                         } else {
                             self.abort_violation(13, &[]);
                         }
                         return;
+                    }
+                }
+                Chunk::ForwardTsn(body) => {
+                    if let Some(ftsn) = ForwardTsn::decode(body) {
+                        a.rx.apply_forward_tsn(&ftsn, &mut self.events, &mut self.rich_events);
+                    } else {
+                        self.reject();
+                    }
+                }
+                Chunk::ReConfig(body) => {
+                    let c = a.cookie;
+                    if let Some(params) = decode_reconfig(body) {
+                        let mut resp_seq = None;
+                        for param in params {
+                            if let ReConfigParam::OutgoingSsnReset { req_seq, streams, .. } = param {
+                                for s in streams {
+                                    a.rx.reset_stream(s);
+                                    if self.webrtc_ext {
+                                        self.rich_events.push_back(SctpRichEvent::StreamReset { stream: s });
+                                    }
+                                }
+                                resp_seq = Some(req_seq);
+                            }
+                        }
+                        if let Some(seq) = resp_seq {
+                            let resp = encode_reconfig_response(seq, RECONFIG_RESULT_SUCCESS_PERFORMED);
+                            self.answer(c.peer_port, c.peer_tag, Chunk::ReConfig(&resp));
+                        }
+                    } else {
+                        self.reject();
                     }
                 }
                 Chunk::Sack(s) => match a.tx.ack(s, now_ms, false) {
@@ -435,7 +520,9 @@ impl Sctp {
             }
         }
         if had_data {
-            self.assoc.as_mut().unwrap().rx.end_packet(now_ms);
+            if let Some(a) = self.assoc.as_mut() {
+                a.rx.end_packet(now_ms);
+            }
         }
     }
 
@@ -447,13 +534,21 @@ impl Sctp {
     }
 
     fn close(&mut self, why: SctpClose, cause: Option<&[u8]>) {
-        let c = self.assoc.take().unwrap().cookie;
+        let Some(assoc) = self.assoc.take() else {
+            self.closed = true;
+            return;
+        };
+        let c = assoc.cookie;
         self.reply = None;
         if let Some(reason) = cause {
             self.answer(c.peer_port, c.peer_tag, Chunk::Abort(0, reason));
         }
         self.closed = true;
-        self.events.push_back(SctpEvent::Closed(why));
+        if self.webrtc_ext {
+            self.rich_events.push_back(SctpRichEvent::Closed(why));
+        } else {
+            self.events.push_back(SctpEvent::Closed(why));
+        }
     }
 
     /// Queue one whole ordered message. On error the send queue is unchanged.
@@ -463,6 +558,47 @@ impl Sctp {
             return Err(SendError::Closed);
         }
         a.tx.enqueue(stream, a.cookie.outbound, binary, bytes)
+    }
+
+    /// Queue one message with explicit PPID and delivery policy (ordered/unordered, PR-SCTP).
+    pub fn send_with_policy(
+        &mut self,
+        stream: u16,
+        ppid: u32,
+        bytes: &[u8],
+        policy: SendPolicy,
+        now_ms: u64,
+    ) -> Result<(), SendError> {
+        let a = self.assoc.as_mut().ok_or(SendError::Closed)?;
+        if a.shutdown {
+            return Err(SendError::Closed);
+        }
+        a.tx.enqueue_with_policy(stream, a.cookie.outbound, ppid, bytes, policy, now_ms)
+    }
+
+    /// Queue an RFC 8832 DCEP control message (PPID 50, reliable ordered).
+    pub fn send_dcep(&mut self, stream: u16, bytes: &[u8], now_ms: u64) -> Result<(), SendError> {
+        self.send_with_policy(stream, PPID_DCEP, bytes, SendPolicy::RELIABLE_ORDERED, now_ms)
+    }
+
+    /// Sends an RFC 6525 `RE-CONFIG` Outgoing SSN Reset Request for `stream`.
+    pub fn reset_stream(&mut self, stream: u16) -> bool {
+        let Some(a) = self.assoc.as_mut() else {
+            return false;
+        };
+        let c = a.cookie;
+        let last_tsn = a.tx.last_assigned_tsn();
+        a.tx.reset_stream(stream);
+        let req_seq = self.reconfig_seq;
+        self.reconfig_seq = self.reconfig_seq.wrapping_add(1);
+        let body = encode_reconfig_outgoing_reset(req_seq, 0, last_tsn, &[stream]);
+        self.reply = Some(packet(c.local_port, c.peer_port, c.peer_tag, &[Chunk::ReConfig(&body)]));
+        true
+    }
+
+    /// Unacknowledged bytes currently queued or in-flight on `stream`.
+    pub fn buffered_amount(&self, stream: u16) -> usize {
+        self.assoc.as_ref().map_or(0, |a| a.tx.buffered_for_stream(stream))
     }
 
     /// Available user-data credit. An empty WebRTC message uses one wire byte.
@@ -475,9 +611,8 @@ impl Sctp {
 
     /// Return one DTLS application payload. Drain until this returns `None`.
     pub fn transmit(&mut self, now_ms: u64) -> Option<Vec<u8>> {
-        #[cfg(any(test, feature = "browser"))]
         if let Some(opening) = &mut self.opening {
-            return opening.transmit(self.port, now_ms);
+            return opening.transmit(self.port, self.webrtc_ext, now_ms);
         }
         if let Some(p) = self.reply.take() {
             if let Some(a) = &mut self.assoc {
@@ -528,7 +663,6 @@ impl Sctp {
     }
 
     pub fn next_timeout(&self) -> Option<u64> {
-        #[cfg(any(test, feature = "browser"))]
         if let Some(opening) = &self.opening {
             return Some(opening.deadline());
         }
@@ -536,6 +670,9 @@ impl Sctp {
             return Some(0);
         }
         let a = self.assoc.as_ref()?;
+        if a.tx.pending_forward_tsn.is_some() {
+            return Some(0);
+        }
         let control = if a.shutdown && a.tx.buffered == 0 {
             a.shutdown_ack_at.unwrap_or(0)
         } else {
@@ -550,6 +687,11 @@ impl Sctp {
     /// Pop the next event. A message's bytes stay charged to the receive window until `release`.
     pub fn poll(&mut self) -> Option<SctpEvent> {
         self.events.pop_front()
+    }
+
+    /// Pop the next WebRTC DataChannel event (DCEP, messages, stream resets).
+    pub fn poll_rich(&mut self) -> Option<SctpRichEvent> {
+        self.rich_events.pop_front()
     }
 
     /// Return `n` bytes of a polled message to the receive window (an empty message counts 1).

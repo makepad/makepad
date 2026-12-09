@@ -1,17 +1,24 @@
 //! The RK3399's HDMI transmitter (Synopsys DesignWare HDMI TX at 0xff94_0000) and its TMDS PHY.
 //!
 //! The core's registers are bytes, spaced 4 bytes apart on this SoC (`offset = reg * 4`). This
-//! module covers what a desktop output needs: hot-plug detection, EDID over the core's DDC master,
-//! the frame composer for a progressive RGB 4:4:4 8-bit mode (default CEA 1920x1080@60), and the
-//! TMDS PHY bring-up through the PHY's I2C master.
+//! module covers what a desktop output needs: hot-plug detection, EDID over the core's DDC master
+//! (parsed by `makepad_os_core::edid`), the frame composer for a progressive RGB 4:4:4 8-bit mode
+//! (default CEA 1920x1080@60), and the TMDS PHY bring-up through the PHY's I2C master.
+//!
+//! The DDC master is register-style: one transaction writes a slave register address and one
+//! data byte, or writes an address and reads one byte back (with an E-DDC segment pointer in
+//! hardware). [`HdmiDdc`] offers exactly that as a `DdcBus`, which covers EDID; a DDC/CI
+//! message (a 5 or 7 byte write, a plain 11 byte read) does not fit it and is refused with
+//! `DdcError::BusIo` rather than split into transactions a monitor would misread.
 //!
 //! The PHY's analog settings (charge pump, PLL divider, current, termination, swing) depend on the
 //! board's routing; they come in as a [`TmdsPhyConfig`] the board supplies for each pixel clock.
 
 use crate::board::Timing;
 use crate::mmio::poll;
-use alloc::vec::Vec;
+use makepad_os_core::ddc_ci::{DdcBus, DdcError};
 use makepad_os_core::drv::{Clock, Mmio};
+use makepad_os_core::edid::{parse_edid_blocks, DisplayMode, EdidError, ParsedEdid, MAX_EDID_BLOCKS};
 
 pub const HDMI_BASE: u64 = 0xff94_0000;
 
@@ -63,6 +70,8 @@ pub mod reg {
     pub const PHY_I2CM_ADDRESS: u32 = 0x3021;
     pub const PHY_I2CM_DATAO_1: u32 = 0x3022;
     pub const PHY_I2CM_DATAO_0: u32 = 0x3023;
+    pub const PHY_I2CM_DATAI_1: u32 = 0x3024;
+    pub const PHY_I2CM_DATAI_0: u32 = 0x3025;
     pub const PHY_I2CM_OPERATION: u32 = 0x3026;
     pub const MC_CLKDIS: u32 = 0x4001;
     pub const MC_SWRSTZ: u32 = 0x4002;
@@ -71,6 +80,7 @@ pub mod reg {
     pub const MC_HEACPHY_RST: u32 = 0x4007;
     pub const I2CM_SLAVE: u32 = 0x7e00;
     pub const I2CM_ADDRESS: u32 = 0x7e01;
+    pub const I2CM_DATAO: u32 = 0x7e02;
     pub const I2CM_DATAI: u32 = 0x7e03;
     pub const I2CM_OPERATION: u32 = 0x7e04;
     pub const I2CM_DIV: u32 = 0x7e07;
@@ -88,6 +98,8 @@ pub mod bits {
     pub const I2CM_DONE: u32 = 1 << 1;
     pub const I2CM_OP_READ: u32 = 0x01;
     pub const I2CM_OP_READ_EXT: u32 = 0x02;
+    pub const I2CM_OP_WRITE: u32 = 0x10;
+    pub const PHY_I2CM_OP_READ: u32 = 0x01;
     pub const PHY_I2CM_OP_WRITE: u32 = 0x10;
     /// PHY_CONF0.
     pub const CONF0_TXPWRON: u32 = 1 << 3;
@@ -126,6 +138,11 @@ pub mod phy_reg {
     pub const TXTERM: u8 = 0x19;
 }
 
+/// The board's PHY settings by pixel clock: each entry serves clocks up to its bound.
+pub fn tmds_phy_for(table: &[(u64, TmdsPhyConfig)], pixel_hz: u64) -> Option<TmdsPhyConfig> {
+    table.iter().filter(|(max, _)| pixel_hz <= *max).min_by_key(|(max, _)| *max).map(|(_, c)| *c)
+}
+
 impl TmdsPhyConfig {
     /// PHY I2C writes in order.
     pub fn writes(&self) -> [(u8, u16); 7] {
@@ -140,72 +157,17 @@ pub enum HdmiError {
     DdcNack { offset: u8 },
     DdcTimeout,
     PhyI2cTimeout,
+    /// The PHY's I2C master reported an error (no ACK) for this PHY register.
+    PhyI2cNack { reg: u8 },
     PhyNoLock,
     Edid(EdidError),
 }
 
 // --- EDID ---------------------------------------------------------------------------------------------
 
-pub const EDID_HEADER: [u8; 8] = [0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00];
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EdidError {
-    Header,
-    Checksum,
-    NoTiming,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EdidInfo {
-    pub manufacturer: [u8; 3],
-    pub product: u16,
-    pub version: (u8, u8),
-    pub extensions: u8,
-    pub preferred: Timing,
-}
-
-/// A detailed timing descriptor (18 bytes) as a [`Timing`]; `None` for a display descriptor.
-pub fn parse_dtd(d: &[u8]) -> Option<Timing> {
-    let pclk = u16::from_le_bytes([d[0], d[1]]);
-    if pclk == 0 {
-        return None;
-    }
-    let hactive = u32::from(d[2]) | u32::from(d[4] >> 4) << 8;
-    let hblank = u32::from(d[3]) | u32::from(d[4] & 0xf) << 8;
-    let vactive = u32::from(d[5]) | u32::from(d[7] >> 4) << 8;
-    let vblank = u32::from(d[6]) | u32::from(d[7] & 0xf) << 8;
-    let hfp = u32::from(d[8]) | u32::from(d[11] >> 6) << 8;
-    let hsync = u32::from(d[9]) | u32::from((d[11] >> 4) & 3) << 8;
-    let vfp = u32::from(d[10] >> 4) | u32::from((d[11] >> 2) & 3) << 4;
-    let vsync = u32::from(d[10] & 0xf) | u32::from(d[11] & 3) << 4;
-    let flags = d[17];
-    Some(Timing {
-        pixel_hz: u64::from(pclk) * 10_000,
-        hactive,
-        hfp,
-        hsync,
-        hbp: hblank.saturating_sub(hfp + hsync),
-        vactive,
-        vfp,
-        vsync,
-        vbp: vblank.saturating_sub(vfp + vsync),
-        // Digital separate sync: bit 2 vsync +, bit 1 hsync +.
-        hsync_high: flags & 0x18 == 0x18 && flags & 0x02 != 0,
-        vsync_high: flags & 0x18 == 0x18 && flags & 0x04 != 0,
-    })
-}
-
-pub fn parse_edid(b: &[u8; 128]) -> Result<EdidInfo, EdidError> {
-    if b[..8] != EDID_HEADER {
-        return Err(EdidError::Header);
-    }
-    if b.iter().fold(0u8, |s, &x| s.wrapping_add(x)) != 0 {
-        return Err(EdidError::Checksum);
-    }
-    let id = u16::from_be_bytes([b[8], b[9]]);
-    let letter = |s: u16| b'A' - 1 + ((id >> s) & 0x1f) as u8;
-    let preferred = (0..4).find_map(|i| parse_dtd(&b[0x36 + 18 * i..0x36 + 18 * (i + 1)])).ok_or(EdidError::NoTiming)?;
-    Ok(EdidInfo { manufacturer: [letter(10), letter(5), letter(0)], product: u16::from_le_bytes([b[10], b[11]]), version: (b[18], b[19]), extensions: b[126], preferred })
+/// A parsed mode as the VOP, DSI and frame composer take it.
+pub const fn timing_from_mode(m: &DisplayMode) -> Timing {
+    Timing { pixel_hz: m.pixel_hz, hactive: m.hactive, hfp: m.hfp, hsync: m.hsync, hbp: m.hbp, vactive: m.vactive, vfp: m.vfp, vsync: m.vsync, vbp: m.vbp, hsync_high: m.hsync_high, vsync_high: m.vsync_high }
 }
 
 // --- the transmitter ---------------------------------------------------------------------------------
@@ -263,15 +225,9 @@ impl<M: Mmio> Hdmi<M> {
         Some(now)
     }
 
-    fn ddc_byte(&self, clock: &impl Clock, block: u8, i: u8) -> Result<u8, HdmiError> {
-        let offset = (block & 1) * 128 + i;
-        self.wr(reg::I2CM_ADDRESS, u32::from(offset));
-        if block >= 2 {
-            self.wr(reg::I2CM_SEGPTR, u32::from(block / 2));
-            self.wr(reg::I2CM_OPERATION, bits::I2CM_OP_READ_EXT);
-        } else {
-            self.wr(reg::I2CM_OPERATION, bits::I2CM_OP_READ);
-        }
+    /// Starts one DDC master operation and waits for its end; NACK or timeout as errors.
+    fn i2cm_op(&self, clock: &impl Clock, op: u32, offset: u8) -> Result<(), HdmiError> {
+        self.wr(reg::I2CM_OPERATION, op);
         let mut st = 0;
         if !poll(clock, 10 * MS, 20_000, || {
             st = u32::from(self.rd(reg::IH_I2CM_STAT0));
@@ -283,34 +239,57 @@ impl<M: Mmio> Hdmi<M> {
         if st & bits::I2CM_ERROR != 0 {
             return Err(HdmiError::DdcNack { offset });
         }
+        Ok(())
+    }
+
+    /// The DDC master reset to standard mode, addressing `slave`.
+    fn i2cm_setup(&self, slave: u8) {
+        self.wr(reg::I2CM_SOFTRSTZ, 0);
+        self.wr(reg::I2CM_DIV, 0);
+        self.wr(reg::I2CM_SLAVE, u32::from(slave));
+        self.wr(reg::I2CM_SEGADDR, DDC_SEGMENT_ADDR);
+    }
+
+    /// One byte at `offset` of `slave` (after `i2cm_setup`), through E-DDC segment `segment`
+    /// when it is not 0.
+    fn i2cm_read_byte(&self, clock: &impl Clock, segment: u8, offset: u8) -> Result<u8, HdmiError> {
+        self.wr(reg::I2CM_ADDRESS, u32::from(offset));
+        if segment != 0 {
+            self.wr(reg::I2CM_SEGPTR, u32::from(segment));
+            self.i2cm_op(clock, bits::I2CM_OP_READ_EXT, offset)?;
+        } else {
+            self.i2cm_op(clock, bits::I2CM_OP_READ, offset)?;
+        }
         Ok(self.rd(reg::I2CM_DATAI))
     }
 
     /// One 128-byte EDID block over DDC (standard mode).
     pub fn read_edid_block(&self, clock: &impl Clock, block: u8) -> Result<[u8; 128], HdmiError> {
-        self.wr(reg::I2CM_SOFTRSTZ, 0);
-        self.wr(reg::I2CM_DIV, 0);
-        self.wr(reg::I2CM_SLAVE, DDC_ADDR);
-        self.wr(reg::I2CM_SEGADDR, DDC_SEGMENT_ADDR);
+        self.i2cm_setup(DDC_ADDR as u8);
         let mut b = [0u8; 128];
         for (i, x) in b.iter_mut().enumerate() {
-            *x = self.ddc_byte(clock, block, i as u8)?;
+            *x = self.i2cm_read_byte(clock, block / 2, (block & 1) * 128 + i as u8)?;
         }
         Ok(b)
     }
 
-    /// The base block parsed, plus the raw extension blocks.
-    pub fn read_edid(&self, clock: &impl Clock) -> Result<(EdidInfo, Vec<[u8; 128]>), HdmiError> {
+    /// The sink's EDID: the base block and the extensions it announces, parsed.
+    pub fn read_edid(&self, clock: &impl Clock) -> Result<ParsedEdid, HdmiError> {
         if !self.connected() {
             return Err(HdmiError::NotConnected);
         }
-        let base = self.read_edid_block(clock, 0)?;
-        let info = parse_edid(&base).map_err(HdmiError::Edid)?;
-        let mut ext = Vec::new();
-        for n in 1..=info.extensions {
-            ext.push(self.read_edid_block(clock, n)?);
+        let mut blocks = [[0u8; 128]; MAX_EDID_BLOCKS];
+        blocks[0] = self.read_edid_block(clock, 0)?;
+        let n = (1 + usize::from(blocks[0][126])).min(MAX_EDID_BLOCKS);
+        for b in 1..n {
+            blocks[b] = self.read_edid_block(clock, b as u8)?;
         }
-        Ok((info, ext))
+        parse_edid_blocks(&blocks[..n]).map_err(HdmiError::Edid)
+    }
+
+    /// The DDC master as a `DdcBus` (see the module comment for what it can carry).
+    pub fn ddc<'a, C: Clock>(&'a self, clock: &'a C) -> HdmiDdc<'a, M, C> {
+        HdmiDdc { hdmi: self, clock, segment: 0 }
     }
 
     /// Frame composer input timing (HDMI mode, DE active high).
@@ -341,19 +320,48 @@ impl<M: Mmio> Hdmi<M> {
         self.wr(reg::FC_CH2PREAM, 0x21);
     }
 
+    /// One PHY I2C master operation on PHY register `r` (slave [`PHY_I2C_ADDR`]): started,
+    /// waited for (done or error, at most 2 ms) and its status cleared.
+    fn phy_i2cm_op(&self, clock: &impl Clock, r: u8, op: u32) -> Result<(), HdmiError> {
+        self.wr(reg::PHY_I2CM_OPERATION, op);
+        let mut st = 0;
+        if !poll(clock, 2 * MS, 10_000, || {
+            st = u32::from(self.rd(reg::IH_I2CMPHY_STAT0));
+            st & (bits::I2CM_DONE | bits::I2CM_ERROR) != 0
+        }) {
+            return Err(HdmiError::PhyI2cTimeout);
+        }
+        self.wr(reg::IH_I2CMPHY_STAT0, bits::I2CM_DONE | bits::I2CM_ERROR);
+        if st & bits::I2CM_ERROR != 0 {
+            return Err(HdmiError::PhyI2cNack { reg: r });
+        }
+        Ok(())
+    }
+
     fn phy_i2c_write(&self, clock: &impl Clock, r: u8, v: u16) -> Result<(), HdmiError> {
         self.wr(reg::IH_I2CMPHY_STAT0, 0xff);
         self.wr(reg::PHY_I2CM_SLAVE, PHY_I2C_ADDR);
         self.wr(reg::PHY_I2CM_ADDRESS, u32::from(r));
         self.wr(reg::PHY_I2CM_DATAO_1, u32::from(v >> 8));
         self.wr(reg::PHY_I2CM_DATAO_0, u32::from(v & 0xff));
-        self.wr(reg::PHY_I2CM_OPERATION, bits::PHY_I2CM_OP_WRITE);
-        if poll(clock, 2 * MS, 10_000, || u32::from(self.rd(reg::IH_I2CMPHY_STAT0)) & bits::I2CM_DONE != 0) {
-            self.wr(reg::IH_I2CMPHY_STAT0, bits::I2CM_DONE | bits::I2CM_ERROR);
-            Ok(())
-        } else {
-            Err(HdmiError::PhyI2cTimeout)
-        }
+        self.phy_i2cm_op(clock, r, bits::PHY_I2CM_OP_WRITE)
+    }
+
+    /// Reads TMDS PHY register `r` back over the PHY's I2C master: the 16-bit value, high byte
+    /// from `PHY_I2CM_DATAI_1`, low byte from `PHY_I2CM_DATAI_0`. Used to capture a board's
+    /// live PHY settings (see `phy_reg`) before choosing its [`TmdsPhyConfig`] table.
+    pub fn phy_i2c_read(&self, clock: &impl Clock, r: u8) -> Result<u16, HdmiError> {
+        self.wr(reg::IH_I2CMPHY_STAT0, 0xff);
+        self.wr(reg::PHY_I2CM_SLAVE, PHY_I2C_ADDR);
+        self.wr(reg::PHY_I2CM_ADDRESS, u32::from(r));
+        self.phy_i2cm_op(clock, r, bits::PHY_I2CM_OP_READ)?;
+        Ok(u16::from(self.rd(reg::PHY_I2CM_DATAI_1)) << 8 | u16::from(self.rd(reg::PHY_I2CM_DATAI_0)))
+    }
+
+    /// TMDS PHY off: transmitter powered down, PHY in power-down (PDDQ). `set_mode` powers it
+    /// up again.
+    pub fn phy_power_down(&self) {
+        self.wr(reg::PHY_CONF0, bits::CONF0_SELDATAENPOL | bits::CONF0_PDDQ);
     }
 
     /// Video path for `t` (RGB 4:4:4 8-bit, no colour conversion) and the TMDS PHY.
@@ -391,17 +399,71 @@ impl<M: Mmio> Hdmi<M> {
     }
 }
 
+/// The DW-HDMI DDC master as a [`DdcBus`]: register-style reads (EDID, E-DDC through the
+/// hardware segment pointer) and two-byte writes; nothing longer and no plain read.
+pub struct HdmiDdc<'a, M: Mmio, C: Clock> {
+    hdmi: &'a Hdmi<M>,
+    clock: &'a C,
+    segment: u8,
+}
+
+fn ddc_err(e: HdmiError) -> DdcError {
+    match e {
+        HdmiError::DdcNack { .. } => DdcError::Nack,
+        HdmiError::DdcTimeout => DdcError::Timeout,
+        _ => DdcError::BusIo,
+    }
+}
+
+impl<M: Mmio, C: Clock> DdcBus for HdmiDdc<'_, M, C> {
+    fn i2c_write(&mut self, addr_7bit: u8, data: &[u8]) -> Result<(), DdcError> {
+        if addr_7bit == DDC_SEGMENT_ADDR as u8 && data.len() == 1 {
+            self.segment = data[0];
+            return Ok(());
+        }
+        let [reg_addr, value] = data else { return Err(DdcError::BusIo) };
+        let h = self.hdmi;
+        h.i2cm_setup(addr_7bit);
+        h.wr(reg::I2CM_ADDRESS, u32::from(*reg_addr));
+        h.wr(reg::I2CM_DATAO, u32::from(*value));
+        h.i2cm_op(self.clock, bits::I2CM_OP_WRITE, *reg_addr).map_err(ddc_err)
+    }
+
+    fn i2c_read(&mut self, _addr_7bit: u8, _out: &mut [u8]) -> Result<(), DdcError> {
+        Err(DdcError::BusIo)
+    }
+
+    fn i2c_write_read(&mut self, addr_7bit: u8, write: &[u8], read: &mut [u8]) -> Result<(), DdcError> {
+        let [offset] = write else { return Err(DdcError::BusIo) };
+        let segment = core::mem::take(&mut self.segment);
+        if usize::from(*offset) + read.len() > 256 {
+            return Err(DdcError::BusIo); // a read never crosses into the next segment
+        }
+        self.hdmi.i2cm_setup(addr_7bit);
+        for (i, b) in read.iter_mut().enumerate() {
+            *b = self.hdmi.i2cm_read_byte(self.clock, segment, *offset + i as u8).map_err(ddc_err)?;
+        }
+        Ok(())
+    }
+
+    fn delay_ms(&mut self, ms: u32) {
+        self.clock.wait(u64::from(ms) * MS);
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::mmio::sim::{FakeClock, RegSim};
     use alloc::rc::Rc;
+    use alloc::vec::Vec;
     use core::cell::RefCell;
+    use makepad_os_core::ddc_ci::{ddcci_get_vcp, read_edid_over_ddc, VCP_BRIGHTNESS};
 
     /// An EDID base block with a 1080p60 preferred timing, manufacturer "MKP", product 0x1234.
-    fn edid_1080p() -> [u8; 128] {
+    pub(crate) fn edid_1080p() -> [u8; 128] {
         let mut b = [0u8; 128];
-        b[..8].copy_from_slice(&EDID_HEADER);
+        b[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
         let id: u16 = (13 << 10) | (11 << 5) | 16; // M K P
         b[8..10].copy_from_slice(&id.to_be_bytes());
         b[10..12].copy_from_slice(&0x1234u16.to_le_bytes());
@@ -413,23 +475,33 @@ mod tests {
         b
     }
 
-    /// A DW-HDMI register model: DDC reads from an EDID ROM, PHY I2C completes at once, the PHY
-    /// locks when powered.
-    fn sim(edid: [u8; 128], connected: bool) -> (RegSim, Rc<RefCell<Vec<(u8, u16)>>>) {
+    /// A DW-HDMI register model: DDC reads from an EDID ROM (no extension: a segment read
+    /// NACKs), DDC writes complete, PHY I2C completes at once (a read returns the register's
+    /// last written value), the PHY locks when powered.
+    pub(crate) fn sim(edid: [u8; 128], connected: bool) -> (RegSim, Rc<RefCell<Vec<(u8, u16)>>>) {
         let s = RegSim::new();
         let phy_log = Rc::new(RefCell::new(Vec::new()));
         let log = phy_log.clone();
         s.set(reg::PHY_STAT0 * 4, if connected { bits::PHY_HPD } else { 0 });
         s.on_write(move |r, off, v| {
             match off / 4 {
+                reg::I2CM_OPERATION if v == bits::I2CM_OP_WRITE => r.set(reg::IH_I2CM_STAT0 * 4, bits::I2CM_DONE),
                 reg::I2CM_OPERATION => {
                     let a = r.get(reg::I2CM_ADDRESS * 4) as usize;
+                    let ok = a < 128 && v == bits::I2CM_OP_READ && r.get(reg::I2CM_SLAVE * 4) == DDC_ADDR;
                     r.set(reg::I2CM_DATAI * 4, u32::from(edid[a % 128]));
-                    r.set(reg::IH_I2CM_STAT0 * 4, if a < 128 { bits::I2CM_DONE } else { bits::I2CM_ERROR });
+                    r.set(reg::IH_I2CM_STAT0 * 4, if ok { bits::I2CM_DONE } else { bits::I2CM_ERROR });
                 }
                 reg::IH_I2CM_STAT0 | reg::IH_I2CMPHY_STAT0 | reg::IH_PHY_STAT0 => {
                     r.set(off, r.get(off) & !v);
                     return true;
+                }
+                reg::PHY_I2CM_OPERATION if v == bits::PHY_I2CM_OP_READ => {
+                    let reg_ = r.get(reg::PHY_I2CM_ADDRESS * 4) as u8;
+                    let val = log.borrow().iter().rev().find(|(a, _)| *a == reg_).map_or(0, |&(_, v)| u32::from(v));
+                    r.set(reg::PHY_I2CM_DATAI_1 * 4, val >> 8);
+                    r.set(reg::PHY_I2CM_DATAI_0 * 4, val & 0xff);
+                    r.set(reg::IH_I2CMPHY_STAT0 * 4, bits::I2CM_DONE);
                 }
                 reg::PHY_I2CM_OPERATION => {
                     let reg_ = r.get(reg::PHY_I2CM_ADDRESS * 4) as u8;
@@ -450,18 +522,33 @@ mod tests {
     }
 
     #[test]
-    fn edid_parse_finds_the_preferred_timing() {
-        let e = parse_edid(&edid_1080p()).unwrap();
-        assert_eq!(&e.manufacturer, b"MKP");
-        assert_eq!((e.product, e.version, e.extensions), (0x1234, (1, 3), 0));
-        assert_eq!(e.preferred, Timing::CEA_1080P60, "the CEA 1080p60 descriptor");
+    fn edid_through_core_and_register_style_ddc_bus() {
+        let e = parse_edid_blocks(&[edid_1080p()]).unwrap();
+        assert_eq!((&e.manufacturer, e.product_code, e.version), (b"MKP", 0x1234, (1, 3)));
+        assert_eq!(timing_from_mode(&e.preferred_mode), Timing::CEA_1080P60, "the CEA 1080p60 descriptor");
         let mut bad = edid_1080p();
         bad[20] ^= 1;
-        assert_eq!(parse_edid(&bad), Err(EdidError::Checksum));
-        bad = edid_1080p();
-        bad[0] = 1;
-        assert_eq!(parse_edid(&bad), Err(EdidError::Header));
-        assert_eq!(parse_dtd(&[0; 18]), None, "display descriptor");
+        assert_eq!(parse_edid_blocks(&[bad]), Err(EdidError::BadChecksum { block: 0 }));
+
+        let (s, _) = sim(edid_1080p(), true);
+        let h = Hdmi::new(s.clone());
+        let clock = FakeClock::default();
+        let mut ddc = h.ddc(&clock);
+        let mut out = [[0u8; 128]; MAX_EDID_BLOCKS];
+        assert_eq!(read_edid_over_ddc(&mut ddc, &mut out), Ok(1), "E-DDC through the DdcBus");
+        assert_eq!(out[0], edid_1080p());
+        // A two-byte write is one transaction: slave, register address, data.
+        s.clear_log();
+        assert_eq!(ddc.i2c_write(0x3a, &[0x05, 0x7f]), Ok(()));
+        let w = s.writes();
+        for (r, v) in [(reg::I2CM_SLAVE, 0x3a), (reg::I2CM_ADDRESS, 0x05), (reg::I2CM_DATAO, 0x7f), (reg::I2CM_OPERATION, bits::I2CM_OP_WRITE)] {
+            assert!(w.contains(&(r * 4, v)), "register {r:#x} = {v:#x}");
+        }
+        // DDC/CI does not fit the master: refused before anything reaches the wire.
+        s.clear_log();
+        assert_eq!(ddcci_get_vcp(&mut ddc, VCP_BRIGHTNESS), Err(DdcError::BusIo));
+        assert_eq!((ddc.i2c_read(0x37, &mut [0; 11]), s.writes().len()), (Err(DdcError::BusIo), 0));
+        assert_eq!(ddc.i2c_write_read(0x50, &[0x80], &mut [0; 129]), Err(DdcError::BusIo), "no read across a segment");
     }
 
     #[test]
@@ -472,8 +559,8 @@ mod tests {
         assert_eq!(s.get(reg::IH_MUTE * 4), 0, "global interrupt unmuted");
         assert_eq!(s.get(reg::IH_MUTE_PHY_STAT0 * 4), 0xfe, "only HPD unmuted");
         let clock = FakeClock::default();
-        let (info, ext) = h.read_edid(&clock).unwrap();
-        assert_eq!((info.preferred, ext.len()), (Timing::CEA_1080P60, 0));
+        let info = h.read_edid(&clock).unwrap();
+        assert_eq!((timing_from_mode(&info.preferred_mode), info.mode_count), (Timing::CEA_1080P60, 1));
         assert_eq!(s.get(reg::I2CM_SLAVE * 4), 0x50);
 
         assert_eq!(h.take_hotplug(), None);
@@ -514,15 +601,51 @@ mod tests {
             false
         });
         assert_eq!(Hdmi::new(s2).set_mode(&clock, &Timing::CEA_1080P60, &phy), Err(HdmiError::PhyNoLock));
-        // A PHY I2C master that never reports done (status is write-1-to-clear).
-        let s3 = RegSim::new();
-        s3.on_write(|r, off, v| {
-            if off / 4 == reg::IH_I2CMPHY_STAT0 {
+        // A PHY I2C master that never reports done.
+        assert_eq!(Hdmi::new(phy_master(0)).set_mode(&clock, &Timing::CEA_1080P60, &phy), Err(HdmiError::PhyI2cTimeout));
+        h.phy_power_down();
+        assert_eq!(g(reg::PHY_CONF0), bits::CONF0_SELDATAENPOL | bits::CONF0_PDDQ, "transmitter off, PHY in PDDQ");
+    }
+
+    /// A PHY I2C master that answers every operation with `status` (the status register is
+    /// write-1-to-clear).
+    fn phy_master(status: u32) -> RegSim {
+        let s = RegSim::new();
+        s.on_write(move |r, off, v| match off / 4 {
+            reg::IH_I2CMPHY_STAT0 => {
                 r.set(off, r.get(off) & !v);
-                return true;
+                true
             }
-            false
+            reg::PHY_I2CM_OPERATION => {
+                r.set(reg::IH_I2CMPHY_STAT0 * 4, status);
+                false
+            }
+            _ => false,
         });
-        assert_eq!(Hdmi::new(s3).set_mode(&clock, &Timing::CEA_1080P60, &phy), Err(HdmiError::PhyI2cTimeout));
+        s
+    }
+
+    #[test]
+    fn phy_i2c_read_back_nack_and_timeout() {
+        let (s, phy_log) = sim(edid_1080p(), true);
+        let h = Hdmi::new(s.clone());
+        let clock = FakeClock::default();
+        h.phy_i2c_write(&clock, phy_reg::CKSYMTXCTRL, 0x802b).unwrap();
+        s.clear_log();
+        assert_eq!(h.phy_i2c_read(&clock, phy_reg::CKSYMTXCTRL), Ok(0x802b), "high byte from DATAI_1, low from DATAI_0");
+        assert_eq!((s.get(reg::PHY_I2CM_DATAI_1 * 4), s.get(reg::PHY_I2CM_DATAI_0 * 4)), (0x80, 0x2b));
+        let w = s.writes();
+        for (r, v) in [(reg::PHY_I2CM_SLAVE, PHY_I2C_ADDR), (reg::PHY_I2CM_ADDRESS, 0x09), (reg::PHY_I2CM_OPERATION, bits::PHY_I2CM_OP_READ)] {
+            assert!(w.contains(&(r * 4, v)), "register {r:#x} = {v:#x}");
+        }
+        assert_eq!((s.get(reg::IH_I2CMPHY_STAT0 * 4), phy_log.borrow().len()), (0, 1), "status cleared; a read is no write");
+        assert_eq!(h.phy_i2c_read(&clock, phy_reg::TXTERM), Ok(0), "a register never written reads its reset value here");
+
+        let nack = phy_master(bits::I2CM_ERROR);
+        assert_eq!(Hdmi::new(nack.clone()).phy_i2c_read(&clock, phy_reg::GMPCTRL), Err(HdmiError::PhyI2cNack { reg: 0x15 }));
+        assert_eq!(nack.get(reg::IH_I2CMPHY_STAT0 * 4), 0, "error status cleared");
+        let t0 = clock.now.get();
+        assert_eq!(Hdmi::new(phy_master(0)).phy_i2c_read(&clock, phy_reg::VLEVCTRL), Err(HdmiError::PhyI2cTimeout));
+        assert!(clock.now.get() - t0 >= 2 * MS, "gave up after the bounded wait");
     }
 }

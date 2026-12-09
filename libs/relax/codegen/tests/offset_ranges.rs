@@ -159,3 +159,71 @@ fn rotated_loop_copy_of_the_counter_is_in_range() {
         assert!(a.iter().enumerate().all(|(k, x)| if k < 575 { *x == k as u64 } else { *x == 7 }), "{:?}", &a[570..]);
     }
 }
+
+#[test]
+fn ranges_cancels_add_sub_and_checked_add_bounds() {
+    // All unique error exits stay observable. Only the overflow and capacity
+    // guards should survive on a path through these copy bounds.
+    let mut f = Func::new("copy_bounds".into(), 0);
+    let [start, len, limit, sum, copied, room, check, result] = std::array::from_fn(|_| f.vreg(Cls::I));
+    f.params.extend([start, len, limit]);
+    f.rets.push(Cls::I);
+    for _ in 0..11 { f.block(); }
+    push(&mut f, 0, Inst::IBin(IOp::Add, U64, sum, start, len));
+    push(&mut f, 0, Inst::ICmp(Cond::Lt, false, check, sum, start));
+    f.blocks[0].term = Term::Branch(check, 6, 1);
+    push(&mut f, 1, Inst::ICmp(Cond::Gt, false, check, sum, limit));
+    f.blocks[1].term = Term::Branch(check, 7, 2);
+    push(&mut f, 2, Inst::ICmp(Cond::Gt, false, check, len, sum));
+    f.blocks[2].term = Term::Branch(check, 8, 3);
+    push(&mut f, 3, Inst::IBin(IOp::Sub, U64, copied, sum, start));
+    push(&mut f, 3, Inst::ICmp(Cond::Ne, false, check, copied, len));
+    f.blocks[3].term = Term::Branch(check, 9, 4);
+    push(&mut f, 4, Inst::IBin(IOp::Sub, U64, room, limit, copied));
+    push(&mut f, 4, Inst::ICmp(Cond::Gt, false, check, start, room));
+    f.blocks[4].term = Term::Branch(check, 10, 5);
+    f.blocks[5].term = Term::Ret(vec![sum]);
+    for b in 6..=10 {
+        push(&mut f, b, Inst::Iconst(result, -(b as i64)));
+        f.blocks[b as usize].term = Term::Ret(vec![result]);
+    }
+    f.verify().unwrap();
+    let o = relax_session::Options::default();
+    let optimize = |mut body: Func, options: &relax_session::Options| {
+        relax_codegen::ranges::fold_ranges(options, &mut body);
+        relax_backend::passes::simplify(options, &mut body, None, true, true);
+        body.verify().unwrap();
+        body
+    };
+    let branches = |body: &Func| {
+        let reach = relax_backend::regalloc::reachable(body);
+        body.blocks.iter().zip(reach).filter(|(b, r)| *r && matches!(b.term, Term::Branch(..))).count()
+    };
+    let g = optimize(f.clone(), &o);
+    for body in [&f, &g] {
+        let code = Code::new(&compile(body)).unwrap();
+        let run: extern "C" fn(u64, u64, u64) -> u64 = unsafe { std::mem::transmute(code.ptr()) };
+        for (start, len, limit) in [(0u64, 0, 0), (12, 8, 20), (12, 8, 19), (u64::MAX, 2, u64::MAX)] {
+            let want = match start.checked_add(len) {
+                None => (-6i64) as u64,
+                Some(end) if end > limit => (-7i64) as u64,
+                Some(end) => end,
+            };
+            assert_eq!(run(start, len, limit), want, "{start} + {len}, limit {limit}");
+        }
+    }
+    assert_eq!(branches(&g), 2, "only overflow and capacity remain\n{}", g.dump());
+    let mut off = relax_session::Options::default();
+    off.opt.push("-rangemath".into());
+    assert_eq!(branches(&optimize(f.clone(), &off)), 5);
+
+    // Without checked_add's overflow edge, len <= sum can fail. The
+    // length-mismatch check still vanishes by modular cancellation.
+    f.blocks[0].term = Term::Jump(1);
+    let unchecked = optimize(f, &o);
+    assert!(unchecked.blocks.iter().all(|b| !b.insts.iter().any(|i| matches!(i,
+        Inst::IBin(IOp::Sub, _, _, s, _) if *s == sum))));
+    let code = Code::new(&compile(&unchecked)).unwrap();
+    let run: extern "C" fn(u64, u64, u64) -> u64 = unsafe { std::mem::transmute(code.ptr()) };
+    assert_eq!(run(u64::MAX, 2, u64::MAX), (-8i64) as u64);
+}

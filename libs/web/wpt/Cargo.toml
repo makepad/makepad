@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2021"
 description = "Pure-Rust WPT-compatible CSS conformance runner (reftests, check-layout, testharness) for the MakepadOS Web Browser"
 license = "MIT OR Apache-2.0"
+default-run = "wpt-css"
+
+[features]
+default = []
+cts-3d = ["makepad-web-runtime/web-3d", "makepad-web-runtime/audio", "dep:makepad-web-gpu-core"]
 
 [dependencies]
 makepad-web-types = { path = "../types" }
@@ -13,7 +18,13 @@ makepad-web-css = { path = "../css" }
 makepad-web-layout = { path = "../layout" }
 makepad-web-paint = { path = "../paint" }
 makepad-web-runtime = { path = "../runtime" }
+makepad-web-gpu-core = { path = "../gpu_core", optional = true }
 
 [[bin]]
 name = "wpt-css"
 path = "src/bin/wpt_css.rs"
+
+[[bin]]
+name = "cts-web"
+path = "src/bin/cts_web.rs"
+required-features = ["cts-3d"]

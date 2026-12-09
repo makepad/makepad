@@ -22,7 +22,17 @@ name = "makepad-app-browser"
 path = "src/main.rs"
 
 [features]
-default = ["tweaker"]
+default = ["tweaker", "web-3d", "audio", "rtc"]
+# WebGL and WebGPU for pages in the native engine. Each site still starts with 3D off until the
+# person allows it (the omnibox's 3D pill); without the feature no 3D code is built.
+web-3d = ["makepad-web-runtime/web-3d", "dep:makepad-web-gpu-core"]
+# WebAudio (AudioContext and its nodes) for pages in the native engine. Each site still needs a
+# grant unless the flags allow every site; without the feature no WebAudio engine is built.
+audio = ["makepad-web-runtime/audio"]
+# getUserMedia (camera and microphone) and WebRTC for pages in the native engine. Each site asks
+# before its first capture and gets RTCPeerConnection with its grant; without the feature none of
+# it is built.
+rtc = ["makepad-web-runtime/rtc", "dep:makepad-web-rtc", "dep:makepad-call"]
 # The design overlay (Shift+F10 with the dev overlays on). On for development
 # builds; the Runner's releases build without it (--no-default-features).
 tweaker = ["dep:makepad-widgets-tweaker", "makepad-widgets/data", "makepad-widgets/dock", "makepad-widgets/fab"]
@@ -32,9 +42,19 @@ makepad-widgets = { path = "../../widgets", default-features = false }
 makepad-widgets-tweaker = { path = "../../widgets/families/tweaker", optional = true }
 makepad-browser-view = { path = "../../libs/browser_view" }
 # The pure-Rust engine: the page session and the widget that shows it.
+makepad-web-media-host = { path = "../../libs/web/media_host" }
 makepad-web-renderer = { path = "../../libs/web/renderer" }
-makepad-web-runtime = { path = "../../libs/web/runtime" }
+makepad-web-runtime = { path = "../../libs/web/runtime", default-features = false, features = ["wasm"] }
+# The layout's text fragments, which find in page searches (`PageSession::paint_tree`).
+makepad-web-layout = { path = "../../libs/web/layout" }
+makepad-web-gpu-core = { path = "../../libs/web/gpu_core", optional = true }
+# The camera frames' NV12 packing and pool, and the software echo canceller for the microphone.
+makepad-web-rtc = { path = "../../libs/web/rtc", optional = true }
+makepad-call = { path = "../../libs/call", optional = true }
 makepad-ai-services = { path = "../../libs/ai/services" }
 makepad-strict-json = { path = "../../libs/strict_json" }
 # The window manager's vocabulary: the bar's title, the polite close.
 makepad-wm-api = { path = "../../libs/wm_api" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }

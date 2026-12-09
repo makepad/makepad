@@ -65,6 +65,7 @@ impl LinuxStreamDecoder {
             // decodes in hardware first.
             StreamVideoCodec::H264 => &["avdec_h264", "nvh264dec max-display-delay=0", "nvh264dec", "vah264dec"],
             StreamVideoCodec::Hevc => &["nvh265dec max-display-delay=0", "nvh265dec", "vah265dec", "avdec_h265"],
+            StreamVideoCodec::Vp9 | StreamVideoCodec::Av1 => &[],
         }
     }
 
@@ -84,6 +85,7 @@ impl LinuxStreamDecoder {
         match codec {
             StreamVideoCodec::H264 => &["avdec_h264", "nvh264dec", "vah264dec"],
             StreamVideoCodec::Hevc => &["nvh265dec", "vah265dec", "avdec_h265"],
+            StreamVideoCodec::Vp9 | StreamVideoCodec::Av1 => &[],
         }
     }
 
@@ -98,6 +100,7 @@ impl LinuxStreamDecoder {
         let cached = match codec {
             StreamVideoCodec::H264 => &H264,
             StreamVideoCodec::Hevc => &HEVC,
+            StreamVideoCodec::Vp9 | StreamVideoCodec::Av1 => return false,
         };
         *cached.get_or_init(|| LibGst::get().is_some_and(|gst|
             Self::file_elements(codec).iter().any(|entry| Self::has_element(gst, entry))))
@@ -139,7 +142,12 @@ impl LinuxStreamDecoder {
     fn new_low_latency_with(codec: StreamVideoCodec, decoder: &'static str) -> Result<Self, VideoFileError> {
         let gst = LibGst::get().ok_or_else(|| VideoFileError::new(GST_RUNTIME_MISSING))?;
         if !Self::has_element(gst, decoder) {
-            let codec_name = match codec { StreamVideoCodec::H264 => "H.264", StreamVideoCodec::Hevc => "HEVC" };
+            let codec_name = match codec {
+                StreamVideoCodec::H264 => "H.264",
+                StreamVideoCodec::Hevc => "HEVC",
+                StreamVideoCodec::Vp9 => "VP9",
+                StreamVideoCodec::Av1 => "AV1",
+            };
             return Err(VideoFileError::new(format!(
                 "low-latency {codec_name} decode requires GStreamer's {decoder} element (install gstreamer1.0-libav)"
             )));
@@ -161,8 +169,15 @@ impl LinuxStreamDecoder {
         let caps = match codec {
             StreamVideoCodec::H264 => "video/x-h264,stream-format=byte-stream,alignment=au",
             StreamVideoCodec::Hevc => "video/x-h265,stream-format=byte-stream,alignment=au",
+            StreamVideoCodec::Vp9 | StreamVideoCodec::Av1 => {
+                return Err(VideoFileError::new(format!("Linux GStreamer stream decoder does not support {codec:?}")));
+            }
         };
-        let parse = match codec { StreamVideoCodec::H264 => "h264parse", StreamVideoCodec::Hevc => "h265parse" };
+        let parse = match codec {
+            StreamVideoCodec::H264 => "h264parse",
+            StreamVideoCodec::Hevc => "h265parse",
+            StreamVideoCodec::Vp9 | StreamVideoCodec::Av1 => unreachable!(),
+        };
         // A live opener must reach PLAYING before it receives its first access unit.
         let sink_state = if mode == Mode::Live { "async=false" } else { "" };
         let drop = mode != Mode::File;
@@ -223,7 +238,7 @@ impl LinuxStreamDecoder {
         // h264parse dies on an end NAL with bytes after it (`without_end_nals`); none reach it.
         let rewritten = match self.codec {
             StreamVideoCodec::H264 => without_end_nals(annex_b),
-            StreamVideoCodec::Hevc => None,
+            StreamVideoCodec::Hevc | StreamVideoCodec::Vp9 | StreamVideoCodec::Av1 => None,
         };
         let annex_b = rewritten.as_deref().unwrap_or(annex_b);
         if annex_b.is_empty() {
@@ -484,7 +499,13 @@ pub(crate) fn decode_still(au: &FirstAccessUnit, close: &CloseRequest) -> Result
     let gst = LibGst::get().ok_or_else(|| VideoFileError::new("GStreamer runtime not found"))?;
     let caps = format!(
         "{}, stream-format=(string)byte-stream, alignment=(string)au, width=(int){}, height=(int){}",
-        match au.codec { StreamVideoCodec::H264 => "video/x-h264", StreamVideoCodec::Hevc => "video/x-h265" },
+        match au.codec {
+            StreamVideoCodec::H264 => "video/x-h264",
+            StreamVideoCodec::Hevc => "video/x-h265",
+            StreamVideoCodec::Vp9 | StreamVideoCodec::Av1 => {
+                return Err(VideoFileError::new(format!("Linux GStreamer still decode does not support {:?}", au.codec)));
+            }
+        },
         au.width,
         au.height
     );

@@ -3302,8 +3302,19 @@ pub struct BlendFactor(pub i32);
 impl BlendFactor {
     pub const fn from_raw(value: i32) -> Self { Self(value) }
     pub const fn as_raw(self) -> i32 { self.0 }
+    pub const CONSTANT_COLOR: Self = Self(10 as i32);
+    pub const DST_ALPHA: Self = Self(8 as i32);
+    pub const DST_COLOR: Self = Self(4 as i32);
     pub const ONE: Self = Self(1 as i32);
+    pub const ONE_MINUS_CONSTANT_COLOR: Self = Self(11 as i32);
+    pub const ONE_MINUS_DST_ALPHA: Self = Self(9 as i32);
+    pub const ONE_MINUS_DST_COLOR: Self = Self(5 as i32);
     pub const ONE_MINUS_SRC_ALPHA: Self = Self(7 as i32);
+    pub const ONE_MINUS_SRC_COLOR: Self = Self(3 as i32);
+    pub const SRC_ALPHA: Self = Self(6 as i32);
+    pub const SRC_ALPHA_SATURATE: Self = Self(14 as i32);
+    pub const SRC_COLOR: Self = Self(2 as i32);
+    pub const ZERO: Self = Self(0 as i32);
 }
 impl core::fmt::Debug for BlendFactor { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
 match self.0 {
@@ -3337,6 +3348,9 @@ impl BlendOp {
     pub const fn as_raw(self) -> i32 { self.0 }
     pub const ADD: Self = Self(0 as i32);
     pub const MAX: Self = Self(4 as i32);
+    pub const MIN: Self = Self(3 as i32);
+    pub const REVERSE_SUBTRACT: Self = Self(2 as i32);
+    pub const SUBTRACT: Self = Self(1 as i32);
 }
 impl core::fmt::Debug for BlendOp { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
 match self.0 {
@@ -4120,8 +4134,14 @@ pub struct CompareOp(pub i32);
 impl CompareOp {
     pub const fn from_raw(value: i32) -> Self { Self(value) }
     pub const fn as_raw(self) -> i32 { self.0 }
+    pub const ALWAYS: Self = Self(7 as i32);
+    pub const EQUAL: Self = Self(2 as i32);
     pub const GREATER: Self = Self(4 as i32);
+    pub const GREATER_OR_EQUAL: Self = Self(6 as i32);
+    pub const LESS: Self = Self(1 as i32);
     pub const LESS_OR_EQUAL: Self = Self(3 as i32);
+    pub const NEVER: Self = Self(0 as i32);
+    pub const NOT_EQUAL: Self = Self(5 as i32);
 }
 impl core::fmt::Debug for CompareOp { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
 match self.0 {
@@ -6155,6 +6175,7 @@ impl Format {
     pub const A2B10G10R10_UNORM_PACK32: Self = Self(64 as i32);
     pub const A8B8G8R8_UNORM_PACK32: Self = Self(51 as i32);
     pub const ASTC_4X4_UNORM_BLOCK: Self = Self(157 as i32);
+    pub const B10G11R11_UFLOAT_PACK32: Self = Self(122 as i32);
     pub const B8G8R8A8_SRGB: Self = Self(50 as i32);
     pub const B8G8R8A8_UNORM: Self = Self(44 as i32);
     pub const BC5_UNORM_BLOCK: Self = Self(141 as i32);
@@ -6696,6 +6717,7 @@ pub struct FrontFace(pub i32);
 impl FrontFace {
     pub const fn from_raw(value: i32) -> Self { Self(value) }
     pub const fn as_raw(self) -> i32 { self.0 }
+    pub const CLOCKWISE: Self = Self(1 as i32);
     pub const COUNTER_CLOCKWISE: Self = Self(0 as i32);
 }
 impl core::fmt::Debug for FrontFace { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -11268,7 +11290,11 @@ pub struct PrimitiveTopology(pub i32);
 impl PrimitiveTopology {
     pub const fn from_raw(value: i32) -> Self { Self(value) }
     pub const fn as_raw(self) -> i32 { self.0 }
+    pub const LINE_LIST: Self = Self(1 as i32);
+    pub const LINE_STRIP: Self = Self(2 as i32);
+    pub const POINT_LIST: Self = Self(0 as i32);
     pub const TRIANGLE_LIST: Self = Self(3 as i32);
+    pub const TRIANGLE_STRIP: Self = Self(4 as i32);
 }
 impl core::fmt::Debug for PrimitiveTopology { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
 match self.0 {
@@ -12804,6 +12830,14 @@ pub struct StencilOp(pub i32);
 impl StencilOp {
     pub const fn from_raw(value: i32) -> Self { Self(value) }
     pub const fn as_raw(self) -> i32 { self.0 }
+    pub const DECREMENT_AND_CLAMP: Self = Self(4 as i32);
+    pub const DECREMENT_AND_WRAP: Self = Self(7 as i32);
+    pub const INCREMENT_AND_CLAMP: Self = Self(3 as i32);
+    pub const INCREMENT_AND_WRAP: Self = Self(6 as i32);
+    pub const INVERT: Self = Self(5 as i32);
+    pub const KEEP: Self = Self(0 as i32);
+    pub const REPLACE: Self = Self(2 as i32);
+    pub const ZERO: Self = Self(1 as i32);
 }
 impl core::fmt::Debug for StencilOp { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
 match self.0 {

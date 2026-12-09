@@ -1,0 +1,18 @@
+[package]
+name = "makepad-os-fs-ntfs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS safe-Rust read-only NTFS driver, compiled on demand under the Relax JIT sandbox"
+publish = false
+
+[lib]
+name = "fs_ntfs"
+path = "src/lib.rs"
+
+# Zero external crates, by rule: compiled both natively and on demand under Relax's safe-Rust sandbox.
+[dependencies]
+makepad-os-fs-common = { path = "../fs_common" }
+
+[dev-dependencies]
+makepad-os-core = { path = "../../core", features = ["alloc"] }

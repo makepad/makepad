@@ -194,11 +194,15 @@ impl AppleStreamDecoder {
         match codec {
             StreamVideoCodec::H264 => true,
             StreamVideoCodec::Hevc => unsafe { VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) == YES },
+            StreamVideoCodec::Vp9 | StreamVideoCodec::Av1 => false,
         }
     }
 
     /// `gpu`: frames stay IOSurface-backed pixel buffers (`DecodedFrame::gpu`), no CPU copy.
     pub fn new(codec: StreamVideoCodec, gpu: bool) -> Result<Self, VideoFileError> {
+        if matches!(codec, StreamVideoCodec::Vp9 | StreamVideoCodec::Av1) {
+            return Err(VideoFileError::new(format!("Apple stream decoder does not support {codec:?}")));
+        }
         Ok(Self {
             session: std::ptr::null_mut(),
             format_desc: std::ptr::null_mut(),
@@ -255,6 +259,9 @@ impl AppleStreamDecoder {
                     &mut format_desc,
                 )
             }
+            StreamVideoCodec::Vp9 | StreamVideoCodec::Av1 => {
+                return Err(VideoFileError::new("unsupported codec in Apple stream decoder"));
+            }
         };
         if status != 0 || format_desc.is_null() {
             return Err(VideoFileError::with_code(
@@ -282,6 +289,7 @@ impl AppleStreamDecoder {
         let full_chroma = match self.codec {
             StreamVideoCodec::H264 => sps.get(1) == Some(&244),
             StreamVideoCodec::Hevc => crate::hevc_config::sps_chroma_format_idc(sps) == Some(3),
+            StreamVideoCodec::Vp9 | StreamVideoCodec::Av1 => false,
         };
         let number = |v: u32| -> ObjcId { msg_send![class!(NSNumber), numberWithUnsignedInt: v] };
         let destination: ObjcId = if self.gpu {
@@ -343,6 +351,7 @@ impl AppleStreamDecoder {
                     }
                     _ => vcl_nals.push(nal),
                 },
+                StreamVideoCodec::Vp9 | StreamVideoCodec::Av1 => {}
             }
         }
         if params_updated {

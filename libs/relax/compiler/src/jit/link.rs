@@ -201,12 +201,21 @@ impl Unit {
         Ok(a)
     }
 
+    /// Evaluate a compile-time constant expression purely via CTFE (for inline `asm!` `const` operands).
+    pub(crate) fn ctfe_eval_promoted_shared(&self, body: &Body, e: crate::ast::ExprId, t: TyId) -> Option<Vec<u8>> {
+        crate::ctfe::eval_promoted(unsafe { &mut *self.self_ptr.0 }, body, e, t)
+    }
+
     pub(super) fn eval_promoted(&mut self, body: &Body, e: crate::ast::ExprId, t: TyId, parent: u32) -> Result<u64, String> {
         owner::pure_note(owner::PURE_BG_EVAL);
         owner::forbid_in_publish("promoted initializer", parent);
         let l = self.layout_of(t);
         let bytes = match crate::ctfe::eval_promoted(self, body, e, t) {
             Some(v) => v,
+            None if self.aot_target => {
+                let why = crate::ctfe::last_failure().unwrap_or_else(|| "unsupported promoted expression".to_string());
+                return Err(format!("promoted initializer in {} requires target-only CTFE ({why})", self.prog.def_path(body.def)));
+            }
             None => {
                 let mut cx = Lcx::new(self, body, format!("promoted {}:{}", body.file, e.0), parent);
                 cx.lower_promoted(e, t);
@@ -670,7 +679,8 @@ impl Unit {
         // twin's, recorded when an earlier run fell back to code. Trying CTFE first would
         // type-check the bodies it calls on every warm launch (std's STDOUT under println!).
         // Verification mode still evaluates both implementations.
-        if !crate::ctfe::check_mode(options)
+        if !self.aot_target
+            && !crate::ctfe::check_mode(options)
             && self.cache.as_ref().is_some_and(|c| c.mode != crate::cache::Mode::Verify)
             && crate::reload::edited_crates().is_empty()
         {
@@ -685,7 +695,7 @@ impl Unit {
         }
         // tables and other plain-data initializers: evaluated to bytes, no code (ctfe.rs)
         let t0 = cpu_ns();
-        if crate::ctfe::check_mode(options) {
+        if !self.aot_target && crate::ctfe::check_mode(options) {
             let t = self.tcx.const_ty(&self.prog, d).map(|t| self.tcx.tys.subst_erasing_regions(t, &args));
             if let Some(t) = t {
                 let l = self.layout_of(t);
@@ -719,6 +729,11 @@ impl Unit {
         if ok {
             self.stats.ctfe_data += 1;
             return Some(buf);
+        }
+        if self.aot_target {
+            let why = crate::ctfe::last_failure().unwrap_or_else(|| "unsupported initializer".to_string());
+            self.note_error(format!("{}: target-only CTFE failed ({why})", self.prog.def_path(d)));
+            return None;
         }
         let t1 = cpu_ns();
         let r = self.run_init_code(d, args, buf, limited);
@@ -758,6 +773,10 @@ impl Unit {
     /// Runs the initializer of const/static `d` as code (its constant-evaluation twin, ctfe_twin.rs)
     /// into `buf`; `limited`: ConstEvalScope's.
     pub(super) fn run_init_code(&mut self, d: DefId, args: Vec<TyId>, buf: u64, limited: bool) -> Option<u64> {
+        if self.aot_target {
+            self.note_error(format!("{}: host JIT initializer execution is forbidden in target AOT mode", self.prog.def_path(d)));
+            return None;
+        }
         self.stats.ctfe_code += 1;
         cert_note_code();
         if crate::ctfe::trace_on() {

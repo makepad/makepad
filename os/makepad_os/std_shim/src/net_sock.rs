@@ -19,13 +19,14 @@
 //! copied once, between the caller's buffer and the stack's.
 
 use crate::fs_store::{install_socket, socket_id};
+use crate::sync::{DrainBarrier, DrainGuard};
 use crate::syscall::IoVec;
 use crate::{fail, fail_long, pal, Lock, EAFNOSUPPORT, EAGAIN, EBADF, EFAULT, EINPROGRESS, EINVAL, ENOPROTOOPT};
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_void};
-use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicPtr, Ordering};
 
 /// The network domain's socket functions. `ctx` is its `NetStack`, passed back in every call.
 #[repr(C)]
@@ -46,12 +47,17 @@ pub struct NetSocketOps {
     pub sock_wait: extern "C" fn(ctx: *mut u8, id: u32, want: i16, timeout_ms: i32) -> i16,
     pub sock_set_opt: extern "C" fn(ctx: *mut u8, id: u32, opt: u32, val: i64) -> i32,
     pub sock_get_addr: extern "C" fn(ctx: *mut u8, id: u32, peer: u32, out_ip_be: *mut u32, out_port: *mut u16) -> i32,
+    pub sock_resolve: extern "C" fn(ctx: *mut u8, name: *const u8, name_len: usize, out_ips: *mut [u8; 4], max_ips: usize) -> i32,
 }
 
 /// `sock_set_opt`: takes the socket's pending error (`SO_ERROR`) and returns it (0: none).
 pub const OPT_TAKE_ERROR: u32 = 0x100;
 /// `sock_set_opt`: `SO_REUSEADDR`, `val` 0 or 1.
 pub const OPT_REUSEADDR: u32 = 0x101;
+/// `sock_set_opt`: `SO_BROADCAST`, `val` 0 or 1.
+pub const OPT_BROADCAST: u32 = 0x102;
+/// `sock_set_opt`: `IP_ADD_MEMBERSHIP`, `val` = IPv4 multicast address as native `u32`.
+pub const OPT_ADD_MEMBERSHIP: u32 = 0x103;
 
 const AF_INET: c_int = 2;
 const SOCK_STREAM: c_int = 1;
@@ -63,8 +69,10 @@ const IPPROTO_TCP: c_int = 6;
 const SO_REUSEADDR: c_int = 2;
 const SO_TYPE: c_int = 3;
 const SO_ERROR: c_int = 4;
+const SO_BROADCAST: c_int = 6;
 const SO_RCVTIMEO: c_int = 20;
 const SO_SNDTIMEO: c_int = 21;
+const IP_ADD_MEMBERSHIP: c_int = 35;
 const MSG_DONTWAIT: c_int = 0x40;
 const POLLIN: i16 = 1;
 const POLLOUT: i16 = 4;
@@ -78,45 +86,54 @@ const AI_PASSIVE: c_int = 1;
 const WAIT_SLICE_MS: i32 = 200;
 
 static NET_OPS: AtomicPtr<NetSocketOps> = AtomicPtr::new(core::ptr::null_mut());
-/// Calls into the table that have not returned.
-static NET_INFLIGHT: AtomicU32 = AtomicU32::new(0);
+/// Calls into the table that have not returned; closed while no table is registered.
+static NET_DRAIN: DrainBarrier = DrainBarrier::new_closed();
+/// Serializes cold register/unregister lifecycle transitions while keeping `Ops::get()` lock-free.
+static NET_LIFECYCLE: Lock<()> = Lock::new(());
 
 /// Makes `ops` the socket functions. False when a table is registered already.
 ///
 /// # Safety
 /// `ops` and its `ctx` stay valid until `unregister_net_ops` has returned.
 pub unsafe fn register_net_ops(ops: *const NetSocketOps) -> bool {
-    !ops.is_null() && NET_OPS.compare_exchange(core::ptr::null_mut(), ops as *mut NetSocketOps, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+    if ops.is_null() {
+        return false;
+    }
+    let _life = NET_LIFECYCLE.lock();
+    if !NET_OPS.load(Ordering::Acquire).is_null() {
+        return false;
+    }
+    NET_OPS.store(ops as *mut NetSocketOps, Ordering::Release);
+    NET_DRAIN.reopen();
+    true
 }
 
 /// Takes the socket functions away and returns once no call is in them: from then on
 /// socket calls fail, and the table and its stack may go.
 pub fn unregister_net_ops() {
-    NET_OPS.store(core::ptr::null_mut(), Ordering::SeqCst);
-    while NET_INFLIGHT.load(Ordering::SeqCst) != 0 {
-        (pal().thread_yield)();
+    let _life = NET_LIFECYCLE.lock();
+    if NET_OPS.load(Ordering::Acquire).is_null() {
+        return;
     }
+    // Sleeps on the barrier's futex until every in-flight `Ops` has dropped.
+    NET_DRAIN.close_and_drain();
+    NET_OPS.store(core::ptr::null_mut(), Ordering::Release);
 }
 
 /// The table, held for one call.
-struct Ops(&'static NetSocketOps);
+struct Ops {
+    ops: &'static NetSocketOps,
+    _drain: DrainGuard<'static>,
+}
 
 impl Ops {
     fn get() -> Option<Ops> {
-        NET_INFLIGHT.fetch_add(1, Ordering::SeqCst);
-        match unsafe { NET_OPS.load(Ordering::SeqCst).as_ref() } {
-            Some(ops) => Some(Ops(ops)),
-            None => {
-                NET_INFLIGHT.fetch_sub(1, Ordering::SeqCst);
-                None
-            }
+        let _drain = NET_DRAIN.enter()?;
+        let ptr = NET_OPS.load(Ordering::Acquire);
+        if ptr.is_null() {
+            return None;
         }
-    }
-}
-
-impl Drop for Ops {
-    fn drop(&mut self) {
-        NET_INFLIGHT.fetch_sub(1, Ordering::SeqCst);
+        Some(Ops { ops: unsafe { &*ptr }, _drain })
     }
 }
 
@@ -138,14 +155,14 @@ fn meta(id: u32) -> Meta {
 pub(crate) fn on_close(id: u32) {
     META.lock().remove(&id);
     if let Some(ops) = Ops::get() {
-        (ops.0.sock_close)(ops.0.ctx, id);
+        (ops.ops.sock_close)(ops.ops.ctx, id);
     }
 }
 
 /// What the socket is ready for of `want` (`POLLIN`, `POLLOUT`), plus `POLLERR`/`POLLHUP`.
 pub(crate) fn poll_events(id: u32, want: i16) -> i16 {
     match Ops::get() {
-        Some(ops) => (ops.0.sock_poll_events)(ops.0.ctx, id, want),
+        Some(ops) => (ops.ops.sock_poll_events)(ops.ops.ctx, id, want),
         None => POLLERR | POLLHUP,
     }
 }
@@ -163,7 +180,7 @@ pub(crate) fn wait(id: u32, want: i16, timeout_ms: i32) -> i16 {
             },
         };
         let ready = match Ops::get() {
-            Some(ops) => (ops.0.sock_wait)(ops.0.ctx, id, want, slice),
+            Some(ops) => (ops.ops.sock_wait)(ops.ops.ctx, id, want, slice),
             None => return POLLERR | POLLHUP,
         };
         if ready != 0 || slice == 0 {
@@ -234,7 +251,7 @@ pub extern "C" fn socket(domain: c_int, kind: c_int, protocol: c_int) -> c_int {
         return fail(EINVAL);
     }
     let Some(ops) = Ops::get() else { return fail(EAFNOSUPPORT) };
-    let id = (ops.0.sock_open)(ops.0.ctx, domain, base, protocol);
+    let id = (ops.ops.sock_open)(ops.ops.ctx, domain, base, protocol);
     drop(ops);
     if id < 0 {
         return fail(-id);
@@ -251,7 +268,7 @@ pub extern "C" fn bind(fd: c_int, addr: *const c_void, len: u32) -> c_int {
         Err(errno) => return fail(errno),
     };
     let Some(ops) = Ops::get() else { return fail(EBADF) };
-    status((ops.0.sock_bind)(ops.0.ctx, id, ip, port))
+    status((ops.ops.sock_bind)(ops.ops.ctx, id, ip, port))
 }
 
 #[no_mangle]
@@ -260,7 +277,7 @@ pub extern "C" fn listen(fd: c_int, backlog: c_int) -> c_int {
     // Linux's std asks for -1: the system's own default.
     let backlog = if backlog <= 0 { 128 } else { backlog };
     let Some(ops) = Ops::get() else { return fail(EBADF) };
-    status((ops.0.sock_listen)(ops.0.ctx, id, backlog))
+    status((ops.ops.sock_listen)(ops.ops.ctx, id, backlog))
 }
 
 fn status(result: i32) -> c_int {
@@ -283,7 +300,7 @@ pub unsafe extern "C" fn accept4(fd: c_int, addr: *mut c_void, len: *mut u32, fl
     loop {
         let (mut ip, mut port) = (0u32, 0u16);
         let got = match Ops::get() {
-            Some(ops) => (ops.0.sock_accept)(ops.0.ctx, id, &mut ip, &mut port, u32::from(nonblock)),
+            Some(ops) => (ops.ops.sock_accept)(ops.ops.ctx, id, &mut ip, &mut port, u32::from(nonblock)),
             None => return fail(EBADF),
         };
         if got >= 0 {
@@ -305,7 +322,7 @@ pub extern "C" fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_int {
         Err(errno) => return fail(errno),
     };
     let started = match Ops::get() {
-        Some(ops) => (ops.0.sock_connect)(ops.0.ctx, id, ip, port, u32::from(nonblock)),
+        Some(ops) => (ops.ops.sock_connect)(ops.ops.ctx, id, ip, port, u32::from(nonblock)),
         None => return fail(EBADF),
     };
     if started != -EINPROGRESS || nonblock {
@@ -325,7 +342,7 @@ pub extern "C" fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_int {
 /// The socket's pending error, taken (0: none).
 fn take_error(id: u32) -> i32 {
     match Ops::get() {
-        Some(ops) => (ops.0.sock_set_opt)(ops.0.ctx, id, OPT_TAKE_ERROR, 0).max(0),
+        Some(ops) => (ops.ops.sock_set_opt)(ops.ops.ctx, id, OPT_TAKE_ERROR, 0).max(0),
         None => EBADF,
     }
 }
@@ -334,7 +351,7 @@ fn take_error(id: u32) -> i32 {
 pub extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
     let (id, _) = sock!(fd, fail);
     let Some(ops) = Ops::get() else { return fail(EBADF) };
-    status((ops.0.sock_shutdown)(ops.0.ctx, id, how))
+    status((ops.ops.sock_shutdown)(ops.ops.ctx, id, how))
 }
 
 /// Sends `data` on socket `id` (to `dst` for a datagram), waiting for room when the
@@ -345,7 +362,7 @@ fn send_to(id: u32, nonblock: bool, data: &[u8], flags: c_int, dst: Option<(u32,
     let (ip, port) = dst.unwrap_or((0, 0));
     loop {
         let sent = match Ops::get() {
-            Some(ops) => (ops.0.sock_send)(ops.0.ctx, id, data.as_ptr(), data.len(), flags & !MSG_DONTWAIT, ip, port),
+            Some(ops) => (ops.ops.sock_send)(ops.ops.ctx, id, data.as_ptr(), data.len(), flags & !MSG_DONTWAIT, ip, port),
             None => return fail_long(EBADF),
         };
         if sent >= 0 {
@@ -366,7 +383,7 @@ fn recv_into(id: u32, nonblock: bool, out: &mut [u8], flags: c_int, from: Option
     let (mut ip, mut port) = (0u32, 0u16);
     loop {
         let got = match Ops::get() {
-            Some(ops) => (ops.0.sock_recv)(ops.0.ctx, id, out.as_mut_ptr(), out.len(), flags & !MSG_DONTWAIT, &mut ip, &mut port),
+            Some(ops) => (ops.ops.sock_recv)(ops.ops.ctx, id, out.as_mut_ptr(), out.len(), flags & !MSG_DONTWAIT, &mut ip, &mut port),
             None => return fail_long(EBADF),
         };
         if got >= 0 {
@@ -565,9 +582,25 @@ pub unsafe extern "C" fn setsockopt(fd: c_int, level: c_int, name: c_int, value:
             }
             let on = (value as *const c_int).read_unaligned() != 0;
             let Some(ops) = Ops::get() else { return fail(EBADF) };
-            status((ops.0.sock_set_opt)(ops.0.ctx, id, OPT_REUSEADDR, i64::from(on)))
+            status((ops.ops.sock_set_opt)(ops.ops.ctx, id, OPT_REUSEADDR, i64::from(on)))
         }
-        // The rest is taken and has no effect here: SO_BROADCAST, SO_KEEPALIVE, SO_LINGER,
+        (SOL_SOCKET, SO_BROADCAST) => {
+            if value.is_null() || len < 4 {
+                return fail(EINVAL);
+            }
+            let on = (value as *const c_int).read_unaligned() != 0;
+            let Some(ops) = Ops::get() else { return fail(EBADF) };
+            status((ops.ops.sock_set_opt)(ops.ops.ctx, id, OPT_BROADCAST, i64::from(on)))
+        }
+        (IPPROTO_IP, IP_ADD_MEMBERSHIP) => {
+            if value.is_null() || len < 8 {
+                return fail(EINVAL);
+            }
+            let group_be = (value as *const u32).read_unaligned();
+            let Some(ops) = Ops::get() else { return fail(EBADF) };
+            status((ops.ops.sock_set_opt)(ops.ops.ctx, id, OPT_ADD_MEMBERSHIP, i64::from(group_be)))
+        }
+        // The rest is taken and has no effect here: SO_KEEPALIVE, SO_LINGER,
         // buffer sizes, TCP_NODELAY (every segment goes out at once anyway), IP_TTL.
         (SOL_SOCKET | IPPROTO_TCP | IPPROTO_IP, _) => 0,
         _ => fail(ENOPROTOOPT),
@@ -617,7 +650,7 @@ unsafe fn get_addr(fd: c_int, peer: u32, addr: *mut c_void, len: *mut u32) -> c_
     }
     let (mut ip, mut port) = (0u32, 0u16);
     let got = match Ops::get() {
-        Some(ops) => (ops.0.sock_get_addr)(ops.0.ctx, id, peer, &mut ip, &mut port),
+        Some(ops) => (ops.ops.sock_get_addr)(ops.ops.ctx, id, peer, &mut ip, &mut port),
         None => return fail(EBADF),
     };
     if got < 0 {
@@ -684,7 +717,7 @@ pub extern "C" fn __res_init() -> c_int {
     0
 }
 
-/// Numeric IPv4 addresses and `localhost`; there is no resolver to ask for other names.
+/// Resolves numeric IPv4, `localhost`, `.local` mDNS, and recursive DNS names via `NetSocketOps::sock_resolve`.
 #[no_mangle]
 pub unsafe extern "C" fn getaddrinfo(node: *const c_char, service: *const c_char, hints: *const AddrInfo, res: *mut *mut AddrInfo) -> c_int {
     if res.is_null() || (node.is_null() && service.is_null()) {
@@ -697,17 +730,25 @@ pub unsafe extern "C" fn getaddrinfo(node: *const c_char, service: *const c_char
     if hint_family != 0 && hint_family != AF_INET {
         return EAI_FAMILY;
     }
-    let octets = if node.is_null() {
-        if hint_flags & AI_PASSIVE != 0 { [0, 0, 0, 0] } else { [127, 0, 0, 1] }
+    let mut resolved = [[0u8; 4]; 16];
+    let count: usize = if node.is_null() {
+        resolved[0] = if hint_flags & AI_PASSIVE != 0 { [0, 0, 0, 0] } else { [127, 0, 0, 1] };
+        1
     } else {
         let name = crate::cstr(node);
         if name.eq_ignore_ascii_case(b"localhost") {
-            [127, 0, 0, 1]
+            resolved[0] = [127, 0, 0, 1];
+            1
+        } else if let Some(octets) = parse_ipv4(name) {
+            resolved[0] = octets;
+            1
         } else {
-            match parse_ipv4(name) {
-                Some(octets) => octets,
-                None => return EAI_NONAME,
+            let Some(ops) = Ops::get() else { return EAI_NONAME };
+            let n = (ops.ops.sock_resolve)(ops.ops.ctx, name.as_ptr(), name.len(), resolved.as_mut_ptr(), resolved.len());
+            if n <= 0 {
+                return EAI_NONAME;
             }
+            (n as usize).min(resolved.len())
         }
     };
     let port = if service.is_null() {
@@ -724,16 +765,20 @@ pub unsafe extern "C" fn getaddrinfo(node: *const c_char, service: *const c_char
     };
     let socktype = if hint_socktype == 0 { SOCK_STREAM } else { hint_socktype };
     let protocol = if hint_protocol != 0 { hint_protocol } else if socktype == SOCK_DGRAM { 17 } else { IPPROTO_TCP };
-    let mut addr = [0u8; 16];
-    addr[..2].copy_from_slice(&(AF_INET as u16).to_ne_bytes());
-    addr[2..4].copy_from_slice(&port.to_be_bytes());
-    addr[4..8].copy_from_slice(&octets);
-    let block = Box::into_raw(Box::new(AddrInfoBlock {
-        info: AddrInfo { flags: 0, family: AF_INET, socktype, protocol, addr_len: 16, addr: core::ptr::null_mut(), canon_name: core::ptr::null_mut(), next: core::ptr::null_mut() },
-        addr,
-    }));
-    (*block).info.addr = (*block).addr.as_mut_ptr() as *mut c_void;
-    *res = block as *mut AddrInfo;
+    let mut head: *mut AddrInfo = core::ptr::null_mut();
+    for &octets in resolved[..count].iter().rev() {
+        let mut addr = [0u8; 16];
+        addr[..2].copy_from_slice(&(AF_INET as u16).to_ne_bytes());
+        addr[2..4].copy_from_slice(&port.to_be_bytes());
+        addr[4..8].copy_from_slice(&octets);
+        let block = Box::into_raw(Box::new(AddrInfoBlock {
+            info: AddrInfo { flags: 0, family: AF_INET, socktype, protocol, addr_len: 16, addr: core::ptr::null_mut(), canon_name: core::ptr::null_mut(), next: head },
+            addr,
+        }));
+        (*block).info.addr = (*block).addr.as_mut_ptr() as *mut c_void;
+        head = block as *mut AddrInfo;
+    }
+    *res = head;
     0
 }
 

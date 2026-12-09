@@ -34,6 +34,7 @@ impl Compiler<'_> {
                 let env_slot = self.temp()?;
                 self.emit(Op::SetLocal(env_slot));
                 self.emit(Op::Pop);
+                self.f().dynamic = true;
                 self.chain.set_dynamic_env(env_slot, true);
                 self.reset_completion();
                 if labels.is_empty() {
@@ -50,11 +51,13 @@ impl Compiler<'_> {
                 self.init_binding(Atom::STAR_DEFAULT, VarKind::Let)?;
             }
             Stmt::Expr(e) => {
-                self.expr(*e)?;
                 if let (true, Some(slot)) = (self.is_script(), self.f().completion) {
+                    self.expr(*e)?;
                     self.emit(Op::SetLocal(slot));
+                    self.emit(Op::Pop);
+                } else {
+                    self.expr_discard(*e)?;
                 }
-                self.emit(Op::Pop);
             }
             Stmt::VarDecl(kind, decls) => {
                 if *kind == VarKind::Var {
@@ -97,31 +100,43 @@ impl Compiler<'_> {
                 }
             }
             Stmt::Return(value) => {
-                match value {
-                    Some(e) => self.expr(*e)?,
-                    None => {
-                        self.emit(Op::PushUndefined);
+                if let Some(e) = value {
+                    if self.can_tail_call() {
+                        self.expr_tail(*e)?;
+                        return Ok(());
                     }
+                    self.expr(*e)?;
+                } else {
+                    self.emit(Op::PushUndefined);
                 }
                 if self.f().async_generator && value.is_some() {
                     self.emit(Op::Await);
                 }
                 self.emit_exit(Exit::Return);
             }
-            Stmt::If(test, then, other) => {
-                self.expr(*test)?;
-                self.reset_completion();
-                let skip = self.emit(Op::JumpIfFalse(0));
-                self.stmt(*then)?;
-                match other {
-                    Some(other) => {
-                        let end = self.emit(Op::Jump(0));
+            Stmt::If(..) => {
+                let mut ends = Vec::new();
+                let mut cur = id;
+                while let Stmt::If(test, then, other) = *ast.stmt(cur) {
+                    self.set_line(ast.stmt_lines[cur.0 as usize]);
+                    self.expr(test)?;
+                    self.reset_completion();
+                    let skip = self.emit(Op::JumpIfFalse(0));
+                    self.stmt(then)?;
+                    if let Some(other) = other {
+                        ends.push(self.emit(Op::Jump(0)));
                         self.patch(skip);
-                        self.stmt(*other)?;
-                        self.patch(end);
+                        cur = other;
+                        if !matches!(ast.stmt(cur), Stmt::If(..)) {
+                            self.stmt(cur)?;
+                            break;
+                        }
+                    } else {
+                        self.patch(skip);
+                        break;
                     }
-                    None => self.patch(skip),
                 }
+                for end in ends { self.patch(end); }
             }
             Stmt::Block(stmts) => {
                 if labels.is_empty() {
@@ -211,12 +226,16 @@ impl Compiler<'_> {
 
     /// `for (var x in/of ...)` must not redeclare a lexical binding.
     fn check_head_collision(&mut self, head: &ForInHead) -> CResult<()> {
-        if let ForInHead::Decl(VarKind::Var, p) = head {
-            let mut names = Vec::new();
-            p.names(&mut names);
-            for n in names {
-                self.check_var_collision(n)?;
+        match head {
+            ForInHead::Decl(VarKind::Var, p) => {
+                let mut names = Vec::new();
+                p.names(&mut names);
+                for n in names {
+                    self.check_var_collision(n)?;
+                }
             }
+            ForInHead::VarInit(n, _) => self.check_var_collision(*n)?,
+            _ => {}
         }
         Ok(())
     }
@@ -256,6 +275,14 @@ impl Compiler<'_> {
         for i in (limit..self.f().control.len()).rev() {
             match &mut self.f().control[i] {
                 Control::Breakable { .. } => {}
+                Control::FinallyBody { outer_comp, fin_comp } => {
+                    if matches!(exit, Exit::Jump { .. }) {
+                        let (outer_comp, fin_comp) = (*outer_comp, *fin_comp);
+                        self.emit(Op::GetLocal(fin_comp));
+                        self.emit(Op::SetLocal(outer_comp));
+                        self.emit(Op::Pop);
+                    }
+                }
                 Control::Try => {
                     self.emit(Op::PopTry);
                 }
@@ -363,8 +390,7 @@ impl Compiler<'_> {
                 self.split_loop_bindings(per_iteration);
             }
             Some(ForInit::Expr(e)) => {
-                self.expr(*e)?;
-                self.emit(Op::Pop);
+                self.expr_discard(*e)?;
             }
             None => {}
         }
@@ -381,15 +407,11 @@ impl Compiler<'_> {
         self.push_breakable(labels, true, true);
         self.stmt(body)?;
         let cont = self.here();
-        // Each iteration gets fresh copies of the loop's `let` bindings: the
-        // closures of this iteration keep the values they saw.
+        // Each iteration gets fresh copies of the loop's `let` bindings
+        // before `update` runs (ECMA-262 §14.7.4.3 `CreatePerIterationEnvironment`).
         let close = per_iteration.map(|slot| (self.emit(Op::CloseUpvalue(slot)), slot));
         if let Some(u) = update {
-            self.expr(u)?;
-            self.emit(Op::Pop);
-            if let Some(slot) = per_iteration {
-                self.emit(Op::CloseUpvalue(slot));
-            }
+            self.expr_discard(u)?;
         }
         self.emit(Op::Jump(start));
         if let Some(exit) = exit {
@@ -426,6 +448,17 @@ impl Compiler<'_> {
             per_iteration = Some(self.chain.next_slot());
             self.declare_pattern(name, bk)?;
         }
+        if let ForInHead::VarInit(name, init) = head {
+            if let Some(i) = self.with_reference(*name)? {
+                self.emit(Op::ResolveWith(i));
+                self.expr_named(*init, *name)?;
+                self.emit(Op::SetResolved(i));
+            } else {
+                self.expr_named(*init, *name)?;
+                self.store_ident(*name)?;
+            }
+            self.emit(Op::Pop);
+        }
         self.expr(object)?;
         self.split_loop_bindings(per_iteration);
         self.emit(Op::SetLocal(object_slot));
@@ -445,6 +478,7 @@ impl Compiler<'_> {
         self.emit(Op::Pop);
         match head {
             ForInHead::Decl(kind, p) => self.bind_pattern(p, Some(*kind))?,
+            ForInHead::VarInit(n, _) => self.bind_pattern(&Pattern::Name(*n), Some(VarKind::Var))?,
             ForInHead::Pattern(p) => self.bind_pattern(p, None)?,
             ForInHead::Target(target) => {
                 let key = self.temp()?;
@@ -599,10 +633,27 @@ impl Compiler<'_> {
             self.patch(at);
         }
         self.emit(Op::CloseUpvalue(slot_mark));
-        // A `finally` block's own values never become the completion.
-        let completion = self.f().completion.take();
+        // A `finally` block's values replace the completion only on an abrupt
+        // `break`/`continue` out of the finalizer (ECMA-262 §14.15.3).
+        let outer_comp = self.f().completion;
+        let fin_comp = match outer_comp {
+            Some(outer) => {
+                let slot = self.temp()?;
+                self.emit(Op::PushUndefined);
+                self.emit(Op::SetLocal(slot));
+                self.emit(Op::Pop);
+                self.f().completion = Some(slot);
+                self.f().control.push(Control::FinallyBody { outer_comp: outer, fin_comp: slot });
+                Some(slot)
+            }
+            None => None,
+        };
         let r = fin(self, kind, value);
-        self.f().completion = completion;
+        if let Some(slot) = fin_comp {
+            self.f().control.pop();
+            self.f().completion = outer_comp;
+            self.chain.free_temp(slot);
+        }
         r?;
         self.emit(Op::GetLocal(kind));
         let done = self.emit(Op::JumpIfFalse(0));

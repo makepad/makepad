@@ -52,6 +52,25 @@ pub fn bsp_nmi_stack_top() -> u64 {
     BSP_NMI_STACK.get() as u64 + NMI_STACK_SIZE as u64
 }
 
+/// Read-only `(base, limit)` descriptor for `core_id`'s GDT (used by VMX host-state setup).
+pub fn gdt_desc(core_id: u32) -> (u64, u16) {
+    let t = unsafe { &*TABLES[core_id as usize].get() };
+    (t.gdt.as_ptr() as u64, (core::mem::size_of::<[u64; 5]>() - 1) as u16)
+}
+
+/// Read-only `(base, limit)` descriptor for `core_id`'s TSS (used by VMX host-state setup).
+pub fn tss_desc(core_id: u32) -> (u64, u16) {
+    let t = unsafe { &*TABLES[core_id as usize].get() };
+    (&raw const t.tss as u64, (core::mem::size_of::<Tss>() - 1) as u16)
+}
+
+/// Reloads `core_id`'s GDTR base and limit (Intel VM-exit resets the host GDTR limit to 0xFFFF).
+pub fn reload_gdtr(core_id: u32) {
+    let (base, limit) = gdt_desc(core_id);
+    let ptr = DescriptorPointer { limit, base };
+    unsafe { asm!("lgdt [{}]", in(reg) &ptr, options(readonly, nostack, preserves_flags)) }
+}
+
 #[repr(C, packed)]
 struct DescriptorPointer {
     limit: u16,

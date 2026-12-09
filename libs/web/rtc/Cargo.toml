@@ -1,0 +1,16 @@
+[package]
+name = "makepad-web-rtc"
+version = "1.0.0"
+edition = "2021"
+description = "Pure-Rust safe WebRTC and MediaStream engine for Makepad browser"
+
+[features]
+default = ["video-codec"]
+video-codec = ["dep:makepad-platform-video"]
+
+[dependencies]
+makepad-web-types = { path = "../types" }
+makepad-webrtc = { path = "../../webrtc" }
+makepad-opus = { path = "../../opus" }
+makepad-network = { path = "../../../platform/network" }
+makepad-platform-video = { path = "../../../platform/video", optional = true }

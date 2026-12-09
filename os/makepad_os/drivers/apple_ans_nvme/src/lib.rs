@@ -10,6 +10,10 @@
 //! proof the x86_64 NVMe driver uses). Any other disk (APFS containers, other GPTs, no GPT) is
 //! read-only: `write_blocks` refuses, and no NVMe Write is ever built for it.
 //!
+//! [`sart`] keeps ANS2's DMA allowlist (iBoot's entries untouched, one of the kernel's own);
+//! [`store_gate`] decides whether the store partition is mounted, formatted (only on an
+//! explicit `MKPFMT01` request) or left alone.
+//!
 //! Cost: one command in flight per queue; a transfer is split into bounce-buffer chunks
 //! (`XFER_BYTES`, or less under the controller's MDTS), one command and one copy per chunk.
 #![cfg_attr(not(test), no_std)]
@@ -20,8 +24,12 @@ extern crate alloc;
 pub mod ans;
 pub mod mmio;
 pub mod regs;
+pub mod sart;
+pub mod store_gate;
 #[cfg(test)]
 mod tests;
 
 pub use ans::{Access, AnsNvme, Coprocessor};
 pub use mmio::MmioBus;
+pub use sart::{AppleSart, SartGen};
+pub use store_gate::{store_plan, StorePlan};

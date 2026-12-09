@@ -153,12 +153,31 @@ pub struct BootServices {
     pub locate_protocol: extern "efiapi" fn(protocol: *const Guid, registration: *mut c_void, interface: *mut *mut c_void) -> Status,
 }
 
+pub const DP_TYPE_MEDIA: u8 = 0x04;
+pub const DP_SUBTYPE_FILEPATH: u8 = 0x04;
+pub const DP_TYPE_END: u8 = 0x7F;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DevicePathHeader {
+    pub kind: u8,
+    pub sub_type: u8,
+    pub length: [u8; 2],
+}
+
+impl DevicePathHeader {
+    pub const fn byte_len(self) -> usize {
+        u16::from_le_bytes(self.length) as usize
+    }
+}
+
 #[repr(C)]
 pub struct LoadedImage {
     _revision: u32,
     _parent_handle: Handle,
     _system_table: *const SystemTable,
     pub device_handle: Handle,
+    pub file_path: *const DevicePathHeader,
 }
 
 #[repr(C)]

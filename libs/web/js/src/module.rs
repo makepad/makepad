@@ -14,12 +14,13 @@ const TDZ_MESSAGE: &str = "Cannot access a lexical variable before initializatio
 pub struct ModuleId(pub u32);
 
 /// What a request's `type` attribute asks its module to be: source text,
-/// or a module whose only export, `default`, is the resource's text or
-/// its bytes (`with { type: "text" }`, `with { type: "bytes" }`).
+/// parsed JSON, or a module whose only export, `default`, is the resource's
+/// text or its bytes (`with { type: "json" | "text" | "bytes" }`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ModuleType {
     #[default]
     JavaScript,
+    Json,
     Text,
     Bytes,
 }
@@ -27,6 +28,7 @@ pub enum ModuleType {
 impl ModuleType {
     pub fn of_attribute(value: &str) -> Option<Self> {
         match value {
+            "json" => Some(Self::Json),
             "text" => Some(Self::Text),
             "bytes" => Some(Self::Bytes),
             _ => None,
@@ -34,9 +36,33 @@ impl ModuleType {
     }
 }
 
+/// Whether an import evaluates its target module eagerly (`Evaluation`),
+/// lazily on namespace access (`Defer`, TC39 `import-defer`), or requests its
+/// static module source representation (`Source`, TC39 `source-phase-imports`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ImportPhase {
+    #[default]
+    Evaluation,
+    Defer,
+    Source,
+}
+
 /// `import(specifier, { with: { type } })` for a `type` other than source
 /// text; a host without this hook supports no import attribute.
 pub type TypedImportHook = fn(&mut JsContext<'_>, Option<ModuleId>, &str, ModuleType) -> JsResult<ObjId>;
+
+/// `import.defer(specifier[, options])` hook.
+pub type DeferredImportHook = fn(&mut JsContext<'_>, Option<ModuleId>, &str, ModuleType) -> JsResult<ObjId>;
+
+/// `import.source(specifier[, options])` hook.
+pub type SourceImportHook = fn(&mut JsContext<'_>, Option<ModuleId>, &str, ModuleType) -> JsResult<ObjId>;
+
+/// Full ECMA-262 §13.3.10.1 `HostLoadImportedModule` hook for dynamic
+/// `import()` / `import.defer()` / `import.source()` with arbitrary host
+/// import attributes (e.g. `{ with: { type: "css" } }`), sorted by UTF-16
+/// code-unit key order.
+pub type AttributedImportHook =
+    fn(&mut JsContext<'_>, Option<ModuleId>, &str, ImportPhase, &[(Rc<str>, Rc<str>)]) -> JsResult<ObjId>;
 
 #[derive(Clone, Copy)]
 pub struct ModuleHooks {
@@ -49,7 +75,7 @@ pub enum ModuleStatus { Unlinked, Linking, Linked, Evaluating, EvaluatingAsync, 
 use ModuleStatus::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ImportName { Named(Atom), Default, Namespace }
+pub enum ImportName { Named(Atom), Default, Namespace, DeferredNamespace, Source }
 
 #[derive(Clone, Copy, Debug)]
 pub struct ImportEntry {
@@ -76,8 +102,17 @@ pub struct ModuleRecord {
     pub requests: Vec<Rc<str>>,
     /// The `type` attribute of each request.
     pub request_types: Vec<ModuleType>,
+    /// The sorted `(key, value)` import attributes of each request.
+    pub request_attributes: Vec<Vec<(Rc<str>, Rc<str>)>>,
+    /// The evaluation phase of each request.
+    pub request_phases: Vec<ImportPhase>,
     /// The `default` export of a module made by `default_export_module`.
     pub default_value: Option<JsValue>,
+    /// Concrete `%AbstractModuleSource%` instance for a host module with a
+    /// source-phase representation (`None` for SourceTextModule).
+    pub module_source: Option<ObjId>,
+    /// Synthetic module (JSON/text/bytes), not a Cyclic Module Record.
+    pub is_synthetic: bool,
     pub resolved_deps: Vec<Option<ModuleId>>,
     pub slot_kinds: Vec<ModuleSlotKind>,
     pub import_entries: Vec<ImportEntry>,
@@ -91,6 +126,7 @@ pub struct ModuleRecord {
     pub async_eval_order: u64,
     pub upvalues: Vec<UpvalueId>,
     pub namespace: Option<ObjId>,
+    pub deferred_namespace: Option<ObjId>,
     pub import_meta: Option<ObjId>,
     pub dfs_index: u32,
     pub dfs_ancestor_index: u32,
@@ -106,7 +142,7 @@ impl ModuleRecord {
         t.mark_func(self.body_func);
         for &(_, func) in &self.hoisted_fns { t.mark_func(func); }
         for &cell in &self.upvalues { t.mark_upvalue(cell); }
-        for o in [self.namespace, self.import_meta].into_iter().flatten() { t.mark_obj(o); }
+        for o in [self.namespace, self.deferred_namespace, self.import_meta, self.module_source].into_iter().flatten() { t.mark_obj(o); }
         if let Some((p, yes, no)) = self.top_level_cap {
             for o in [p, yes, no] { t.mark_obj(o); }
         }
@@ -133,7 +169,7 @@ impl Vm {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ResolvedExport { Binding(ModuleId, u16), Namespace(ModuleId), Ambiguous }
+enum ResolvedExport { Binding(ModuleId, u16), Namespace(ModuleId), DeferredNamespace(ModuleId), Source(ModuleId), Ambiguous }
 
 /// ResolveExport keeps a shared resolve set. Multiple star paths are ambiguous
 /// only when they end at different bindings.
@@ -142,22 +178,25 @@ fn resolve_export(vm: &Vm, module: ModuleId, name: ImportName) -> Option<Resolve
     let mut todo = vec![(module, name)];
     let mut result = None;
     while let Some((m, import)) = todo.pop() {
-        let binding = if import == ImportName::Namespace {
-            ResolvedExport::Namespace(m)
-        } else {
-            let name = match import { ImportName::Named(n) => n, _ => Atom::DEFAULT };
-            if !seen.insert((m, name)) { continue; }
-            let rec = vm.module(m);
-            if let Some(&(_, slot)) = rec.local_exports.iter().find(|&&(n, _)| n == name) {
-                ResolvedExport::Binding(m, slot)
-            } else if let Some(e) = rec.indirect_exports.iter().find(|e| e.export_name == name) {
-                todo.push((rec.dep(e.module_req), e.import_name));
-                continue;
-            } else {
-                if name != Atom::DEFAULT {
-                    todo.extend(rec.star_exports.iter().map(|&req| (rec.dep(req), import)));
+        let binding = match import {
+            ImportName::Namespace => ResolvedExport::Namespace(m),
+            ImportName::DeferredNamespace => ResolvedExport::DeferredNamespace(m),
+            ImportName::Source => ResolvedExport::Source(m),
+            _ => {
+                let name = match import { ImportName::Named(n) => n, _ => Atom::DEFAULT };
+                if !seen.insert((m, name)) { continue; }
+                let rec = vm.module(m);
+                if let Some(&(_, slot)) = rec.local_exports.iter().find(|&&(n, _)| n == name) {
+                    ResolvedExport::Binding(m, slot)
+                } else if let Some(e) = rec.indirect_exports.iter().find(|e| e.export_name == name) {
+                    todo.push((rec.dep(e.module_req), e.import_name));
+                    continue;
+                } else {
+                    if name != Atom::DEFAULT {
+                        todo.extend(rec.star_exports.iter().map(|&req| (rec.dep(req), import)));
+                    }
+                    continue;
                 }
-                continue;
             }
         };
         if result.is_some_and(|prev| prev != binding) { return Some(ResolvedExport::Ambiguous); }
@@ -190,28 +229,53 @@ fn exported_names(vm: &Vm, m: ModuleId) -> HashSet<Atom> {
     names
 }
 
-fn namespace_shell(vm: &mut Vm, m: ModuleId, todo: &mut Vec<ModuleId>) -> ObjId {
-    if let Some(ns) = vm.module(m).namespace { return ns; }
-    let ns = vm.alloc_object(None, ObjectKind::ModuleNamespace { exports: Vec::new() });
-    vm.heap.obj_mut(ns).extensible = false;
-    vm.module_mut(m).namespace = Some(ns);
-    todo.push(m);
+fn namespace_shell(vm: &mut Vm, m: ModuleId, deferred: bool, todo: &mut Vec<(ModuleId, bool)>) -> ObjId {
+    let existing = if deferred { vm.module(m).deferred_namespace } else { vm.module(m).namespace };
+    if let Some(ns) = existing { return ns; }
+    if deferred { vm.has_deferred_ns = true; }
+    let ns = vm.alloc_object(
+        None,
+        ObjectKind::ModuleNamespace(Box::new(crate::object::ModuleNamespaceData {
+            module: m,
+            exports: Vec::new(),
+            deferred,
+        })),
+    );
+    vm.heap.obj_mut(ns).set_extensible(false);
+    if deferred { vm.module_mut(m).deferred_namespace = Some(ns); } else { vm.module_mut(m).namespace = Some(ns); }
+    todo.push((m, deferred));
     ns
 }
 
 pub(crate) fn module_namespace(cx: &mut JsContext, m: ModuleId) -> JsResult<ObjId> {
+    module_namespace_phase(cx, m, false)
+}
+
+pub(crate) fn deferred_module_namespace(cx: &mut JsContext, m: ModuleId) -> JsResult<ObjId> {
+    module_namespace_phase(cx, m, true)
+}
+
+fn module_namespace_phase(cx: &mut JsContext, m: ModuleId, deferred: bool) -> JsResult<ObjId> {
     let vm = &mut *cx.vm;
     if vm.module(m).status == Unlinked { return Err(vm.type_error("Module has not been linked")); }
     let mut todo = Vec::new();
-    let ns = namespace_shell(vm, m, &mut todo);
-    while let Some(owner) = todo.pop() {
+    let ns = namespace_shell(vm, m, deferred, &mut todo);
+    while let Some((owner, owner_deferred)) = todo.pop() {
         let mut exports = Vec::new();
         for name in exported_names(vm, owner) {
             let cell = match resolve_export(vm, owner, ImportName::Named(name)) {
                 Some(ResolvedExport::Binding(dep, slot)) => vm.module(dep).upvalues[slot as usize],
                 Some(ResolvedExport::Namespace(dep)) => {
-                    let target = namespace_shell(vm, dep, &mut todo);
+                    let target = namespace_shell(vm, dep, false, &mut todo);
                     vm.heap.alloc_upvalue(Upvalue::Closed(JsValue::from_obj(target)))
+                }
+                Some(ResolvedExport::DeferredNamespace(dep)) => {
+                    let target = namespace_shell(vm, dep, true, &mut todo);
+                    vm.heap.alloc_upvalue(Upvalue::Closed(JsValue::from_obj(target)))
+                }
+                Some(ResolvedExport::Source(dep)) => {
+                    let val = vm.module(dep).module_source.map_or(JsValue::HOLE, JsValue::from_obj);
+                    vm.heap.alloc_upvalue(Upvalue::Closed(val))
                 }
                 Some(ResolvedExport::Ambiguous) | None => continue,
             };
@@ -219,39 +283,95 @@ pub(crate) fn module_namespace(cx: &mut JsContext, m: ModuleId) -> JsResult<ObjI
         }
         exports.sort_by(|a, b| vm.atoms.to_rc(a.0).encode_utf16().cmp(vm.atoms.to_rc(b.0).encode_utf16()));
         vm.heap.note_alloc(exports.capacity() * std::mem::size_of::<(Atom, UpvalueId)>());
-        let target = vm.module(owner).namespace.unwrap();
-        vm.heap.obj_mut(target).kind = ObjectKind::ModuleNamespace { exports };
+        let target = if owner_deferred { vm.module(owner).deferred_namespace.unwrap() } else { vm.module(owner).namespace.unwrap() };
+        vm.set_object_kind(
+            target,
+            ObjectKind::ModuleNamespace(Box::new(crate::object::ModuleNamespaceData {
+                module: owner,
+                exports,
+                deferred: owner_deferred,
+            })),
+        );
     }
     Ok(ns)
 }
 
+fn ns_deferred(vm: &Vm, obj: ObjId) -> bool {
+    matches!(&vm.heap.obj(obj).kind, ObjectKind::ModuleNamespace(ns) if ns.deferred)
+}
+
+fn ns_tag(vm: &mut Vm, deferred: bool) -> JsValue {
+    if deferred { vm.new_string("Deferred Module") } else { vm.atom_to_value(Atom::MODULE) }
+}
+
 pub(crate) fn ns_get(cx: &mut JsContext, obj: ObjId, key: Atom) -> JsResult<JsValue> {
-    if key == Atom::SYM_TO_STRING_TAG { return Ok(cx.vm.atom_to_value(Atom::MODULE)); }
-    let ObjectKind::ModuleNamespace { exports } = &cx.vm.heap.obj(obj).kind else { unreachable!() };
-    let Some(&(_, cell)) = exports.iter().find(|&&(k, _)| k == key) else { return Ok(JsValue::UNDEFINED) };
+    let deferred = ns_deferred(cx.vm, obj);
+    if crate::module_defer::is_symbol_like(cx.vm, key, deferred) {
+        return Ok(if key == Atom::SYM_TO_STRING_TAG { ns_tag(cx.vm, deferred) } else { JsValue::UNDEFINED });
+    }
+    crate::module_defer::ensure_ns_exports(cx, obj)?;
+    let ObjectKind::ModuleNamespace(ns) = &cx.vm.heap.obj(obj).kind else { unreachable!() };
+    let Some(&(_, cell)) = ns.exports.iter().find(|&&(k, _)| k == key) else { return Ok(JsValue::UNDEFINED) };
     let value = match cx.vm.heap.upvalue(cell) { Upvalue::Closed(v) => v, Upvalue::Open(i) => cx.vm.stack[i] };
     if value.is_hole() { Err(cx.vm.reference_error(TDZ_MESSAGE)) } else { Ok(value) }
 }
 
+pub(crate) fn ns_has(cx: &mut JsContext, obj: ObjId, key: Atom) -> JsResult<bool> {
+    let deferred = ns_deferred(cx.vm, obj);
+    if crate::module_defer::is_symbol_like(cx.vm, key, deferred) {
+        return Ok(key == Atom::SYM_TO_STRING_TAG);
+    }
+    crate::module_defer::ensure_ns_exports(cx, obj)?;
+    let ObjectKind::ModuleNamespace(ns) = &cx.vm.heap.obj(obj).kind else { unreachable!() };
+    Ok(ns.exports.iter().any(|&(k, _)| k == key))
+}
+
 pub(crate) fn ns_get_own_prop(cx: &mut JsContext, obj: ObjId, key: Atom) -> JsResult<Option<PropDesc>> {
+    let deferred = ns_deferred(cx.vm, obj);
+    if crate::module_defer::is_symbol_like(cx.vm, key, deferred) {
+        if key == Atom::SYM_TO_STRING_TAG {
+            return Ok(Some(PropDesc { value: Some(ns_tag(cx.vm, deferred)), writable: Some(false),
+                enumerable: Some(false), configurable: Some(false), ..Default::default() }));
+        }
+        return Ok(None);
+    }
+    crate::module_defer::ensure_ns_exports(cx, obj)?;
     let Some(flags) = cx.vm.own_flags(obj, key) else { return Ok(None) };
     Ok(Some(PropDesc { value: Some(ns_get(cx, obj, key)?), writable: Some(flags.writable()),
         enumerable: Some(flags.enumerable()), configurable: Some(false), ..Default::default() }))
 }
 
 pub(crate) fn ns_define_own_prop(cx: &mut JsContext, obj: ObjId, key: Atom, desc: PropDesc) -> JsResult<bool> {
+    let deferred = ns_deferred(cx.vm, obj);
+    if crate::module_defer::is_symbol_like(cx.vm, key, deferred) {
+        let current = ns_get_own_prop(cx, obj, key)?;
+        return Ok(PropDesc::is_compatible(cx.vm, false, desc, current));
+    }
     let current = ns_get_own_prop(cx, obj, key)?;
-    if cx.vm.atoms.is_symbol(key) { return Ok(PropDesc::is_compatible(cx.vm, false, desc, current)); }
     let Some(current) = current else { return Ok(false) };
     Ok(!desc.is_accessor() && desc.configurable != Some(true) && desc.enumerable != Some(false)
         && desc.writable != Some(false) && desc.value.is_none_or(|v| cx.vm.same_value(v, current.value.unwrap())))
 }
 
-pub(crate) fn ns_delete(vm: &Vm, obj: ObjId, key: Atom) -> bool { vm.own_flags(obj, key).is_none() }
+pub(crate) fn ns_delete_raw(vm: &Vm, obj: ObjId, key: Atom) -> bool { vm.own_flags(obj, key).is_none() }
 
-pub(crate) fn ns_own_keys(vm: &Vm, obj: ObjId) -> Vec<Atom> {
-    let ObjectKind::ModuleNamespace { exports } = &vm.heap.obj(obj).kind else { unreachable!() };
-    exports.iter().map(|e| e.0).chain(std::iter::once(Atom::SYM_TO_STRING_TAG)).collect()
+pub(crate) fn ns_delete(cx: &mut JsContext, obj: ObjId, key: Atom) -> JsResult<bool> {
+    let deferred = ns_deferred(cx.vm, obj);
+    if crate::module_defer::is_symbol_like(cx.vm, key, deferred) {
+        return Ok(key != Atom::SYM_TO_STRING_TAG);
+    }
+    crate::module_defer::ensure_ns_exports(cx, obj)?;
+    Ok(cx.vm.own_flags(obj, key).is_none())
+}
+
+pub(crate) fn ns_own_keys_raw(vm: &Vm, obj: ObjId) -> Vec<Atom> {
+    let ObjectKind::ModuleNamespace(ns) = &vm.heap.obj(obj).kind else { unreachable!() };
+    ns.exports.iter().map(|e| e.0).chain(std::iter::once(Atom::SYM_TO_STRING_TAG)).collect()
+}
+
+pub(crate) fn ns_own_keys(cx: &mut JsContext, obj: ObjId) -> JsResult<Vec<Atom>> {
+    crate::module_defer::ensure_ns_exports(cx, obj)?;
+    Ok(ns_own_keys_raw(cx.vm, obj))
 }
 
 fn link_component(cx: &mut JsContext, members: &[ModuleId]) -> JsResult<()> {
@@ -277,6 +397,16 @@ fn link_component(cx: &mut JsContext, members: &[ModuleId]) -> JsResult<()> {
                 ResolvedExport::Namespace(origin) => {
                     let ns = module_namespace(cx, origin)?;
                     cx.vm.heap.alloc_upvalue(Upvalue::Closed(JsValue::from_obj(ns)))
+                }
+                ResolvedExport::DeferredNamespace(origin) => {
+                    let ns = deferred_module_namespace(cx, origin)?;
+                    cx.vm.heap.alloc_upvalue(Upvalue::Closed(JsValue::from_obj(ns)))
+                }
+                ResolvedExport::Source(origin) => {
+                    let Some(src) = cx.vm.module(origin).module_source else {
+                        return Err(cx.vm.throw_error(ErrorKind::SyntaxError, "Module does not have a source phase representation"));
+                    };
+                    cx.vm.heap.alloc_upvalue(Upvalue::Closed(JsValue::from_obj(src)))
                 }
                 ResolvedExport::Ambiguous => unreachable!(),
             };
@@ -307,21 +437,43 @@ fn link_component(cx: &mut JsContext, members: &[ModuleId]) -> JsResult<()> {
 /// Iterative Tarjan traversal. The DFS frames track the next outgoing edge;
 /// the SCC stack retains finished descendants until their root completes.
 #[derive(Default)]
-struct Traversal {
-    frames: Vec<(ModuleId, usize)>,
-    stack: Vec<ModuleId>,
+pub(crate) struct Traversal {
+    pub(crate) frames: Vec<(ModuleId, Vec<ModuleId>, usize)>,
+    pub(crate) stack: Vec<ModuleId>,
     index: u32,
 }
 
 impl Traversal {
-    fn visit(&mut self, vm: &mut Vm, m: ModuleId, status: ModuleStatus) {
+    fn visit(&mut self, vm: &mut Vm, m: ModuleId, status: ModuleStatus, deps: Vec<ModuleId>) {
         let rec = vm.module_mut(m);
         rec.status = status;
         rec.dfs_index = self.index;
         rec.dfs_ancestor_index = self.index;
         self.index += 1;
-        self.frames.push((m, 0));
+        self.frames.push((m, deps, 0));
         self.stack.push(m);
+    }
+
+    fn visit_eval(&mut self, vm: &mut Vm, m: ModuleId) {
+        let mut eval_list = Vec::new();
+        let req_count = vm.module(m).resolved_deps.len();
+        for i in 0..req_count {
+            let dep = vm.module(m).resolved_deps[i].expect("linked dependency");
+            let phase = vm.module(m).request_phases.get(i).copied().unwrap_or(ImportPhase::Evaluation);
+            if phase == ImportPhase::Source {
+                continue;
+            }
+            if phase == ImportPhase::Defer {
+                for extra in crate::module_defer::gather_async_transitive_deps(vm, dep) {
+                    if !eval_list.contains(&extra) {
+                        eval_list.push(extra);
+                    }
+                }
+            } else if !eval_list.contains(&dep) {
+                eval_list.push(dep);
+            }
+        }
+        self.visit(vm, m, Evaluating, eval_list);
     }
 
     fn back_edge(&self, vm: &mut Vm, m: ModuleId, dep: ModuleId) {
@@ -337,17 +489,17 @@ impl Traversal {
 pub(crate) fn link_module(cx: &mut JsContext, root: ModuleId) -> JsResult<()> {
     if cx.vm.module(root).status != Unlinked { return Ok(()); }
     let mut dfs = Traversal::default();
-    dfs.visit(cx.vm, root, Linking);
+    dfs.visit(cx.vm, root, Linking, Vec::new());
     let result = (|| {
-        while let Some(&(m, edge)) = dfs.frames.last() {
+        while let Some(&(m, _, edge)) = dfs.frames.last() {
             if let Some(dep) = cx.vm.module(m).resolved_deps.get(edge).copied() {
                 let dep = dep.ok_or_else(|| cx.vm.throw_error(ErrorKind::SyntaxError, "Unresolved module dependency"))?;
                 match cx.vm.module(dep).status {
-                    Unlinked => { dfs.visit(cx.vm, dep, Linking); continue; }
+                    Unlinked => { dfs.visit(cx.vm, dep, Linking, Vec::new()); continue; }
                     Linking => dfs.back_edge(cx.vm, m, dep),
                     _ => {}
                 }
-                dfs.frames.last_mut().unwrap().1 += 1;
+                dfs.frames.last_mut().unwrap().2 += 1;
             } else {
                 if let Some(start) = dfs.component_start(cx.vm, m) {
                     link_component(cx, &dfs.stack[start..])?;
@@ -364,6 +516,7 @@ pub(crate) fn link_module(cx: &mut JsContext, root: ModuleId) -> JsResult<()> {
             rec.status = Unlinked;
             rec.upvalues.clear();
             rec.namespace = None;
+            rec.deferred_namespace = None;
         }
     }
     result
@@ -388,14 +541,39 @@ pub(crate) fn exec_import_meta(cx: &mut JsContext, m: ModuleId) -> JsResult<JsVa
 }
 
 /// Like `exec_import_meta`, drops the roots the loader hook pushed.
-pub(crate) fn exec_dynamic_import(cx: &mut JsContext, referrer: Option<ModuleId>, spec: JsValue, options: Option<JsValue>) -> JsResult<JsValue> {
+pub(crate) fn exec_dynamic_import(
+    cx: &mut JsContext,
+    referrer: Option<ModuleId>,
+    spec: JsValue,
+    options: Option<JsValue>,
+    phase: ImportPhase,
+) -> JsResult<JsValue> {
     let mark = cx.root_mark();
     if let Some(o) = options { cx.root(o); }
     let result = cx.to_string(spec).and_then(|s| {
+        if let Some(attr_hook) = cx.vm.attributed_import_hook {
+            let mut attrs = match options {
+                Some(o) => collect_import_attributes(cx, o)?,
+                None => Vec::new(),
+            };
+            attrs.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
+            return attr_hook(cx, referrer, &s, phase, &attrs);
+        }
         let kind = match options {
             Some(o) => check_import_options(cx, o)?,
             None => ModuleType::JavaScript,
         };
+        if phase == ImportPhase::Source {
+            if let Some(source_hook) = cx.vm.source_import_hook {
+                return source_hook(cx, referrer, &s, kind);
+            }
+            return Err(cx.vm.throw_error(ErrorKind::SyntaxError, "Module does not have a source phase representation"));
+        }
+        if phase == ImportPhase::Defer {
+            if let Some(defer_hook) = cx.vm.deferred_import_hook {
+                return defer_hook(cx, referrer, &s, kind);
+            }
+        }
         let hooks = cx.vm.module_hooks.ok_or_else(|| cx.vm.type_error("Dynamic import has no module loader"))?;
         match cx.vm.typed_import_hook.filter(|_| kind != ModuleType::JavaScript) {
             Some(typed) => typed(cx, referrer, &s, kind),
@@ -415,49 +593,85 @@ pub(crate) fn exec_dynamic_import(cx: &mut JsContext, referrer: Option<ModuleId>
     Ok(JsValue::from_obj(promise))
 }
 
-/// The second argument of `import()` (ECMA-262 EvaluateImportCall): an
-/// object whose `with` holds string-valued attributes. The one attribute
-/// is `type`, with a value `ModuleType` names, for a host that set a
-/// typed import hook; any other is a SyntaxError.
-fn check_import_options(cx: &mut JsContext, options: JsValue) -> JsResult<ModuleType> {
-    let mut kind = ModuleType::JavaScript;
-    if options.is_undefined() { return Ok(kind); }
+/// Validates the second argument of `import()` (ECMA-262 §13.3.10.1
+/// `EvaluateImportCall`) and returns its own enumerable string-valued
+/// `with` attributes in property enumeration order.
+fn collect_import_attributes(cx: &mut JsContext, options: JsValue) -> JsResult<Vec<(Rc<str>, Rc<str>)>> {
+    if options.is_undefined() { return Ok(Vec::new()); }
     if !options.is_object() { return Err(cx.vm.type_error("The second argument of import() must be an object")); }
     let with = cx.get_named(options, "with")?;
-    if with.is_undefined() { return Ok(kind); }
+    if with.is_undefined() { return Ok(Vec::new()); }
     let Some(attributes) = with.as_obj() else {
         return Err(cx.vm.type_error("The 'with' option of import() must be an object"));
     };
     cx.root(with);
     let keys = crate::builtins::object::enumerable_keys_cx(cx, attributes)?;
-    let mut unsupported = None;
+    let mut out = Vec::with_capacity(keys.len());
     for key in keys {
         let value = cx.get_prop(attributes, key, with)?;
         if !value.is_string() {
             return Err(cx.vm.type_error("Import attribute values must be strings"));
         }
-        let named = (&*cx.vm.atoms.to_rc(key) == "type").then(|| cx.to_string(value)).transpose()?;
-        match named.and_then(|v| ModuleType::of_attribute(&v)).filter(|_| cx.vm.typed_import_hook.is_some()) {
-            Some(found) => kind = found,
-            None => drop(unsupported.get_or_insert(key)),
+        let name = cx.vm.atoms.to_rc(key);
+        let text = cx.to_string(value)?;
+        out.push((name, text));
+    }
+    Ok(out)
+}
+
+/// The second argument of `import()` (ECMA-262 EvaluateImportCall): an
+/// object whose `with` holds string-valued attributes. The one attribute
+/// is `type`, with a value `ModuleType` names, for a host that set a
+/// typed import hook; any other is a TypeError (ECMA-262 §13.3.10.1 step 13.f).
+fn check_import_options(cx: &mut JsContext, options: JsValue) -> JsResult<ModuleType> {
+    let mut kind = ModuleType::JavaScript;
+    let mut unsupported: Option<Rc<str>> = None;
+    for (name, value) in collect_import_attributes(cx, options)? {
+        let found = (&*name == "type")
+            .then(|| ModuleType::of_attribute(&value))
+            .flatten()
+            .filter(|_| cx.vm.typed_import_hook.is_some());
+        match found {
+            Some(f) => kind = f,
+            None => drop(unsupported.get_or_insert(name)),
         }
     }
     match unsupported {
-        Some(key) => {
-            let name = cx.vm.atoms.to_rc(key);
-            Err(cx.vm.throw_error(ErrorKind::SyntaxError, &format!("Import attribute '{name}' is not supported")))
-        }
+        Some(name) => Err(cx.vm.type_error(&format!("Import attribute '{name}' is not supported"))),
         None => Ok(kind),
     }
 }
 
 /// A module whose only export, `default`, is `value`: the synthetic module
-/// of a text or bytes import. It is a source text module with one `var`,
+/// of a JSON, text or bytes import. It is a source text module with one `var`,
 /// which linking fills in.
 pub(crate) fn default_export_module(vm: &mut Vm, url: &str, value: JsValue) -> Result<ModuleId, JsException> {
     let m = crate::compile_module_in(vm, "export { value as default }; var value;", url)?;
-    vm.module_mut(m).default_value = Some(value);
+    let rec = vm.module_mut(m);
+    rec.default_value = Some(value);
+    rec.is_synthetic = true;
     Ok(m)
+}
+
+/// A synthetic module carrying a concrete `%AbstractModuleSource%` instance.
+pub(crate) fn source_export_module(vm: &mut Vm, url: &str, source_obj: ObjId) -> Result<ModuleId, JsException> {
+    let m = crate::compile_module_in(vm, "", url)?;
+    let rec = vm.module_mut(m);
+    rec.module_source = Some(source_obj);
+    rec.is_synthetic = true;
+    Ok(m)
+}
+
+/// ECMA-262 §16.2.1.12 `ParseJSONModule`: parses `json` as a single JSON value
+/// and returns a synthetic module whose only export, `default`, is that value.
+pub(crate) fn json_module(cx: &mut JsContext<'_>, url: &str, json: &str) -> Result<ModuleId, JsException> {
+    let mark = cx.root_mark();
+    let result = crate::builtins::json::parse_whole(cx, json).and_then(|value| {
+        cx.root(value);
+        default_export_module(cx.vm, url, value)
+    });
+    cx.root_reset(mark);
+    result
 }
 
 fn execute_module(cx: &mut JsContext, m: ModuleId) -> JsResult<JsValue> {
@@ -483,10 +697,13 @@ fn execute_async_module(cx: &mut JsContext, m: ModuleId) -> JsResult<()> {
     // The order tags this run: a reaction left by a run that a budget
     // overrun aborted must not settle a later run of the same module.
     let order = JsValue::number(cx.vm.module(m).async_eval_order as f64);
-    let mut handler = |reject| cx.vm.helper(ObjectKind::BoundFn {
-        target, bound_this: JsValue::UNDEFINED,
-        bound_args: vec![JsValue::from_i32(m.0 as i32), JsValue::from_bool(reject), order],
-    }, 1);
+    let mut handler = |reject| {
+        cx.vm.heap.note_alloc(3 * std::mem::size_of::<JsValue>());
+        cx.vm.helper(ObjectKind::new_bound_fn(
+            target, JsValue::UNDEFINED,
+            vec![JsValue::from_i32(m.0 as i32), JsValue::from_bool(reject), order],
+        ), 1)
+    };
     let yes = handler(false);
     let no = handler(true);
     cx.await_handlers(promise, yes, Some(no));
@@ -569,13 +786,12 @@ fn on_async_module_settled(cx: &mut JsContext, _: JsValue, args: &[JsValue]) -> 
     Ok(JsValue::UNDEFINED)
 }
 
-fn inner_module_evaluation(cx: &mut JsContext, root: ModuleId, dfs: &mut Traversal) -> JsResult<()> {
-    dfs.visit(cx.vm, root, Evaluating);
-    while let Some(&(m, edge)) = dfs.frames.last() {
-        if let Some(&dep) = cx.vm.module(m).resolved_deps.get(edge) {
-            let dep = dep.expect("linked dependency");
+pub(crate) fn inner_module_evaluation(cx: &mut JsContext, root: ModuleId, dfs: &mut Traversal) -> JsResult<()> {
+    dfs.visit_eval(cx.vm, root);
+    while let Some((m, dep_opt)) = dfs.frames.last().map(|(m, list, edge)| (*m, list.get(*edge).copied())) {
+        if let Some(dep) = dep_opt {
             let req = match cx.vm.module(dep).status {
-                Linked => { dfs.visit(cx.vm, dep, Evaluating); continue; }
+                Linked => { dfs.visit_eval(cx.vm, dep); continue; }
                 Evaluating => { dfs.back_edge(cx.vm, m, dep); dep }
                 EvaluatingAsync | Evaluated => {
                     let root = cx.vm.module(dep).cycle_root.unwrap_or(dep);
@@ -589,7 +805,7 @@ fn inner_module_evaluation(cx: &mut JsContext, root: ModuleId, dfs: &mut Travers
                 target.async_parents.push(m);
                 cx.vm.module_mut(m).pending_async_deps += 1;
             }
-            dfs.frames.last_mut().unwrap().1 += 1;
+            dfs.frames.last_mut().unwrap().2 += 1;
             continue;
         }
         let rec = cx.vm.module(m);

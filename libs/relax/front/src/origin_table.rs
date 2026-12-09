@@ -405,7 +405,13 @@ impl<K: Kind> Table<K> {
                 }
             }
         }
-        Some(Self { bytes: Arena::Mapped(bytes), _kind: PhantomData })
+        Some(Self::mapped_from_dir(bytes))
+    }
+
+    /// The collected directory was recorded after `mapped` checked this exact
+    /// immutable section. Header and index pages stay cold until a table lookup.
+    pub fn mapped_from_dir(bytes: &'static [u8]) -> Self {
+        Self { bytes: Arena::Mapped(bytes), _kind: PhantomData }
     }
 
     pub fn bytes(&self) -> &[u8] { &self.bytes }

@@ -74,6 +74,7 @@ impl Cx {
             geometry.indices = Default::default();
             geometry.dirty = true;
             geometry.dirty_vertices = true;
+            geometry.dirty_vertex_ranges.clear();
             geometry.dirty_indices = true;
         }
 
@@ -174,6 +175,7 @@ impl Cx {
             let geometry = &mut slot.item;
             geometry.dirty = true;
             geometry.dirty_vertices = true;
+            geometry.dirty_vertex_ranges.clear();
             geometry.dirty_indices = true;
             geometry.os.vb_generation = geometry.os.vb_generation.wrapping_add(1);
             geometry.os.ib_generation = geometry.os.ib_generation.wrapping_add(1);
@@ -454,7 +456,7 @@ impl Cx {
                     continue;
                 }
 
-                if geometry.dirty_vertices || geometry.os.vb_id.is_none() {
+                if geometry.dirty_vertices || !geometry.dirty_vertex_ranges.is_empty() || geometry.os.vb_id.is_none() {
                     if geometry.os.vb_id.is_none() {
                         geometry.os.vb_id = Some(self.os.vertex_buffers);
                         self.os.vertex_buffers += 1;
@@ -476,6 +478,7 @@ impl Cx {
                         }
                     }
                     geometry.dirty_vertices = false;
+                    geometry.dirty_vertex_ranges.clear();
                 }
 
                 if geometry.dirty_indices || geometry.os.ib_id.is_none() {
@@ -521,7 +524,7 @@ impl Cx {
                     }
                     geometry.dirty_indices = false;
                 }
-                geometry.dirty = geometry.dirty_vertices || geometry.dirty_indices;
+                geometry.dirty = geometry.dirty_vertices || !geometry.dirty_vertex_ranges.is_empty() || geometry.dirty_indices;
 
                 let mut instance_ranges = Vec::<WInstanceRange>::new();
                 draw_item.draw_ranges(held.rows, &mut instance_ranges);

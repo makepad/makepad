@@ -1,5 +1,5 @@
 use crate::http::{request_limits, token, values};
-use crate::{Headers, NetError, NetLimits, RawHttpRequest};
+use crate::{H2Profile, Headers, NetError, NetLimits, RawHttpRequest};
 
 pub(super) type Fields = Vec<(Vec<u8>, Vec<u8>)>;
 
@@ -10,10 +10,19 @@ fn connection_field(name: &str) -> bool {
     )
 }
 
-pub(super) fn request(
+pub(crate) fn request(
     req: &RawHttpRequest,
     limits: &NetLimits,
     peer_limit: usize,
+) -> Result<Fields, NetError> {
+    request_for_profile(req, limits, peer_limit, H2Profile::Safari)
+}
+
+pub(super) fn request_for_profile(
+    req: &RawHttpRequest,
+    limits: &NetLimits,
+    peer_limit: usize,
+    profile: H2Profile,
 ) -> Result<Fields, NetError> {
     let limits = request_limits(limits);
     if req.method == "CONNECT" {
@@ -36,12 +45,16 @@ pub(super) fn request(
     if let Some(port) = req.url.port() {
         authority.push_str(&format!(":{port}"));
     }
+    // Pseudo-header fields in the order Safari sends them (RFC 9113 §8.3.1 allows any order).
     let mut fields = vec![
         (b":method".to_vec(), req.method.as_bytes().to_vec()),
         (b":scheme".to_vec(), req.url.scheme().as_bytes().to_vec()),
-        (b":authority".to_vec(), authority.into_bytes()),
         (b":path".to_vec(), req.url.target().into_bytes()),
+        (b":authority".to_vec(), authority.into_bytes()),
     ];
+    if profile == H2Profile::Chromium {
+        fields[1..].rotate_right(1);
+    }
     if !req.body.is_empty() || matches!(req.method.as_str(), "POST" | "PUT" | "PATCH") {
         fields.push((
             b"content-length".to_vec(),
@@ -117,7 +130,7 @@ pub(super) fn response(fields: Fields, trailers: bool) -> Result<Section, NetErr
         }
         let value: String = value.into_iter().map(char::from).collect();
         if name == "content-length" {
-            if trailers || matches!(section.status, Some(100..=199 | 204)) {
+            if trailers {
                 return Err(NetError::InvalidHttp("unexpected content-length"));
             }
             for n in value.split(',').map(|s| s.trim_matches([' ', '\t'])) {
@@ -136,8 +149,16 @@ pub(super) fn response(fields: Fields, trailers: bool) -> Result<Section, NetErr
         }
         section.headers.push((name, value));
     }
-    if !trailers && section.status.is_none() {
-        return Err(NetError::InvalidHttp("missing :status"));
+    if !trailers {
+        let status = section.status.ok_or(NetError::InvalidHttp("missing :status"))?;
+        if section.length.is_some_and(|n| n != 0) {
+            match status {
+                100..=199 => return Err(NetError::InvalidHttp("unexpected content-length")),
+                204 => return Err(NetError::InvalidHttp("204 with nonempty content")),
+                205 => return Err(NetError::InvalidHttp("205 with nonempty content")),
+                _ => {}
+            }
+        }
     }
     Ok(section)
 }

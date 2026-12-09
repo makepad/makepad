@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! browser: a Chrome-like browser as a plain full-window Makepad app.
 //! The page is rendered by CEF (GPU-accelerated into a shared IOSurface
 //! texture) or by the pure-Rust native engine (`--native`, and wherever there
@@ -6,18 +7,58 @@
 //! runtime.
 
 pub use makepad_widgets;
-use makepad_ai_services::port::{AiServicePort, PortEvent};
+use makepad_ai_services::port::AiServicePort;
 use makepad_browser_view::BrowserViews;
+use makepad_widgets::event::DigitId;
 use makepad_widgets::*;
 
 mod ai;
+mod bookmarks;
 mod chrome;
+mod clipboard_bridge;
+mod console;
+mod devtools;
+mod devtools_application;
+mod devtools_backend;
+mod devtools_overlay;
+mod devtools_dom;
+mod devtools_network;
+mod devtools_perf;
+mod devtools_sources;
+mod devtools_styles;
+pub mod downloads;
+mod favicon;
+mod find_bar;
+mod fps_hud;
+mod gpu_permissions;
+mod gpu_ui;
+mod history_store;
+mod launch;
+mod loading;
+#[cfg(feature = "rtc")]
+mod media_devices;
+mod media_perm;
+mod media_ui;
 mod native_backend;
+mod native_chrome_ux;
+mod omnibox_popup;
+mod remote_ai;
+mod scroll_coalesce;
+mod settings_page;
+mod shortcuts;
+mod site_perms_ui;
+mod som_overlay;
+#[cfg(test)]
+mod remote_ai_tests;
+mod tab_strip;
 mod tabs;
 mod theme;
 mod webview;
+mod zoom;
 
 use chrome::{TabStrip, TabStripAction};
+pub use shortcuts::is_app_shortcut;
+use loading::LoadingBar;
 use tabs::TabId;
 use std::cell::RefCell;
 use theme::Palette;
@@ -34,43 +75,106 @@ script_mod! {
             main_window := Window{
                 window.inner_size: vec2(1280, 860)
                 window.title: "browser"
+                window.caption_bar_height_override: 42.0
+                pass +: {
+                    clear_color: mod.browser_theme.frame
+                }
+                caption_bar +: {
+                    draw_bg +: {
+                        color: mod.browser_theme.frame
+                        color_unfocused: mod.browser_theme.frame_inactive
+                    }
+                    caption_label +: {
+                        flow: Right
+                        spacing: 0
+                        padding: Inset{left: 0 right: 0 top: 0 bottom: 0}
+                        align: Align{x: 0.0 y: 0.0}
+                        caption_icon +: {visible: false width: 0 height: 0 margin: 0}
+                        label +: {visible: false width: 0 height: 0}
+                        // Traffic-light gutter on native macOS (Window toggles
+                        // this automatically and hides it in fullscreen / WM / Win / Linux).
+                        caption_window_gap := View{width: 78 height: 1}
+                        tab_strip := TabStrip{width: Fill height: Fill}
+                    }
+                    windows_buttons +: {
+                        min +: {
+                            height: 42
+                            draw_bg +: {
+                                color: mod.browser_theme.tab_text
+                                color_hover: mod.browser_theme.tab_text
+                                color_down: mod.browser_theme.tab_text
+                                bg_color_hover: mod.browser_theme.btn_hover
+                                bg_color_down: mod.browser_theme.btn_down
+                            }
+                        }
+                        max +: {
+                            height: 42
+                            draw_bg +: {
+                                color: mod.browser_theme.tab_text
+                                color_hover: mod.browser_theme.tab_text
+                                color_down: mod.browser_theme.tab_text
+                                bg_color_hover: mod.browser_theme.btn_hover
+                                bg_color_down: mod.browser_theme.btn_down
+                            }
+                        }
+                        close +: {
+                            height: 42
+                            draw_bg +: {
+                                color: mod.browser_theme.tab_text
+                                color_hover: #xffffffff
+                                color_down: #xffffffff
+                                bg_color_hover: #xE81123ff
+                                bg_color_down: #xF1707Aff
+                            }
+                        }
+                    }
+                }
                 body +: {
                     flow: Overlay
                     View{
                         width: Fill
                         height: Fill
                         flow: Down
-                        tab_strip := TabStrip{}
                         toolbar := MpToolbar{}
-                        webview := WebView{}
-                        console_panel := MpConsolePanel{}
+                        devtools_split := Splitter{
+                            width: Fill height: Fill axis: SplitterAxis.Vertical
+                            align: SplitterAlign.FromB(280.0) exact_floors: true size: 5.0
+                            min_vertical: 160 max_vertical: 160 min_horizontal: 260 max_horizontal: 260
+                            draw_bg +: {color_bg: mod.browser_theme.console_header
+                                color: mod.browser_theme.status_border color_hover: mod.browser_theme.omnibox_ring
+                                color_drag: mod.browser_theme.omnibox_ring}
+                            a: View{width: Fill height: Fill flow: Overlay
+                                // Retain the page when only the HUD's sibling draw list changes.
+                                page_layer := View{width: Fill height: Fill new_batch: true webview := WebView{}}
+                                loading_bar := LoadingBar{}
+                                MpHoverLayer{}
+                                fps_layer := View{width: Fill height: Fill flow: Right
+                                    align: Align{x: 1.0 y: 0.0} padding: Inset{top: 8 right: 8}
+                                    fps_hud := FpsHud{}
+                                }
+                            }
+                            b: View{width: Fill height: Fill console_panel := MpDevToolsPanel{}}
+                        }
+                        download_bar := DownloadBar{}
                         status_bar := MpStatusBar{}
                     }
-                    // The ⋮ menu: a square panel under the button.
+                    omnibox_popup := OmniboxPopup{}
+                    // The camera / microphone prompt card, under the omnibox (crate::media_ui).
+                    media_prompt_layer := MediaPromptLayer{}
+                    // The site permissions card, from the omnibox's page-info chip (crate::site_perms_ui).
+                    site_perms_layer := SitePermsLayer{}
+                    // Find in page (crate::find_bar).
+                    find_bar_layer := FindBarLayer{}
+                    // Smooth scrolling, the FPS graph, WebGL, WebGPU, WebAudio (crate::settings_page).
+                    settings_layer := SettingsLayer{}
+                    // The Chrome ⋮ popover menu card, anchored below the toolbar menu button.
                     menu_layer := View{
                         width: Fill
                         height: Fill
                         flow: Right
                         align: Align{x: 1.0 y: 0.0}
-                        padding: Inset{top: 78 right: 6 left: 0 bottom: 0}
-                        menu := SolidView{
-                            visible: false
-                            width: 240
-                            height: Fit
-                            flow: Down
-                            padding: Inset{top: 4 bottom: 4 left: 0 right: 0}
-                            draw_bg +: {
-                                color: mod.theme.color_bg_app
-                            }
-                            menu_new_tab := MpMenuItem{text: "New tab"}
-                            menu_close_tab := MpMenuItem{text: "Close tab"}
-                            menu_reload := MpMenuItem{text: "Reload"}
-                            Hr{}
-                            menu_native_showcase := MpMenuItem{text: "Native test page"}
-                            menu_console := MpMenuItem{text: "Developer console"}
-                            menu_gpu := MpMenuItem{text: "chrome://gpu"}
-                            menu_about := MpMenuItem{text: "About browser"}
-                        }
+                        padding: Inset{top: 44 right: 8 left: 0 bottom: 0}
+                        menu := MpMenuCard{}
                     }
                 }
             }
@@ -82,17 +186,7 @@ thread_local! {
     static PALETTE: RefCell<Option<Palette>> = const { RefCell::new(None) };
 }
 
-static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-
-/// Milliseconds since `main` started (startup measurements).
-pub fn uptime_ms() -> u128 {
-    START.get_or_init(std::time::Instant::now).elapsed().as_millis()
-}
-
-/// Microseconds since `main` started (resize tracing).
-pub fn uptime_us() -> u128 {
-    START.get_or_init(std::time::Instant::now).elapsed().as_micros()
-}
+pub use launch::{uptime_ms, uptime_us};
 
 fn palette() -> Palette {
     PALETTE.with(|p| {
@@ -102,88 +196,12 @@ fn palette() -> Palette {
     })
 }
 
-/// Cmd shortcuts the browser chrome owns (never forwarded to the page).
-pub fn is_app_shortcut(key_event: &KeyEvent) -> bool {
-    if console_shortcut(key_event) || (key_event.modifiers.control && key_event.key_code==KeyCode::Tab) {return true;}
-    if !key_event.modifiers.logo {
-        return false;
-    }
-    matches!(
-        key_event.key_code,
-        KeyCode::KeyT
-            | KeyCode::KeyW
-            | KeyCode::KeyL
-            | KeyCode::KeyR
-            | KeyCode::KeyN
-            | KeyCode::LBracket
-            | KeyCode::RBracket
-            | KeyCode::Key1
-            | KeyCode::Key2
-            | KeyCode::Key3
-            | KeyCode::Key4
-            | KeyCode::Key5
-            | KeyCode::Key6
-            | KeyCode::Key7
-            | KeyCode::Key8
-            | KeyCode::Key9
-    )
-}
-
-fn console_shortcut(ke: &KeyEvent) -> bool {
-    ke.key_code==KeyCode::F12 || (ke.modifiers.logo && ke.modifiers.alt && ke.key_code==KeyCode::KeyJ)
-}
-
-/// The engine asked for: `--native` or `--cef`, else
-/// `MAKEPAD_BROWSER_ENGINE=native|cef`, else whatever the machine has.
-fn engine_mode() -> EngineMode {
-    let flag = std::env::args().skip(1).find_map(|arg| match arg.as_str() {
-        "--native" => Some(EngineMode::Native),
-        "--cef" => Some(EngineMode::Cef),
-        _ => None,
-    });
-    flag.unwrap_or_else(|| match std::env::var("MAKEPAD_BROWSER_ENGINE").as_deref() {
-        Ok("native") => EngineMode::Native,
-        Ok("cef") => EngineMode::Cef,
-        _ => EngineMode::Auto,
+pub(crate) fn palette_appearance() -> (bool, u32) {
+    PALETTE.with(|p| {
+        let p = p.borrow();
+        let p = p.as_ref().expect("browser system theme registered before use");
+        (p.is_dark(), p.page_background_argb())
     })
-}
-
-/// The `file:` address of a file named on the command line.
-fn file_url(arg: &str) -> Option<String> {
-    if arg.contains("://") {
-        return None;
-    }
-    let path = std::fs::canonicalize(arg).ok()?;
-    let path = path.to_string_lossy().replace('\\', "/");
-    let path = path.strip_prefix("//?/").unwrap_or(&path);
-    let mut url = String::from(if path.starts_with('/') { "file://" } else { "file:///" });
-    for c in path.chars() {
-        match c {
-            '%' => url.push_str("%25"),
-            ' ' => url.push_str("%20"),
-            '#' => url.push_str("%23"),
-            '?' => url.push_str("%3F"),
-            c => url.push(c),
-        }
-    }
-    Some(url)
-}
-
-/// URLs given on the command line (everything that is not a flag).
-fn initial_urls() -> Vec<String> {
-    let mut urls = Vec::new();
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == "--cwd" || arg == "--message-format" {
-            let _ = args.next();
-            continue;
-        }
-        if arg.starts_with("--") {
-            continue;
-        }
-        urls.push(file_url(&arg).unwrap_or_else(|| tabs::resolve_omnibox(&arg)));
-    }
-    urls
 }
 
 #[derive(Script, ScriptHook)]
@@ -193,13 +211,25 @@ pub struct App {
     #[rust]
     omnibox_focused: bool,
     #[rust]
+    omnibox_hovered: bool,
+    #[rust]
     shown_url: String,
     #[rust]
     shown_tab: Option<TabId>,
     #[rust]
     menu_open: bool,
+    #[rust(true)]
+    smooth_scroll_enabled: bool,
     #[rust]
-    console_open: bool,
+    fps_hud_enabled: bool,
+    #[rust]
+    devtools_open: bool,
+    #[rust]
+    devtools_tab: devtools::DevToolsTab,
+    #[rust]
+    dock: devtools::DockState,
+    #[rust]
+    storage_timer: Timer,
     #[rust]
     focus_console_after_draw: bool,
     #[rust]
@@ -211,44 +241,45 @@ pub struct App {
     #[rust]
     focus_retries: u32,
     #[rust]
+    settings_prev_focus: Option<Area>,
+    #[rust]
+    active_touch_digits: Vec<DigitId>,
+    #[rust]
     ai_port: Option<AiServicePort>,
     #[rust]
     ai_context: String,
-}
-
-struct AiBrowserTarget<'a> {
-    cx: &'a mut Cx,
-    webview: &'a mut WebView,
-}
-
-impl ai::BrowserTarget for AiBrowserTarget<'_> {
-    fn page(&self) -> Option<ai::PageState> {
-        let info = self.webview.active_info();
-        info.id.map(|_| ai::PageState {
-            title: info.title,
-            url: info.url,
-        })
-    }
-
-    fn tabs(&self) -> Vec<ai::TabState> {
-        self.webview
-            .ai_tabs()
-            .into_iter()
-            .map(|(title, url, active)| ai::TabState { title, url, active })
-            .collect()
-    }
-
-    fn navigate(&mut self, url: &str) -> bool {
-        if self.webview.active_id().is_none() {
-            return false;
-        }
-        self.webview.navigate(self.cx, url);
-        true
-    }
-
-    fn new_tab(&mut self, url: &str) {
-        self.webview.new_tab(self.cx, url, true);
-    }
+    #[rust]
+    ai_pending: bool,
+    #[rust]
+    active_loading: bool,
+    #[rust]
+    window_narrow: bool,
+    #[rust]
+    last_can_go_back: Option<bool>,
+    #[rust]
+    last_can_go_forward: Option<bool>,
+    #[rust]
+    last_window_title: String,
+    #[rust]
+    last_status_left: String,
+    #[rust]
+    last_hover_label: String,
+    #[rust]
+    last_status_right: String,
+    #[rust]
+    last_console_btn_text: String,
+    #[rust]
+    last_native_ui: Option<bool>,
+    #[rust]
+    bookmarks: bookmarks::Bookmarks,
+    #[rust]
+    history: history_store::HistoryStore,
+    #[rust]
+    history_writer: history_store::HistoryWriter,
+    #[rust]
+    downloads: downloads::DownloadManager,
+    #[rust]
+    dismissed_download: Option<u64>,
 }
 
 impl App {
@@ -259,8 +290,10 @@ impl App {
     }
 
     fn new_tab(&mut self, cx: &mut Cx, url: Option<String>) {
-        let url = url.unwrap_or_else(|| palette().new_tab_url());
-        let is_ntp = theme::is_new_tab_url(&url);
+        self.set_settings_open(cx, false);
+        // A blank tab's address bar takes the keys; decided before a profile page swaps the address.
+        let is_ntp = url.as_deref().is_none_or(theme::is_new_tab_url);
+        let url = self.resolve_profile_page(cx, url.unwrap_or_else(|| palette().new_tab_url()));
         self.with_webview(cx, |cx, wv| {
             wv.new_tab(cx, &url, true);
         });
@@ -288,15 +321,38 @@ impl App {
 
     fn focus_omnibox(&mut self, cx: &mut Cx) {
         self.focus_console_after_draw = false;
+        self.focus_retries = 0;
         let omnibox = self.ui.text_input(cx, ids!(omnibox));
         omnibox.set_key_focus(cx);
         omnibox.borrow_mut().map(|mut inner| inner.select_all(cx));
-        // A focus set while a mouse click is still being dispatched (the +
-        // button, a tab close) does not survive the rest of that click; the
-        // key-path (Cmd+L) proves the focus itself works. Re-assert it on the
-        // next frame.
+        // A press still held (the + button and a tab close act on the down, a menu item on the
+        // up) would blur the omnibox when it ends outside it: that press keeps the focus here.
+        if cx.fingers.first_mouse_button.is_some() { cx.fingers.mark_press_as_keeping_key_focus(live_id!(mouse).into()); }
+        for &digit in &self.active_touch_digits { cx.fingers.mark_press_as_keeping_key_focus(digit); }
+        // Re-asserted next frame too: at startup the chrome has no area to focus yet.
         self.focus_omnibox_pending = true;
         self.focus_frame = cx.new_next_frame();
+    }
+
+    fn sync_omnibox_chrome(&self, cx: &mut Cx) {
+        let focused = if self.omnibox_focused { 1.0f32 } else { 0.0f32 };
+        let hovered = if self.omnibox_hovered { 1.0f32 } else { 0.0f32 };
+        let frame = self.ui.view(cx, ids!(omnibox_frame));
+        if let Some(mut inner) = frame.borrow_mut() {
+            inner.draw_bg.draw_vars.set_dyn_instance(cx, id!(focused), &[focused]);
+            inner.draw_bg.draw_vars.set_dyn_instance(cx, id!(hovered), &[hovered]);
+        }
+        frame.redraw(cx);
+
+        let badge = self.ui.view(cx, ids!(omnibox_badge));
+        if let Some(mut inner) = badge.borrow_mut() {
+            inner.draw_bg.draw_vars.set_dyn_instance(cx, id!(focused), &[focused]);
+        }
+        badge.redraw(cx);
+
+        let show_page = !self.shown_url.is_empty() && !self.omnibox_focused;
+        self.ui.widget(cx, ids!(omnibox_icon_page)).set_visible(cx, show_page);
+        self.ui.widget(cx, ids!(omnibox_icon_search)).set_visible(cx, !show_page);
     }
 
     fn set_menu_open(&mut self, cx: &mut Cx, open: bool) {
@@ -304,12 +360,23 @@ impl App {
             return;
         }
         self.menu_open = open;
+        if open {
+            self.hide_suggestions(cx);
+            self.ui.widget(cx, ids!(menu_clear_history)).set_visible(cx, self.shown_url == history_store::HISTORY && !self.history.entries().is_empty());
+        }
         self.ui.view(cx, ids!(menu)).set_visible(cx, open);
         self.ui.redraw(cx);
     }
 
-    /// Push the model into the chrome: tab strip, omnibox text (unless the
-    /// user is typing in it), nav button states, window title.
+    fn sync_reload_stop_buttons(&mut self, cx: &mut Cx, loading: bool) {
+        self.active_loading = loading;
+        self.ui.widget(cx, ids!(reload_btn)).set_visible(cx, !self.window_narrow && !loading);
+        self.ui.widget(cx, ids!(stop_btn)).set_visible(cx, !self.window_narrow && loading);
+        self.ui.widget(cx, ids!(toolbar)).redraw(cx);
+    }
+
+    /// Push the model into the chrome: tab strip, loading bar, stop/reload toggle,
+    /// omnibox text (unless the user is typing in it), nav button states, window title.
     fn refresh_chrome(&mut self, cx: &mut Cx) {
         let (summaries, info) = self
             .with_webview(cx, |_cx, wv| (wv.summaries(), wv.active_info()))
@@ -320,108 +387,73 @@ impl App {
         if let Some(mut strip) = self.ui.widget(cx, ids!(tab_strip)).borrow_mut::<TabStrip>() {
             strip.set_tabs(cx, summaries);
         }
+        if let Some(mut bar) = self.ui.widget(cx, ids!(loading_bar)).borrow_mut::<LoadingBar>() {
+            bar.sync_tab(cx, info.id, info.loading, info.nav_generation);
+        }
+        if info.loading != self.active_loading {
+            self.sync_reload_stop_buttons(cx, info.loading);
+        }
 
-        let shown = if theme::is_new_tab_url(&info.url) || theme::is_native_welcome_url(&info.url) {
-            String::new()
-        } else {
-            info.url.clone()
-        };
+        let shown = theme::shown_url_for(&info.url);
         // The omnibox follows the page unless the user is typing in it — but
         // switching tabs always replaces what it shows.
         let tab_changed = info.id != self.shown_tab;
+        if tab_changed { self.hide_suggestions(cx); }
         self.shown_tab = info.id;
-        if shown != self.shown_url || tab_changed {
+        let url_changed = shown != self.shown_url || tab_changed;
+        if url_changed {
             self.shown_url = shown.clone();
             if !self.omnibox_focused || tab_changed {
                 self.ui.text_input(cx, ids!(omnibox)).set_text(cx, &shown);
             }
+            self.sync_omnibox_chrome(cx);
+            self.sync_bookmarks(cx, &info.url);
+            if find_bar::is_open(cx, &self.ui) {
+                let query = find_bar::query(cx, &self.ui);
+                self.run_find(cx, find_bar::FindCommand::Query(query));
+            }
         }
 
         self.refresh_status(cx, &info);
-        if self.console_open { self.refresh_console(cx); }
+        gpu_ui::sync(cx, &self.ui, info.web3d.as_ref());
+        media_ui::sync(cx, &self.ui, info.media.as_ref());
+        zoom::sync_chip(cx, &self.ui, info.zoom);
+        if site_perms_ui::is_open(cx, &self.ui) {
+            let perms = self.with_webview(cx, |_, wv| wv.site_perms()).flatten();
+            site_perms_ui::sync(cx, &self.ui, perms.as_ref());
+        }
+        self.refresh_devtools(cx);
 
-        let palette = palette();
-        let on = theme::parse_hex(&palette.foreground).unwrap_or_default();
-        let off = theme::parse_hex(&palette.muted).unwrap_or_default();
-        let mut back = self.ui.button(cx, ids!(back_btn));
-        let back_color = if info.can_go_back { on } else { off };
-        script_apply_eval!(cx, back, {
-            draw_icon +: {
-                color: #(back_color)
+        if self.last_can_go_back != Some(info.can_go_back)
+            || self.last_can_go_forward != Some(info.can_go_forward)
+        {
+            let palette = palette();
+            let on = palette.chrome_icon_on();
+            let off = palette.chrome_icon_off();
+            if self.last_can_go_back != Some(info.can_go_back) {
+                self.last_can_go_back = Some(info.can_go_back);
+                let mut back = self.ui.button(cx, ids!(back_btn));
+                let back_color = if info.can_go_back { on } else { off };
+                script_apply_eval!(cx, back, { draw_icon +: { color: #(back_color) } });
             }
-        });
-        let mut forward = self.ui.button(cx, ids!(forward_btn));
-        let forward_color = if info.can_go_forward { on } else { off };
-        script_apply_eval!(cx, forward, {
-            draw_icon +: {
-                color: #(forward_color)
+            if self.last_can_go_forward != Some(info.can_go_forward) {
+                self.last_can_go_forward = Some(info.can_go_forward);
+                let mut forward = self.ui.button(cx, ids!(forward_btn));
+                let forward_color = if info.can_go_forward { on } else { off };
+                script_apply_eval!(cx, forward, { draw_icon +: { color: #(forward_color) } });
             }
-        });
+        }
 
         let title = if info.title.is_empty() {
             "browser".to_string()
         } else {
             format!("{} — browser", info.title)
         };
-        self.ui.window(cx, ids!(main_window)).set_title(cx, &title);
-        // The bar shows the page title too when the window manager hosts us.
-        makepad_wm_api::set_title(cx, &title);
-
-        self.ui.redraw(cx);
-    }
-
-    /// The status line: the address under the pointer or what is loading, and
-    /// the engine with the page's numbers.
-    fn refresh_status(&mut self, cx: &mut Cx, info: &webview::ActiveInfo) {
-        let left = match &info.hovered_url {
-            Some(url) => url.chars().take(300).collect(),
-            None if info.loading && !self.shown_url.is_empty() => {
-                format!("Loading {}", self.shown_url.chars().take(300).collect::<String>())
-            }
-            None if info.loading => "Loading".to_string(),
-            None => String::new(),
-        };
-        let right = match info.stats {
-            Some(stats) => format!(
-                "{} · {} DOM · {} boxes · {} items · {} JS ops · {} err · {} ms",
-                info.engine_label, stats.dom_nodes, stats.layout_boxes, stats.display_items, chrome::format_ops(stats.js_ops), stats.js_errors, stats.load_ms
-            ),
-            None => info.engine_label.to_string(),
-        };
-        let native=info.stats.is_some();
-        self.ui.widget(cx,ids!(console_btn)).set_visible(cx,native);
-        self.ui.widget(cx,ids!(menu_console)).set_visible(cx,native);
-        if let Some(stats)=info.stats {self.ui.button(cx,ids!(console_btn)).set_text(cx,&format!("Console · {} err",stats.js_errors));}
-        self.ui.label(cx, ids!(status_left)).set_text(cx, &left);
-        self.ui.label(cx, ids!(status_right)).set_text(cx, &right);
-    }
-
-    fn toggle_console(&mut self,cx: &mut Cx) {
-        self.console_open = !self.console_open;
-        self.focus_console_after_draw = self.console_open;
-        self.ui.view(cx,ids!(console_panel)).set_visible(cx,self.console_open);
-        if self.console_open {
-            self.focus_omnibox_pending = false;
-            self.refresh_console(cx);
-            self.ui.text_input(cx,ids!(console_input)).set_key_focus(cx);
-        } else {self.with_webview(cx,|cx,w|w.focus(cx));}
-    }
-
-    fn refresh_console(&mut self,cx: &mut Cx) {
-        let old=self.console_revision;
-        let change=self.with_webview(cx,|_,w|{
-            let Some((id,version,entries))=w.console() else {
-                return old.is_some().then_some((None,Vec::new()));
-            };
-            (old!=Some((id,version))).then(||(Some((id,version)),entries.iter().cloned().collect::<Vec<_>>()))
-        }).flatten();
-        if let Some((revision,rows))=change {
-            self.console_revision=revision;
-            let errors=rows.iter().filter(|e|e.level==3).count();
-            self.ui.label(cx,ids!(console_summary)).set_text(cx,&format!("{} entries · {errors} errors",rows.len()));
-            if let Some(mut log)=self.ui.widget(cx,ids!(console_log)).borrow_mut::<chrome::ConsoleLogView>() {
-                log.set_rows(cx,rows);
-            }
+        if title != self.last_window_title {
+            self.last_window_title = title.clone();
+            self.ui.window(cx, ids!(main_window)).set_title(cx, &title);
+            // The bar shows the page title too when the window manager hosts us.
+            makepad_wm_api::set_title(cx, &title);
         }
     }
 
@@ -447,46 +479,28 @@ impl App {
         self.refresh_ai_context(&info);
     }
 
-    fn drain_ai_port(&mut self, cx: &mut Cx, event: &Event) {
-        let events = match self.ai_port.as_mut() {
-            Some(port) => port.handle_event(cx, event),
-            None => return,
-        };
-        for event in events {
-            match event {
-                PortEvent::Registered(endpoint) => {
-                    log!("browser: AI service registered as {}", endpoint.as_str());
-                    self.ai_context.clear();
-                    self.refresh_ai_context_from_webview(cx);
-                }
-                PortEvent::Call(call) => {
-                    let result = self
-                        .with_webview(cx, |cx, webview| {
-                            let mut target = AiBrowserTarget { cx, webview };
-                            ai::answer(&call, &mut target)
-                        })
-                        .unwrap_or_else(|| {
-                            makepad_ai_services::wire::ToolResult::unavailable(
-                                &call.call_id,
-                                "the browser view is not ready",
-                            )
-                        });
-                    if let Some(port) = self.ai_port.as_ref() {
-                        port.reply(result);
-                    }
-                    self.refresh_chrome(cx);
-                }
-                PortEvent::Cancel { .. } | PortEvent::ChatOpen { .. } => {}
-                PortEvent::Subscribe { .. } | PortEvent::Unsubscribe { .. } => {}
-            }
-        }
-    }
-
     fn navigate_from_omnibox(&mut self, cx: &mut Cx, text: &str) {
         let url = tabs::resolve_omnibox(text);
         if url.is_empty() {
             return;
         }
+        // Immediately reflect the submit in chrome before any backend work runs:
+        // unfocus the omnibox, show the resolved URL, kick the progress bar, and
+        // switch the toolbar button to Stop.
+        self.hide_suggestions(cx);
+        let shown = theme::shown_url_for(&url);
+        self.focus_omnibox_pending = false;
+        self.omnibox_focused = false;
+        self.shown_url = shown.clone();
+        self.ui.text_input(cx, ids!(omnibox)).set_text(cx, &shown);
+        self.sync_omnibox_chrome(cx);
+        // `shown_url` is already the new page's, so refresh_chrome sees no change: the star follows here.
+        self.sync_bookmarks(cx, &url);
+        self.sync_reload_stop_buttons(cx, true);
+        if let Some(mut bar) = self.ui.widget(cx, ids!(loading_bar)).borrow_mut::<LoadingBar>() {
+            bar.restart(cx);
+        }
+        let url = self.resolve_profile_page(cx, url);
         self.with_webview(cx, |cx, wv| {
             if wv.tab_count() == 0 {
                 wv.new_tab(cx, &url, true);
@@ -496,94 +510,34 @@ impl App {
         });
         self.refresh_chrome(cx);
     }
-
-    fn handle_shortcut(&mut self, cx: &mut Cx, ke: &KeyEvent) -> bool {
-        if console_shortcut(ke) {
-            if self.with_webview(cx,|_,w|w.active_info().stats.is_some())==Some(true) {self.toggle_console(cx);}
-            return true;
-        }
-        // Ctrl+Tab / Ctrl+Shift+Tab cycle tabs (Chrome), as do Cmd+Shift+] / [.
-        if ke.modifiers.control && ke.key_code == KeyCode::Tab {
-            let delta = if ke.modifiers.shift { -1 } else { 1 };
-            self.with_webview(cx, |cx, wv| wv.activate_offset(cx, delta));
-            self.refresh_chrome(cx);
-            return true;
-        }
-        if !ke.modifiers.logo {
-            return false;
-        }
-        if ke.modifiers.shift
-            && matches!(ke.key_code, KeyCode::LBracket | KeyCode::RBracket)
-        {
-            let delta = if ke.key_code == KeyCode::LBracket { -1 } else { 1 };
-            self.with_webview(cx, |cx, wv| wv.activate_offset(cx, delta));
-            self.refresh_chrome(cx);
-            return true;
-        }
-        match ke.key_code {
-            KeyCode::KeyT | KeyCode::KeyN => self.new_tab(cx, None),
-            KeyCode::KeyW => self.close_active_tab(cx),
-            KeyCode::KeyL => self.focus_omnibox(cx),
-            KeyCode::KeyR => {
-                self.with_webview(cx, |cx, wv| wv.reload(cx));
-            }
-            KeyCode::LBracket => {
-                self.with_webview(cx, |cx, wv| wv.go_back(cx));
-            }
-            KeyCode::RBracket => {
-                self.with_webview(cx, |cx, wv| wv.go_forward(cx));
-            }
-            KeyCode::Key1
-            | KeyCode::Key2
-            | KeyCode::Key3
-            | KeyCode::Key4
-            | KeyCode::Key5
-            | KeyCode::Key6
-            | KeyCode::Key7
-            | KeyCode::Key8 => {
-                let index = match ke.key_code {
-                    KeyCode::Key1 => 0,
-                    KeyCode::Key2 => 1,
-                    KeyCode::Key3 => 2,
-                    KeyCode::Key4 => 3,
-                    KeyCode::Key5 => 4,
-                    KeyCode::Key6 => 5,
-                    KeyCode::Key7 => 6,
-                    _ => 7,
-                };
-                self.with_webview(cx, |cx, wv| wv.activate_index(cx, index));
-                self.refresh_chrome(cx);
-            }
-            KeyCode::Key9 => {
-                self.with_webview(cx, |cx, wv| {
-                    let last = wv.tab_count().saturating_sub(1);
-                    wv.activate_index(cx, last);
-                });
-                self.refresh_chrome(cx);
-            }
-            _ => return false,
-        }
-        true
-    }
 }
 
 impl MatchEvent for App {
     fn handle_startup(&mut self, cx: &mut Cx) {
+        self.ui.splitter(cx, ids!(devtools_split)).set_solo(cx, Some(SplitterSide::A));
+        self.set_smooth_scroll(cx, self.smooth_scroll_enabled);
+        self.set_fps_hud(cx, launch::fps_hud_enabled());
         // A warm-pool standby is not a running Browser: its service opens on
         // `WmEvent::Adopted`, never while dormant — the assistant must not
         // steer a page nobody can see.
         if !makepad_wm_api::warm_start() {
-            self.ai_port = AiServicePort::open(cx, ai::manifest());
+            self.open_ai_port(cx);
         }
+        self.bookmarks = bookmarks::Bookmarks::profile();
+        self.history = history_store::HistoryStore::profile();
+        self.history_writer = history_store::HistoryWriter::attach(&mut self.history);
+        self.downloads = downloads::DownloadManager::profile();
+        self.sync_download_bar(cx);
         log!("browser: window up at {} ms after main", uptime_ms());
         // Decided before the first tab, so a machine without a browser host
         // starts on a page the native engine is made for.
-        let mut mode = engine_mode();
+        let mut mode = launch::engine_mode();
         if mode == EngineMode::Auto && BrowserViews::availability().is_err() {
             mode = EngineMode::Native;
         }
         self.with_webview(cx, |cx, wv| wv.set_engine_mode(cx, mode));
-        let urls = initial_urls();
+        self.sync_settings(cx);
+        let urls = launch::initial_urls();
         if urls.is_empty() {
             // Never boot empty: the first tab opens the web, or the native
             // engine's own start page (Cmd+T tabs still get the themed New
@@ -603,6 +557,10 @@ impl MatchEvent for App {
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
         // Tab strip.
         for action in actions {
+            if let Some(staged) = action.downcast_ref::<history_store::HistoryStaged>() {
+                self.history_writer.publish(cx, &self.history, staged);
+                continue;
+            }
             let Some(action) = action.as_widget_action() else {
                 continue;
             };
@@ -625,54 +583,102 @@ impl MatchEvent for App {
                     }
                 }
                 TabStripAction::New => self.new_tab(cx, None),
+                TabStripAction::ToggleMute(id) => {
+                    self.with_webview(cx, |cx, wv| wv.toggle_tab_mute(cx, id));
+                    self.refresh_chrome(cx);
+                }
                 TabStripAction::None => {}
             }
+            if let omnibox_popup::OmniboxPopupAction::Select(url) = action.cast() {
+                self.navigate_from_omnibox(cx, &url);
+            }
             match action.cast::<WebViewAction>() {
-                WebViewAction::TabsChanged => self.refresh_chrome(cx),
+                WebViewAction::DownloadRequested { url, filename, mime, bytes } => {
+                    self.downloads.save_completed(&url, &filename, &mime, &bytes, history_store::now_ms());
+                    self.sync_download_bar(cx);
+                }
+                WebViewAction::DevToolsElementPicked(node) => self.reveal_element(cx, node),
+                WebViewAction::DevToolsChanged => self.refresh_devtools(cx),
+                WebViewAction::StatusChanged => self.refresh_status_only(cx),
+                WebViewAction::Visited { url, title } => {
+                    self.history.record(&url, &title, history_store::now_ms());
+                    self.history_writer.changed(cx, &self.history);
+                }
+                WebViewAction::TabsChanged | WebViewAction::MediaPromptChanged
+                    | WebViewAction::CaptureStateChanged => self.refresh_chrome(cx),
+                WebViewAction::HoverUrlChanged => self.refresh_hover_pill(cx),
                 WebViewAction::OpenUrl { source, url, new_tab, initiator } => {
                     self.with_webview(cx, |cx, wv| wv.open_from_page(cx, source, &url, new_tab, initiator));
+                    self.refresh_chrome(cx);
                 }
                 WebViewAction::None => {}
             }
         }
 
-        if self.ui.button(cx,ids!(console_btn)).clicked(actions) || self.ui.button(cx,ids!(console_close)).clicked(actions)
-            || self.ui.button(cx,ids!(menu_console)).clicked(actions) {
-            self.set_menu_open(cx,false); self.toggle_console(cx);
-        }
-        if self.ui.button(cx,ids!(console_clear)).clicked(actions) {self.with_webview(cx,|cx,w|w.clear_console(cx));}
-        let input=self.ui.text_input(cx,ids!(console_input));
-        if let Some((text,_))=input.returned(actions) {
-            if !text.trim().is_empty() {self.with_webview(cx,|cx,w|w.eval_js(cx,text));}
-            input.set_text(cx,""); input.set_key_focus(cx);
-        }
+        self.devtools_actions(cx, actions);
 
         // Toolbar.
         if self.ui.button(cx, ids!(back_btn)).clicked(actions) {
             self.with_webview(cx, |cx, wv| wv.go_back(cx));
+            self.refresh_chrome(cx);
         }
         if self.ui.button(cx, ids!(forward_btn)).clicked(actions) {
             self.with_webview(cx, |cx, wv| wv.go_forward(cx));
+            self.refresh_chrome(cx);
         }
         if self.ui.button(cx, ids!(reload_btn)).clicked(actions) {
-            // Chrome semantics: the button stops a page that is still loading.
-            self.with_webview(cx, |cx, wv| {
-                if wv.active_info().loading {
-                    wv.stop(cx);
-                } else {
-                    wv.reload(cx);
+            // Chrome semantics: the slot stops a page that is still loading.
+            let was_loading = self
+                .with_webview(cx, |cx, wv| {
+                    let loading = wv.active_info().loading;
+                    if loading { wv.stop(cx); } else { wv.reload(cx); }
+                    loading
+                })
+                .unwrap_or(false);
+            if was_loading {
+                if let Some(mut bar) = self.ui.widget(cx, ids!(loading_bar)).borrow_mut::<LoadingBar>() {
+                    bar.cancel(cx);
                 }
-            });
+            }
+            self.refresh_chrome(cx);
         }
-        if self.ui.button(cx, ids!(star_btn)).clicked(actions) {
-            // Bookmarks are not wired yet; the star just re-focuses the page.
-            self.with_webview(cx, |cx, wv| wv.focus(cx));
+        if self.ui.button(cx, ids!(stop_btn)).clicked(actions) {
+            self.with_webview(cx, |cx, wv| wv.stop(cx));
+            if let Some(mut bar) = self.ui.widget(cx, ids!(loading_bar)).borrow_mut::<LoadingBar>() {
+                bar.cancel(cx);
+            }
+            self.refresh_chrome(cx);
+        }
+        self.handle_bookmark_actions(cx, actions);
+        if self.ui.button(cx, ids!(zoom_chip)).clicked(actions) {
+            self.with_webview(cx, |cx, wv| wv.zoom_step(cx, zoom::ZoomStep::Reset));
+            self.refresh_chrome(cx);
+        }
+        if let Some(command) = find_bar::command(cx, &self.ui, actions) {
+            self.run_find(cx, command);
+        }
+        if let Some(command) = site_perms_ui::command(cx, &self.ui, actions) {
+            self.with_webview(cx, |cx, wv| wv.site_perm_command(cx, command));
+            self.refresh_chrome(cx);
         }
         if self.ui.button(cx, ids!(menu_btn)).clicked(actions) {
             let open = !self.menu_open;
             self.set_menu_open(cx, open);
         }
 
+        self.download_actions(cx, actions);
+        for (button, url) in [(ids!(toolbar_downloads), history_store::DOWNLOADS), (ids!(menu_history), history_store::HISTORY), (ids!(menu_downloads), history_store::DOWNLOADS)] {
+            if self.ui.button(cx, button).clicked(actions) {
+                self.set_menu_open(cx, false);
+                self.new_tab(cx, Some(url.into()));
+            }
+        }
+        if self.ui.button(cx, ids!(menu_clear_history)).clicked(actions) {
+            self.set_menu_open(cx, false);
+            self.history.clear();
+            self.history_writer.changed(cx, &self.history);
+            self.navigate_from_omnibox(cx, history_store::HISTORY);
+        }
         // Menu.
         if self.ui.button(cx, ids!(menu_new_tab)).clicked(actions) {
             self.set_menu_open(cx, false);
@@ -685,44 +691,43 @@ impl MatchEvent for App {
         if self.ui.button(cx, ids!(menu_reload)).clicked(actions) {
             self.set_menu_open(cx, false);
             self.with_webview(cx, |cx, wv| wv.reload(cx));
+            self.refresh_chrome(cx);
         }
         if self.ui.button(cx, ids!(menu_native_showcase)).clicked(actions) {
             self.set_menu_open(cx, false);
             self.new_tab(cx, Some(theme::native_welcome_url(&palette())));
         }
+        self.settings_actions(cx, actions);
         if self.ui.button(cx, ids!(menu_gpu)).clicked(actions) {
             self.set_menu_open(cx, false);
-            self.new_tab(cx, Some("chrome://gpu".to_string()));
+            let pal = palette();
+            let url = self.with_webview(cx, |_, wv| wv.gpu_status_url(&pal.darker_background, &pal.foreground)).flatten();
+            self.new_tab(cx, Some(url.unwrap_or_else(|| "chrome://gpu".to_string())));
+        }
+        if gpu_ui::toggled(cx, &self.ui, actions) {
+            self.set_menu_open(cx, false);
+            self.with_webview(cx, |cx, wv| wv.toggle_web_3d(cx));
+            self.refresh_chrome(cx);
+        }
+        if let Some(command) = media_ui::command(cx, &self.ui, actions) {
+            self.set_menu_open(cx, false);
+            self.with_webview(cx, |cx, wv| wv.media_command(cx, command));
+            self.refresh_chrome(cx);
         }
         if self.ui.button(cx, ids!(menu_about)).clicked(actions) {
             self.set_menu_open(cx, false);
             let native = self.with_webview(cx, |_cx, wv| wv.active_info().engine_label == "Native") == Some(true);
-            let engine = if native {
-                "pages parsed, styled, laid out and painted by the native Rust engine."
-            } else {
-                "pages rendered by Chromium in the browser host, shown as shared GPU textures."
-            };
-            let html = format!(
-                "<!doctype html><title>About browser</title><body style=\"background:{bg};color:{fg};font:14px -apple-system,Helvetica,sans-serif;padding:32px\">\
-                 <h2 style=\"font-weight:500\">browser</h2>\
-                 <p>Makepad chrome; {engine}</p></body>",
-                bg = palette().darker_background,
-                fg = palette().foreground,
-            );
-            let url = format!("data:text/html;charset=utf-8,{}", theme::percent_encode(&html));
+            let url = theme::about_page_url(&palette(), native);
             self.new_tab(cx, Some(url));
         }
 
         // Omnibox.
         let omnibox = self.ui.text_input(cx, ids!(omnibox));
         if let Some((text, _modifiers)) = omnibox.returned(actions) {
-            self.navigate_from_omnibox(cx, &text);
+            let url = self.selected_suggestion(cx).unwrap_or(text);
+            self.navigate_from_omnibox(cx, &url);
         }
-        if omnibox.escaped(actions) {
-            let shown = self.shown_url.clone();
-            omnibox.set_text(cx, &shown);
-            self.with_webview(cx, |cx, wv| wv.focus(cx));
-        }
+        if omnibox.escaped(actions) { self.escape_omnibox(cx); }
         for action in actions {
             let Some(widget_action) = action.as_widget_action() else {
                 continue;
@@ -731,13 +736,16 @@ impl MatchEvent for App {
                 continue;
             }
             match widget_action.cast::<TextInputAction>() {
+                TextInputAction::Changed(text) if self.omnibox_focused => self.update_suggestions(cx, &text),
                 TextInputAction::KeyFocus => {
                     self.omnibox_focused = true;
                     if let Some(mut inner) = omnibox.borrow_mut() {
                         inner.select_all(cx);
                     }
+                    self.sync_omnibox_chrome(cx);
                 }
                 TextInputAction::KeyFocusLost => {
+                    self.hide_suggestions(cx);
                     if std::env::var_os("MAKEPAD_CEF_DEBUG").is_some() {
                         let now = cx.keyboard.key_focus();
                         let webview = self.ui.widget(cx, ids!(webview)).area();
@@ -749,6 +757,7 @@ impl MatchEvent for App {
                     self.omnibox_focused = false;
                     let shown = self.shown_url.clone();
                     omnibox.set_text(cx, &shown);
+                    self.sync_omnibox_chrome(cx);
                 }
                 _ => {}
             }
@@ -765,23 +774,59 @@ impl AppMain for App {
         let palette=Palette::for_vm(vm);
         PALETTE.with(|p|*p.borrow_mut()=Some(palette.clone()));
         palette.apply(vm);
+        loading::script_mod(vm);
+        fps_hud::script_mod(vm);
+        theme::script_mod(vm);
+        console::script_mod(vm);
+        devtools_styles::script_mod(vm);
+        devtools_dom::script_mod(vm);
+        devtools_network::script_mod(vm);
+        devtools_application::script_mod(vm);
+        devtools_perf::script_mod(vm);
+        devtools_sources::script_mod(vm);
+        devtools::script_mod(vm);
+        tab_strip::script_mod(vm);
+        media_ui::script_mod(vm);
+        bookmarks::script_mod(vm);
+        downloads::script_mod(vm);
+        omnibox_popup::script_mod(vm);
         chrome::script_mod(vm);
+        find_bar::script_mod(vm);
+        site_perms_ui::script_mod(vm);
+        settings_page::script_mod(vm);
         webview::script_mod(vm);
         self::script_mod(vm)
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
+        if self.storage_timer.is_event(event).is_some() {self.refresh_application(cx, true);}
         if matches!(event,Event::BackPressed{..}) {
             let can_back=self.with_webview(cx,|_,view|view.active_info().can_go_back).unwrap_or(false);
-            if can_back && event.back_pressed() {self.with_webview(cx,|cx,view|view.go_back(cx));return;}
+            if can_back && event.back_pressed() {
+                self.with_webview(cx,|cx,view|view.go_back(cx));
+                self.refresh_chrome(cx);
+                return;
+            }
         }
         if let Event::Startup = event {
             let _ = uptime_ms();
-            adopt_renamed_profile();
+            launch::adopt_renamed_profile();
         }
-        if let Event::WindowGeomChange(e)=event {
-            let narrow=e.new_geom.inner_size.x<620.0;
-            for path in [ids!(forward_btn),ids!(reload_btn),ids!(bookmark_btn)] {self.ui.widget(cx,path).set_visible(cx,!narrow);}
+        // App exit: pages, captures, peer connections and workers end before the window goes.
+        if let Event::Shutdown = event {
+            self.history_writer.finish(&self.history);
+            self.with_webview(cx, |cx, wv| wv.shutdown_all(cx));
+        }
+        if let Event::WindowGeomChange(e) = event {
+            let narrow = e.new_geom.inner_size.x < 620.0;
+            if narrow != self.window_narrow {
+                self.window_narrow = narrow;
+                self.ui.widget(cx, ids!(forward_btn)).set_visible(cx, !narrow);
+                self.ui.widget(cx, ids!(toolbar_downloads)).set_visible(cx, !narrow);
+                let url = self.with_webview(cx, |_, wv| wv.active_info().url).unwrap_or_default();
+                self.sync_bookmarks(cx, &url);
+                self.sync_reload_stop_buttons(cx, self.active_loading);
+            }
         }
         // The window manager asked politely (SUPER+W): go now, ahead of the
         // kill that follows its grace. A warm-pool browser needs no waking:
@@ -789,7 +834,7 @@ impl AppMain for App {
         if let Event::Custom(json) = event {
             match makepad_wm_api::WmEvent::parse(json) {
                 Some(makepad_wm_api::WmEvent::Adopted) if self.ai_port.is_none() => {
-                    self.ai_port = AiServicePort::open(cx, ai::manifest());
+                    self.open_ai_port(cx);
                 }
                 _ => {}
             }
@@ -799,8 +844,35 @@ impl AppMain for App {
             }
         }
         self.drain_ai_port(cx, event);
+        if let Event::MacosMenuCommand(item) = event {
+            if *item == live_id!(settings) {
+                let open = !self.settings_open(cx);
+                self.set_settings_open(cx, open);
+                return;
+            }
+        }
         if let Event::KeyDown(ke) = event {
-            if self.handle_shortcut(cx, ke) {
+            if ke.key_code == KeyCode::Escape && self.devtools_open && self.with_webview(cx, |_, w| w.picker.active) == Some(true) {
+                self.set_picker(cx, false);
+                return;
+            }
+            if ke.key_code == KeyCode::Escape && self.settings_open(cx) { return self.set_settings_open(cx, false); }
+            if ke.key_code == KeyCode::Escape && self.omnibox_focused {
+                self.escape_omnibox(cx);
+                return;
+            }
+            if self.suggestion_key(cx, ke) || self.handle_shortcut(cx, ke) {
+                return;
+            }
+            if ke.key_code == KeyCode::Escape && site_perms_ui::is_open(cx, &self.ui) {
+                site_perms_ui::close(cx, &self.ui);
+                return;
+            }
+            // Esc dismisses the camera / microphone card: the request is refused, nothing kept.
+            if ke.key_code == KeyCode::Escape && media_ui::prompt_open(cx, &self.ui) {
+                let dismiss = media_ui::MediaUiCommand::Prompt(media_perm::PromptChoice::Dismiss);
+                self.with_webview(cx, |cx, wv| wv.media_command(cx, dismiss));
+                self.refresh_chrome(cx);
                 return;
             }
         }
@@ -810,7 +882,9 @@ impl AppMain for App {
                 self.focus_omnibox_pending = false;
                 self.focus_retries = 0;
                 omnibox.set_key_focus(cx);
-                omnibox.borrow_mut().map(|mut inner| inner.select_all(cx));
+                if omnibox.text().is_empty() || !self.omnibox_focused {
+                    omnibox.borrow_mut().map(|mut inner| inner.select_all(cx));
+                }
             } else {
                 // At startup the first tab arrives before the chrome has been
                 // drawn: no area to focus yet, so try again next frame.
@@ -818,20 +892,49 @@ impl AppMain for App {
                 self.focus_frame = cx.new_next_frame();
             }
         }
-        if let Event::MouseDown(_) = event {
+        if let Event::MouseMove(mm) = event {
+            let area = self.ui.view(cx, ids!(omnibox_frame)).area();
+            let hovered = area.is_valid(cx) && area.rect(cx).contains(mm.abs);
+            if hovered != self.omnibox_hovered {
+                self.omnibox_hovered = hovered;
+                self.sync_omnibox_chrome(cx);
+            }
+        }
+        if let Event::TouchUpdate(tu) = event { self.settings_touch(cx, tu); }
+        if let Event::MouseDown(md) = event {
+            self.settings_press(cx, md.abs);
+            let badge = self.ui.view(cx, ids!(omnibox_badge)).area();
+            let available = badge.is_valid(cx) && badge.rect(cx).contains(md.abs)
+                && self.with_webview(cx, |_, wv| wv.native.as_ref()?.tab_origin(wv.active_id()?)).flatten().is_some();
+            if site_perms_ui::handle_press(cx, &self.ui, md.abs, available) {
+                self.refresh_chrome(cx);
+            }
             if self.menu_open {
-                // Any click outside the menu closes it; the menu's own
-                // buttons still get the event through the ui below.
+                // Any click outside the menu (and its toggle button) closes it;
+                // the menu's own buttons still get the event through the ui below.
                 let menu = self.ui.view(cx, ids!(menu)).area();
-                if let Event::MouseDown(md) = event {
-                    if !(menu.is_valid(cx) && menu.rect(cx).contains(md.abs)) {
-                        self.set_menu_open(cx, false);
-                    }
+                let btn = self.ui.button(cx, ids!(menu_btn)).area();
+                if !(menu.is_valid(cx) && menu.rect(cx).contains(md.abs))
+                    && !(btn.is_valid(cx) && btn.rect(cx).contains(md.abs))
+                {
+                    self.set_menu_open(cx, false);
                 }
             }
         }
         self.match_event(cx, event);
         self.ui.handle_event(cx, event, &mut Scope::empty());
+        if self.fps_hud_enabled {
+            if let Event::NextFrame(frame) = event {
+                let widget = self.ui.widget(cx, ids!(fps_hud));
+                if let Some(mut hud) = widget.borrow_mut::<fps_hud::FpsHud>() {
+                    self.with_webview(cx, |cx, w| hud.tick(cx, frame, w));
+                };
+            }
+        }
+        if let Event::MouseDown(mouse) = event {
+            let on_page = self.with_webview(cx, |_, w| !mouse.handled.get().is_empty() && mouse.handled.get() == w.native_surface.area());
+            if on_page == Some(true) { self.focus_omnibox_pending = false; self.focus_console_after_draw = false; }
+        }
         if self.focus_console_after_draw && matches!(event, Event::Draw(_)) {
             let input = self.ui.text_input(cx, ids!(console_input));
             if input.area().is_valid(cx) {
@@ -839,27 +942,5 @@ impl AppMain for App {
                 self.focus_console_after_draw = false;
             }
         }
-    }
-}
-
-/// The pages keep their profile (cookies, logins) at
-/// `~/.makepad-cef/makepad-app-browser` (browser_view's profile for this
-/// app). The binary was `browser` before it became `makepad-app-browser`: an
-/// existing old profile moves over once, so the rename does not sign the
-/// user out of everything. Never over an existing new profile.
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-fn adopt_renamed_profile() {
-    if std::env::var_os("MAKEPAD_HIDE_WINDOWS").is_some() {
-        return;
-    }
-    let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else { return };
-    let profiles = std::path::Path::new(&home).join(".makepad-cef");
-    let (old, new) = (profiles.join("browser"), profiles.join("makepad-app-browser"));
-    if !old.is_dir() || new.exists() {
-        return;
-    }
-    match std::fs::rename(&old, &new) {
-        Ok(()) => log!("browser: moved the profile {} to {}", old.display(), new.display()),
-        Err(err) => log!("browser: could not move the profile {} to {}: {err}", old.display(), new.display()),
     }
 }

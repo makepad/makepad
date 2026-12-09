@@ -1,0 +1,35 @@
+# Pure-Rust Apple Silicon stage-1 boot object for `kmutil configure-boot`.
+# Its own workspace: it builds for aarch64-unknown-none from this directory (`cargo build --release`), where
+# `.cargo/config.toml` selects the target and the position-independent link. `apple-img stage1` packs the ELF.
+[package]
+name = "makepad-os-apple-stage1"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS Apple Silicon stage-1: Boot #1 HDMI telemetry probe and watchdog disarm"
+publish = false
+
+[[bin]]
+name = "makepad-stage1"
+path = "src/main.rs"
+test = false
+bench = false
+
+[features]
+default = []
+host-test = []
+pmu-ro-only = []
+
+# Only the zero-dependency core, by rule.
+[dependencies]
+makepad-os-core = { path = "../core" }
+
+[workspace]
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+opt-level = "s"

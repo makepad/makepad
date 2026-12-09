@@ -27,6 +27,7 @@ use crate::gsp_rpc::*;
 use crate::mmu::{gmmu_walk, GmmuAperture};
 use crate::mock_3d::{Mock3d, Mock3dMem};
 use crate::mock_disp::{MockDisp, MockDispConfig};
+use crate::nvenc::{MockNvenc, MockNvencMem};
 use std::sync::{Arc, Mutex, MutexGuard};
 use crate::pushbuf::*;
 use crate::qmd::*;
@@ -125,6 +126,9 @@ pub struct MockStats {
     /// Draws the 3D objects rasterized (one an instance) and the fragments their programs shaded.
     pub draws_3d: u64,
     pub fragments_3d: u64,
+    /// NVENC methods processed and H.264 frames encoded on the hardware video engine.
+    pub nvenc_methods: u64,
+    pub nvenc_frames: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -214,6 +218,8 @@ pub struct MockBlackwell {
     tlb: HashMap<(u64, u64), (GmmuAperture, u64, bool)>,
     /// The 3D object of every channel that bound one on subchannel 0, by channel handle.
     threed: HashMap<u32, Mock3d>,
+    /// The NVENC object of every channel that bound one on subchannel 5, by channel handle.
+    nvenc: HashMap<u32, MockNvenc>,
     /// The display, when the device has one (`display`).
     disp: Option<Arc<Mutex<MockDisp>>>,
     /// The classes this GPU lists, filtered for its configured engines.
@@ -256,6 +262,15 @@ impl Exec for ChannelMem<'_> {
 }
 
 impl Mock3dMem for ChannelMem<'_> {
+    fn read(&mut self, va: u64, dst: &mut [u8]) -> Result<(), u64> {
+        self.hw.va_read(self.mem, va, dst).map_err(|f| if let Fault::Mmu(at) = f { at } else { va })
+    }
+    fn write(&mut self, va: u64, src: &[u8]) -> Result<(), u64> {
+        self.hw.va_write(self.mem, va, src).map_err(|f| if let Fault::Mmu(at) = f { at } else { va })
+    }
+}
+
+impl MockNvencMem for ChannelMem<'_> {
     fn read(&mut self, va: u64, dst: &mut [u8]) -> Result<(), u64> {
         self.hw.va_read(self.mem, va, dst).map_err(|f| if let Fault::Mmu(at) = f { at } else { va })
     }
@@ -335,6 +350,7 @@ impl MockBlackwell {
             active_pdb: None,
             tlb: HashMap::new(),
             threed: HashMap::new(),
+            nvenc: HashMap::new(),
             disp: config.disp.map(|d| Arc::new(Mutex::new(MockDisp::new(d)))),
             classes: Self::CLASSES.iter().copied().filter(|c| config.disp.is_some() || !crate::mock_disp::is_disp_class(*c)).collect(),
             stats: MockStats::default(),
@@ -526,6 +542,11 @@ impl MockBlackwell {
         self.threed.len()
     }
 
+    /// How many channels hold a bound NVENC engine object.
+    pub fn nvenc_object_count(&self) -> usize {
+        self.nvenc.len()
+    }
+
     /// The class bound on subchannel `subch` of hardware channel `chid` (0: none).
     pub fn subchannel_class(&self, chid: u32, subch: usize) -> Option<u32> {
         self.channels.values().find(|c| c.chid == chid).and_then(|c| c.subch.get(subch).copied())
@@ -548,6 +569,7 @@ impl MockBlackwell {
         self.vaspaces.clear();
         self.channels.clear();
         self.threed.clear();
+        self.nvenc.clear();
         self.active_pdb = None;
         self.tlb.clear();
     }
@@ -575,6 +597,7 @@ impl MockBlackwell {
         self.vaspaces.clear();
         self.channels.clear();
         self.threed.clear();
+        self.nvenc.clear();
         self.active_pdb = None;
         self.vram_next = MOCK_VRAM_RESERVED;
         self.loginit = None;
@@ -755,7 +778,7 @@ impl MockBlackwell {
     }
 
     /// The classes this GPU lists.
-    pub const CLASSES: [u32; 23] = [
+    pub const CLASSES: [u32; 24] = [
         NV01_ROOT,
         NV01_MEMORY_LOCAL_USER,
         NV01_DEVICE_0,
@@ -772,6 +795,7 @@ impl MockBlackwell {
         AMPERE_DMA_COPY_B,
         BLACKWELL_A,
         BLACKWELL_B,
+        NV_CBB7_VIDEO_ENCODER,
         NV04_DISPLAY_COMMON, NV01_EVENT, NVCC70_DISPLAY, NVCC73_DISP_CAPABILITIES,
         NVCC7D_CORE_CHANNEL_DMA, NVCC7E_WINDOW_CHANNEL_DMA, NVCC7B_WINDOW_IMM_CHANNEL_DMA,
     ];
@@ -843,6 +867,10 @@ impl MockBlackwell {
             BLACKWELL_COMPUTE_A | BLACKWELL_COMPUTE_B | BLACKWELL_DMA_COPY_A | BLACKWELL_DMA_COPY_B | AMPERE_DMA_COPY_B => under_channel,
             // One 3D object a channel: subchannel 0 holds one class.
             BLACKWELL_A | BLACKWELL_B => under_channel && !self.objects.values().any(|o| o.parent == parent && THREED_CLASSES.contains(&o.class)),
+            // One NVENC object a channel: subchannel 5 holds the hardware video encoder.
+            NV_C4B7_VIDEO_ENCODER | NV_C7B7_VIDEO_ENCODER | NV_C9B7_VIDEO_ENCODER | NV_CBB7_VIDEO_ENCODER => {
+                under_channel && !self.objects.values().any(|o| o.parent == parent && NVENC_CLASSES.contains(&o.class))
+            }
             VOLTA_USERMODE_A | HOPPER_USERMODE_A | BLACKWELL_USERMODE_A => parent_class == NV01_DEVICE_0,
             c if crate::mock_disp::is_disp_class(c) => match self.display().map(|mut d| d.rm_alloc(mem, h, parent_class, c, params)) {
                 Some(Ok(reply)) => {
@@ -897,7 +925,7 @@ impl MockBlackwell {
                 }
                 _ => (NV_ERR_INVALID_OBJECT_HANDLE, None),
             },
-            MOCK_DISP_CTRL_FW_SCANOUT if self.disp.is_some() => self.display().map_or((NV_ERR_NOT_SUPPORTED, None), |d| d.rm_fw_scanout(class, params)),
+            cmd if (cmd >> 16) == NV04_DISPLAY_COMMON && self.disp.is_some() => self.display().map_or((NV_ERR_NOT_SUPPORTED, None), |mut d| d.rm_control(class, cmd, params)),
             _ => (NV_ERR_NOT_SUPPORTED, None),
         }
     }
@@ -925,6 +953,12 @@ impl MockBlackwell {
             self.threed.remove(&o.parent);
             if let Some(ch) = self.channels.get_mut(&o.parent) {
                 ch.subch[SUBCH_3D as usize] = 0;
+            }
+        }
+        if NVENC_CLASSES.contains(&o.class) {
+            self.nvenc.remove(&o.parent);
+            if let Some(ch) = self.channels.get_mut(&o.parent) {
+                ch.subch[SUBCH_NVENC as usize] = 0;
             }
         }
         if o.class == FERMI_VASPACE_A {
@@ -1066,6 +1100,12 @@ impl MockBlackwell {
                 // A fresh object: nothing the driver has not written since is defined.
                 self.threed.insert(ch.handle, Mock3d::with_step_budget(self.config.step_budget));
             }
+            if NVENC_CLASSES.contains(&data) {
+                if subch != SUBCH_NVENC {
+                    return Err(Fault::Bad(format!("SET_OBJECT of the NVENC class {data:#x} on subchannel {subch}")));
+                }
+                self.nvenc.insert(ch.handle, MockNvenc::new(data));
+            }
             ch.subch[subch as usize] = data;
             return Ok(());
         }
@@ -1117,6 +1157,17 @@ impl MockBlackwell {
                 self.stats.draws_3d += done.draws;
                 self.stats.fragments_3d += done.fragments;
                 self.stats.sass_insts += done.sass_insts;
+            }
+            NV_C4B7_VIDEO_ENCODER | NV_C7B7_VIDEO_ENCODER | NV_C9B7_VIDEO_ENCODER | NV_CBB7_VIDEO_ENCODER => {
+                self.stats.nvenc_methods += 1;
+                let Some(mut obj) = self.nvenc.remove(&ch.handle) else {
+                    return Err(Fault::Bad(format!("NVENC method {method:#x} on a channel without its NVENC object")));
+                };
+                let r = obj.method(method, data, &mut ChannelMem { hw: self, mem });
+                self.nvenc.insert(ch.handle, obj);
+                if r? {
+                    self.stats.nvenc_frames += 1;
+                }
             }
             0 => return Err(Fault::Bad(format!("method {method:#x} on unbound subchannel {subch}"))),
             _ => {}

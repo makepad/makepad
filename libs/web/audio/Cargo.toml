@@ -1,0 +1,12 @@
+[package]
+name = "makepad-web-audio"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust W3C Web Audio API DSP, graph, decoder, and offline/realtime engine for the MakepadOS Web Browser"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+makepad-audio-decode = { path = "../../audio_decode" }
+makepad-opus = { path = "../../opus" }
+makepad-mp4-index = { path = "../../mp4_index" }
+makepad-webm-demux = { path = "../../webm_demux" }

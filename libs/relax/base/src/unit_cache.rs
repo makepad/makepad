@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, fs};
 
-pub const UNIT_CACHE_MAGIC: [u8; 8] = *b"RLXUG001";
+pub const UNIT_CACHE_MAGIC: [u8; 8] = *b"RLXUG002";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileStamp {
@@ -36,10 +36,21 @@ pub struct DirStamp {
 #[derive(Clone, Debug)]
 pub struct CachedResolve<T = resolve::ResolvedWorkspace> {
     pub key: u128,
+    pub tree_key: Option<[u8; 32]>,
+    pub trusted_roots: Vec<PathBuf>,
     pub files: Vec<FileStamp>,
     pub dirs: Vec<DirStamp>,
     pub env_vars: Vec<(String, Option<String>)>,
     pub units: T,
+}
+
+/// The caller vouches for the contents and directory membership under these roots.
+pub type TreeCertificate<'a> = ([u8; 32], &'a [&'a str]);
+
+pub fn under_trusted_roots(path: &Path, roots: &[PathBuf]) -> bool {
+    !roots.is_empty() && path.is_absolute()
+        && !path.components().any(|c| c == std::path::Component::ParentDir)
+        && roots.iter().any(|root| root.is_absolute() && path.starts_with(root))
 }
 
 type Time = (i64, u32);
@@ -109,8 +120,9 @@ fn disk_entries(path: &Path) -> io::Result<Vec<(String, bool)>> {
 struct ResolveRecorder {
     files: BTreeMap<String, FileStamp>,
     dirs: BTreeMap<String, DirStamp>,
+    trusted_roots: Option<Vec<PathBuf>>,
     // For a file read in its timestamp tick, metadata alone cannot detect an equal-size
-    // rewrite in that tick, even if the next invocation is much later.
+    // rewrite in that tick. Outside a certified tree this witness never expires.
     recent_files: BTreeMap<String, u64>,
     started: Time,
     uncacheable: bool,
@@ -133,6 +145,10 @@ pub(crate) fn uncacheable() {
 }
 
 impl ResolveRecorder {
+    fn uncovered(&self, path: &Path) -> bool {
+        self.trusted_roots.as_ref().is_some_and(|roots| !under_trusted_roots(path, roots))
+    }
+
     fn record_file(&mut self, path: &Path) -> Option<&FileStamp> {
         let name = path.to_str()?;
         if !self.files.contains_key(name) {
@@ -151,7 +167,7 @@ impl ResolveRecorder {
         let Some(f) = path.to_str().and_then(|p| self.files.get(p)) else { return };
         match read {
             Ok(text) if f.exists && f.len == text.len() as u64 => {
-                if !mature((f.mtime_sec, f.mtime_nsec), self.started) {
+                if self.uncovered(path) || !mature((f.mtime_sec, f.mtime_nsec), self.started) {
                     let sum = sum64(text.as_bytes());
                     if self.recent_files.insert(f.path.clone(), sum).is_some_and(|old| old != sum) {
                         self.uncacheable = true;
@@ -165,8 +181,9 @@ impl ResolveRecorder {
 
     fn config_file(&mut self, path: &Path) {
         let started = self.started;
+        let uncovered = self.uncovered(path);
         let Some(f) = self.record_file(path) else { self.uncacheable = true; return };
-        if f.exists && !mature((f.mtime_sec, f.mtime_nsec), started) {
+        if f.exists && (uncovered || !mature((f.mtime_sec, f.mtime_nsec), started)) {
             self.contents(path, &fs::read_to_string(path));
         }
     }
@@ -306,12 +323,13 @@ pub(crate) fn record_offline_config(dir: &str) {
     });
 }
 
-fn recorded<T>(started: Time, fresh: impl FnOnce() -> T) -> (T, ResolveRecorder) {
+fn recorded<T>(started: Time, tree: Option<TreeCertificate<'_>>, fresh: impl FnOnce() -> T) -> (T, ResolveRecorder) {
     struct Restore(Option<ResolveRecorder>);
     impl Drop for Restore {
         fn drop(&mut self) { RECORDER.with(|r| r.replace(self.0.take())); }
     }
-    let previous = RECORDER.with(|r| r.replace(Some(ResolveRecorder { started, ..Default::default() })));
+    let trusted_roots = tree.map(|(_, roots)| roots.iter().map(PathBuf::from).collect());
+    let previous = RECORDER.with(|r| r.replace(Some(ResolveRecorder { started, trusted_roots, ..Default::default() })));
     let _scope = Restore(previous);
     let value = fresh();
     (value, RECORDER.with(|r| r.take().unwrap()))
@@ -367,6 +385,7 @@ pub struct UnitGraphCache {
     dir: PathBuf,
     enabled: bool,
     writable: bool,
+    require_tree_match: bool,
     verify: bool,
 }
 
@@ -376,24 +395,35 @@ impl UnitGraphCache {
         let mode = var("RELAX_CACHE");
         let mode = mode.as_deref();
         let verify = var("RELAX_UNIT_GRAPH_VERIFY").as_deref() == Some("1");
-        Self { dir: cache_dir, enabled: !matches!(mode, Some("off" | "0")),
+        Self { dir: cache_dir, require_tree_match: false, enabled: !matches!(mode, Some("off" | "0")),
             writable: mode != Some("readonly"), verify: verify || mode == Some("verify") }
+    }
+
+    /// Packed filesystems with synthetic timestamps must resolve afresh across tree generations.
+    pub fn require_tree_match(mut self) -> Self {
+        self.require_tree_match = true;
+        self
     }
 
     pub fn unit_graph(&self, sess: &Arc<crate::Session>, workspace: &str, package: &str, flags: &[String], check: bool,
                       unify: &[Unify], profile: &str) -> Result<Units, String> {
-        self.resolve(sess, workspace, package, profile, flags, &("units", check, unify), ||
+        self.unit_graph_certified(sess, workspace, package, flags, check, unify, profile, None)
+    }
+
+    pub fn unit_graph_certified(&self, sess: &Arc<crate::Session>, workspace: &str, package: &str, flags: &[String], check: bool,
+                                unify: &[Unify], profile: &str, tree: Option<TreeCertificate<'_>>) -> Result<Units, String> {
+        self.resolve(sess, workspace, package, profile, flags, &("units", check, unify), tree, ||
             resolve::unit_graph_for(sess, workspace, package, flags, check, unify))
     }
 
     pub fn test_targets(&self, sess: &Arc<crate::Session>, workspace: &str, package: &str, profile: &str,
                         flags: &[String], bins: &[String], tests: &[String], examples: &[String]) -> Result<(String, TestTargets), String> {
-        self.resolve(sess, workspace, package, profile, flags, &("discovery", bins, tests, examples), ||
+        self.resolve(sess, workspace, package, profile, flags, &("discovery", bins, tests, examples), None, ||
             resolve::test_targets_with_dir(sess, workspace, package, flags, bins, tests, examples))
     }
 
     fn resolve<T: Wire + Debug + Eq>(&self, sess: &Arc<crate::Session>, workspace: &str, package: &str, profile: &str,
-                                     flags: &[String], selection: &impl Hash, fresh: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+                                     flags: &[String], selection: &impl Hash, tree: Option<TreeCertificate<'_>>, fresh: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         if !self.enabled || crate::vfs::recording() || crate::why::enabled() || crate::vfs::is_virtual(workspace)
             || env::var("RELAX_TRACE").is_ok_and(|v| v.split(',').any(|s| s == "units")) {
             return fresh();
@@ -403,13 +433,20 @@ impl UnitGraphCache {
         let key = build_key(slot128, crate::SRC_STAMP, env!("CARGO_PKG_VERSION"));
         let path = self.dir.join(format!("unit-graph-{:016x}.bin", slot128 as u64));
         let Some(now) = timestamp(SystemTime::now()) else { return fresh() };
-        if let Some((cached, guards)) = read_private(&self.dir, &path).and_then(|bytes| decode::<T>(&bytes, key)) {
-            if cached.env_vars == vars && validate_cached(&cached, &guards, now) {
+        let previous = read_private(&self.dir, &path).and_then(|bytes| decode::<T>(&bytes, key));
+        if let Some((cached, guards)) = previous {
+            let roots = match tree {
+                Some((key, roots)) if cached.tree_key == Some(key)
+                    && cached.trusted_roots.iter().map(PathBuf::as_path).eq(roots.iter().map(Path::new)) => &cached.trusted_roots[..],
+                _ => &[],
+            };
+            let tree_roots = (tree.is_some() || cached.tree_key.is_some()).then_some(roots);
+            if (!self.require_tree_match || !roots.is_empty()) && cached.env_vars == vars && validate_cached(&cached, &guards, now, tree_roots) {
                 if self.verify {
                     assert_eq!(Ok(&cached.units), fresh().as_ref(), "unit graph cache diverged for {package} ({key:032x})");
                 }
                 // A just-created workspace only needs content witnesses through its timestamp tick.
-                if self.writable && mature(guards.started, now) && (!guards.recent_files.is_empty() ||
+                if tree.is_none() && cached.tree_key.is_none() && self.writable && mature(guards.started, now) && (!guards.recent_files.is_empty() ||
                     cached.dirs.iter().any(|d| d.exists && !mature((d.mtime_sec, d.mtime_nsec), guards.started))) {
                     let recent_files = guards.recent_files.into_iter().filter(|(p, _)| cached.files.binary_search_by(|s| s.path.cmp(p)).ok()
                         .is_some_and(|i| !mature((cached.files[i].mtime_sec, cached.files[i].mtime_nsec), now))).collect();
@@ -419,10 +456,20 @@ impl UnitGraphCache {
             }
         }
         if !self.writable { return fresh(); }
-        let (units, r) = recorded(now, fresh);
+        let (units, mut r) = recorded(now, tree, fresh);
         let units = units?;
         if r.uncacheable { return Ok(units); }
-        let cached = CachedResolve { key, files: r.files.into_values().collect(), dirs: r.dirs.into_values().collect(),
+        // Existence-only probes did not pass through contents(). They may name binary files.
+        if let Some(roots) = &r.trusted_roots {
+            for f in r.files.values().filter(|f| f.exists && !under_trusted_roots(Path::new(&f.path), roots)) {
+                if !r.recent_files.contains_key(&f.path) {
+                    let Ok(bytes) = fs::read(&f.path) else { return Ok(units) };
+                    r.recent_files.insert(f.path.clone(), sum64(&bytes));
+                }
+            }
+        }
+        let cached = CachedResolve { key, tree_key: tree.map(|(key, _)| key),
+            trusted_roots: r.trusted_roots.unwrap_or_default(), files: r.files.into_values().collect(), dirs: r.dirs.into_values().collect(),
             env_vars: vars, units };
         let guards = Guards { started: now, recent_files: r.recent_files.into_iter().collect() };
         let _ = write_atomic(&path, &encode(&cached, &guards));
@@ -435,16 +482,24 @@ struct Guards {
     recent_files: Vec<(String, u64)>,
 }
 
-fn validate_cached<T>(c: &CachedResolve<T>, guards: &Guards, now: Time) -> bool {
+fn validate_cached<T>(c: &CachedResolve<T>, guards: &Guards, now: Time, tree: Option<&[PathBuf]>) -> bool {
+    let roots = tree.unwrap_or_default();
     let valid_file = |f: &FileStamp| {
-        !crate::vfs::is_virtual(&f.path) && file_stat(Path::new(&f.path)) == Some((f.exists, f.len, (f.mtime_sec, f.mtime_nsec)))
+        let p = Path::new(&f.path);
+        if under_trusted_roots(p, roots) { return true; }
+        if crate::vfs::is_virtual(&f.path) || file_stat(p) != Some((f.exists, f.len, (f.mtime_sec, f.mtime_nsec))) { return false; }
+        if tree.is_none() || !f.exists { return true; }
+        guards.recent_files.binary_search_by(|(path, _)| path.cmp(&f.path)).is_ok_and(|i| {
+            fs::read(p).is_ok_and(|bytes| sum64(&bytes) == guards.recent_files[i].1)
+        })
     };
     let valid_dir = |d: &DirStamp| {
         let p = Path::new(&d.path);
+        if under_trusted_roots(p, roots) { return true; }
         if crate::vfs::is_virtual(&d.path) { return false; }
         let Some((exists, mtime)) = dir_stat(p) else { return false };
         if exists != d.exists { return false; }
-        !exists || (mtime == (d.mtime_sec, d.mtime_nsec) && mature(mtime, now) && mature(mtime, guards.started))
+        !exists || (tree.is_none() && mtime == (d.mtime_sec, d.mtime_nsec) && mature(mtime, now) && mature(mtime, guards.started))
             || disk_entries(p).is_ok_and(|v| entry_hash(&v) == d.entry_hash)
     };
     let (files, dirs) = (&c.files, &c.dirs);
@@ -461,7 +516,7 @@ fn validate_cached<T>(c: &CachedResolve<T>, guards: &Guards, now: Time) -> bool 
             (0..chunk).all(valid) && tasks.into_iter().all(|t| t.join().unwrap())
         })
     };
-    stamps_ok && guards.recent_files.iter().all(|(p, sum)| fs::read(p).is_ok_and(|bytes| sum64(&bytes) == *sum))
+    stamps_ok && (tree.is_some() || guards.recent_files.iter().all(|(p, sum)| fs::read(p).is_ok_and(|bytes| sum64(&bytes) == *sum)))
 }
 
 #[cfg(unix)]
@@ -643,6 +698,15 @@ record!(Guards, started, recent_files);
 fn encode<T: Wire>(c: &CachedResolve<T>, guards: &Guards) -> Vec<u8> {
     let mut out = UNIT_CACHE_MAGIC.to_vec();
     c.key.put(&mut out);
+    c.tree_key.is_some().put(&mut out);
+    if let Some(key) = c.tree_key { out.extend_from_slice(&key); }
+    c.trusted_roots.len().put(&mut out);
+    for root in &c.trusted_roots {
+        // Certificate roots enter through the UTF-8 resolver API.
+        let path = root.to_str().expect("UTF-8 resolver root");
+        path.len().put(&mut out);
+        out.extend_from_slice(path.as_bytes());
+    }
     c.files.put(&mut out);
     c.dirs.put(&mut out);
     c.env_vars.put(&mut out);
@@ -656,12 +720,14 @@ fn decode<T: Wire>(bytes: &[u8], key: u128) -> Option<(CachedResolve<T>, Guards)
     let (payload, trailer) = bytes.split_at(bytes.len().checked_sub(8)?);
     let mut input = payload.strip_prefix(&UNIT_CACHE_MAGIC)?;
     if u128::get(&mut input)? != key || sum64(payload).to_le_bytes() != trailer { return None; }
+    let tree_key = if bool::get(&mut input)? { Some(take(&mut input, 32)?.try_into().ok()?) } else { None };
+    let trusted_roots = Vec::<String>::get(&mut input)?.into_iter().map(PathBuf::from).collect();
     let files = Vec::get(&mut input)?;
     let dirs = Vec::get(&mut input)?;
     let env_vars = Vec::get(&mut input)?;
     let guards = Guards::get(&mut input)?;
     let units = T::get(&mut input)?;
-    input.is_empty().then_some((CachedResolve { key, files, dirs, env_vars, units }, guards))
+    input.is_empty().then_some((CachedResolve { key, tree_key, trusted_roots, files, dirs, env_vars, units }, guards))
 }
 
 #[cfg(test)]
@@ -737,16 +803,16 @@ mod tests {
         let (entry, guards) = decode::<Units>(&bytes, key).unwrap();
         assert_eq!(entry.units, first);
         assert!(entry.files.len() >= 64, "the round trip takes the large-graph validation path");
-        assert!(validate_cached(&entry, &guards, timestamp(SystemTime::now()).unwrap()));
+        assert!(validate_cached(&entry, &guards, timestamp(SystemTime::now()).unwrap(), None));
         assert_eq!(w.graph(&cache, &flags), first);
         assert_eq!(encode(&entry, &guards), bytes, "the codec round trip preserves every field");
 
         // A hit returns without calling the resolver. Verification calls it exactly once.
         let selection = ("units", true, &[] as &[Unify]);
         let on = w.cache(&[]);
-        let hit: Units = on.resolve(&w.sess, w.dir(), "app", "dev", &flags, &selection, || panic!("warm graph missed")).unwrap();
+        let hit: Units = on.resolve(&w.sess, w.dir(), "app", "dev", &flags, &selection, None, || panic!("warm graph missed")).unwrap();
         let calls = Cell::new(0);
-        let verified = cache.resolve(&w.sess, w.dir(), "app", "dev", &flags, &selection, || {
+        let verified = cache.resolve(&w.sess, w.dir(), "app", "dev", &flags, &selection, None, || {
             calls.set(calls.get() + 1);
             resolve::unit_graph_for(&w.sess, w.dir(), "app", &flags, true, &[])
         }).unwrap();
@@ -759,7 +825,7 @@ mod tests {
         assert!(decode::<Units>(&fs::read(file).unwrap(), key).is_some());
 
         w.write("members/63/Cargo.toml", "[package]\nname = \"late\"\n");
-        assert!(!validate_cached(&entry, &guards, timestamp(SystemTime::now()).unwrap()), "a new member manifest invalidates its negative probe");
+        assert!(!validate_cached(&entry, &guards, timestamp(SystemTime::now()).unwrap(), None), "a new member manifest invalidates its negative probe");
 
         w.write("app/tests/integration.rs", "");
         let discover = || cache.test_targets(&w.sess, w.dir(), "app", "test", &[], &[], &[], &[]).unwrap();
@@ -767,6 +833,104 @@ mod tests {
         assert_eq!(Path::new(&dir), w.root.join("app"));
         assert_eq!(targets.tests[0].0, "integration");
         assert_eq!(discover(), (dir, targets), "test discovery uses its own projection and oracle");
+    }
+
+    #[test]
+    fn tree_keyed_hit_skips_trusted_root_stamps() {
+        let w = Workspace::new("trusted-hit");
+        let cache = w.cache(&[]);
+        let roots = [w.dir()];
+        let graph = |key| cache.unit_graph_certified(&w.sess, w.dir(), "app", &[], true, &[], "dev", Some((key, &roots)));
+        let original = graph([1; 32]).unwrap();
+        fs::remove_dir_all(w.root.join("app")).unwrap();
+        assert_eq!(graph([1; 32]).unwrap(), original);
+        assert!(graph([2; 32]).is_err(), "a different key validates the deleted inputs");
+        assert!(!under_trusted_roots(&w.root.join("app/../outside"), &[w.root.clone()]));
+    }
+
+    #[test]
+    fn tree_keyed_miss_resolves_fresh_and_rewrites() {
+        let w = Workspace::new("trusted-rewrite");
+        let cache = w.cache(&[]).require_tree_match();
+        let roots = [w.dir()];
+        let graph = |key| cache.unit_graph_certified(&w.sess, w.dir(), "app", &[], true, &[], "dev", Some((key, &roots)));
+        let first = graph([1; 32]).unwrap();
+        assert_eq!(graph([8; 32]).unwrap(), first);
+        let file = fs::read_dir(&cache.dir).unwrap().next().unwrap().unwrap().path();
+        let bytes = fs::read(file).unwrap();
+        let key = u128::from_le_bytes(bytes[8..24].try_into().unwrap());
+        assert_eq!(decode::<Units>(&bytes, key).unwrap().0.tree_key, Some([8; 32]),
+            "a packed tree change rewrites even with identical stamps");
+        w.write("app/src/bin/added.rs", "fn main() {}");
+        let second = graph([2; 32]).unwrap();
+        assert_ne!(first, second);
+        fs::remove_dir_all(w.root.join("app")).unwrap();
+        assert_eq!(graph([2; 32]).unwrap(), second, "the fresh graph carries the new key");
+    }
+
+    #[test]
+    fn external_input_still_validated_with_tree_key() {
+        let w = Workspace::new("trusted-external");
+        let cache = w.cache(&[]);
+        let trusted = w.root.join("app");
+        let roots = [trusted.to_str().unwrap()];
+        let probe = w.root.join(".cargo/config.toml");
+        let calls = Cell::new(0);
+        let resolve = |roots: &[&str]| cache.resolve(&w.sess, w.dir(), "app", "dev", &[], &"test",
+            Some(([3; 32], roots)), || {
+                calls.set(calls.get() + 1);
+                Ok((is_file(&probe), is_file(trusted.join("src/lib.rs"))))
+            }).unwrap();
+        assert_eq!(resolve(&roots), (false, true));
+        fs::remove_file(trusted.join("src/lib.rs")).unwrap();
+        assert_eq!(resolve(&roots), (false, true));
+        w.write(".cargo/config.toml", "[net]");
+        assert_eq!(resolve(&roots), (true, false));
+        w.write("app/src/lib.rs", "");
+        assert_eq!(resolve(&[]), (true, true), "changing roots requires full validation");
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn external_same_len_same_mtime_edit_misses_with_tree_key() {
+        let w = Workspace::new("external-same-stamp");
+        let cache = w.cache(&[]);
+        let trusted = w.root.join("app");
+        let roots = [trusted.to_str().unwrap()];
+        let config = w.root.join(".cargo/config.toml");
+        let probe = w.root.join("external/probe");
+        let dir = probe.parent().unwrap();
+        w.write(".cargo/config.toml", "old");
+        w.write("external/probe", "old");
+        let old = UNIX_EPOCH + Duration::from_secs(60);
+        let stamp = |path: &Path| fs::File::options().write(true).open(path).unwrap().set_modified(old).unwrap();
+        stamp(&config);
+        stamp(&probe);
+        #[cfg(unix)]
+        fs::File::open(dir).unwrap().set_modified(old).unwrap();
+        let calls = Cell::new(0);
+        let resolve = || cache.resolve(&w.sess, w.dir(), "app", "dev", &[], &"external",
+            Some(([3; 32], &roots)), || {
+                calls.set(calls.get() + 1);
+                recording(|r| r.config_file(&config));
+                assert!(is_file(&probe));
+                Ok(read_dir(dir).unwrap().len())
+            }).unwrap();
+        assert_eq!(resolve(), 1);
+        assert_eq!(resolve(), 1);
+        assert_eq!(calls.get(), 1, "unchanged external inputs hit");
+        fs::write(&config, "new").unwrap();
+        stamp(&config);
+        assert_eq!(resolve(), 1);
+        assert_eq!(calls.get(), 2, "a mature config edit invalidates its content witness");
+        fs::write(&probe, [0xff; 3]).unwrap();
+        stamp(&probe);
+        assert_eq!(resolve(), 1);
+        assert_eq!(calls.get(), 3, "an existence-only probe also has a content witness");
+        w.write("external/another", "");
+        #[cfg(unix)]
+        fs::File::open(dir).unwrap().set_modified(old).unwrap();
+        assert_eq!(resolve(), 2, "directory membership is validated even with a mature matching stamp");
     }
 
     #[test]
@@ -841,7 +1005,7 @@ mod tests {
         let version = env!("CARGO_PKG_VERSION");
         let old_key = build_key(slot, crate::SRC_STAMP ^ 1, version);
         let key = build_key(slot, crate::SRC_STAMP, version);
-        let old = CachedResolve { key: old_key, files: Vec::new(), dirs: Vec::new(), env_vars: vars, units: Units::default() };
+        let old = CachedResolve { key: old_key, tree_key: None, trusted_roots: Vec::new(), files: Vec::new(), dirs: Vec::new(), env_vars: vars, units: Units::default() };
         let guards = Guards { started: timestamp(SystemTime::now()).unwrap(), recent_files: Vec::new() };
         write_atomic(&path, &encode(&old, &guards)).unwrap();
 
@@ -861,7 +1025,7 @@ mod tests {
         let cache = w.cache(&[]);
         let graph = w.graph(&cache, &[]);
         let readonly = w.cache(&[("RELAX_CACHE", "readonly")]);
-        let lookup = || readonly.resolve(&w.sess, w.dir(), "app", "dev", &[], &("units", true, &[] as &[Unify]),
+        let lookup = || readonly.resolve(&w.sess, w.dir(), "app", "dev", &[], &("units", true, &[] as &[Unify]), None,
             || Ok(Units::default())).unwrap();
         assert_ne!(graph, Units::default());
         assert_eq!(lookup(), graph, "a private entry is a hit");
@@ -894,7 +1058,7 @@ mod tests {
         assert_eq!(w.graph(&on, &[]), first);
         let file = fs::read_dir(&on.dir).unwrap().next().unwrap().unwrap().path();
         let bytes = fs::read(&file).unwrap();
-        let result = off.resolve(&w.sess, w.dir(), "app", "dev", &[], &("units", true, &[] as &[Unify]), || Ok(Units::default())).unwrap();
+        let result = off.resolve(&w.sess, w.dir(), "app", "dev", &[], &("units", true, &[] as &[Unify]), None, || Ok(Units::default())).unwrap();
         assert_eq!(result, Units::default(), "off bypasses a valid warm entry");
         assert_eq!(fs::read(file).unwrap(), bytes, "off leaves the existing entry untouched");
     }

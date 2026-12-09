@@ -108,7 +108,7 @@ impl Unit {
     /// The output section static `d` is placed in (`None` with it), or foreign static `d` bounds
     /// (`Some(end)`). A wasm32 program has none: its link sections are custom sections, not memory.
     pub(crate) fn section_place(&self, d: DefId) -> Option<(String, Option<bool>)> {
-        if self.prog.ptr_bytes == 4 {
+        if self.prog.ptr_bytes == 4 || self.aot_target {
             return None;
         }
         let def = self.prog.def(d);
@@ -447,7 +447,7 @@ pub(crate) unsafe fn constructor_paths(up: *mut Unit, root: u32) -> Result<Vec<S
 /// The constructors of the program crate `root` links (its dependency closure, proc-macro crates
 /// not), in the order the platform's start code calls them: (static, fn address). Err: the tables
 /// it has that the JIT does not run, each named.
-fn constructors(u: &mut Unit, root: u32) -> Result<Vec<(DefId, u64)>, String> {
+pub(crate) fn constructors(u: &mut Unit, root: u32) -> Result<Vec<(DefId, u64)>, String> {
     if u.prog.ptr_bytes == 4 {
         return Ok(Vec::new());
     }

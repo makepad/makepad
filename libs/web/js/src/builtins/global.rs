@@ -1,10 +1,11 @@
+#![forbid(unsafe_code)]
 //! Global values and functions (ECMA-262 §19) and the `console` hook.
 
 use super::{arg, constant, methods};
 use crate::atom::Atom;
 use crate::error::{ErrorKind, JsResult};
 use crate::object::{ObjectKind, PropFlags};
-use crate::value::{is_js_whitespace, number_to_string, JsValue};
+use crate::value::{is_js_whitespace, number_to_string, JsValue, ObjId};
 use crate::vm::{JsContext, Vm};
 
 pub(super) fn install(vm: &mut Vm) {
@@ -41,13 +42,37 @@ pub(super) fn install(vm: &mut Vm) {
     );
     let key = vm.atoms.intern("console");
     vm.define_value(global, key, JsValue::from_obj(console), PropFlags::HIDDEN);
+    // %AbstractModuleSource% (TC39 source-phase-imports §28.1)
+    let ams_proto = vm.new_object();
+    let ams_ctor = vm.new_native_fn(
+        "AbstractModuleSource",
+        0,
+        |cx, _, _| Err(cx.vm.type_error("AbstractModuleSource cannot be constructed")),
+        true,
+    );
+    vm.define_value(ams_ctor, Atom::PROTOTYPE, JsValue::from_obj(ams_proto), PropFlags::NONE);
+    vm.define_value(ams_proto, Atom::CONSTRUCTOR, JsValue::from_obj(ams_ctor), PropFlags::HIDDEN);
+    super::getter(vm, ams_proto, Atom::SYM_TO_STRING_TAG, "get [Symbol.toStringTag]", |cx, this, _| {
+        if let Some(o) = this.as_obj() {
+            if let ObjectKind::ModuleSource(tag) = cx.vm.heap.obj(o).kind {
+                return Ok(JsValue::from_str_id(tag));
+            }
+        }
+        Ok(JsValue::UNDEFINED)
+    });
+    vm.realm.abstract_module_source_ctor = ams_ctor;
+    vm.realm.abstract_module_source_proto = ams_proto;
 }
 
 fn indirect_eval(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let value = arg(args, 0);
-    let Some(s) = value.as_str_id() else { return Ok(value) };
-    let source = cx.vm.heap.str(s).clone();
-    let func = cx.compile_eval(&source, false, false, crate::compiler::CompileMode::IndirectEval)?;
+    let source = match cx.vm.compile_strings_hook {
+        Some(hook) => hook(cx, value, "eval", true)?,
+        None => value.as_str_id(),
+    };
+    let Some(s) = source else { return Ok(value) };
+    let active_module = cx.vm.frames.last().and_then(|f| cx.vm.heap.func(f.func).module_id());
+    let func = cx.compile_eval_id(s, false, false, crate::compiler::CompileMode::IndirectEval(active_module))?;
     let closure = cx.closure_object(func, Vec::new(), None);
     cx.call(closure, JsValue::from_obj(cx.vm.global), &[])
 }
@@ -147,7 +172,11 @@ const URI_UNRESERVED: &str = "-_.!~*'()";
 const URI_RESERVED: &str = ";/?:@&=+$,#";
 
 fn encode(cx: &mut JsContext<'_>, v: JsValue, keep: &str) -> JsResult<JsValue> {
-    let text = cx.to_string(v)?;
+    let id = cx.to_str_id(v)?;
+    if cx.vm.heap.is_ill_formed(id) {
+        return Err(cx.vm.throw_error(ErrorKind::UriError, "URI malformed"));
+    }
+    let text = cx.vm.str_of(id);
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if c.is_ascii_alphanumeric() || keep.contains(c) {
@@ -171,7 +200,11 @@ fn encode_uri(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsRes
 }
 
 fn decode(cx: &mut JsContext<'_>, v: JsValue, keep_escaped: &str) -> JsResult<JsValue> {
-    let text = cx.to_string(v)?;
+    let id = cx.to_str_id(v)?;
+    if let Some(units) = cx.vm.heap.ill_formed.get(&id.0).cloned() {
+        return decode_utf16(cx, &units, keep_escaped);
+    }
+    let text = cx.vm.str_of(id);
     let b = text.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -202,6 +235,45 @@ fn decode(cx: &mut JsContext<'_>, v: JsValue, keep_escaped: &str) -> JsResult<Js
     }
 }
 
+fn decode_utf16(cx: &mut JsContext<'_>, units: &[u16], keep_escaped: &str) -> JsResult<JsValue> {
+    let hex = |at: usize| -> Option<u8> {
+        let hi = char::from_u32(*units.get(at)? as u32)?.to_digit(16)?;
+        let lo = char::from_u32(*units.get(at + 1)? as u32)?.to_digit(16)?;
+        Some((hi * 16 + lo) as u8)
+    };
+    let mut out: Vec<u16> = Vec::with_capacity(units.len());
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < units.len() {
+        if units[i] != b'%' as u16 {
+            if !bytes.is_empty() {
+                let s = std::str::from_utf8(&bytes)
+                    .map_err(|_| cx.vm.throw_error(ErrorKind::UriError, "URI malformed"))?;
+                out.extend(s.encode_utf16());
+                bytes.clear();
+            }
+            out.push(units[i]);
+            i += 1;
+            continue;
+        }
+        let Some(byte) = hex(i + 1) else {
+            return Err(cx.vm.throw_error(ErrorKind::UriError, "URI malformed"));
+        };
+        if byte < 0x80 && keep_escaped.contains(byte as char) {
+            bytes.extend_from_slice(&[b'%', units[i + 1] as u8, units[i + 2] as u8]);
+        } else {
+            bytes.push(byte);
+        }
+        i += 3;
+    }
+    if !bytes.is_empty() {
+        let s = std::str::from_utf8(&bytes)
+            .map_err(|_| cx.vm.throw_error(ErrorKind::UriError, "URI malformed"))?;
+        out.extend(s.encode_utf16());
+    }
+    Ok(cx.vm.new_string_utf16(&out))
+}
+
 fn decode_uri_component(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     decode(cx, arg(args, 0), "")
 }
@@ -212,9 +284,10 @@ fn decode_uri(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsRes
 
 /// Annex B `escape` (§B.2.1.1), over UTF-16 code units.
 fn escape(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let text = cx.to_string(arg(args, 0))?;
-    let mut out = String::with_capacity(text.len());
-    for u in text.encode_utf16() {
+    let id = cx.to_str_id(arg(args, 0))?;
+    let units = cx.vm.js_str(id).to_utf16().into_owned();
+    let mut out = String::with_capacity(units.len());
+    for u in units {
         match char::from_u32(u as u32) {
             Some(c) if c.is_ascii_alphanumeric() || "@*_+-./".contains(c) => out.push(c),
             _ if u < 256 => out.push_str(&format!("%{u:02X}")),
@@ -226,8 +299,8 @@ fn escape(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<
 
 /// Annex B `unescape` (§B.2.1.2): `%uXXXX` and `%XX` with exact hex digits.
 fn unescape(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let text = cx.to_string(arg(args, 0))?;
-    let units: Vec<u16> = text.encode_utf16().collect();
+    let id = cx.to_str_id(arg(args, 0))?;
+    let units = cx.vm.js_str(id).to_utf16().into_owned();
     let hex = |at: usize, n: usize| -> Option<u16> {
         let digits = units.get(at..at + n)?;
         digits.iter().try_fold(0u16, |acc, &d| Some(acc * 16 + char::from_u32(d as u32)?.to_digit(16)? as u16))
@@ -252,7 +325,7 @@ fn unescape(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResul
         out.push(u);
         i += 1;
     }
-    Ok(cx.vm.new_string(&String::from_utf16_lossy(&out)))
+    Ok(cx.vm.new_string_utf16(&out))
 }
 
 /// A short, side-effect-free rendering of a value for `console`.
@@ -276,7 +349,7 @@ fn inspect(cx: &mut JsContext<'_>, v: JsValue, depth: usize) -> String {
         _ => None,
     };
     match &cx.vm.heap.obj(o).kind {
-        ObjectKind::Proxy { target, .. } => return if target.is_some() { "[Proxy]" } else { "[Revoked Proxy]" }.into(),
+        ObjectKind::Proxy { target, .. } => return if *target != ObjId::NONE { "[Proxy]" } else { "[Revoked Proxy]" }.into(),
         _ if cx.vm.is_callable(v) => {
             let name = data(cx, Atom::NAME).and_then(|n| n.as_str_id()).map(|s| cx.vm.str_of(s).to_string());
             return format!("[Function: {}]", name.filter(|n| !n.is_empty()).unwrap_or_else(|| "(anonymous)".into()));

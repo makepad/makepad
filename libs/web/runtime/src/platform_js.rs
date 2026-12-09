@@ -1,22 +1,21 @@
+#![forbid(unsafe_code)]
 //! Structured serialization within a realm, the web collection iterator
 //! bindings, and the browser's identity and form surface: `navigator`,
-//! `screen`, window and document properties, form submission from script,
-//! `element.click()` and `Intl.DateTimeFormat`.
+//! `screen`, window and document properties, form submission from script and
+//! `element.click()` (`navigator` itself and `Intl` are in `navigator_js`).
 //!
 //! Cost: the identity values are read on access; `document.forms`, the
 //! `getElementsBy*` lookups and `form.elements` walk the document once per call.
 use crate::blob_js;
-use crate::dom_adapter::{is_disabled, is_link};
+use crate::dom_adapter::is_disabled;
 use crate::events_js::{dispatch, LiveEvent};
-use crate::fetch_worker::BeaconJob;
-use crate::interaction::{fire_submit_event, form_owner, is_submit_button, labelled_control, pick_radio, reset_form_node, set_checked};
-use crate::js_host::{accessor, arg, field, method, own, prop, with_host, HostAction, HostClass, WebHost};
+use crate::interaction::{fire_submit_event, form_owner, is_submit_button, reset_form_node};
+use crate::js_host::{accessor, arg, field, method, own, prop, with_host, HostClass, WebHost};
 use crate::page::PendingFormSubmit;
-use crate::tree_build::input_type;
 use makepad_web_dom::{Namespace, NodeId};
-use makepad_web_net::{is_potentially_trustworthy, RequestMode, Url};
+use makepad_web_net::{is_potentially_trustworthy, Url};
 use makepad_js::error::JsResult;
-use makepad_js::object::{ObjectKind, PropFlags};
+use makepad_js::object::{ObjectClass, PropFlags};
 use makepad_js::vm::Vm;
 use makepad_js::{Atom, GcTracer, JsContext, JsException, JsValue, ObjId};
 use std::collections::{BTreeMap, HashMap};
@@ -28,13 +27,15 @@ pub(crate) enum PairKind {
     Values,
 }
 pub(crate) struct PairIteratorState {
+    target: Option<(ObjId, HostClass)>,
     pairs: Vec<(String, JsValue)>,
     index: usize,
     kind: PairKind,
 }
 impl PairIteratorState {
     pub fn trace(&self, tr: &mut GcTracer) {
-        for (_, v) in &self.pairs[self.index..] {
+        if let Some((o, _)) = self.target { tr.mark_obj(o); }
+        for (_, v) in self.pairs.get(self.index..).unwrap_or(&[]) {
             tr.mark_value(*v);
         }
     }
@@ -48,18 +49,28 @@ fn pairs(vm: &mut Vm, h: &mut WebHost, t: JsValue, class: HostClass) -> JsResult
             Ok(h.host_params[&id].0.iter().map(|(k, v)| (k.clone(), vm.new_string(v))).collect())
         }
         HostClass::Headers => {
-            let mut merged = BTreeMap::<String, String>::new();
+            let mut merged = BTreeMap::<String, Vec<String>>::new();
             for (k, v) in &h.host_headers[&id].list {
                 vm.tick()?;
-                merged
-                    .entry(k.clone())
-                    .and_modify(|s| {
-                        s.push_str(", ");
-                        s.push_str(v);
-                    })
-                    .or_insert_with(|| v.clone());
+                if k == "set-cookie" {
+                    merged.entry(k.clone()).or_default().push(v.clone());
+                } else {
+                    let entry = merged.entry(k.clone()).or_default();
+                    if let Some(first) = entry.first_mut() {
+                        first.push_str(", ");
+                        first.push_str(v);
+                    } else {
+                        entry.push(v.clone());
+                    }
+                }
             }
-            Ok(merged.into_iter().map(|(k, v)| (k, vm.new_string(&v))).collect())
+            let mut out = Vec::new();
+            for (k, vals) in merged {
+                for v in vals {
+                    out.push((k.clone(), vm.new_string(&v)));
+                }
+            }
+            Ok(out)
         }
         HostClass::FormData => blob_js::pair_values(vm, h, t),
         _ => unreachable!(),
@@ -72,13 +83,15 @@ pub(crate) fn new_pair_iterator(
     kind: PairKind,
 ) -> JsValue {
     let id = h.fresh_id();
-    h.host_iters.insert(id, PairIteratorState { pairs, index: 0, kind });
+    h.host_iters.insert(id, PairIteratorState { target: None, pairs, index: 0, kind });
     h.alloc(vm, HostClass::PairIterator, id, vec![])
 }
 fn iterator(cx: &mut JsContext, t: JsValue, class: HostClass, kind: PairKind) -> JsResult<JsValue> {
     with_host(cx, |vm, h| {
-        let pairs = pairs(vm, h, t, class)?;
-        Ok(new_pair_iterator(vm, h, pairs, kind))
+        let _ = h.receiver_id(vm, t, class)?;
+        let id = h.fresh_id();
+        h.host_iters.insert(id, PairIteratorState { target: Some((t.as_obj().unwrap(), class)), pairs: Vec::new(), index: 0, kind });
+        Ok(h.alloc(vm, HostClass::PairIterator, id, vec![]))
     })
 }
 fn for_each(cx: &mut JsContext, t: JsValue, a: &[JsValue], class: HostClass) -> JsResult<JsValue> {
@@ -97,29 +110,39 @@ fn for_each(cx: &mut JsContext, t: JsValue, a: &[JsValue], class: HostClass) -> 
     }
     Ok(JsValue::UNDEFINED)
 }
-pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
+pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     method(vm, vm.global, "structuredClone", 1, |cx, _, a| {
         if a.is_empty() {
             return Err(cx.vm.type_error("Expected a value"));
         }
         let options = arg(a, 1);
         let transfer = if options.is_nullish() { JsValue::UNDEFINED } else { prop(cx, options, "transfer")? };
-        structured_clone_value(cx, a[0], transfer)
+        if transfer.is_undefined() { return structured_clone_value(cx, a[0], transfer); }
+        let (copy, ports) = crate::structured_wire::clone_with_ports(cx, a[0], transfer)?;
+        with_host(cx, |_, h| { crate::messaging_js::take_ports(h, &ports); Ok(copy) })
     });
-    method(vm, h.protos["PairIterator"], "next", 0, |cx, t, _| {
+    let next_fn = vm.new_native_fn("next", 0, |cx, t, _| {
         with_host(cx, |vm, h| {
             let id = h.receiver_id(vm, t, HostClass::PairIterator)?;
-            let iter = h.host_iters.get_mut(&id).unwrap();
-            let item = iter.pairs.get(iter.index);
+            let (target, idx, kind) = {
+                let iter = &h.host_iters[&id];
+                (iter.target, iter.index, iter.kind)
+            };
+            let item = if let Some((obj, class)) = target {
+                let live = pairs(vm, h, JsValue::from_obj(obj), class)?;
+                live.into_iter().nth(idx)
+            } else {
+                h.host_iters[&id].pairs.get(idx).cloned()
+            };
             let done = item.is_none();
             let value = if let Some((key, value)) = item {
-                iter.index += 1;
-                match iter.kind {
-                    PairKind::Values => *value,
-                    PairKind::Keys => vm.new_string(key),
+                h.host_iters.get_mut(&id).unwrap().index += 1;
+                match kind {
+                    PairKind::Values => value,
+                    PairKind::Keys => vm.new_string(&key),
                     PairKind::Entries => {
-                        let key = vm.new_string(key);
-                        JsValue::from_obj(vm.new_array(vec![key, *value]))
+                        let key = vm.new_string(&key);
+                        JsValue::from_obj(vm.new_array(vec![key, value]))
                     }
                 }
             } else {
@@ -130,14 +153,22 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
             field(vm, result, "done", JsValue::from_bool(done));
             Ok(JsValue::from_obj(result))
         })
-    });
+    }, false);
+    let next_atom = vm.atoms.intern("next");
+    vm.define_value(h.protos["PairIterator"], next_atom, JsValue::from_obj(next_fn), PropFlags::DEFAULT);
     macro_rules! collection {
         ($name:literal,$class:ident) => {{
             let p = h.protos[$name];
-            method(vm, p, "entries", 0, |cx, t, _| iterator(cx, t, HostClass::$class, PairKind::Entries));
-            method(vm, p, "keys", 0, |cx, t, _| iterator(cx, t, HostClass::$class, PairKind::Keys));
-            method(vm, p, "values", 0, |cx, t, _| iterator(cx, t, HostClass::$class, PairKind::Values));
-            method(vm, p, "forEach", 1, |cx, t, a| for_each(cx, t, a, HostClass::$class));
+            for (mname, len, cb) in [
+                ("entries", 0u16, (|cx, t, _| iterator(cx, t, HostClass::$class, PairKind::Entries)) as makepad_js::NativeCallback),
+                ("keys", 0, |cx, t, _| iterator(cx, t, HostClass::$class, PairKind::Keys)),
+                ("values", 0, |cx, t, _| iterator(cx, t, HostClass::$class, PairKind::Values)),
+                ("forEach", 1, |cx, t, a| for_each(cx, t, a, HostClass::$class)),
+            ] {
+                let f = vm.new_native_fn(mname, len, cb, false);
+                let k = vm.atoms.intern(mname);
+                vm.define_value(p, k, JsValue::from_obj(f), PropFlags::DEFAULT);
+            }
             let entries = own(vm, p, "entries");
             vm.define_value(p, Atom::SYM_ITERATOR, entries, PropFlags::HIDDEN);
         }};
@@ -145,15 +176,16 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
     collection!("URLSearchParams", UrlSearchParams);
     collection!("Headers", Headers);
     collection!("FormData", FormData);
-    install_navigator(vm, h);
+    crate::navigator_js::install(vm, h);
     install_window_and_document(vm, h);
     install_forms(vm, h);
-    install_intl(vm);
 }
 
 /// An interface object whose constructor throws, as `Navigator` and `Screen` are.
-fn interface(vm: &mut Vm, name: &str) -> ObjId {
+pub(crate) fn interface(vm: &mut Vm, name: &str) -> ObjId {
     let proto = vm.new_object();
+    let tag = vm.new_string(name);
+    vm.define_value(proto, Atom::SYM_TO_STRING_TAG, tag, PropFlags(PropFlags::CONFIGURABLE));
     let ctor = vm.new_native_fn(name, 0, |cx, _, _| Err(cx.vm.type_error("Illegal constructor")), true);
     vm.define_value(ctor, Atom::PROTOTYPE, JsValue::from_obj(proto), PropFlags::NONE);
     let key = vm.atoms.intern("constructor");
@@ -163,73 +195,14 @@ fn interface(vm: &mut Vm, name: &str) -> ObjId {
     proto
 }
 
-fn strings(vm: &mut Vm, obj: ObjId, pairs: &[(&str, &str)]) {
+pub(crate) fn strings(vm: &mut Vm, obj: ObjId, pairs: &[(&str, &str)]) {
     for &(key, value) in pairs {
         let value = vm.new_string(value);
         field(vm, obj, key, value);
     }
 }
 
-/// The language tags of an `Accept-Language` value, best first.
-fn languages(accept_language: &str) -> Vec<&str> {
-    accept_language.split(',').filter_map(|t| t.split(';').next()).map(str::trim).filter(|t| !t.is_empty()).collect()
-}
-
-fn install_navigator(vm: &mut Vm, h: &WebHost) {
-    let proto = interface(vm, "Navigator");
-    let ua = &h.config.user_agent;
-    let langs = languages(&h.config.accept_language);
-    strings(vm, proto, &[
-        ("userAgent", ua.as_str()), ("appVersion", ua.strip_prefix("Mozilla/").unwrap_or(ua)),
-        ("vendor", "Apple Computer, Inc."), ("vendorSub", ""), ("platform", "MacIntel"), ("appName", "Netscape"),
-        ("appCodeName", "Mozilla"), ("product", "Gecko"), ("productSub", "20030107"),
-        ("language", langs.first().copied().unwrap_or("en-US")),
-    ]);
-    let tags = langs.iter().map(|l| vm.new_string(l)).collect();
-    let tags = vm.new_array(tags);
-    field(vm, proto, "languages", JsValue::from_obj(tags));
-    for (key, on) in [("cookieEnabled", true), ("onLine", true), ("webdriver", false), ("pdfViewerEnabled", true)] {
-        field(vm, proto, key, JsValue::from_bool(on));
-    }
-    field(vm, proto, "maxTouchPoints", JsValue::number(0.));
-    field(vm, proto, "hardwareConcurrency", JsValue::number(8.));
-    for key in ["plugins", "mimeTypes"] {
-        let empty = vm.new_array(vec![]);
-        field(vm, proto, key, JsValue::from_obj(empty));
-    }
-    method(vm, proto, "javaEnabled", 0, |_, _, _| Ok(JsValue::FALSE));
-    method(vm, proto, "sendBeacon", 1, send_beacon);
-    let navigator = vm.alloc_object(Some(proto), ObjectKind::Ordinary);
-    field(vm, vm.global, "navigator", JsValue::from_obj(navigator));
-}
-
-/// `navigator.sendBeacon`: queues a POST that outlives the document; false
-/// for a URL that is not http(s) or a body over 64 KiB.
-fn send_beacon(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    if a.is_empty() { return Err(cx.vm.type_error("sendBeacon: 1 argument required")); }
-    let text = cx.to_string(arg(a, 0))?;
-    let mut headers = Vec::new();
-    let (body, _) = blob_js::body_from_js(cx, arg(a, 1), &mut headers)?;
-    with_host(cx, |vm, h| {
-        let url = Url::parse_with_base(&text, &h.page.base).map_err(|_| vm.type_error("Invalid URL"))?;
-        if !matches!(url.scheme(), "http" | "https") || body.len() > 65_536 {
-            return Ok(JsValue::FALSE);
-        }
-        let essence = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-            .map(|(_, v)| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase());
-        let safelisted = essence.as_deref().is_none_or(|e| {
-            matches!(e, "text/plain" | "application/x-www-form-urlencoded" | "multipart/form-data")
-        });
-        let job = BeaconJob {
-            url, origin: h.page.origin.clone(), referrer: Some(h.page.url.clone()),
-            referrer_policy: h.page.referrer_policy, headers, body,
-            mode: if safelisted { RequestMode::NoCors } else { RequestMode::Cors },
-        };
-        Ok(JsValue::from_bool(h.worker.submit_beacon(job)))
-    })
-}
-
-fn install_window_and_document(vm: &mut Vm, h: &WebHost) {
+fn install_window_and_document(vm: &mut Vm, h: &mut WebHost) {
     let screen = interface(vm, "Screen");
     macro_rules! live {
         ($obj:expr, $($key:literal),*) => { $(accessor(vm, $obj, $key, Some(|cx, _, _| metric(cx, $key)), None);)* };
@@ -238,50 +211,99 @@ fn install_window_and_document(vm: &mut Vm, h: &WebHost) {
     for (key, value) in [("availLeft", 0.), ("availTop", 25.), ("colorDepth", 24.), ("pixelDepth", 24.)] {
         field(vm, screen, key, JsValue::number(value));
     }
-    let orientation = vm.new_object();
-    strings(vm, orientation, &[("type", "landscape-primary")]);
-    field(vm, orientation, "angle", JsValue::number(0.));
-    field(vm, screen, "orientation", JsValue::from_obj(orientation));
-    let screen = vm.alloc_object(Some(screen), ObjectKind::Ordinary);
+    let orientation = interface(vm, "ScreenOrientation");
+    vm.set_object_proto(orientation, Some(h.protos["EventTarget"]));
+    let ctor = own(vm, orientation, "constructor").as_obj().unwrap();
+    let base = own(vm, h.protos["EventTarget"], "constructor").as_obj();
+    vm.set_object_proto(ctor, base);
+    accessor(vm, orientation, "type", Some(|cx, _, _| Ok(cx.vm.new_string("landscape-primary"))), None);
+    accessor(vm, orientation, "angle", Some(|_, _, _| Ok(JsValue::number(0.))), None);
+    accessor(vm, orientation, "onchange", Some(|_, _, _| Ok(JsValue::NULL)), Some(|_, _, _| Ok(JsValue::UNDEFINED)));
+    method(vm, orientation, "unlock", 0, |_, _, _| Ok(JsValue::UNDEFINED));
+    method(vm, orientation, "lock", 1, |cx, _, _| {
+        let cap = crate::fetch_js::Capability::new(cx)?;
+        let error = with_host(cx, |vm, h| Err(h.dom_exception(vm, "NotSupportedError", "Orientation lock is unavailable")));
+        cap.settle(cx, error)
+    });
+    let id = h.fresh_id();
+    h.host_event_targets.insert(id, Vec::new());
+    h.screen_orientation = h.alloc_with_proto(vm, HostClass::EventTargetObj, orientation, id, vec![]).as_obj();
+    accessor(vm, screen, "orientation", Some(|cx, _, _| with_host(cx, |_, h| {
+        Ok(JsValue::from_obj(h.screen_orientation.unwrap()))
+    })), None);
+    let screen = vm.alloc_ordinary(Some(screen));
     field(vm, vm.global, "screen", JsValue::from_obj(screen));
 
     let global = vm.global;
     for key in ["top", "parent", "frames"] {
         field(vm, global, key, JsValue::from_obj(global));
     }
-    for key in ["screenX", "screenY", "screenLeft", "screenTop"] {
-        field(vm, global, key, JsValue::number(0.));
-    }
     let win = h.protos["Window"];
     method(vm, win, "open", 0, crate::session::navigation::window_open);
-    live!(win, "outerWidth", "outerHeight", "pageXOffset", "pageYOffset");
+    method(vm, win, "postMessage", 2, post_message);
+    accessor(vm, win, "name", Some(|cx, t, _| with_host(cx, |vm, h| {
+        let name = match window_name_frame(vm, h, t)? {
+            Some(f) => h.frames.by_iframe.get(&f).map_or("", |st| st.name.as_str()),
+            None => h.frames.root_window_name.as_str(),
+        };
+        Ok(vm.new_string(name))
+    })), Some(|cx, t, a| {
+        let value = cx.to_string(arg(a, 0))?.to_string();
+        with_host(cx, |vm, h| {
+            match window_name_frame(vm, h, t)? {
+                Some(f) => if let Some(st) = h.frames.by_iframe.get_mut(&f) { st.name = value; },
+                None => h.frames.root_window_name = value,
+            }
+            Ok(JsValue::UNDEFINED)
+        })
+    }));
+    live!(win, "screenX", "screenLeft", "screenY", "screenTop", "outerWidth", "outerHeight", "pageXOffset", "pageYOffset");
     let origin = h.page.origin.to_string();
     strings(vm, global, &[("origin", origin.as_str())]);
     let secure = is_potentially_trustworthy(&h.page.url) || h.page.is_file;
     field(vm, global, "isSecureContext", JsValue::from_bool(secure));
 
     let doc = h.protos["Document"];
-    strings(vm, doc, &[("visibilityState", "visible")]);
+    accessor(vm, doc, "visibilityState", Some(|cx, _, _| with_host(cx, |vm, h| {
+        Ok(vm.new_string(if h.media_playback.yt.page_visible { "visible" } else { "hidden" }))
+    })), None);
     accessor(vm, doc, "compatMode", Some(|cx, t, _| with_host(cx, |vm, h| {
         let doc = h.node(vm, t, HostClass::Node)?;
         let quirks = h.page.dom.quirks_mode(doc) == makepad_web_dom::QuirksMode::Quirks;
         Ok(vm.new_string(if quirks { "BackCompat" } else { "CSS1Compat" }))
     })), None);
-    field(vm, doc, "hidden", JsValue::FALSE);
+    accessor(vm, doc, "hidden", Some(|cx, _, _| with_host(cx, |_, h| {
+        Ok(JsValue::from_bool(!h.media_playback.yt.page_visible))
+    })), None);
     method(vm, doc, "hasFocus", 0, |_, _, _| Ok(JsValue::TRUE));
-    accessor(vm, doc, "referrer", Some(|cx, _, _| with_host(cx, |vm, h| Ok(vm.new_string(h.page.referrer.as_deref().unwrap_or(""))))), None);
+    accessor(vm, doc, "referrer", Some(|cx, t, _| with_host(cx, |vm, h| {
+        let doc = h.document_receiver(vm, t)?;
+        let value = if doc == h.page.doc { h.page.referrer.as_deref() } else {
+            h.frames.frame_of_doc(doc).and_then(|f| h.frames.by_iframe.get(&f)?.referrer.as_deref())
+        };
+        Ok(vm.new_string(value.unwrap_or("")))
+    })), None);
     for key in ["characterSet", "charset", "inputEncoding"] {
-        accessor(vm, doc, key, Some(|cx, t, _| with_host(cx, |vm, h| { let n=h.document_receiver(vm,t)?;Ok(vm.new_string(if n==h.page.doc {h.page.charset_name} else {"UTF-8"})) })), None);
+        accessor(vm, doc, key, Some(|cx, t, _| with_host(cx, |vm, h| {
+            let n = h.document_receiver(vm, t)?;
+            let name = if n == h.page.doc { h.page.charset_name } else { h.frames.doc_charset(n).unwrap_or("UTF-8") };
+            Ok(vm.new_string(name))
+        })), None);
     }
-    accessor(vm, doc, "domain", Some(|cx, _, _| with_host(cx, |vm, h| {
-        let host = h.page.url.host().map(ToString::to_string).unwrap_or_default();
+    accessor(vm, doc, "domain", Some(|cx, t, _| with_host(cx, |vm, h| {
+        let doc = h.document_receiver(vm, t)?;
+        let host = h.document_url(doc).host().map(ToString::to_string).unwrap_or_default();
         Ok(vm.new_string(&host))
     })), None);
-    accessor(vm, doc, "location", Some(|cx, t, _| with_host(cx, |vm, h| {let n=h.document_receiver(vm,t)?; Ok(if n==h.page.doc {h.location.map_or(JsValue::NULL, JsValue::from_obj)}else{JsValue::NULL})})),
+    accessor(vm, doc, "location", Some(|cx, t, _| with_host(cx, |vm, h| {
+        let n = h.document_receiver(vm, t)?;
+        let loc = if n == h.page.doc { h.location } else { h.frames.doc_location(n) };
+        Ok(loc.map_or(JsValue::NULL, JsValue::from_obj))
+    })),
         Some(|cx, t, a| {
             let (location, assign) = with_host(cx, |vm, h| {
                 let doc=h.document_receiver(vm,t)?;
-                Ok((h.location.filter(|_|doc==h.page.doc), own(vm, h.protos["Location"], "assign")))
+                Ok((if doc == h.page.doc { h.location } else { h.frames.doc_location(doc) }, own(vm, h.protos["Location"], "assign")))
             })?;
             let Some(location) = location else { return Ok(JsValue::UNDEFINED) };
             cx.call(assign, JsValue::from_obj(location), &[arg(a, 0)])?;
@@ -290,9 +312,79 @@ fn install_window_and_document(vm: &mut Vm, h: &WebHost) {
     accessor(vm, doc, "forms", Some(|cx, t, _| elements_by(cx, t, Lookup::Forms, "")), None);
     for p in [doc, h.protos["Element"]] {
         method(vm, p, "getElementsByTagName", 1, |cx, t, a| { let s = cx.to_string(arg(a, 0))?; elements_by(cx, t, Lookup::Tag, &s) });
+        method(vm, p, "getElementsByTagNameNS", 2, |cx, t, a| {
+            let ns = if arg(a, 0).is_nullish() { String::new() } else { cx.to_string(a[0])?.to_string() };
+            let local = cx.to_string(arg(a, 1))?.to_string();
+            elements_by_ns(cx, t, &ns, &local)
+        });
         method(vm, p, "getElementsByClassName", 1, |cx, t, a| { let s = cx.to_string(arg(a, 0))?; elements_by(cx, t, Lookup::Class, &s) });
     }
     method(vm, doc, "getElementsByName", 1, |cx, t, a| { let s = cx.to_string(arg(a, 0))?; elements_by(cx, t, Lookup::Name, &s) });
+}
+
+/// The child frame whose Window `t` is (`None` = the top-level Window); any other receiver is illegal.
+fn window_name_frame(vm: &mut Vm, h: &WebHost, t: JsValue) -> JsResult<Option<NodeId>> {
+    if let Some(&f) = t.as_obj().and_then(|o| h.frames.by_window.get(&o)) { return Ok(Some(f)); }
+    if t.is_undefined() || t.as_obj() == Some(h.frames.root_global_or(vm)) { return Ok(None); }
+    Err(vm.type_error("Illegal invocation"))
+}
+
+/// `window.postMessage(message, targetOrigin, transfer)`.
+fn post_message(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    if a.is_empty() { return Err(cx.vm.type_error("postMessage requires at least 1 argument")); }
+    let msg = a[0];
+    let second = arg(a, 1);
+    let (target_origin, transfer) = if second.is_object() {
+        let o = prop(cx, second, "targetOrigin")?;
+        let origin = if o.is_undefined() { "/".to_owned() } else { cx.to_string(o)?.to_string() };
+        let tr = prop(cx, second, "transfer")?;
+        (origin, tr)
+    } else if a.len() >= 2 && !second.is_undefined() {
+        (cx.to_string(second)?.to_string(), arg(a, 2))
+    } else {
+        ("/".to_owned(), arg(a, 2))
+    };
+    let (cloned, ports) = crate::structured_wire::clone_with_ports(cx, msg, transfer)?;
+    let mark = cx.root_mark();
+    cx.root(cloned);
+    let res = with_host(cx, |vm, h| {
+        let root_win = h.frames.root_global_or(vm);
+        let source_win = vm.global;
+        let target_win = match t.as_obj() {
+            Some(o) if o == root_win || h.frames.by_window.contains_key(&o) => o,
+            None if t.is_undefined() => root_win,
+            _ => return Err(vm.type_error("Illegal invocation")),
+        };
+        let target_doc = if target_win == root_win {
+            h.page.doc
+        } else {
+            h.frames.by_iframe[&h.frames.by_window[&target_win]].doc
+        };
+        let source_doc = if source_win == root_win {
+            h.page.doc
+        } else {
+            h.frames.by_window.get(&source_win).and_then(|f| h.frames.by_iframe.get(f)).map_or(h.page.doc, |st| st.doc)
+        };
+        // Origins compare as origins: two opaque (sandboxed) documents never match as "null".
+        let target_o = h.document_origin(target_doc);
+        let source_o = h.document_origin(source_doc);
+        let allowed = if target_origin == "*" {
+            true
+        } else if target_origin == "/" {
+            target_doc == source_doc || target_o.same_origin(&source_o)
+        } else if let Ok(parsed) = Url::parse(&target_origin) {
+            parsed.origin().same_origin(&target_o)
+        } else {
+            return Err(h.dom_exception(vm, "SyntaxError", "Invalid targetOrigin"));
+        };
+        if !allowed { return Ok(JsValue::UNDEFINED); }
+        let origin_str = vm.new_string(&source_o.to_string());
+        let now = h.clock.now();
+        h.timers.schedule_post_message(now, target_win, cloned, origin_str, source_win, ports);
+        Ok(JsValue::UNDEFINED)
+    });
+    cx.root_reset(mark);
+    res
 }
 
 fn metric(cx: &mut JsContext, key: &str) -> JsResult<JsValue> {
@@ -301,8 +393,8 @@ fn metric(cx: &mut JsContext, key: &str) -> JsResult<JsValue> {
         let (width, height) = (vw.max(1440.), vh.max(900.));
         let scroll = h.paint_tree.viewport_scroll;
         Ok(JsValue::number(match key {
-            "width" | "availWidth" => width, "height" => height, "availHeight" => (height - 25.).max(vh),
-            "outerWidth" => vw, "outerHeight" => vh, "pageXOffset" => f64::from(scroll.x), _ => f64::from(scroll.y),
+            "width" | "availWidth" => width, "height" => height, "availHeight" => (height - 95.).max(vh),
+            "outerWidth" => vw, "outerHeight" => vh + 88., "screenX" | "screenLeft" => 24., "screenY" | "screenTop" => 25., "pageXOffset" => f64::from(scroll.x), _ => f64::from(scroll.y),
         }))
     })
 }
@@ -314,44 +406,28 @@ enum Lookup { Forms, Tag, Class, Name, Elements }
 fn elements_by(cx: &mut JsContext, t: JsValue, lookup: Lookup, query: &str) -> JsResult<JsValue> {
     with_host(cx, |vm, h| {
         let root = h.node(vm, t, HostClass::Node)?;
-        let (dom, doc) = (&h.page.dom, h.page.doc);
-        let html = !h.documents.xml.contains(&h.owner_document(root));
-        let lower = query.to_ascii_lowercase();
-        let classes: Vec<&str> = query.split_ascii_whitespace().collect();
-        let (scope, form) = if lookup == Lookup::Elements { (crate::js_host::arena_root(dom, root), Some(root)) } else { (root, None) };
-        let nodes: Vec<NodeId> = dom.descendants(scope).filter(|&n| n != scope).filter(|&n| {
-            let Some(e) = dom.element_data(n) else { return false };
-            match lookup {
-                Lookup::Forms => e.is_html("form"),
-                Lookup::Tag => {
-                    let needle = if html && e.ns==Namespace::Html {lower.as_str()}else{query};
-                    query=="*" || match h.documents.names.get(&n).and_then(|(_,p)|p.as_deref()) {
-                        Some(prefix) => needle.strip_prefix(prefix).and_then(|s|s.strip_prefix(':'))==Some(e.tag.as_str()),
-                        None => e.tag==needle,
-                    }
-                },
-                Lookup::Class => !classes.is_empty() && e.attr("class").is_some_and(|c| {
-                    let own: Vec<&str> = c.split_ascii_whitespace().collect();
-                    classes.iter().all(|k| own.contains(k))
-                }),
-                Lookup::Name => e.attr("name") == Some(query),
-                Lookup::Elements => is_listed(e) && !(e.is_html("input") && input_type(e) == "image")
-                    && form_owner(dom, doc, n) == form,
-            }
-        }).collect();
-        let names: Vec<Vec<String>> = nodes.iter().map(|&n| ["id", "name"].iter()
-            .filter_map(|k| dom.get_attr(n, k).filter(|v| !v.is_empty()).map(str::to_owned)).collect()).collect();
-        let items: Vec<JsValue> = nodes.into_iter().map(|n| h.wrap_node(vm, n)).collect();
-        let list = vm.new_array(items.clone());
-        if lookup == Lookup::Elements {
-            // `form.elements.q`: the first control with that id or name.
-            for (keys, item) in names.into_iter().zip(items) {
-                for name in keys.into_iter().filter(|n| n.parse::<u32>().is_err() && n != "length") {
-                    if own(vm, list, &name).is_undefined() { field(vm, list, &name, item); }
-                }
-            }
-        }
-        Ok(JsValue::from_obj(list))
+        use crate::collections_js::{wrap_collection, LiveCollection, LiveCollectionKind};
+        let kind = match lookup {
+            Lookup::Forms => LiveCollectionKind::Forms,
+            Lookup::Tag => LiveCollectionKind::Tag {
+                query: query.to_owned(),
+                html: !h.documents.xml.contains(&h.owner_document(root)),
+            },
+            Lookup::Class => LiveCollectionKind::Class(query.split(|c: char| matches!(c, '\t' | '\n' | '\x0C' | '\r' | ' ')).filter(|s| !s.is_empty()).map(str::to_owned).collect()),
+            Lookup::Elements => LiveCollectionKind::Elements,
+            Lookup::Name => return Ok(crate::collections_js::wrap_live_nodelist(vm, h, LiveCollection { root, kind: LiveCollectionKind::Name(query.to_owned()) })),
+        };
+        Ok(wrap_collection(vm, h, LiveCollection { root, kind }))
+    })
+}
+
+fn elements_by_ns(cx: &mut JsContext, t: JsValue, ns: &str, local: &str) -> JsResult<JsValue> {
+    with_host(cx, |vm, h| {
+        let root = h.node(vm, t, HostClass::Node)?;
+        use crate::collections_js::{wrap_collection, LiveCollection, LiveCollectionKind};
+        Ok(wrap_collection(vm, h, LiveCollection {
+            root, kind: LiveCollectionKind::TagNs { ns: ns.to_owned(), local: local.to_owned() },
+        }))
     })
 }
 
@@ -367,10 +443,10 @@ fn is_form(vm: &mut Vm, h: &WebHost, t: JsValue) -> JsResult<NodeId> {
 }
 
 fn install_forms(vm: &mut Vm, h: &WebHost) {
-    let el = h.protos["HTMLElement"];
+    let el = h.protos["HTMLFormElement"];
     method(vm, el, "submit", 0, |cx, t, _| with_host(cx, |vm, h| {
         let form = is_form(vm, h, t)?;
-        let user_activated = h.event_dispatch_depth > 0;
+        let user_activated = h.consume_user_activation();
         h.page.pending_form_submit = Some(PendingFormSubmit { form, submitter: None, user_activated });
         Ok(JsValue::UNDEFINED)
     }));
@@ -396,16 +472,20 @@ fn install_forms(vm: &mut Vm, h: &WebHost) {
         reset_with_event(cx, form)?;
         Ok(JsValue::UNDEFINED)
     });
-    method(vm, el, "click", 0, click);
+    method(vm, h.protos["HTMLElement"], "click", 0, click);
     accessor(vm, el, "elements", Some(|cx, t, _| {
         if with_host(cx, |vm, h| is_form(vm, h, t)).is_err() { return Ok(JsValue::UNDEFINED); }
         elements_by(cx, t, Lookup::Elements, "")
     }), None);
-    accessor(vm, el, "form", Some(|cx, t, _| with_host(cx, |vm, h| {
+    for name in ["HTMLInputElement", "HTMLButtonElement", "HTMLSelectElement", "HTMLTextAreaElement",
+                 "HTMLFieldSetElement", "HTMLObjectElement", "HTMLOutputElement"] {
+        let Some(&control) = h.protos.get(name) else { continue };
+        accessor(vm, control, "form", Some(|cx, t, _| with_host(cx, |vm, h| {
         let n = h.node(vm, t, HostClass::Node)?;
         if !h.page.dom.element_data(n).is_some_and(is_listed) { return Ok(JsValue::UNDEFINED); }
         Ok(form_owner(&h.page.dom, h.page.doc, n).map_or(JsValue::NULL, |f| h.wrap_node(vm, f)))
     })), None);
+    }
     macro_rules! form_attr {
         ($($key:literal),*) => { $(accessor(vm, el, $key, Some(|cx, t, _| form_attr(cx, t, $key, None)),
             Some(|cx, t, a| form_attr(cx, t, $key, Some(arg(a, 0)))));)* };
@@ -434,8 +514,8 @@ fn form_attr(cx: &mut JsContext, t: JsValue, key: &str, set: Option<JsValue>) ->
             let raw = h.page.dom.get_attr(n, key).map(|v| v.trim().to_ascii_lowercase());
             let text = match (key, raw.as_deref()) {
                 ("action", _) => match h.page.dom.get_attr(n, "action").map(str::trim).filter(|a| !a.is_empty()) {
-                    Some(a) => Url::parse_with_base(a, &h.page.base).map_or_else(|_| a.to_string(), |u| u.to_string()),
-                    None => h.page.url.to_string(),
+                    Some(a) => Url::parse_with_base(a, &h.document_base(h.owner_document(n))).map_or_else(|_| a.to_string(), |u| u.to_string()),
+                    None => h.document_url(h.owner_document(n)).to_string(),
                 },
                 ("method", Some(m @ ("post" | "dialog"))) => m.to_string(),
                 ("method", _) => "get".into(),
@@ -449,7 +529,7 @@ fn form_attr(cx: &mut JsContext, t: JsValue, key: &str, set: Option<JsValue>) ->
 
 /// Fires `submit` with its `submitter`; unless cancelled, the form is sent
 /// once the script's turn ends.
-fn submit_with_event(cx: &mut JsContext, form: NodeId, submitter: Option<NodeId>) -> JsResult<()> {
+pub(crate) fn submit_with_event(cx: &mut JsContext, form: NodeId, submitter: Option<NodeId>) -> JsResult<()> {
     let mark = cx.root_mark();
     let (target, event) = with_host(cx, |vm, h| fire_submit_event(vm, h, form, submitter))?;
     cx.root(target);
@@ -458,7 +538,7 @@ fn submit_with_event(cx: &mut JsContext, form: NodeId, submitter: Option<NodeId>
     cx.root_reset(mark);
     if allowed? {
         with_host(cx, |_, h| {
-            let user_activated = h.event_dispatch_depth > 0;
+            let user_activated = h.consume_user_activation();
             h.page.pending_form_submit = Some(PendingFormSubmit { form, submitter, user_activated });
             Ok(())
         })?;
@@ -466,7 +546,7 @@ fn submit_with_event(cx: &mut JsContext, form: NodeId, submitter: Option<NodeId>
     Ok(())
 }
 
-fn reset_with_event(cx: &mut JsContext, form: NodeId) -> JsResult<()> {
+pub(crate) fn reset_with_event(cx: &mut JsContext, form: NodeId) -> JsResult<()> {
     if fire_simple(cx, form, "reset", true)? {
         with_host(cx, |_, h| { reset_form_node(h, form); Ok(()) })?;
     }
@@ -474,7 +554,7 @@ fn reset_with_event(cx: &mut JsContext, form: NodeId) -> JsResult<()> {
 }
 
 /// A plain bubbling `Event` of `kind` at `node`; false when cancelled.
-fn fire_simple(cx: &mut JsContext, node: NodeId, kind: &str, cancelable: bool) -> JsResult<bool> {
+pub(crate) fn fire_simple(cx: &mut JsContext, node: NodeId, kind: &str, cancelable: bool) -> JsResult<bool> {
     fire_at(cx, node, "Event", kind, cancelable)
 }
 
@@ -500,9 +580,9 @@ fn fire_at(cx: &mut JsContext, node: NodeId, class: &str, kind: &str, cancelable
     allowed
 }
 
-/// `element.click()`: a synthetic `click`, then, unless cancelled, the
-/// element's activation behaviour.
-fn click(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
+/// `element.click()`: a synthetic `click` whose activation behavior runs inside
+/// `events_js::dispatch` per WHATWG DOM §2.9.
+pub(crate) fn click(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
     let node = with_host(cx, |vm, h| {
         let n = h.node(vm, t, HostClass::Node)?;
         let dom = &h.page.dom;
@@ -510,140 +590,8 @@ fn click(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
         Ok((dom.element_data(n).is_some() && !(control && is_disabled(dom, n))).then_some(n))
     })?;
     let Some(node) = node else { return Ok(JsValue::UNDEFINED) };
-    if fire_at(cx, node, "MouseEvent", "click", true)? {
-        activate(cx, node)?;
-    }
+    let _ = fire_at(cx, node, "MouseEvent", "click", true)?;
     Ok(JsValue::UNDEFINED)
-}
-
-enum Activation { Label(NodeId), Link(Url), Toggle(bool), Submit(NodeId), Reset(NodeId), None }
-
-fn activate(cx: &mut JsContext, node: NodeId) -> JsResult<()> {
-    let action = with_host(cx, |_, h| {
-        let (dom, doc) = (&h.page.dom, h.page.doc);
-        let Some(e) = dom.element_data(node) else { return Ok(Activation::None) };
-        let kind = if e.is_html("input") { input_type(e) } else { String::new() };
-        let is_reset = kind == "reset" || (e.is_html("button") && e.attr("type").is_some_and(|t| t.trim().eq_ignore_ascii_case("reset")));
-        Ok(if e.is_html("label") {
-            labelled_control(dom, doc, node).filter(|&c| c != node).map_or(Activation::None, Activation::Label)
-        } else if is_link(e) {
-            e.attr("href").and_then(|href| Url::parse_with_base(href, &h.page.base).ok())
-                .filter(|u| u.scheme() != "javascript").map_or(Activation::None, Activation::Link)
-        } else if kind == "checkbox" {
-            Activation::Toggle(false)
-        } else if kind == "radio" {
-            Activation::Toggle(true)
-        } else if is_submit_button(e) {
-            form_owner(dom, doc, node).map_or(Activation::None, Activation::Submit)
-        } else if is_reset {
-            form_owner(dom, doc, node).map_or(Activation::None, Activation::Reset)
-        } else {
-            Activation::None
-        })
-    })?;
-    match action {
-        Activation::Label(control) => {
-            let control = with_host(cx, |vm, h| Ok(h.wrap_node(vm, control)))?;
-            click(cx, control, &[])?;
-        }
-        Activation::Link(url) => with_host(cx, |_, h| { h.actions.push(HostAction::LocationNavigate(url, false)); Ok(()) })?,
-        Activation::Toggle(radio) => {
-            let changed = with_host(cx, |_, h| {
-                let was = h.page.dom.element_data(node).is_some_and(crate::dom_adapter::is_checked);
-                if radio { pick_radio(h, node) } else { set_checked(h, node, Some(!was)) }
-                Ok(!radio || !was)
-            })?;
-            if changed {
-                fire_simple(cx, node, "input", false)?;
-                fire_simple(cx, node, "change", false)?;
-            }
-        }
-        Activation::Submit(form) => submit_with_event(cx, form, Some(node))?,
-        Activation::Reset(form) => reset_with_event(cx, form)?,
-        Activation::None => {}
-    }
-    Ok(())
-}
-
-/// `Intl.DateTimeFormat`, when the engine has no `Intl`: the time zone the
-/// host runs in and a numeric `M/D/YYYY` date (in UTC).
-fn install_intl(vm: &mut Vm) {
-    let global = vm.global;
-    let intl = match own(vm, global, "Intl").as_obj() {
-        Some(intl) => intl,
-        None => {
-            let intl = vm.new_object();
-            let key = vm.atoms.intern("Intl");
-            vm.define_value(global, key, JsValue::from_obj(intl), PropFlags::HIDDEN);
-            intl
-        }
-    };
-    if !own(vm, intl, "DateTimeFormat").is_undefined() { return; }
-    let proto = vm.new_object();
-    let ctor = vm.new_native_fn("DateTimeFormat", 0, |cx, _, a| {
-        let locale = arg(a, 0);
-        let locale = if locale.is_undefined() { None } else { Some(cx.to_string(locale)?.to_string()) };
-        let intl = prop(cx, JsValue::from_obj(cx.vm.global), "Intl")?;
-        let ctor = prop(cx, intl, "DateTimeFormat")?;
-        let proto = prop(cx, ctor, "prototype")?.as_obj().ok_or_else(|| cx.vm.type_error("DateTimeFormat.prototype"))?;
-        let format = cx.vm.alloc_object(Some(proto), ObjectKind::Ordinary);
-        let locale = match locale {
-            Some(l) => l,
-            None => with_host(cx, |_, h| Ok(languages(&h.config.accept_language).first().unwrap_or(&"en-US").to_string()))?,
-        };
-        let locale = cx.vm.new_string(&locale);
-        let key = cx.vm.atoms.intern("__locale");
-        cx.vm.define_value(format, key, locale, PropFlags::HIDDEN);
-        Ok(JsValue::from_obj(format))
-    }, true);
-    vm.define_value(ctor, Atom::PROTOTYPE, JsValue::from_obj(proto), PropFlags::NONE);
-    let key = vm.atoms.intern("constructor");
-    vm.define_value(proto, key, JsValue::from_obj(ctor), PropFlags::HIDDEN);
-    let key = vm.atoms.intern("DateTimeFormat");
-    vm.define_value(intl, key, JsValue::from_obj(ctor), PropFlags::HIDDEN);
-    method(vm, proto, "resolvedOptions", 0, |cx, t, _| {
-        let locale = prop(cx, t, "__locale")?;
-        let options = cx.vm.new_object();
-        let locale = if locale.is_undefined() { cx.vm.new_string("en-US") } else { locale };
-        field(cx.vm, options, "locale", locale);
-        let zone = time_zone();
-        strings(cx.vm, options, &[("calendar", "gregory"), ("numberingSystem", "latn"), ("timeZone", zone.as_str())]);
-        Ok(JsValue::from_obj(options))
-    });
-    method(vm, proto, "format", 1, |cx, _, a| {
-        let date = arg(a, 0);
-        let ms = match date.as_obj().map(|o| &cx.vm.heap.obj(o).kind) {
-            Some(ObjectKind::Date(ms)) => *ms,
-            _ if date.is_undefined() => with_host(cx, |_, h| Ok(h.clock.date_now()))?,
-            _ => cx.to_number(date)?,
-        };
-        if !ms.is_finite() || ms.abs() > 8.64e15 { return Err(cx.vm.throw_error(makepad_js::error::ErrorKind::RangeError, "Invalid time value")); }
-        let (y, m, d) = civil_from_days((ms / 86_400_000.).floor() as i64);
-        Ok(cx.vm.new_string(&format!("{m}/{d}/{y}")))
-    });
-}
-
-/// The IANA zone the host runs in: `TZ`, else the zone `/etc/localtime` links to, else UTC.
-fn time_zone() -> String {
-    let from_env = std::env::var("TZ").ok().map(|tz| tz.trim_start_matches(':').to_string()).filter(|tz| !tz.is_empty());
-    from_env.or_else(|| {
-        let link = std::fs::read_link("/etc/localtime").ok()?;
-        let link = link.to_string_lossy();
-        link.split_once("zoneinfo/").map(|(_, zone)| zone.to_string())
-    }).unwrap_or_else(|| "UTC".into())
-}
-
-/// The Gregorian (year, month, day) of a day count from 1970-01-01.
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
 fn clone_error<T>(cx: &mut JsContext, message: &str) -> JsResult<T> {
@@ -683,13 +631,13 @@ impl Serializer {
         cx.root(value);
         cx.vm.check_alloc(128)?;
         let r = &cx.vm.realm;
-        let (proto, kind) = match &cx.vm.heap.obj(src).kind {
-            ObjectKind::Ordinary => (r.object_proto, ObjectKind::Ordinary),
-            ObjectKind::Array { len, .. } => {
-                (r.array_proto, ObjectKind::Array { elements: vec![], len: *len, length_writable: true })
-            }
-            ObjectKind::Date(ms) => (r.date_proto, ObjectKind::Date(*ms)),
-            ObjectKind::BoxedPrimitive(v) => {
+        let class = cx.vm.object_class(src);
+        let dest = match class {
+            ObjectClass::Ordinary => cx.vm.alloc_ordinary(Some(r.object_proto)),
+            ObjectClass::Array => cx.vm.new_array_with_len(cx.vm.array_len(src).unwrap()),
+            ObjectClass::Date => cx.vm.alloc_date(cx.vm.date_value(src).unwrap()),
+            ObjectClass::BoxedPrimitive => {
+                let v = cx.vm.boxed_primitive(src).unwrap();
                 let p = if v.is_bool() {
                     r.boolean_proto
                 } else if v.as_number().is_some() {
@@ -699,16 +647,16 @@ impl Serializer {
                 } else {
                     return clone_error(cx, "Cannot clone boxed symbol");
                 };
-                (p, ObjectKind::BoxedPrimitive(*v))
+                cx.vm.alloc_boxed_primitive(Some(p), v)
             }
-            ObjectKind::RegExp(re) => (r.regexp_proto, ObjectKind::RegExp(re.clone())),
-            ObjectKind::Error => {
+            ObjectClass::RegExp => cx.vm.alloc_regexp(cx.vm.regexp_compiled(src).unwrap().clone()),
+            ObjectClass::Error => {
                 let name = prop(cx, value, "name")?;
                 let name = name.as_str_id().map_or_else(|| "Error".into(), |s| cx.vm.str_of(s).to_string());
                 let message = prop(cx, value, "message")?;
                 let message = cx.to_string(message)?;
                 let dest = with_host(cx, |vm, h| {
-                    let proto = vm.heap.obj(src).proto;
+                    let proto = vm.object_proto(src);
                     if proto == Some(h.protos["DOMException"]) {
                         let JsException::Thrown(v) = h.dom_exception(vm, &name, &message) else { unreachable!() };
                         Ok(v.as_obj().unwrap())
@@ -728,27 +676,37 @@ impl Serializer {
                 }
                 return Ok(out);
             }
-            ObjectKind::ArrayBuffer { data, detached: false } => {
-                let len = data.len();
-                cx.vm.check_alloc(len)?;
-                let ObjectKind::ArrayBuffer { data, .. } = &cx.vm.heap.obj(src).kind else { unreachable!() };
-                let bytes = data.clone();
-                let dest = cx.vm.new_array_buffer(bytes);
-                return Ok(self.remember(cx, src, dest));
+            ObjectClass::ArrayBuffer => {
+                if let Some(block) = cx.vm.shared_block(src) {
+                    cx.vm.check_alloc(block.byte_len())?;
+                    cx.vm.wrap_shared_buffer(block)
+                } else {
+                    let Some(bytes) = cx.vm.array_buffer_bytes(src) else { return clone_error(cx, "Cannot serialize this value") };
+                    let len = bytes.len();
+                    cx.vm.check_alloc(len)?;
+                    let bytes = cx.vm.array_buffer_bytes(src).unwrap().to_vec();
+                    cx.vm.new_array_buffer(bytes)
+                }
             }
-            ObjectKind::DataView { buffer, byte_offset, byte_len } => {
-                let (buffer, byte_offset, byte_len) = (*buffer, *byte_offset, *byte_len);
-                let b = self.copy(cx, JsValue::from_obj(buffer), depth + 1)?.as_obj().unwrap();
-                (cx.vm.realm.data_view_proto, ObjectKind::DataView { buffer: b, byte_offset, byte_len })
+            ObjectClass::DataView => {
+                let view = cx.vm.data_view_info(src).unwrap();
+                let b = self.copy(cx, JsValue::from_obj(view.buffer), depth + 1)?.as_obj().unwrap();
+                match cx.vm.try_alloc_data_view(b, view.byte_offset, view.byte_len) {
+                    Some(o) => o,
+                    None => return clone_error(cx, "Cannot serialize this value"),
+                }
             }
-            ObjectKind::TypedArray { kind, buffer, byte_offset, len } => {
-                let (kind, buffer, byte_offset, len) = (*kind, *buffer, *byte_offset, *len);
-                let b = self.copy(cx, JsValue::from_obj(buffer), depth + 1)?.as_obj().unwrap();
-                (cx.vm.realm.typed_protos[kind as usize], ObjectKind::TypedArray { kind, buffer: b, byte_offset, len })
+            ObjectClass::TypedArray => {
+                let view = cx.vm.typed_array_info(src).unwrap();
+                let b = self.copy(cx, JsValue::from_obj(view.buffer), depth + 1)?.as_obj().unwrap();
+                match cx.vm.try_alloc_typed_array(view.kind, b, view.byte_offset, view.len) {
+                    Some(o) => o,
+                    None => return clone_error(cx, "Cannot serialize this value"),
+                }
             }
-            ObjectKind::Map(_) => (r.collection_protos[0], ObjectKind::Map(Default::default())),
-            ObjectKind::Set(_) => (r.collection_protos[1], ObjectKind::Set(Default::default())),
-            ObjectKind::Host { .. } => {
+            ObjectClass::Map => cx.vm.alloc_map(Some(r.collection_protos[0])),
+            ObjectClass::Set => cx.vm.alloc_set(Some(r.collection_protos[1])),
+            ObjectClass::Host => {
                 let data = with_host(cx, |vm, h| {
                     Ok(h.try_id(vm, value, HostClass::Blob).map(|id| h.host_blobs[&id].clone()))
                 })?;
@@ -758,18 +716,13 @@ impl Serializer {
             }
             _ => return clone_error(cx, "Cannot serialize this value"),
         };
-        let dest = cx.vm.alloc_object(Some(proto), kind);
         let out = self.remember(cx, src, dest);
-        match &cx.vm.heap.obj(src).kind {
-            ObjectKind::RegExp(_) => {
-                cx.vm.define_value(dest, Atom::LAST_INDEX, JsValue::number(0.), PropFlags(PropFlags::WRITABLE))
-            }
-            ObjectKind::Map(d) | ObjectKind::Set(d) => {
-                let size = d.size;
+        match class {
+            ObjectClass::Map | ObjectClass::Set => {
+                let size = cx.vm.collection_size(src).unwrap();
                 cx.vm.check_alloc(size.saturating_mul(16))?;
-                let is_map = matches!(cx.vm.heap.obj(src).kind, ObjectKind::Map(_));
-                let (ObjectKind::Map(d) | ObjectKind::Set(d)) = &cx.vm.heap.obj(src).kind else { unreachable!() };
-                let entries: Vec<_> = d.entries.iter().flatten().copied().collect();
+                let is_map = class == ObjectClass::Map;
+                let entries: Vec<_> = cx.vm.collection_entries(src).unwrap().iter().flatten().copied().collect();
                 for &(k, v) in &entries {
                     cx.root(k);
                     cx.root(v);
@@ -788,7 +741,7 @@ impl Serializer {
                     }
                 }
             }
-            ObjectKind::Ordinary | ObjectKind::Array { .. } => {
+            ObjectClass::Ordinary | ObjectClass::Array => {
                 let keys = cx.vm.own_keys(src);
                 cx.root_atoms(&keys);
                 for key in keys {
@@ -821,7 +774,7 @@ pub(crate) fn structured_clone_value(cx: &mut JsContext, value: JsValue, transfe
             cx.root(JsValue::from_obj(keep));
             crate::web_apis::for_each_iterable(cx, transfer, |cx, item| {
                 let Some(src) = item.as_obj() else { return clone_error(cx, "Invalid transferable") };
-                if !matches!(cx.vm.heap.obj(src).kind, ObjectKind::ArrayBuffer { detached: false, .. })
+                if !cx.vm.is_transferable_array_buffer(src)
                     || state.transfers.contains_key(&src)
                 {
                     return clone_error(cx, "Invalid or duplicate transferable");
@@ -844,23 +797,29 @@ pub(crate) fn structured_clone_value(cx: &mut JsContext, value: JsValue, transfe
             })?;
         }
         let copy = state.copy(cx, value, 0)?;
-        if state
-            .transfers
-            .keys()
-            .any(|&src| !matches!(cx.vm.heap.obj(src).kind, ObjectKind::ArrayBuffer { detached: false, .. }))
-        {
+        if state.transfers.keys().any(|&src| !cx.vm.is_transferable_array_buffer(src)) {
             return clone_error(cx, "A transferred buffer was detached during serialization");
         }
         // No fallible work or script calls past this point.
         for (src, dest) in state.transfers {
-            let ObjectKind::ArrayBuffer { data, detached } = &mut cx.vm.heap.obj_mut(src).kind else { unreachable!() };
-            *detached = true;
-            let bytes = std::mem::take(data);
-            let ObjectKind::ArrayBuffer { data, .. } = &mut cx.vm.heap.obj_mut(dest).kind else { unreachable!() };
-            *data = bytes;
+            let Some(bytes) = cx.vm.take_transferable_array_buffer(src) else { unreachable!() };
+            *cx.vm.attached_buffer_vec_mut(dest).expect("fresh transfer destination") = bytes;
         }
         Ok(copy)
     })();
     cx.root_reset(mark);
     result
+}
+
+impl WebHost {
+    pub(crate) fn document_referrer_policy(&self, doc: NodeId) -> makepad_web_net::ReferrerPolicy {
+        self.frames.frame_of_doc(doc).and_then(|f| self.frames.by_iframe.get(&f))
+            .map_or(self.page.referrer_policy, |f| f.referrer_policy)
+    }
+
+    pub(crate) fn frame_referrer_source(&self, iframe: Option<NodeId>, doc: NodeId) -> (Option<Url>, makepad_web_net::ReferrerPolicy) {
+        let policy = iframe.and_then(|n| self.page.dom.get_attr(n, "referrerpolicy"))
+            .and_then(makepad_web_net::ReferrerPolicy::parse_token).unwrap_or_else(|| self.document_referrer_policy(doc));
+        (self.document_referrer_url(doc), policy)
+    }
 }

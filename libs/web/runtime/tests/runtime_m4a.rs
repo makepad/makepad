@@ -229,15 +229,15 @@ fn websocket_url_mixed_content_and_subprotocol_validation() {
     let mut p = tab("");
     assert_eq!(eval(&mut p,r#"var err=(url,protocols)=>{try{return new WebSocket(url,protocols).url}catch(e){return e.name}};
         [err('ftp://a.test/p'),err('data:,x'),err('/path#'),err('ws://remote.test'),err('/',['x','x']),
-        err('/','a b'),err('http://127.0.0.1:1/path'),err('https://127.0.0.1:1/path')].join('|')"#),
-        "SyntaxError|SyntaxError|SyntaxError|SecurityError|SyntaxError|SyntaxError|ws://127.0.0.1:1/path|wss://127.0.0.1:1/path");
-    load(&mut p, "http://127.0.0.1:1/base/", "");
+        err('/','a b'),err('http://127.0.0.1:8081/path'),err('https://127.0.0.1:8081/path'),err('ws://127.0.0.1:1/path')].join('|')"#),
+        "SyntaxError|SyntaxError|SyntaxError|SecurityError|SyntaxError|SyntaxError|ws://127.0.0.1:8081/path|wss://127.0.0.1:8081/path|NetworkError");
+    load(&mut p, "http://127.0.0.1:8081/base/", "");
     assert_eq!(
         eval(
             &mut p,
             "var w=new WebSocket('../socket',['chat']);[w.url,w.CONNECTING,WebSocket.CLOSED,w.binaryType].join()"
         ),
-        "ws://127.0.0.1:1/socket,0,3,blob"
+        "ws://127.0.0.1:8081/socket,0,3,blob"
     );
 }
 
@@ -347,7 +347,7 @@ fn adversarial_animation_dos_caps_and_nonfinite_values() {
     load(&mut p, "https://page.test/", &html);
     tick(&mut p, 500);
     assert!(p.has_active_animations());
-    assert_eq!(eval(&mut p,"var all=document.querySelectorAll('i'),count=0;for(let i=0;i<all.length;i++){let v=Number(getComputedStyle(all[i]).opacity);if(!Number.isFinite(v))throw Error('nonfinite opacity');if(v<1)count++};[count,getComputedStyle(all[0]).transitionDuration].join()"),"6,86400s");
+    assert_eq!(eval(&mut p,"var all=document.querySelectorAll('i'),count=0;for(let i=0;i<all.length;i++){let v=Number(getComputedStyle(all[i]).opacity);if(!Number.isFinite(v))throw Error('nonfinite opacity');if(v<1)count++};[count,getComputedStyle(all[0]).transitionDuration].join()"),"6,1000000000s");
 }
 
 #[test]

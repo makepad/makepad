@@ -83,6 +83,7 @@ pub(super) fn trace_build(u: &Unit, id: u32, what: &str, build_ns: u64) {
 }
 
 /// Explicit O3 promotion supersedes a counting or final verdict. Only the winner queues a build.
+/// Owner thread (unit lock held).
 pub(super) unsafe fn queue_now(u: &Unit, id: u32, why: u8, rate: u64) -> bool {
     if matches!(u.fns[id as usize].key, FnKey::Ctfe(_)) { return false; }
     let rec = tier_rec(&u.slots, id);
@@ -90,16 +91,17 @@ pub(super) unsafe fn queue_now(u: &Unit, id: u32, why: u8, rate: u64) -> bool {
     let from = loop {
         let from = state.load(Ordering::Acquire);
         if !matches!(from, T_COUNTING | T_FINAL) { return false; }
-        if state.compare_exchange(from, T_QUEUED, Ordering::SeqCst, Ordering::SeqCst).is_ok() { break from; }
+        if state.compare_exchange(from, T_REARMING, Ordering::SeqCst, Ordering::SeqCst).is_ok() { break from; }
     };
     if from == T_FINAL {
         (*rec.add(5)).fetch_and(!(STORED_PARKED | STORED_FINAL | STORED_RECOUNT), Ordering::Relaxed);
         FINAL_SLOTS.fetch_sub(1, Ordering::Relaxed);
     } else {
-        let code = (*rec.add(1)).load(Ordering::Relaxed);
-        let stub = (*rec.add(2)).load(Ordering::Relaxed);
+        let code = (*rec.add(1)).load(Ordering::Acquire);
+        let stub = (*rec.add(2)).load(Ordering::Acquire);
         let _ = SlotWord::of(&u.slots, id).compare_exchange(stub, code, Ordering::SeqCst, Ordering::SeqCst);
     }
+    state.store(T_QUEUED, Ordering::SeqCst);
     TIER_QUEUED.fetch_add(1, Ordering::Relaxed);
     tier_push(id, why, rate);
     queue::start();
@@ -622,6 +624,12 @@ pub(super) fn rt_loop_hot(counter: u64, fp: u64) {
                 return;
             }
             if !settle_unfinal(u, id, threshold) {
+                if (*rec.add(3)).load(Ordering::Acquire) == T_FINAL
+                    && ((*rec.add(2)).load(Ordering::Acquire) == 0
+                        || SlotWord::of(&u.slots, id).load(Ordering::Acquire) != (*rec.add(1)).load(Ordering::Acquire))
+                {
+                    note_pending_stub_unfinal(u, id);
+                }
                 return;
             }
             PGO_LOOP_UNFINALS.fetch_add(1, Ordering::Relaxed);
@@ -1021,7 +1029,7 @@ pub(super) unsafe fn slot_heat(u: &Unit, id: u32, threshold: u64, now: u64, wall
     let rec = tier_rec(&u.slots, id);
     let ui = (*rec.add(5)).load(Ordering::Relaxed) & UI_PATH != 0;
     match (*rec.add(3)).load(Ordering::Acquire) {
-        T_COUNTING => (tier_cost_now(rec, threshold, now).0, ui),
+        T_COUNTING | T_REARMING => (tier_cost_now(rec, threshold, now).0, ui),
         T_QUEUED => {
             let (cost, _) = tier_cost_now(rec, threshold, now);
             if now.saturating_sub((*rec.add(4)).load(Ordering::Relaxed)) >= HEAT_FOLD_NS {
@@ -1029,6 +1037,7 @@ pub(super) unsafe fn slot_heat(u: &Unit, id: u32, threshold: u64, now: u64, wall
             }
             (cost, ui)
         }
+        st if st >= T_TRANSIENT_MIN => (tier_cost_now(rec, threshold, now).0, ui),
         _ => (0, ui),
     }
 }

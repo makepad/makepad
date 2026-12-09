@@ -24,7 +24,8 @@ impl<'a> Reader<'a> {
         Ok(self.take(1)?[0])
     }
     fn u16(&mut self) -> Parsed<u16> {
-        Ok(u16::from_be_bytes(self.take(2)?.try_into().unwrap()))
+        let b = self.take(2)?;
+        Ok(u16::from_be_bytes([b[0], b[1]]))
     }
     fn vec8(&mut self) -> Parsed<&'a [u8]> {
         let n = self.u8()?;
@@ -114,7 +115,10 @@ impl Reassembly {
                 if !self.0.last_key_value().is_some_and(|(&seq, _)| seq > f.seq) {
                     return false;
                 }
-                used -= self.0.pop_last().unwrap().1.bytes.len();
+                let Some((_, popped)) = self.0.pop_last() else {
+                    return false;
+                };
+                used = used.saturating_sub(popped.bytes.len());
             }
         }
         let p = self.0.entry(f.seq).or_insert_with(|| Partial {
@@ -165,6 +169,7 @@ pub(super) const SRTP_SELECTION: &[u8] = &[0, 2, 0, 1, 0];
 #[derive(Default)]
 pub(super) struct Hello {
     pub random: [u8; 32],
+    pub cookie: Vec<u8>,
     pub ems: bool,
     pub srtp: bool,
     ri: bool,
@@ -225,11 +230,12 @@ pub(super) fn parse_client_hello(input: &[u8]) -> Parsed<Hello> {
     if !matches!(r.u16()?, 0xfe00..=VERSION) {
         return Err(BAD_VERSION);
     }
-    let mut hello = Hello { random: r.take(32)?.try_into().unwrap(), ..Default::default() };
+    let random: [u8; 32] = r.take(32)?.try_into().map_err(|_| MALFORMED)?;
+    let mut hello = Hello { random, ..Default::default() };
     if r.vec8()?.len() > 32 {
         return Err(MALFORMED);
     }
-    r.vec8()?; // cookie
+    hello.cookie = r.vec8()?.to_vec();
     let suites = r.vec16()?;
     let suite = has_u16(suites, SUITE)?;
     hello.ri = has_u16(suites, SCSV)?;
@@ -341,7 +347,7 @@ pub(super) fn negotiated_server_hello(input: &[u8], offered_srtp: bool) -> Parse
     if r.u16()? != VERSION {
         return Err(BAD_VERSION);
     }
-    let random = r.take(32)?.try_into().unwrap();
+    let random: [u8; 32] = r.take(32)?.try_into().map_err(|_| MALFORMED)?;
     if r.vec8()?.len() > 32 {
         return Err(MALFORMED);
     }

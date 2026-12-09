@@ -1,120 +1,23 @@
+#![forbid(unsafe_code)]
+//! Unified SVG 2 document model & backwards-compatible legacy scene types.
+//! Preserves all existing `SvgNode`, `SvgPaint`, `SvgFilter`, `SvgStyle`, `SvgGradient`,
+//! and `SvgAnimate*` APIs for downstream crates while providing full SVG 2 scene nodes,
+//! defs, unresolved `<use>` inheritance trees, masks, clips, patterns, filters, and views.
+
+pub use crate::defs::*;
+use crate::filter::SvgFilterStep;
 use crate::paint::GradientStop;
 use crate::path::{FillRule, LineCap, LineJoin, VectorPath};
-use std::collections::HashMap;
-
-// ---- Transform ----
-
-#[derive(Clone, Debug)]
-pub struct Transform2d {
-    pub a: f32,
-    pub c: f32,
-    pub e: f32,
-    pub b: f32,
-    pub d: f32,
-    pub f: f32,
-}
-
-impl Default for Transform2d {
-    fn default() -> Self {
-        Self {
-            a: 1.0,
-            c: 0.0,
-            e: 0.0,
-            b: 0.0,
-            d: 1.0,
-            f: 0.0,
-        }
-    }
-}
-
-impl Transform2d {
-    pub fn identity() -> Self {
-        Self::default()
-    }
-
-    pub fn translate(tx: f32, ty: f32) -> Self {
-        Self {
-            a: 1.0,
-            c: 0.0,
-            e: tx,
-            b: 0.0,
-            d: 1.0,
-            f: ty,
-        }
-    }
-
-    pub fn scale(sx: f32, sy: f32) -> Self {
-        Self {
-            a: sx,
-            c: 0.0,
-            e: 0.0,
-            b: 0.0,
-            d: sy,
-            f: 0.0,
-        }
-    }
-
-    pub fn rotate(angle_rad: f32) -> Self {
-        let (s, c) = angle_rad.sin_cos();
-        Self {
-            a: c,
-            c: -s,
-            e: 0.0,
-            b: s,
-            d: c,
-            f: 0.0,
-        }
-    }
-
-    pub fn skew_x(angle_rad: f32) -> Self {
-        Self {
-            a: 1.0,
-            c: angle_rad.tan(),
-            e: 0.0,
-            b: 0.0,
-            d: 1.0,
-            f: 0.0,
-        }
-    }
-
-    pub fn skew_y(angle_rad: f32) -> Self {
-        Self {
-            a: 1.0,
-            c: 0.0,
-            e: 0.0,
-            b: angle_rad.tan(),
-            d: 1.0,
-            f: 0.0,
-        }
-    }
-
-    pub fn then(&self, other: &Transform2d) -> Transform2d {
-        Transform2d {
-            a: other.a * self.a + other.c * self.b,
-            c: other.a * self.c + other.c * self.d,
-            e: other.a * self.e + other.c * self.f + other.e,
-            b: other.b * self.a + other.d * self.b,
-            d: other.b * self.c + other.d * self.d,
-            f: other.b * self.e + other.d * self.f + other.f,
-        }
-    }
-
-    pub fn apply(&self, x: f32, y: f32) -> (f32, f32) {
-        (
-            self.a * x + self.c * y + self.e,
-            self.b * x + self.d * y + self.f,
-        )
-    }
-
-    pub fn scale_factor(&self) -> f32 {
-        ((self.a * self.a + self.b * self.b).sqrt() + (self.c * self.c + self.d * self.d).sqrt())
-            * 0.5
-    }
-}
+pub use crate::scene::*;
+pub use crate::transform::Transform2d;
+use crate::transform::TransformBox;
+pub use crate::values::SpreadMethod;
+use crate::values::{PreserveAspectRatio, SvgClipSpec, SvgLen};
+use std::collections::{HashMap, HashSet};
 
 // ---- Paint ----
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum SvgPaint {
     None,
     Color(f32, f32, f32, f32),
@@ -127,6 +30,51 @@ impl Default for SvgPaint {
     fn default() -> Self {
         SvgPaint::None
     }
+}
+
+// ---- Typography & Paint Order ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TextAnchor {
+    #[default]
+    Start,
+    Middle,
+    End,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DominantBaseline {
+    #[default]
+    Auto,
+    Alphabetic,
+    Central,
+    Middle,
+    Hanging,
+    TextTop,
+    TextBottom,
+    Ideographic,
+    Mathematical,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaintLayer {
+    Fill,
+    Stroke,
+    Markers,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PaintOrder {
+    #[default]
+    Normal,
+    Custom([PaintLayer; 3]),
+}
+
+/// Mask reference and raw CSS `mask-*` properties on an SVG element.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SvgMaskRef {
+    pub url_id: Option<String>,
+    pub raw_props: Vec<(String, String)>,
 }
 
 // ---- Style ----
@@ -148,16 +96,60 @@ pub struct SvgStyle {
     /// CSS `color` property (inherited). Used to resolve `currentColor` paint values.
     pub color: (f32, f32, f32, f32),
     /// Custom shader effect ID, parsed from `data-shader-id` attribute.
-    /// Flows through to `v_shape_id` varying in the GPU shader.
     pub shader_id: f32,
     /// Reference to a `<filter>` definition (e.g. `url(#shadow)`).
     pub filter: Option<String>,
+    // ---- Extended SVG 2 properties ----
+    pub fill_fallback: Option<(f32, f32, f32, f32)>,
+    pub stroke_fallback: Option<(f32, f32, f32, f32)>,
+    pub clip_rule: FillRule,
+    pub stroke_width_len: SvgLen,
+    pub stroke_dasharray_lens: Vec<SvgLen>,
+    pub stroke_dashoffset_len: SvgLen,
+    pub non_scaling_stroke: bool,
+    pub font_size: f32,
+    pub font_families: Vec<String>,
+    pub text_anchor: TextAnchor,
+    pub dominant_baseline: DominantBaseline,
+    pub paint_order: PaintOrder,
+    pub display_none: bool,
+    pub visible: bool,
+    pub clip_path: Option<SvgClipSpec>,
+    pub mask: Option<SvgMaskRef>,
+    pub transform_origin: Option<(SvgLen, SvgLen)>,
+    pub transform_box: TransformBox,
+    /// `perspective` (px, at least 1) and `perspective-origin` of this element: they apply to
+    /// its children's 3D transforms. Not inherited.
+    pub perspective: Option<f32>,
+    pub perspective_origin: (SvgLen, SvgLen),
+    /// The parent's `perspective` and `perspective-origin`, which this element's 3D
+    /// transform is seen through.
+    pub parent_perspective: Option<(f32, SvgLen, SvgLen)>,
+    pub translate: Option<(SvgLen, SvgLen)>,
+    pub rotate: Option<f32>,
+    pub scale: Option<(f32, f32)>,
+    pub filter_steps: Vec<SvgFilterStep>,
+    pub backdrop_filter_steps: Vec<SvgFilterStep>,
+    pub marker_start: Option<String>,
+    pub marker_mid: Option<String>,
+    pub marker_end: Option<String>,
 }
 
 impl Default for SvgStyle {
     fn default() -> Self {
+        Self::with_default_fill((1.0, 1.0, 1.0, 1.0))
+    }
+}
+
+impl SvgStyle {
+    /// Spec-conforming SVG 2 initial style (`fill: black`).
+    pub fn svg_default() -> Self {
+        Self::with_default_fill((0.0, 0.0, 0.0, 1.0))
+    }
+
+    pub fn with_default_fill(default_fill: (f32, f32, f32, f32)) -> Self {
         Self {
-            fill: Some(SvgPaint::Color(1.0, 1.0, 1.0, 1.0)), // default fill white for dark UI
+            fill: Some(SvgPaint::Color(default_fill.0, default_fill.1, default_fill.2, default_fill.3)),
             fill_opacity: 1.0,
             fill_rule: FillRule::NonZero,
             stroke: None,
@@ -169,44 +161,55 @@ impl Default for SvgStyle {
             stroke_dasharray: None,
             stroke_dashoffset: 0.0,
             opacity: 1.0,
-            color: (0.0, 0.0, 0.0, 1.0), // CSS default: black
+            color: (0.0, 0.0, 0.0, 1.0),
             shader_id: 0.0,
             filter: None,
+            fill_fallback: None,
+            stroke_fallback: None,
+            clip_rule: FillRule::NonZero,
+            stroke_width_len: SvgLen::Px(1.0),
+            stroke_dasharray_lens: Vec::new(),
+            stroke_dashoffset_len: SvgLen::Px(0.0),
+            non_scaling_stroke: false,
+            font_size: 16.0,
+            font_families: Vec::new(),
+            text_anchor: TextAnchor::Start,
+            dominant_baseline: DominantBaseline::Auto,
+            paint_order: PaintOrder::Normal,
+            display_none: false,
+            visible: true,
+            clip_path: None,
+            mask: None,
+            transform_origin: None,
+            transform_box: TransformBox::ViewBox,
+            perspective: None,
+            perspective_origin: (SvgLen::Pct(50.0), SvgLen::Pct(50.0)),
+            parent_perspective: None,
+            translate: None,
+            rotate: None,
+            scale: None,
+            filter_steps: Vec::new(),
+            backdrop_filter_steps: Vec::new(),
+            marker_start: None,
+            marker_mid: None,
+            marker_end: None,
         }
     }
 }
 
 // ---- Gradient ----
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GradientKind {
     Linear,
     Radial,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum GradientUnits {
     UserSpaceOnUse,
+    #[default]
     ObjectBoundingBox,
-}
-
-impl Default for GradientUnits {
-    fn default() -> Self {
-        GradientUnits::ObjectBoundingBox
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum SpreadMethod {
-    Pad,
-    Reflect,
-    Repeat,
-}
-
-impl Default for SpreadMethod {
-    fn default() -> Self {
-        SpreadMethod::Pad
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -216,19 +219,31 @@ pub struct SvgGradient {
     pub transform: Transform2d,
     pub units: GradientUnits,
     pub spread: SpreadMethod,
-    // Linear-specific
     pub x1: f32,
     pub y1: f32,
     pub x2: f32,
     pub y2: f32,
-    // Radial-specific
     pub cx: f32,
     pub cy: f32,
     pub r: f32,
     pub fx: f32,
     pub fy: f32,
-    // Inheritance
+    pub fr: f32,
     pub href: Option<String>,
+    // Unresolved SVG 2 lengths & explicit attribute tracking for multi-hop href inheritance
+    pub x1_len: Option<SvgLen>,
+    pub y1_len: Option<SvgLen>,
+    pub x2_len: Option<SvgLen>,
+    pub y2_len: Option<SvgLen>,
+    pub cx_len: Option<SvgLen>,
+    pub cy_len: Option<SvgLen>,
+    pub r_len: Option<SvgLen>,
+    pub fx_len: Option<SvgLen>,
+    pub fy_len: Option<SvgLen>,
+    pub fr_len: Option<SvgLen>,
+    pub units_explicit: Option<GradientUnits>,
+    pub spread_explicit: Option<SpreadMethod>,
+    pub transform_explicit: Option<Transform2d>,
 }
 
 impl SvgGradient {
@@ -239,47 +254,61 @@ impl SvgGradient {
             transform: Transform2d::identity(),
             units: GradientUnits::default(),
             spread: SpreadMethod::default(),
-            x1: 0.0,
-            y1: 0.0,
-            x2: 1.0,
-            y2: 0.0,
-            cx: 0.5,
-            cy: 0.5,
-            r: 0.5,
-            fx: 0.5,
-            fy: 0.5,
+            x1: 0.0, y1: 0.0, x2: 1.0, y2: 0.0,
+            cx: 0.5, cy: 0.5, r: 0.5, fx: 0.5, fy: 0.5, fr: 0.0,
             href: None,
+            x1_len: None, y1_len: None, x2_len: None, y2_len: None,
+            cx_len: None, cy_len: None, r_len: None, fx_len: None, fy_len: None, fr_len: None,
+            units_explicit: None, spread_explicit: None, transform_explicit: None,
         }
     }
 
     pub fn new_radial() -> Self {
-        Self {
-            kind: GradientKind::Radial,
-            stops: Vec::new(),
-            transform: Transform2d::identity(),
-            units: GradientUnits::default(),
-            spread: SpreadMethod::default(),
-            x1: 0.0,
-            y1: 0.0,
-            x2: 1.0,
-            y2: 0.0,
-            cx: 0.5,
-            cy: 0.5,
-            r: 0.5,
-            fx: 0.5,
-            fy: 0.5,
-            href: None,
-        }
+        Self { kind: GradientKind::Radial, ..Self::new_linear() }
     }
 
     pub fn resolve_href(&mut self, gradients: &HashMap<String, SvgGradient>) {
-        if let Some(href) = self.href.take() {
-            if let Some(parent) = gradients.get(&href) {
-                if self.stops.is_empty() {
-                    self.stops = parent.stops.clone();
+        let mut visited = HashSet::new();
+        let mut cur = self.href.take();
+        while let Some(href) = cur {
+            if visited.len() > 32 || !visited.insert(href.clone()) {
+                break;
+            }
+            let Some(parent) = gradients.get(&href) else { break };
+            if self.stops.is_empty() {
+                self.stops = parent.stops.clone();
+            }
+            if self.units_explicit.is_none() {
+                if let Some(u) = parent.units_explicit {
+                    self.units = u;
+                    self.units_explicit = Some(u);
                 }
             }
+            if self.spread_explicit.is_none() {
+                if let Some(sp) = parent.spread_explicit {
+                    self.spread = sp;
+                    self.spread_explicit = Some(sp);
+                }
+            }
+            if self.transform_explicit.is_none() {
+                if let Some(xf) = parent.transform_explicit {
+                    self.transform = xf;
+                    self.transform_explicit = Some(xf);
+                }
+            }
+            self.x1_len = self.x1_len.or(parent.x1_len);
+            self.y1_len = self.y1_len.or(parent.y1_len);
+            self.x2_len = self.x2_len.or(parent.x2_len);
+            self.y2_len = self.y2_len.or(parent.y2_len);
+            self.cx_len = self.cx_len.or(parent.cx_len);
+            self.cy_len = self.cy_len.or(parent.cy_len);
+            self.r_len = self.r_len.or(parent.r_len);
+            self.fx_len = self.fx_len.or(parent.fx_len);
+            self.fy_len = self.fy_len.or(parent.fy_len);
+            self.fr_len = self.fr_len.or(parent.fr_len);
+            cur = parent.href.clone();
         }
+        crate::gradient::sync_gradient_scalars(self);
     }
 }
 
@@ -287,68 +316,27 @@ impl SvgGradient {
 
 #[derive(Clone, Debug)]
 pub enum AnimateAttribute {
-    Fill,
-    Stroke,
-    StrokeWidth,
-    Opacity,
-    FillOpacity,
-    StrokeOpacity,
-    Transform,
-    D, // path data morphing
-    R, // circle/ellipse radius
-    Cx,
-    Cy,
-    Rx,
-    Ry,
-    X,
-    Y,
-    Width,
-    Height,
-    Custom(String),
+    Fill, Stroke, StrokeWidth, Opacity, FillOpacity, StrokeOpacity, Transform,
+    D, R, Cx, Cy, Rx, Ry, X, Y, Width, Height, Custom(String),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AnimateCalcMode {
+    #[default]
     Linear,
     Discrete,
     Paced,
     Spline,
 }
 
-impl Default for AnimateCalcMode {
-    fn default() -> Self {
-        AnimateCalcMode::Linear
-    }
-}
-
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AnimateFill {
+    #[default]
     Remove,
     Freeze,
 }
 
-impl Default for AnimateFill {
-    fn default() -> Self {
-        AnimateFill::Remove
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct SvgAnimate {
-    pub attribute: AnimateAttribute,
-    pub from: Option<String>,
-    pub to: Option<String>,
-    pub values: Option<Vec<String>>,
-    pub key_times: Option<Vec<f32>>,
-    pub key_splines: Option<Vec<[f32; 4]>>,
-    pub dur: f32,   // duration in seconds
-    pub begin: f32, // begin offset in seconds
-    pub repeat_count: RepeatCount,
-    pub calc_mode: AnimateCalcMode,
-    pub fill: AnimateFill,
-}
-
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RepeatCount {
     Count(f32),
     Indefinite,
@@ -360,22 +348,37 @@ impl Default for RepeatCount {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct SvgAnimate {
+    pub attribute: AnimateAttribute,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub values: Option<Vec<String>>,
+    pub key_times: Option<Vec<f32>>,
+    pub key_splines: Option<Vec<[f32; 4]>>,
+    pub dur: f32,
+    pub begin: f32,
+    pub repeat_count: RepeatCount,
+    pub calc_mode: AnimateCalcMode,
+    pub fill: AnimateFill,
+}
+
 impl Default for SvgAnimate {
     fn default() -> Self {
         Self {
             attribute: AnimateAttribute::Custom(String::new()),
-            from: None,
-            to: None,
-            values: None,
-            key_times: None,
-            key_splines: None,
-            dur: 0.0,
-            begin: 0.0,
+            from: None, to: None, values: None, key_times: None, key_splines: None,
+            dur: 0.0, begin: 0.0,
             repeat_count: RepeatCount::default(),
             calc_mode: AnimateCalcMode::default(),
             fill: AnimateFill::default(),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnimateTransformType {
+    Translate, Scale, Rotate, SkewX, SkewY,
 }
 
 #[derive(Clone, Debug)]
@@ -392,25 +395,12 @@ pub struct SvgAnimateTransform {
     pub fill: AnimateFill,
 }
 
-#[derive(Clone, Debug)]
-pub enum AnimateTransformType {
-    Translate,
-    Scale,
-    Rotate,
-    SkewX,
-    SkewY,
-}
-
 impl Default for SvgAnimateTransform {
     fn default() -> Self {
         Self {
             kind: AnimateTransformType::Translate,
-            from: None,
-            to: None,
-            values: None,
-            key_times: None,
-            dur: 0.0,
-            begin: 0.0,
+            from: None, to: None, values: None, key_times: None,
+            dur: 0.0, begin: 0.0,
             repeat_count: RepeatCount::default(),
             calc_mode: AnimateCalcMode::default(),
             fill: AnimateFill::default(),
@@ -418,7 +408,7 @@ impl Default for SvgAnimateTransform {
     }
 }
 
-// ---- Nodes ----
+// ---- Legacy Compat Nodes (exact existing fields & 9 variants) ----
 
 #[derive(Clone, Debug, Default)]
 pub struct SvgGroup {
@@ -540,80 +530,6 @@ pub enum SvgNode {
     Use(SvgUse),
 }
 
-// ---- Filter ----
-
-/// A simplified SVG filter that supports drop shadow effects.
-/// Covers both `<feDropShadow>` shorthand and the equivalent
-/// `<feGaussianBlur>` + `<feOffset>` + `<feFlood>` combination.
-#[derive(Clone, Debug)]
-pub struct SvgFilter {
-    pub id: String,
-    pub effects: Vec<SvgFilterEffect>,
-}
-
-#[derive(Clone, Debug)]
-pub enum SvgFilterEffect {
-    DropShadow {
-        dx: f32,
-        dy: f32,
-        std_dev: f32,
-        color: (f32, f32, f32, f32), // RGBA
-    },
-}
-
-// ---- Defs ----
-
-#[derive(Clone, Debug, Default)]
-pub struct SvgDefs {
-    pub gradients: HashMap<String, SvgGradient>,
-    pub symbols: HashMap<String, SvgSymbol>,
-    pub filters: HashMap<String, SvgFilter>,
-}
-
-/// An SVG `<symbol>` element: a reusable group of nodes with an optional viewBox.
-#[derive(Clone, Debug)]
-pub struct SvgSymbol {
-    pub id: String,
-    pub viewbox: Option<ViewBox>,
-    pub children: Vec<SvgNode>,
-}
-
-// ---- ViewBox ----
-
-#[derive(Clone, Debug)]
-pub struct ViewBox {
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-}
-
-// ---- Document ----
-
-#[derive(Clone, Debug)]
-pub struct SvgDocument {
-    pub viewbox: Option<ViewBox>,
-    pub width: Option<f32>,
-    pub height: Option<f32>,
-    pub defs: SvgDefs,
-    pub root: Vec<SvgNode>,
-    /// What the parse folded away when groups nested past `MAX_GROUP_DEPTH`; `None` otherwise.
-    pub collapse: Option<crate::parse::SvgCollapse>,
-}
-
-impl Default for SvgDocument {
-    fn default() -> Self {
-        Self {
-            viewbox: None,
-            width: None,
-            height: None,
-            defs: SvgDefs::default(),
-            root: Vec::new(),
-            collapse: None,
-        }
-    }
-}
-
 impl SvgNode {
     pub fn transform_mut(&mut self) -> &mut Transform2d {
         match self {
@@ -630,205 +546,148 @@ impl SvgNode {
     }
 }
 
+// ---- ViewBox & Document ----
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewBox {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct SvgDocument {
+    pub viewbox: Option<ViewBox>,
+    pub width: Option<f32>,
+    pub height: Option<f32>,
+    pub defs: SvgDefs,
+    pub root: Vec<SvgNode>,
+    pub collapse: Option<crate::parse::SvgCollapse>,
+    // ---- Extended SVG 2 document properties ----
+    pub width_len: Option<SvgLen>,
+    pub height_len: Option<SvgLen>,
+    pub preserve_aspect_ratio: PreserveAspectRatio,
+    pub root_background: Option<(f32, f32, f32, f32)>,
+    pub root_filter: Vec<SvgFilterStep>,
+    pub root_transform: Transform2d,
+    pub overflow_x_visible: bool,
+    pub overflow_y_visible: bool,
+    pub nodes: Vec<SvgSceneNode>,
+    pub views: HashMap<String, SvgView>,
+    pub default_fill_black: bool,
+    /// The text of every `<style>` element, in document order: the stylesheet the HTML content
+    /// of `<foreignObject>`s is styled with.
+    pub style_css: String,
+}
+
+impl Default for SvgDocument {
+    fn default() -> Self {
+        Self {
+            viewbox: None,
+            width: None,
+            height: None,
+            defs: SvgDefs::default(),
+            root: Vec::new(),
+            collapse: None,
+            width_len: None,
+            height_len: None,
+            preserve_aspect_ratio: PreserveAspectRatio::default(),
+            root_background: None,
+            root_filter: Vec::new(),
+            root_transform: Transform2d::identity(),
+            overflow_x_visible: false,
+            overflow_y_visible: false,
+            nodes: Vec::new(),
+            views: HashMap::new(),
+            default_fill_black: false,
+            style_css: String::new(),
+        }
+    }
+}
+
 impl SvgDocument {
+    /// Returns the logical size `(width, height)`, honoring single-axis + `viewBox` aspect ratio.
     pub fn logical_size(&self) -> (f32, f32) {
-        if let (Some(w), Some(h)) = (self.width, self.height) {
-            return (w, h);
+        let vb = self.viewbox.as_ref().filter(|v| v.width > 0.0 && v.height > 0.0);
+        match (self.width, self.height) {
+            (Some(w), Some(h)) => (w, h),
+            (Some(w), None) => (w, vb.map_or(150.0, |v| w * v.height / v.width)),
+            (None, Some(h)) => (vb.map_or(300.0, |v| h * v.width / v.height), h),
+            (None, None) => vb.map_or((300.0, 150.0), |v| (v.width, v.height)),
         }
-        if let Some(ref vb) = self.viewbox {
-            return (vb.width, vb.height);
-        }
-        (300.0, 150.0) // SVG default
     }
 
-    /// Compute the actual bounding box of all geometry in the document
-    /// by walking all nodes and applying their transforms to path control points.
-    /// Returns (min_x, min_y, max_x, max_y), or None if no geometry.
     pub fn compute_bounds(&self) -> Option<(f32, f32, f32, f32)> {
-        let mut bounds = BoundsAccum::new();
-        Self::bounds_nodes(&self.root, &Transform2d::identity(), &mut bounds);
-        bounds.result()
+        crate::resolve::document_bounds(self, &Transform2d::identity())
+    }
+
+    pub fn compute_bounds_with_transform(&self, base_xf: &Transform2d) -> Option<(f32, f32, f32, f32)> {
+        crate::resolve::document_bounds(self, base_xf)
     }
 
     pub fn has_animations(&self) -> bool {
-        Self::nodes_have_animations(&self.root)
-    }
-
-    fn nodes_have_animations(nodes: &[SvgNode]) -> bool {
-        for node in nodes {
+        let mut stack: Vec<&SvgNode> = self.root.iter().collect();
+        while let Some(node) = stack.pop() {
             match node {
                 SvgNode::Group(g) => {
-                    if !g.animations.is_empty() || !g.animate_transforms.is_empty() {
-                        return true;
-                    }
-                    if Self::nodes_have_animations(&g.children) {
-                        return true;
-                    }
+                    if !g.animations.is_empty() || !g.animate_transforms.is_empty() { return true; }
+                    stack.extend(g.children.iter());
                 }
-                SvgNode::Path(p) => {
-                    if !p.animations.is_empty() || !p.animate_transforms.is_empty() {
-                        return true;
-                    }
-                }
-                SvgNode::Rect(r) => {
-                    if !r.animations.is_empty() || !r.animate_transforms.is_empty() {
-                        return true;
-                    }
-                }
-                SvgNode::Circle(c) => {
-                    if !c.animations.is_empty() || !c.animate_transforms.is_empty() {
-                        return true;
-                    }
-                }
-                SvgNode::Ellipse(e) => {
-                    if !e.animations.is_empty() || !e.animate_transforms.is_empty() {
-                        return true;
-                    }
-                }
-                SvgNode::Line(l) => {
-                    if !l.animations.is_empty() || !l.animate_transforms.is_empty() {
-                        return true;
-                    }
-                }
-                SvgNode::Polyline(p) => {
-                    if !p.animations.is_empty() || !p.animate_transforms.is_empty() {
-                        return true;
-                    }
-                }
-                SvgNode::Polygon(p) => {
-                    if !p.animations.is_empty() || !p.animate_transforms.is_empty() {
-                        return true;
-                    }
-                }
-                SvgNode::Use(u) => {
-                    if !u.animations.is_empty() || !u.animate_transforms.is_empty() {
-                        return true;
-                    }
-                }
+                SvgNode::Path(n) if !n.animations.is_empty() || !n.animate_transforms.is_empty() => return true,
+                SvgNode::Rect(n) if !n.animations.is_empty() || !n.animate_transforms.is_empty() => return true,
+                SvgNode::Circle(n) if !n.animations.is_empty() || !n.animate_transforms.is_empty() => return true,
+                SvgNode::Ellipse(n) if !n.animations.is_empty() || !n.animate_transforms.is_empty() => return true,
+                SvgNode::Line(n) if !n.animations.is_empty() || !n.animate_transforms.is_empty() => return true,
+                SvgNode::Polyline(n) if !n.animations.is_empty() || !n.animate_transforms.is_empty() => return true,
+                SvgNode::Polygon(n) if !n.animations.is_empty() || !n.animate_transforms.is_empty() => return true,
+                SvgNode::Use(n) if !n.animations.is_empty() || !n.animate_transforms.is_empty() => return true,
+                _ => {}
             }
         }
         false
     }
 
-    /// Like compute_bounds but with a base transform applied first
-    /// (e.g. the viewbox transform).
-    pub fn compute_bounds_with_transform(
-        &self,
-        base_xf: &Transform2d,
-    ) -> Option<(f32, f32, f32, f32)> {
-        let mut bounds = BoundsAccum::new();
-        Self::bounds_nodes(&self.root, base_xf, &mut bounds);
-        bounds.result()
-    }
-
-    fn bounds_nodes(nodes: &[SvgNode], parent_xf: &Transform2d, bounds: &mut BoundsAccum) {
-        for node in nodes {
-            match node {
-                SvgNode::Group(g) => {
-                    let xf = g.transform.then(parent_xf);
-                    Self::bounds_nodes(&g.children, &xf, bounds);
-                }
-                SvgNode::Path(p) => {
-                    let xf = p.transform.then(parent_xf);
-                    Self::bounds_path(&p.path, &xf, bounds);
-                }
-                SvgNode::Rect(r) => {
-                    let xf = r.transform.then(parent_xf);
-                    bounds.add_point_xf(r.x, r.y, &xf);
-                    bounds.add_point_xf(r.x + r.width, r.y + r.height, &xf);
-                }
-                SvgNode::Circle(c) => {
-                    let xf = c.transform.then(parent_xf);
-                    bounds.add_point_xf(c.cx - c.r, c.cy - c.r, &xf);
-                    bounds.add_point_xf(c.cx + c.r, c.cy + c.r, &xf);
-                }
-                SvgNode::Ellipse(e) => {
-                    let xf = e.transform.then(parent_xf);
-                    bounds.add_point_xf(e.cx - e.rx, e.cy - e.ry, &xf);
-                    bounds.add_point_xf(e.cx + e.rx, e.cy + e.ry, &xf);
-                }
-                SvgNode::Line(l) => {
-                    let xf = l.transform.then(parent_xf);
-                    bounds.add_point_xf(l.x1, l.y1, &xf);
-                    bounds.add_point_xf(l.x2, l.y2, &xf);
-                }
-                SvgNode::Polyline(p) => {
-                    let xf = p.transform.then(parent_xf);
-                    for &(px, py) in &p.points {
-                        bounds.add_point_xf(px, py, &xf);
-                    }
-                }
-                SvgNode::Polygon(p) => {
-                    let xf = p.transform.then(parent_xf);
-                    for &(px, py) in &p.points {
-                        bounds.add_point_xf(px, py, &xf);
-                    }
-                }
-                SvgNode::Use(_) => {
-                    // Use nodes resolved at render time; skip for bounds
-                }
-            }
-        }
-    }
-
-    fn bounds_path(path: &VectorPath, xf: &Transform2d, bounds: &mut BoundsAccum) {
-        use crate::path::PathCmd;
-        for cmd in &path.cmds {
-            match cmd {
-                PathCmd::MoveTo(x, y) | PathCmd::LineTo(x, y) => {
-                    bounds.add_point_xf(*x, *y, xf);
-                }
-                PathCmd::BezierTo(cx1, cy1, cx2, cy2, x, y) => {
-                    bounds.add_point_xf(*cx1, *cy1, xf);
-                    bounds.add_point_xf(*cx2, *cy2, xf);
-                    bounds.add_point_xf(*x, *y, xf);
-                }
-                PathCmd::Close | PathCmd::Winding(_) => {}
-            }
-        }
-    }
-
     pub fn resolve_gradient_hrefs(&mut self) {
-        let grad_clone = self.defs.gradients.clone();
-        for grad in self.defs.gradients.values_mut() {
-            grad.resolve_href(&grad_clone);
-        }
-    }
-}
-
-struct BoundsAccum {
-    min_x: f32,
-    min_y: f32,
-    max_x: f32,
-    max_y: f32,
-    has_points: bool,
-}
-
-impl BoundsAccum {
-    fn new() -> Self {
-        Self {
-            min_x: f32::MAX,
-            min_y: f32::MAX,
-            max_x: f32::MIN,
-            max_y: f32::MIN,
-            has_points: false,
-        }
+        crate::gradient::resolve_all_gradient_hrefs(&mut self.defs.gradients);
     }
 
-    fn add_point_xf(&mut self, x: f32, y: f32, xf: &Transform2d) {
-        let (tx, ty) = xf.apply(x, y);
-        self.min_x = self.min_x.min(tx);
-        self.min_y = self.min_y.min(ty);
-        self.max_x = self.max_x.max(tx);
-        self.max_y = self.max_y.max(ty);
-        self.has_points = true;
-    }
-
-    fn result(&self) -> Option<(f32, f32, f32, f32)> {
-        if self.has_points {
-            Some((self.min_x, self.min_y, self.max_x, self.max_y))
-        } else {
-            None
+    /// Multi-hop, cycle-safe `<pattern href="#...">` inheritance across all attributes & children.
+    pub fn resolve_pattern_hrefs(&mut self) {
+        let snapshot = self.defs.patterns.clone();
+        for (self_id, pat) in self.defs.patterns.iter_mut() {
+            let mut visited = HashSet::new();
+            visited.insert(self_id.clone());
+            let mut cur = pat.href.clone();
+            while let Some(ref target_id) = cur.clone() {
+                if visited.len() > 32 || !visited.insert(target_id.clone()) {
+                    break;
+                }
+                let Some(p) = snapshot.get(target_id) else { break };
+                if pat.units_explicit.is_none() {
+                    if let Some(u) = p.units_explicit {
+                        pat.units = u;
+                        pat.units_explicit = Some(u);
+                    }
+                }
+                if pat.content_units_explicit.is_none() {
+                    if let Some(u) = p.content_units_explicit {
+                        pat.content_units = u;
+                        pat.content_units_explicit = Some(u);
+                    }
+                }
+                pat.x = pat.x.or(p.x);
+                pat.y = pat.y.or(p.y);
+                pat.width = pat.width.or(p.width);
+                pat.height = pat.height.or(p.height);
+                pat.viewbox = pat.viewbox.or(p.viewbox);
+                pat.preserve_aspect_ratio = pat.preserve_aspect_ratio.or(p.preserve_aspect_ratio);
+                pat.transform = pat.transform.or(p.transform);
+                if pat.children.is_empty() && !p.children.is_empty() {
+                    pat.children = p.children.clone();
+                }
+                cur = p.href.clone();
+            }
         }
     }
 }

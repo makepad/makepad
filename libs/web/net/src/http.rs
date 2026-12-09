@@ -1,5 +1,10 @@
-use crate::{h2, Host, NetError, NetLimits, Origin, Url};
-use makepad_network::SocketStream;
+#![forbid(unsafe_code)]
+
+use crate::timing::{micros, ConnectTiming};
+use crate::{h2, H2Profile, Host, HttpProtocol, NetError, NetLimits, NetTiming, Origin, Url};
+use crate::h3::TlsForHost;
+use crate::tls_stream::BrowserStream;
+use makepad_os_net::tls13::TlsClientConfig;
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -26,13 +31,138 @@ pub(crate) fn single<'a>(headers: &'a Headers, name: &'a str) -> Result<Option<&
 pub(crate) fn remove(headers: &mut Headers, name: &str) {
     headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
 }
+
+/// Parses HTTP `Content-Length` header field(s) per RFC 9112 §6.3 and WHATWG Fetch.
+/// Returns `Ok(None)` when absent or when all identical values are non-numeric,
+/// `Ok(Some(n))` when all comma-separated values are identical ASCII decimal digits,
+/// and `Err(InvalidHttp)` when multiple distinct values conflict (or `ResponseTooLarge` on overflow).
+pub fn parse_content_length(headers: &Headers) -> Result<Option<usize>, NetError> {
+    let mut parts = values(headers, "content-length")
+        .flat_map(|v| v.split(','))
+        .map(|s| s.trim_matches([' ', '\t']));
+    let Some(first) = parts.next() else {
+        return Ok(None);
+    };
+    if parts.any(|v| v != first) {
+        return Err(NetError::InvalidHttp("invalid content length"));
+    }
+    if first.is_empty() || !first.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(None);
+    }
+    first.parse::<usize>().map(Some).map_err(|_| NetError::ResponseTooLarge)
+}
 pub(crate) fn token(s: &str) -> bool {
     !s.is_empty()
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^`_|~".contains(&b))
 }
+
+/// True when `name` is a valid HTTP header name / token per RFC 9110 §5.6.2 & WHATWG Fetch §2.2.2.
+pub fn is_valid_header_name(name: &str) -> bool {
+    token(name)
+}
+
+/// True when `s` contains only valid Fetch header-value octets (Latin-1 excluding NUL, LF, CR).
 fn valid_value(s: &str) -> bool {
-    s.chars().all(|c| matches!(c as u32, 9 | 32..=126 | 128..=255))
+    s.chars().all(|c| {
+        let u = c as u32;
+        u <= 0xFF && !matches!(u, 0 | 0x0A | 0x0D)
+    })
+}
+
+/// True when `value` is a valid normalized Fetch §2.2.2 header value:
+/// Latin-1 octets excluding NUL/LF/CR and without leading or trailing HTTP tab/space.
+pub fn is_valid_header_value(value: &str) -> bool {
+    !value.starts_with([' ', '\t']) && !value.ends_with([' ', '\t']) && valid_value(value)
+}
+
+/// Normalizes a header value per WHATWG Fetch §2.2.2: strips leading and trailing
+/// HTTP whitespace (`\t`, `\n`, `\r`, `' '`) and validates no internal NUL/LF/CR or `> 0xFF`.
+pub fn normalize_header_value(value: &str) -> Option<String> {
+    let trimmed = value.trim_matches([' ', '\t', '\r', '\n']);
+    valid_value(trimmed).then(|| trimmed.to_owned())
+}
+
+/// Splits a combined HTTP header value per WHATWG Fetch §2.2.4 ("get, decode, and split"),
+/// splitting on commas outside HTTP quoted strings while preserving quotes/escapes and
+/// trimming leading/trailing HTTP whitespace from each element.
+pub fn split_header_values(input: &str) -> Vec<String> {
+    let is_ws = |b: u8| matches!(b, b'\t' | b'\n' | b'\r' | b' ');
+    let bytes = input.as_bytes();
+    let mut out = Vec::new();
+    let mut pos = 0;
+    let mut item = String::new();
+    while pos < bytes.len() {
+        while pos < bytes.len() && is_ws(bytes[pos]) {
+            pos += 1;
+        }
+        while pos < bytes.len() && bytes[pos] != b',' {
+            if bytes[pos] == b'"' {
+                item.push('"');
+                pos += 1;
+                while pos < bytes.len() {
+                    let b = bytes[pos];
+                    if b == b'\\' {
+                        item.push('\\');
+                        pos += 1;
+                        if pos < bytes.len() {
+                            let ch = input[pos..].chars().next().unwrap();
+                            item.push(ch);
+                            pos += ch.len_utf8();
+                        }
+                    } else if b == b'"' {
+                        item.push('"');
+                        pos += 1;
+                        break;
+                    } else {
+                        let ch = input[pos..].chars().next().unwrap();
+                        item.push(ch);
+                        pos += ch.len_utf8();
+                    }
+                }
+            } else {
+                let start = pos;
+                while pos < bytes.len() && bytes[pos] != b',' && bytes[pos] != b'"' {
+                    pos += 1;
+                }
+                item.push_str(&input[start..pos]);
+            }
+        }
+        let trimmed = item.trim_end_matches(|c: char| matches!(c, '\t' | '\n' | '\r' | ' '));
+        out.push(trimmed.to_owned());
+        item.clear();
+        if pos >= bytes.len() {
+            break;
+        }
+        pos += 1; // skip ','
+        if pos == bytes.len() {
+            out.push(String::new());
+            break;
+        }
+    }
+    out
+}
+
+/// True when `headers` carries `X-Content-Type-Options: nosniff` per WHATWG Fetch §2.2.5
+/// (the first comma-split element of the combined header values equals `"nosniff"` ASCII-CI).
+pub fn has_nosniff(headers: &Headers) -> bool {
+    let mut combined = String::new();
+    let mut any = false;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("x-content-type-options") {
+            if any {
+                combined.push_str(", ");
+            }
+            combined.push_str(v.trim_matches([' ', '\t']));
+            any = true;
+        }
+    }
+    if !any {
+        return false;
+    }
+    split_header_values(&combined)
+        .first()
+        .is_some_and(|v| v.eq_ignore_ascii_case("nosniff"))
 }
 /// Limits for a request head the browser composes. Its own default fields
 /// (identity, Accept, Sec-Fetch-*) must fit even under tight response limits;
@@ -94,6 +224,23 @@ impl RawHttpResponse {
 }
 pub trait NetTransport: Send + Sync {
     fn round_trip(&self, req: &RawHttpRequest, limits: &NetLimits) -> Result<RawHttpResponse, NetError>;
+
+    fn round_trip_timed(
+        &self,
+        req: &RawHttpRequest,
+        limits: &NetLimits,
+    ) -> Result<(RawHttpResponse, NetTiming), NetError> {
+        let t0 = Instant::now();
+        let res = self.round_trip(req, limits)?;
+        let total_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+        let timing = NetTiming {
+            ttfb_us: total_us,
+            total_us,
+            transfer_bytes: res.body.len(),
+            ..NetTiming::default()
+        };
+        Ok((res, timing))
+    }
 }
 
 /// Mock routes are reusable. Every exchange, including OPTIONS and redirect hops,
@@ -129,16 +276,21 @@ impl NetTransport for MockTransport {
 }
 
 enum Fresh {
-    Http1(BufReader<SocketStream>),
+    Http1(H1Conn),
     Http2(h2::Client),
 }
-type Connection = BufReader<SocketStream>;
+struct H1Conn {
+    id: u64,
+    tls_version: u16,
+    tls_cipher: u16,
+    stream: BufReader<BrowserStream>,
+}
 #[derive(Default)]
 struct HostPool {
     busy: usize,
     negotiating: bool,
     h2: Option<h2::Client>,
-    idle: Vec<(Instant, Connection)>,
+    idle: Vec<(Instant, H1Conn)>,
 }
 #[derive(Default)]
 struct Pool {
@@ -149,11 +301,11 @@ struct Lease<'a> {
     pool: &'a Pool,
     origin: Origin,
     negotiating: bool,
-    reusable: Option<Connection>,
+    reusable: Option<H1Conn>,
 }
 enum Route<'a> {
     Shared(h2::Client),
-    Exclusive(Lease<'a>, Option<Connection>),
+    Exclusive(Lease<'a>, Option<H1Conn>),
 }
 impl Pool {
     fn acquire(&self, origin: Origin, https: bool) -> Route<'_> {
@@ -187,6 +339,23 @@ impl Pool {
         &self, req: &RawHttpRequest, limits: &NetLimits,
         connect: impl Fn() -> Result<Fresh, NetError>,
     ) -> Result<RawHttpResponse, NetError> {
+        self.round_trip_timed(req, limits, |_| connect(), None)
+    }
+
+    /// One round trip through the pool. With `timing` it also reports the phases: a fresh
+    /// connection's DNS, TCP and TLS from `connect`, zero and `connection_reused` for a pooled
+    /// HTTP/1.1 connection or a shared HTTP/2 session. Without it no clock is read here.
+    fn round_trip_timed(
+        &self, req: &RawHttpRequest, limits: &NetLimits,
+        connect: impl Fn(Option<&mut ConnectTiming>) -> Result<Fresh, NetError>,
+        mut timing: Option<&mut NetTiming>,
+    ) -> Result<RawHttpResponse, NetError> {
+        let started = timing.is_some().then(Instant::now);
+        let finish = |timing: Option<&mut NetTiming>| {
+            if let (Some(timing), Some(started)) = (timing, started) {
+                timing.total_us = micros(started.elapsed());
+            }
+        };
         let https = match req.url.scheme() {
             "http" => false,
             "https" => true,
@@ -196,13 +365,22 @@ impl Pool {
         let mut retried = false;
         loop {
             let client = match self.acquire(req.url.origin(), https) {
-                Route::Shared(client) => client,
+                Route::Shared(client) => {
+                    if let Some(timing) = timing.as_deref_mut() {
+                        timing.set_connect(ConnectTiming::default(), true);
+                    }
+                    client
+                }
                 Route::Exclusive(mut lease, idle) => {
                     let reused = idle.is_some();
+                    let mut dial = ConnectTiming::default();
                     let fresh = match idle {
                         Some(conn) => Fresh::Http1(conn),
-                        None => connect()?,
+                        None => connect(timing.is_some().then_some(&mut dial))?,
                     };
+                    if let Some(timing) = timing.as_deref_mut() {
+                        timing.set_connect(dial, reused);
+                    }
                     match fresh {
                         Fresh::Http2(client) => {
                             lease.publish(Some(client.clone()));
@@ -213,11 +391,17 @@ impl Pool {
                                 lease.publish(None);
                             }
                             let head = request_head(req, limits)?;
-                            match exchange(&mut conn, req, &head, limits) {
+                            if let Some(t) = timing.as_deref_mut() {
+                                t.conn_id = conn.id;
+                                t.tls_version = conn.tls_version;
+                                t.tls_cipher = conn.tls_cipher;
+                            }
+                            match exchange(&mut conn.stream, req, &head, limits, timing.as_deref_mut()) {
                                 Ok((res, keep)) => {
-                                    if keep && conn.buffer().is_empty() {
+                                    if keep && conn.stream.buffer().is_empty() {
                                         lease.reusable = Some(conn);
                                     }
+                                    finish(timing);
                                     return Ok(res);
                                 }
                                 Err(NetError::Io(err)) if reused && !retried
@@ -234,8 +418,11 @@ impl Pool {
                     }
                 }
             };
-            match client.round_trip(req, limits) {
-                Ok(response) => return Ok(response),
+            match client.round_trip_timed(req, limits, timing.as_deref_mut()) {
+                Ok(response) => {
+                    finish(timing);
+                    return Ok(response);
+                }
                 Err(h2::Failure::Error(err)) => return Err(err),
                 Err(h2::Failure::Unprocessed) if retried =>
                     return Err(NetError::InvalidHttp("HTTP/2 peer declined stream after retry")),
@@ -279,38 +466,115 @@ impl Drop for Lease<'_> {
     }
 }
 
+/// The browser's network transport: HTTP/1.1 and HTTP/2 over TCP, upgraded to HTTP/3 for
+/// origins that advertise it in `Alt-Svc`, with a fall back to TCP when QUIC fails.
 #[derive(Default)]
 pub struct SocketTransport;
 impl NetTransport for SocketTransport {
     fn round_trip(&self, req: &RawHttpRequest, limits: &NetLimits) -> Result<RawHttpResponse, NetError> {
-        static POOL: OnceLock<Pool> = OnceLock::new();
-        POOL.get_or_init(Pool::default).round_trip(req, limits, || connect(&req.url))
+        socket_transport(H2Profile::Safari).round_trip(req, limits)
+    }
+
+    fn round_trip_timed(&self, req: &RawHttpRequest, limits: &NetLimits) -> Result<(RawHttpResponse, NetTiming), NetError> {
+        socket_transport(H2Profile::Safari).round_trip_timed(req, limits)
     }
 }
-fn connect(url: &Url) -> Result<Fresh, NetError> {
+pub struct ProfiledSocketTransport(pub H2Profile);
+
+impl NetTransport for ProfiledSocketTransport {
+    fn round_trip(&self, req: &RawHttpRequest, limits: &NetLimits) -> Result<RawHttpResponse, NetError> {
+        socket_transport(self.0).round_trip(req, limits)
+    }
+
+    fn round_trip_timed(&self, req: &RawHttpRequest, limits: &NetLimits) -> Result<(RawHttpResponse, NetTiming), NetError> {
+        socket_transport(self.0).round_trip_timed(req, limits)
+    }
+}
+
+fn socket_transport(profile: H2Profile) -> &'static crate::h3::AltSvcTransport<TcpTransport> {
+    static ALT: OnceLock<crate::h3::AltSvcTransport<TcpTransport>> = OnceLock::new();
+    static CHROMIUM: OnceLock<crate::h3::AltSvcTransport<TcpTransport>> = OnceLock::new();
+    let pool = match profile {
+        H2Profile::Safari => &ALT,
+        H2Profile::Chromium => &CHROMIUM,
+    };
+    pool.get_or_init(|| {
+        crate::h3::AltSvcTransport::new(TcpTransport::default().with_h2_profile(profile))
+            .with_tls_profile(crate::tls_stream::tls_hello_profile(profile))
+    })
+}
+/// HTTP/1.1 and HTTP/2 over TCP and pure-Rust TLS 1.3 (`BrowserStream`), with a per-origin
+/// connection pool. `https` origins are verified against the Web PKI unless `with_tls` says how.
+#[derive(Default)]
+pub struct TcpTransport {
+    h2_profile: H2Profile,
+    pool: Pool,
+    tls: Option<TlsForHost>,
+}
+impl TcpTransport {
+    /// Takes each `https` host's TLS client config (its verification) from `tls`; ALPN is
+    /// always `h2`, `http/1.1`.
+    pub fn with_tls(tls: impl Fn(&str) -> TlsClientConfig + Send + Sync + 'static) -> Self {
+        Self { tls: Some(Box::new(tls)), ..Self::default() }
+    }
+
+    pub fn with_h2_profile(mut self, profile: H2Profile) -> Self {
+        if profile != self.h2_profile {
+            self.pool = Pool::default();
+            self.h2_profile = profile;
+        }
+        self
+    }
+}
+impl NetTransport for TcpTransport {
+    fn round_trip(&self, req: &RawHttpRequest, limits: &NetLimits) -> Result<RawHttpResponse, NetError> {
+        self.pool.round_trip(req, limits, || connect(&req.url, self.tls.as_ref(), self.h2_profile, None))
+    }
+
+    fn round_trip_timed(&self, req: &RawHttpRequest, limits: &NetLimits) -> Result<(RawHttpResponse, NetTiming), NetError> {
+        let mut timing = NetTiming::default();
+        let connect = |dial: Option<&mut ConnectTiming>| connect(&req.url, self.tls.as_ref(), self.h2_profile, dial);
+        let res = self.pool.round_trip_timed(req, limits, connect, Some(&mut timing))?;
+        Ok((res, timing))
+    }
+}
+const ALPN: [&[u8]; 2] = [b"h2", b"http/1.1"];
+fn connect(url: &Url, tls: Option<&TlsForHost>, profile: H2Profile, timing: Option<&mut ConnectTiming>) -> Result<Fresh, NetError> {
     let host = match url.host().ok_or(NetError::InvalidHttp("missing host"))? {
         Host::Ipv6(addr) => addr.to_string(),
         h => h.to_string(),
     };
-    let port = url.effective_port().unwrap().to_string();
+    let port = url.effective_port().ok_or(NetError::UnsupportedScheme)?;
     let timeout = Duration::from_secs(30);
-    let socket = if url.scheme() == "https" {
-        SocketStream::connect_tls_alpn_timeout(&host, &port, &[b"h2", b"http/1.1"], timeout)?
-    } else {
-        SocketStream::connect_timeout(&host, &port, false, false, timeout)?
+    let socket = match (url.scheme() == "https", tls) {
+        (true, None) => BrowserStream::connect_https_profiled_timed(
+            &host, port, &ALPN, crate::tls_stream::tls_hello_profile(profile), timeout, timing,
+        )?,
+        (true, Some(tls)) => {
+            let mut cfg = tls(&host);
+            cfg.alpn = ALPN.iter().map(|p| p.to_vec()).collect();
+            BrowserStream::connect_tls_timed(&host, port, cfg, timeout, timing)?
+        }
+        (false, _) => BrowserStream::connect_plain_timed(&host, port, timeout, timing)?,
     };
     socket.set_read_timeout(Some(timeout))?;
     socket.set_write_timeout(Some(timeout))?;
-    negotiated(socket)
+    match (profile, socket.negotiated_alpn()) {
+        (H2Profile::Chromium, Some(b"h2")) => Ok(Fresh::Http2(h2::Client::start_with_profile(socket, profile)?)),
+        _ => negotiated(socket),
+    }
 }
-fn negotiated(socket: SocketStream) -> Result<Fresh, NetError> {
+fn negotiated(socket: BrowserStream) -> Result<Fresh, NetError> {
     match socket.negotiated_alpn() {
         Some(b"h2") => Ok(Fresh::Http2(h2::Client::start(socket)?)),
-        None | Some(b"http/1.1") => Ok(Fresh::Http1(BufReader::new(socket))),
+        None | Some(b"http/1.1") => {
+            let (tls_version, tls_cipher) = socket.tls_info();
+            Ok(Fresh::Http1(H1Conn { id: crate::diag::next_conn_id(), tls_version, tls_cipher, stream: BufReader::new(socket) }))
+        },
         _ => Err(NetError::InvalidHttp("unsupported TLS application protocol")),
     }
 }
-fn validate_request(req: &RawHttpRequest, limits: &NetLimits) -> Result<(), NetError> {
+pub(crate) fn validate_request(req: &RawHttpRequest, limits: &NetLimits) -> Result<(), NetError> {
     if !token(&req.method) {
         return Err(NetError::InvalidHttp("invalid method"));
     }
@@ -415,11 +679,13 @@ fn fields(reader: &mut impl BufRead, room: &mut usize, count: &mut usize) -> Res
     }
 }
 fn exchange(
-    reader: &mut Connection,
+    reader: &mut BufReader<BrowserStream>,
     req: &RawHttpRequest,
     head: &[u8],
     limits: &NetLimits,
+    timing: Option<&mut NetTiming>,
 ) -> Result<(RawHttpResponse, bool), NetError> {
+    let sent = timing.is_some().then(Instant::now);
     reader.get_mut().write_all(head)?;
     reader.get_mut().write_all(&req.body)?;
     reader.get_mut().flush()?;
@@ -446,10 +712,11 @@ fn exchange(
             break (version, status, headers);
         }
     };
+    let head_at = sent.map(|_| Instant::now());
     let has_token = |name| {
         values(&headers, "connection")
             .flat_map(|v| v.split(','))
-            .any(|v| v.trim().eq_ignore_ascii_case(name))
+            .any(|v| v.trim_matches([' ', '\t']).eq_ignore_ascii_case(name))
     };
     let mut keep = !has_token("close") && (version == 11 || has_token("keep-alive"));
     let mut body = Vec::new();
@@ -460,13 +727,19 @@ fn exchange(
         keep = false;
     }
     if req.method != "HEAD" && !matches!(status, 204 | 304) {
-        let mut lengths = values(&headers, "content-length")
+        let has_length = values(&headers, "content-length").next().is_some();
+        let has_transfer = values(&headers, "transfer-encoding").next().is_some();
+        let transfer: Vec<&str> = values(&headers, "transfer-encoding")
             .flat_map(|v| v.split(','))
-            .map(str::trim);
-        let length = lengths.next();
-        let transfer = single(&headers, "transfer-encoding")?;
-        if let Some(coding) = transfer {
-            if length.is_some() || !coding.eq_ignore_ascii_case("chunked") || version != 11 {
+            .map(|s| s.trim_matches([' ', '\t']))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if has_transfer {
+            let chunked = transfer.last().is_some_and(|t| t.eq_ignore_ascii_case("chunked"))
+                && transfer[..transfer.len() - 1]
+                    .iter()
+                    .all(|t| t.eq_ignore_ascii_case("identity"));
+            if has_length || !chunked || version != 11 {
                 return Err(NetError::InvalidHttp("invalid transfer framing"));
             }
             loop {
@@ -493,11 +766,7 @@ fn exchange(
                     return Err(NetError::InvalidHttp("invalid chunk terminator"));
                 }
             }
-        } else if let Some(len) = length {
-            if len.is_empty() || !len.bytes().all(|b| b.is_ascii_digit()) || lengths.any(|v| v != len) {
-                return Err(NetError::InvalidHttp("invalid content length"));
-            }
-            let n = len.parse().map_err(|_| NetError::ResponseTooLarge)?;
+        } else if let Some(n) = parse_content_length(&headers)? {
             read_exact_body(reader, &mut body, n, limits.max_body_bytes)?;
         } else {
             keep = false;
@@ -509,14 +778,14 @@ fn exchange(
             }
         }
     }
-    Ok((
-        RawHttpResponse {
-            status,
-            headers,
-            body,
-        },
-        keep,
-    ))
+    if let (Some(timing), Some(sent), Some(head_at)) = (timing, sent, head_at) {
+        timing.ttfb_us = micros(head_at.duration_since(sent));
+        timing.download_us = micros(head_at.elapsed());
+        timing.protocol = if version == 11 { HttpProtocol::Http11 } else { HttpProtocol::Http10 };
+        // The status line and fields (trailers included) plus the body as framed by the peer.
+        timing.transfer_bytes = limits.max_head_bytes.saturating_sub(room) + body.len();
+    }
+    Ok((RawHttpResponse { status, headers, body }, keep))
 }
 fn read_exact_body(
     reader: &mut impl Read,

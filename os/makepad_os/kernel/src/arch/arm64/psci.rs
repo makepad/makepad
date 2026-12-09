@@ -88,6 +88,7 @@ pub fn cpu_on(mpidr: u64, entry_pa: u64, context: u64) -> Result<(), PsciError> 
     psci_result(call(PSCI_CPU_ON_64, mpidr, entry_pa, context)).map(|_| ())
 }
 
+#[allow(dead_code)]
 pub fn system_off() -> ! {
     call(PSCI_SYSTEM_OFF, 0, 0, 0);
     loop {
@@ -186,10 +187,8 @@ pub extern "C" fn arm64_secondary_main(slot: u64) -> ! {
     let Some(gic) = irq::gic() else { park_offline(); };
     if unsafe { gic.init_cpu() }.is_err() { park_offline(); }
     let rt = role(slot) == CoreRole::HardRt;
-    if !rt {
-        gic.enable(TIMER_PPI_INTID);
-        timer::arm_tick_ms(4);
-    }
+    gic.enable(TIMER_PPI_INTID);
+    timer::arm_tick_ms(4);
     CPUS[slot].online.store(true, Ordering::Release);
     unsafe { asm!("msr daifclr, #2", options(nostack)) };
     if rt { super::sched_arm64::rt_worker_loop(slot) }

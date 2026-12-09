@@ -69,6 +69,7 @@ const FILE_CHUNK: usize = 64;
 /// What restores the files of a collected image: the crates' front stores, the certified index
 /// snapshot that locates each file's entries in them, and the folder of the run stores.
 struct FileRestore<'a> {
+    certified_roots: &'a [PathBuf],
     stores: &'a [Arc<Store>],
     indexes: Option<&'a MappedIndexes>,
     /// the sink the restored files report to
@@ -112,7 +113,10 @@ impl FileRestore<'_> {
         };
         let (loc, img) = front_file_entry_in(batch, store, main, store.index.get(main)?.key)?;
         lap(0);
-        let mut pf = crate::front::restore_certified(meta, img)?;
+        let mut pf = match self.indexes.and_then(|ix| ix.directories.get(f)).filter(|dir| dir.is_valid()) {
+            Some(dir) => crate::front::restore_from_dir(meta, img, dir, self.certified_roots)?,
+            None => crate::front::restore_certified_with_tree(meta, img, self.certified_roots)?,
+        };
         pf.image = Some(loc);
         pf.sink = self.sink.clone();
         lap(1);
@@ -252,7 +256,7 @@ pub(crate) const GRAPH_MOVED_ON: &str = "certificate mismatch (the crate graph c
 /// The collected program's key, scoped to the build, target, recipe and worktree.
 fn key(identity: u128) -> u128 {
     let mut h = Sip128::new();
-    h.str("collected-graph-v2");
+    h.str("collected-graph-v3");
     h.u128(crate::codegen_id::id()); h.str(&crate::codegen_id::target_tag()); h.u128(identity);
     // the worktree: payloads still hold its absolute paths (Target B removes this per payload)
     h.u128(crate::dirs::anchors_key());
@@ -278,7 +282,7 @@ pub(super) struct CollectedBoot<'p> {
     program: Arc<crate::image::Writer<'p>>,
     types: Arc<crate::image::Writer<'p>>,
     definitions: Arc<crate::image::Writer<'static>>,
-    files: Vec<(u32, String, u128)>,
+    files: Vec<(u32, String, u128, u32)>,
     interfaces: Vec<MappedKey>,
     check_extras: Vec<u8>,
 }
@@ -560,6 +564,12 @@ impl FrontImages {
     /// The program and type context restored from the collected image of `pre`'s graph. Err:
     /// which check refused it (the settle rebuild's deferral line and the boot's trace name it).
     pub fn restore_collected(&self, session: &Arc<crate::Session>, pre: &[crate::preload::PreCrate]) -> Result<(Program, Tcx, Option<CollectedCache>), String> {
+        self.restore_collected_with_progress(session, pre, &|_| {})
+    }
+
+    pub fn restore_collected_with_progress(
+        &self, session: &Arc<crate::Session>, pre: &[crate::preload::PreCrate], on_phase: &(dyn Fn(&str) + Sync),
+    ) -> Result<(Program, Tcx, Option<CollectedCache>), String> {
         let _profile = crate::load_profile::span(session.runtime.profile, "front-collected-restore", "main");
         // This handoff is scoped to one immutable load, never a later edit.
         self.pending_plan.lock().unwrap().take();
@@ -679,6 +689,7 @@ impl FrontImages {
         phase("mapped");
         let options = crate::crate_image::parse_options(&session.options);
         // the image's files are in the stores of the crate versions it holds
+        on_phase("crate stores");
         let store_paths: Vec<PathBuf> = graph.crates.iter().zip(image_fps)
             .map(|(((name, _, _), _), fp)| self.dir.join(front_store_name_with(options, name, fp.get()))).collect();
         let stashed = self.records.lock().unwrap().take().filter(|(id, _)| *id == graph.identity).map(|(_, r)| r);
@@ -731,9 +742,11 @@ impl FrontImages {
             }
         }
         phase("crate stores");
+        on_phase("Program");
         why = "Program";
         // (the run stores the files' references name: each opened once per thread that restores)
-        let files = FileRestore { stores: &stores, indexes: indexes.as_ref(), sink: self.sink(), dir: &self.dir, timed: crate::preload::trace() };
+        let certified_roots = if validated && whole { self.certified_roots(graph) } else { &[] };
+        let files = FileRestore { certified_roots, stores: &stores, indexes: indexes.as_ref(), sink: self.sink(), dir: &self.dir, timed: crate::preload::trace() };
         let mut restored_files = RestoredFiles::default();
         let prog = Program::restore_collected_batch(session, program, rpre, |crates, metas| {
             restored_files = files.all(crates, metas, PARALLEL_FILES);
@@ -761,9 +774,11 @@ impl FrontImages {
             detail = prog.syms.str(c.0.name).to_string();
             return None;
         }
+        on_phase("Tcx");
         why = "type context (Tcx)";
         let mut tcx = Tcx::restore_collected(types, prog.files.len(), prog.crates.len(), prog.ptr_bytes)?;
         phase("Tcx");
+        on_phase("prefix records");
         if let Some(plan) = plan.as_deref() {
             why = "demand selection";
             phase("prefix records");
@@ -819,6 +834,7 @@ impl FrontImages {
         detail.clear();
         phase("ledger replayed");
         prog.front_graph = Some(GraphRecipe { base: base.is_some().then_some(graph.identity), ..self.recipe(pre) });
+        on_phase("definitions");
         let image_defs = prog.defs.len();
         let mut kept = None;
         if prefix != pre.len() {
@@ -1112,14 +1128,18 @@ impl Cache {
     /// Called with compilation quiescent. Never performs collection or forces a lazy query.
     /// Per-crate file images are flushed first, then the complete graph is committed last.
     pub fn record_collected(&mut self, prog: &Program, tcx: &Tcx) -> Option<()> {
-        // committed under the caller's quiescence: the image borrows the program's arrays
-        match self.encoder().encode_as(prog, tcx, &|| false, false, Some) {
-            CollectedRecord::Ready(dest, payload) => { Self::commit_collected(prog.session.options.verbose.then_some(self.collected_crates(prog)), dest, payload, &|| false)?; }
-            CollectedRecord::Current => (),
-            CollectedRecord::Yielded | CollectedRecord::Failed => return None,
+        self.record_collected_checked(prog, tcx).ok()
+    }
+
+    /// Record the collected front, reporting the stage that prevented a durable image.
+    pub fn record_collected_checked(&mut self, prog: &Program, tcx: &Tcx) -> Result<(), String> {
+        // Committed under the caller's quiescence: the image borrows the program's arrays.
+        if let Some((dest, payload)) = self.encoder().encode_as_checked(prog, tcx, &|| false, false, Some)? {
+            let report = prog.session.options.verbose.then(|| self.collected_crates(prog));
+            Self::commit_collected_checked(report, dest, payload, &|| false)?;
         }
         drop(self.finish_collected());
-        Some(())
+        Ok(())
     }
 
     /// Mark success before taking the snapshot: later runtime modules must never cause
@@ -1180,7 +1200,7 @@ impl Encoder<'_> {
         let interfaces = self.iface_plain.iter().map(|&k| MappedKey::new(k)).collect();
         let files = prog.files.iter().enumerate().map(|(f, file)| {
             let path = prog.file_paths.get(f)?;
-            Some((*prog.file_crate.get(f)?, path.clone(), file.source_hash(path)))
+            Some((*prog.file_crate.get(f)?, path.clone(), file.source_hash(path), file.src_len))
         }).collect::<Option<Vec<_>>>()?;
         let check_extras = prog.boot_check_extras.get().filter(|v| v.len() == prog.crates.len())
             .map(crate::crate_image::encode).unwrap_or_default();
@@ -1209,61 +1229,11 @@ impl Encoder<'_> {
     /// None: it stopped for `stop`.
     fn encode_as<'p, 'b>(&self, prog: &'p Program, tcx: &'p Tcx, stop: &dyn Fn() -> bool, fresh: bool,
         keep: impl FnOnce(CollectedBoot<'p>) -> Option<CollectedBoot<'b>>) -> CollectedRecord<'b> {
-        if self.mode == Mode::ReadOnly { return CollectedRecord::Failed; }
-        if self.committed && !fresh { return CollectedRecord::Current; }
-        let mut why = "recipe";
-        let mut yielded = false;
-        let recorded = (|| {
-        let frozen = self.boot.filter(|_| !fresh);
-        let recipe = frozen.map(|boot| &boot.recipe).or(self.recipe).or(prog.front_graph.as_ref())?;
-        why = "graph certificate";
-        let graph = read_front_graph(self.dir, recipe.identity)?;
-        why = "fingerprints";
-        if graph.crates.iter().map(|(key, _)| key).ne(recipe.crates.iter())
-            || graph.crates.iter().map(|(_, fp)| fp).ne(self.fps.iter()) {
-            if prog.session.options.verbose {
-                eprintln!("relax collected: {}", fingerprint_refusal(&graph, &recipe.crates, self.fps));
-            }
-            return None;
-        }
-        let mut check = || { yielded = yielded || stop(); (!yielded).then_some(()) };
-        let captured;
-        let boot: &CollectedBoot<'b> = match frozen {
-            Some(boot) => boot,
-            None => {
-                let boot = self.capture_boot(prog, tcx, stop, &mut why)?;
-                why = "copy";
-                crate::run::yield_section("collected copy");
-                captured = keep(boot)?;
-                &captured
-            }
-        };
-        check()?;
-        crate::run::yield_section("collected image");
-        let mut image = crate::image::Writer::default();
-        image.add_bytes(0, graph.fingerprint.to_le_bytes().to_vec());
-        image.add_image(1, boot.program.clone()); image.add_image(2, boot.types.clone());
-        image.add_image(3, boot.definitions.clone());
-        why = "index snapshot";
-        image.add_bytes(4, MappedIndexes::record(self.crate_path, &boot.files)?);
-        image.add_owned(5, &boot.interfaces);
-        // each crate's fingerprint: a restore after the graph moved on keeps the crates it holds
-        // as they are (restore_collected)
-        let fps: Vec<MappedKey> = graph.crates.iter().map(|(_, fp)| MappedKey::new(*fp)).collect();
-        image.add_owned(6, &fps);
-        if !boot.check_extras.is_empty() { image.add_owned(7, &boot.check_extras); }
-        check()?;
-        let payload = image;
-        let dest = path(self.dir, recipe.identity);
-        let options = crate::crate_image::parse_options(&prog.session.options);
-        let stores = graph.crates.iter().map(|(key, fp)| format!("{}\n", front_store_name_with(options, &key.0, *fp))).collect();
-        Some(CollectedRecord::Ready(CollectedDest { dest, key: key(recipe.identity), recipe: recipe.clone(), stores }, payload))
-        })();
-        match recorded {
-            Some(r) => r,
-            None if yielded || stop() => CollectedRecord::Yielded,
-            None => {
-                // never silent: without the image every later start collects the program again
+        match self.encode_as_checked(prog, tcx, stop, fresh, keep) {
+            Ok(Some((dest, image))) => CollectedRecord::Ready(dest, image),
+            Ok(None) => CollectedRecord::Current,
+            Err(why) if why == "yielded" => CollectedRecord::Yielded,
+            Err(why) => {
                 if prog.session.options.verbose || crate::preload::trace() {
                     eprintln!("relax collected: not recorded: {} (errors {})", why, prog.errors.len());
                 }
@@ -1271,31 +1241,85 @@ impl Encoder<'_> {
             }
         }
     }
+
+    /// A current image needs no write. Otherwise return its destination and sections.
+    fn encode_as_checked<'p, 'b>(&self, prog: &'p Program, tcx: &'p Tcx, stop: &dyn Fn() -> bool, fresh: bool,
+        keep: impl FnOnce(CollectedBoot<'p>) -> Option<CollectedBoot<'b>>) -> Result<Option<(CollectedDest, crate::image::Writer<'b>)>, String> {
+        if self.mode == Mode::ReadOnly { return Err("readonly".into()); }
+        if self.committed && !fresh { return Ok(None); }
+        let frozen = self.boot.filter(|_| !fresh);
+        let recipe = frozen.map(|boot| &boot.recipe).or(self.recipe).or(prog.front_graph.as_ref()).ok_or("recipe")?;
+        let graph = read_front_graph(self.dir, recipe.identity).ok_or("graph certificate")?;
+        if graph.crates.iter().map(|(key, _)| key).ne(recipe.crates.iter())
+            || graph.crates.iter().map(|(_, fp)| fp).ne(self.fps.iter()) {
+            return Err(fingerprint_refusal(&graph, &recipe.crates, self.fps));
+        }
+        let captured;
+        let boot: &CollectedBoot<'b> = match frozen {
+            Some(boot) => boot,
+            None => {
+                let mut why = "recipe";
+                let boot = self.capture_boot(prog, tcx, stop, &mut why)
+                    .ok_or_else(|| if stop() { "yielded" } else { why })?;
+                crate::run::yield_section("collected copy");
+                captured = keep(boot).ok_or("yielded")?;
+                &captured
+            }
+        };
+        if stop() { return Err("yielded".into()); }
+        crate::run::yield_section("collected image");
+        let mut image = crate::image::Writer::default();
+        image.add_bytes(0, graph.fingerprint.to_le_bytes().to_vec());
+        image.add_image(1, boot.program.clone()); image.add_image(2, boot.types.clone());
+        image.add_image(3, boot.definitions.clone());
+        image.add_bytes(4, MappedIndexes::record(self.dir, self.crate_path, &boot.files).map_err(|detail| format!("index snapshot: {detail}"))?);
+        image.add_owned(5, &boot.interfaces);
+        // each crate's fingerprint: a restore after the graph moved on keeps the crates it holds
+        // as they are (restore_collected)
+        let fps: Vec<MappedKey> = graph.crates.iter().map(|(_, fp)| MappedKey::new(*fp)).collect();
+        image.add_owned(6, &fps);
+        if !boot.check_extras.is_empty() { image.add_owned(7, &boot.check_extras); }
+        if stop() { return Err("yielded".into()); }
+        let payload = image;
+        let dest = path(self.dir, recipe.identity);
+        let options = crate::crate_image::parse_options(&prog.session.options);
+        let stores = graph.crates.iter().map(|(key, fp)| format!("{}\n", front_store_name_with(options, &key.0, *fp))).collect();
+        Ok(Some((CollectedDest { dest, key: key(recipe.identity), recipe: recipe.clone(), stores }, payload)))
+    }
 }
 
 impl Cache {
     /// `report`: the crate count to print (verbose). `stop` is asked every few MB of the image
     /// (its write holds the caller's locks when it borrows the program): yes drops the write
     /// and None comes back. The entry as the store now holds it.
-    pub fn commit_collected(report: Option<usize>, CollectedDest { dest, key, recipe, stores }: CollectedDest, payload: crate::image::Writer<'_>, stop: &dyn Fn() -> bool) -> Option<CollectedWritten> {
-        front_run::commit_marks(&front_run::run_marks()).ok()?;
+    pub fn commit_collected(report: Option<usize>, dest: CollectedDest, payload: crate::image::Writer<'_>, stop: &dyn Fn() -> bool) -> Option<CollectedWritten> {
+        Self::commit_collected_checked(report, dest, payload, stop).map_err(|e| {
+            if report.is_some() || crate::preload::trace() { eprintln!("relax collected: not recorded: {e}"); }
+        }).ok()
+    }
+
+    fn commit_collected_checked(report: Option<usize>, CollectedDest { dest, key, recipe, stores }: CollectedDest, payload: crate::image::Writer<'_>, stop: &dyn Fn() -> bool) -> Result<CollectedWritten, String> {
+        front_run::commit_marks(&front_run::run_marks()).map_err(|e| format!("commit_marks: {e}"))?;
         // The image streams from its sections twice, for the sum and into the store: neither
         // pass assembles it.
-        let (len, sum) = crate::store::entry_sum(&CollectedEntry { key, payload: &payload, stop })?;
+        let (len, sum) = crate::store::entry_sum(&CollectedEntry { key, payload: &payload, stop }).ok_or("entry_sum")?;
         let written = CollectedWritten { dest: dest.clone(), key, len, sum };
         // the next start of these crates loads in this order (load_order)
         // (and a graph store this one replaced, which nothing reads any more, goes: retire_idle_graphs)
-        let order = |written| { if let Some(dir) = dest.parent() { write_front_order(dir, &recipe); retire_idle_graphs(dir); } Some(written) };
-        if Store::open(&dest).is_some_and(|s| s.matches_sum(key, KIND_COLLECTED, len, sum)) { return order(written); }
-        if crate::store::append(&dest, vec![CollectedEntry { key, payload: &payload, stop }], true).is_err() {
-            if report.is_some() || crate::preload::trace() { eprintln!("relax collected: not recorded: write"); }
-            return None;
+        let order = |written| { if let Some(dir) = dest.parent() { write_front_order(dir, &recipe); retire_idle_graphs(dir); } Ok(written) };
+        let names_key = demand_stores_key(recipe.identity);
+        if let Some(current) = Store::open(&dest).filter(|s| s.matches_sum(key, KIND_COLLECTED, len, sum)) {
+            if current.get(names_key).is_some_and(|(kind, bytes)|
+                kind == KIND_DEMAND_STORES && bytes.as_ref() == stores.as_bytes()) {
+                return order(written);
+            }
+        } else {
+            crate::store::append(&dest, vec![CollectedEntry { key, payload: &payload, stop }], true)
+                .map_err(|e| format!("store::append: {e}"))?;
         }
-        // the image restores only while these stores are on disk: pruning keeps them (cache.rs)
-        let named = NewEntry { key: demand_stores_key(recipe.identity), kind: KIND_DEMAND_STORES, payload: stores.into_bytes() };
-        if let Err(e) = crate::store::append(&dest, vec![named], false) {
-            if report.is_some() { eprintln!("relax collected: its crate stores were not named: {e}"); }
-        }
+        // A retry also repairs a missing list when the image itself was already committed.
+        let named = NewEntry { key: names_key, kind: KIND_DEMAND_STORES, payload: stores.into_bytes() };
+        crate::store::append(&dest, vec![named], false).map_err(|e| format!("store::append: {e}"))?;
         if let Some(n) = report { eprintln!("relax collected: recorded {} crates", n); }
         order(written)
     }
@@ -1510,19 +1534,19 @@ pub(super) struct MappedIndexes {
     keys: &'static [MappedKey],
     locations: &'static [Location],
     files: &'static [FileLocation],
+    directories: &'static [crate::front::FileDir],
 }
 impl MappedIndexes {
-    fn record(paths: &[PathBuf], files: &[(u32, String, u128)]) -> Option<Vec<u8>> {
+    fn record(dir: &std::path::Path, paths: &[PathBuf], files: &[(u32, String, u128, u32)]) -> Result<Vec<u8>, String> {
         let mut image = crate::image::Writer::default();
         let mut metadata = Vec::new();
         let mut entries = std::collections::BTreeMap::new();
         let mut opened = Vec::with_capacity(paths.len());
         paths.len().put(&mut metadata);
         for (si, path) in paths.iter().enumerate() {
-            opened.push(Store::open(path)?);
-            let store = opened.last()?;
-            if !store.is_active_slot() { return None; }
-            path.file_name()?.to_str()?.to_string().put(&mut metadata);
+            let store = Store::open(path).ok_or_else(|| format!("store open failed: {}", path.display()))?;
+            if !store.is_active_slot() { return Err(format!("inactive slot: {}", path.display())); }
+            path.file_name().and_then(|n| n.to_str()).ok_or_else(|| format!("invalid store name: {}", path.display()))?.to_string().put(&mut metadata);
             store.generation.put(&mut metadata);
             image.add_owned(si as u32, &store.index);
             for (ei, e) in store.index.iter().enumerate() {
@@ -1530,23 +1554,35 @@ impl MappedIndexes {
                     entries.insert(e.key, Location { store: si as u32, entry: ei as u32 });
                 }
             }
+            opened.push(Arc::new(store));
         }
         let (keys, locations): (Vec<_>, Vec<_>) = entries.into_iter().map(|(k, loc)| (MappedKey::new(k), loc)).unzip();
-        let find = |store: &Store, key: u128| store.index.binary_search_by_key(&key, |e| e.key).ok().map(|i| i as u32);
-        let files = files.iter().map(|(krate, path, hash)| {
-            let store = opened.get(*krate as usize)?;
-            Some(FileLocation { main: find(store, Cache::front_key(path, *hash))?,
-                part: find(store, Cache::front_part_key(path, *hash)).unwrap_or(u32::MAX) })
-        }).collect::<Option<Vec<_>>>()?;
+        let find = |store: &Store, key: u128| store.index.binary_search_by_key(&key, |e| e.key).ok()
+            .filter(|&i| store.index[i].logical_kind() == KIND_FRONT_REF).map(|i| i as u32);
+        let mut batch = front_run::ResolveBatch::new(dir);
+        let mut file_locations = Vec::with_capacity(files.len());
+        let mut directories = Vec::with_capacity(files.len());
+        for (krate, path, hash, src_len) in files {
+            let store = opened.get(*krate as usize).ok_or_else(|| format!("missing store for crate {krate} (file {path})"))?;
+            let key = Cache::front_key(path, *hash);
+            let main = find(store, key).ok_or_else(|| format!("missing KIND_FRONT_REF for crate {krate} file {path}"))?;
+            let directory = front_file_entry_in(&mut batch, store, main as usize, key)
+                .and_then(|(_, img)| crate::front::extract_file_dir(path, *hash, img))
+                .filter(|dir| dir.accepts_src_len(*src_len))
+                .unwrap_or_else(crate::front::FileDir::fallback);
+            directories.push(directory);
+            file_locations.push(FileLocation { main, part: find(store, Cache::front_part_key(path, *hash)).unwrap_or(u32::MAX) });
+        }
         image.add_bytes(paths.len() as u32, metadata);
         image.add_owned(paths.len() as u32 + 1, &keys);
         image.add_owned(paths.len() as u32 + 2, &locations);
-        image.add_owned(paths.len() as u32 + 3, &files);
-        Some(image.finish())
+        image.add_owned(paths.len() as u32 + 3, &file_locations);
+        image.add_owned(paths.len() as u32 + 4, &directories);
+        Ok(image.finish())
     }
     fn read(bytes: &'static [u8], dir: &std::path::Path, opened: &FxHashMap<&std::path::Path, &Arc<Store>>) -> Option<Self> {
         let image = crate::image::Reader::new(bytes)?;
-        let n = image.len().checked_sub(4)?;
+        let n = image.len().checked_sub(5)?;
         let mut r = crate::crate_image::Decode::new(image.bytes(n, n as u32)?);
         if usize::get(&mut r)? != n { return None; }
         let mut expected = Vec::with_capacity(n);
@@ -1558,13 +1594,14 @@ impl MappedIndexes {
         let keys: &[MappedKey] = image.slice(n + 1, n as u32 + 1)?;
         let locations: &[Location] = image.slice(n + 2, n as u32 + 2)?;
         let files: &[FileLocation] = image.slice(n + 3, n as u32 + 3)?;
-        if !r.bytes.is_empty() || keys.len() != locations.len() { return None; }
+        let directories = image.slice(n + 4, n as u32 + 4)?;
+        if !r.bytes.is_empty() || keys.len() != locations.len() || files.len() != directories.len() { return None; }
         let stores = map_crates(n, |i| {
             let (path, generation, index) = &expected[i];
             opened.get(path.as_path()).filter(|s| s.is_certified_match(path, index, *generation))
                 .map(|s| Arc::clone(s)).or_else(|| Store::open_certified(path, index, *generation).map(Arc::new))
         }).into_iter().collect::<Option<_>>()?;
-        Some(Self { stores, keys, locations, files })
+        Some(Self { stores, keys, locations, files, directories })
     }
     pub(super) fn get(&self, key: u128) -> Option<(u32, u32)> {
         let loc = self.locations.get(find_key(self.keys, key)?)?;
@@ -1847,6 +1884,7 @@ mod tests {
     #[test]
     fn restore_collected_batch_restores_many_files_in_order_on_the_pool() {
         isolated_test!(restore_collected_batch_restores_many_files_in_order_on_the_pool);
+        crate::store::set_epoch(0xa1);
         // (every module file is loaded with its crate, used or not)
         let mut session = crate::Session::default();
         session.options.source_eager = true;
@@ -1910,6 +1948,9 @@ mod tests {
         let n = whole.files.len();
         assert!(n >= 2 * MODS + names.len() && n >= PARALLEL_FILES && n > 2 * FILE_CHUNK, "{n} files: more than two chunks");
         let proof = proof.expect("a whole restore gives its stores");
+        let dirs = proof.indexes.as_ref().expect("certified index snapshot").directories;
+        assert_eq!(dirs.len(), n);
+        assert!(dirs.iter().all(|dir| dir.is_valid()), "every module restores from its recorded directory");
         // the files of the same image again, one by one and on the pool
         let identity = whole.front_graph.as_ref().unwrap().identity;
         let st = Arc::new(Store::open(&path(&store, identity)).expect("the collected store"));
@@ -1920,7 +1961,7 @@ mod tests {
         let bytes: &'static [u8] = unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) };
         let program = crate::image::Reader::new(bytes).unwrap().bytes(1, 1).unwrap();
         let restore = |stores: &[Arc<Store>], indexes: Option<&MappedIndexes>, parallel_from: usize| {
-            let files = FileRestore { stores, indexes, sink: None, dir: &store, timed: false };
+            let files = FileRestore { certified_roots: &[], stores, indexes, sink: None, dir: &store, timed: false };
             let mut out = RestoredFiles::default();
             let prog = Program::restore_collected_batch(sess, program, &pre, |crates, metas| {
                 out = files.all(crates, metas, parallel_from);
@@ -1961,6 +2002,19 @@ mod tests {
         }
         assert_eq!(modules, 2 * MODS);
         assert_eq!(pooled.file_paths, whole.file_paths);
+
+        {
+            let _whole = crate::store::tests::whole_file_commits();
+            crate::store::set_epoch(0xb1);
+            // A new boot has no in-memory certificate or already-open crate stores.
+            let images = FrontImages { dir: store.clone(), ..Default::default() };
+            let checks = crate::store::tests::first_read_checks();
+            assert!(images.certified(&pre), "the previous boot's graph is current");
+            let (reopened, _, proof) = images.restore_collected(sess, &pre).expect("earlier boot restores");
+            assert!(proof.is_some());
+            assert_eq!(reopened.files.len(), n);
+            assert_eq!(crate::store::tests::first_read_checks(), checks, "no suspect payload checks on the pool");
+        }
 
         // one crate's store is another's: its files are found by key (no index snapshot), and
         // the first of them is missing. No program, one by one or on the pool.

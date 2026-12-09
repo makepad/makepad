@@ -1,17 +1,16 @@
+#![forbid(unsafe_code)]
 //! DOM tree interfaces, selector lookup and changes to the live arena.
+pub(crate) use crate::dom_replace::{detach, replace, replace_all_nodes};
 use crate::custom_elements_js::{inserted, mutated, removing, upgrade_new};
 use crate::js_host::{accessor, arg, method, with_host, HostClass, WebHost};
 use crate::shadow_js::node_id;
-use crate::DomElement;
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
 use makepad_js::{NativeCallback, JsContext, JsValue, PropFlags};
-use makepad_web_css::{parse_selector_str, SelectorList};
 use makepad_web_dom::{Dom, HtmlParser, Namespace, NodeData, NodeId, MAX_TREE_DEPTH};
 use makepad_web_dom::{DOCUMENT_POSITION_CONTAINED_BY as CONTAINED_BY, DOCUMENT_POSITION_CONTAINS as CONTAINS,
     DOCUMENT_POSITION_DISCONNECTED as DISCONNECTED, DOCUMENT_POSITION_FOLLOWING as FOLLOWING,
     DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC as SPECIFIC, DOCUMENT_POSITION_PRECEDING as PRECEDING};
-
 const NODE_CONSTANTS: [(&str, u16); 18] = [("ELEMENT_NODE",1),("ATTRIBUTE_NODE",2),("TEXT_NODE",3),("CDATA_SECTION_NODE",4),
     ("ENTITY_REFERENCE_NODE",5),("ENTITY_NODE",6),("PROCESSING_INSTRUCTION_NODE",7),("COMMENT_NODE",8),("DOCUMENT_NODE",9),
     ("DOCUMENT_TYPE_NODE",10),("DOCUMENT_FRAGMENT_NODE",11),("NOTATION_NODE",12),("DOCUMENT_POSITION_DISCONNECTED",DISCONNECTED),
@@ -37,7 +36,7 @@ fn logical_depth(dom: &Dom, mut id: NodeId) -> usize {
 }
 
 /// Checks the moved component before insertion. Leave hierarchy errors to the DOM.
-fn check_insert_depth(
+pub(crate) fn check_insert_depth(
     vm: &mut Vm,
     dom: &Dom,
     parent: NodeId,
@@ -152,7 +151,7 @@ fn construct_node(cx: &mut JsContext, a: &[JsValue], class: &str) -> JsResult<Js
         };
         h.detached_roots.insert(n);
         let object = h.wrap_node(vm,n);
-        vm.heap.obj_mut(object.as_obj().unwrap()).proto = Some(proto);
+        vm.set_object_proto(object.as_obj().unwrap(), Some(proto));
         Ok(object)
     })
 }
@@ -166,13 +165,16 @@ pub(crate) fn install(vm: &mut Vm, host: &WebHost) {
     macro_rules! prop { ($p:expr, $($key:literal),+) => { $(accessor(vm,$p,$key,Some(|cx,t,_| get(cx,t,$key)),None);)+ }; }
     prop!(n, "nodeType","nodeName","ownerDocument","parentNode","parentElement","firstChild","lastChild",
         "nextSibling","previousSibling","childNodes","isConnected","baseURI");
-    prop!(d,"doctype","contentType","documentURI","documentElement","head","body","currentScript","readyState","URL","defaultView");
+    prop!(d,"doctype","contentType","documentURI","documentElement","rootElement","head","body","currentScript","readyState","URL","defaultView",
+        "children","firstElementChild","lastElementChild","childElementCount");
     prop!(e,"prefix","tagName","localName","children","firstElementChild","lastElementChild","nextElementSibling","previousElementSibling","childElementCount","content");
+    prop!(host.protos["CharacterData"],"nextElementSibling","previousElementSibling");
     prop!(f,"children","firstElementChild","lastElementChild","childElementCount");
-    for (p,key) in [(n,"textContent"),(n,"nodeValue"),(d,"title"),(d,"cookie"),(e,"innerHTML"),(e,"outerHTML"),
+    for (p,key) in [(n,"textContent"),(n,"nodeValue"),(host.protos["HTMLElement"],"innerText"),(d,"title"),(d,"cookie"),(e,"innerHTML"),(e,"outerHTML"),
         (host.protos["CharacterData"],"data")] {
         match key {
             "textContent" => accessor(vm,p,key,Some(|cx,t,_| get(cx,t,"textContent")),Some(|cx,t,a| set(cx,t,a,"textContent"))),
+            "innerText" => accessor(vm,p,key,Some(|cx,t,_| crate::cssom_view_js::inner_text(cx,t)),Some(|cx,t,a| set(cx,t,a,"textContent"))),
             "nodeValue" => accessor(vm,p,key,Some(|cx,t,_| get(cx,t,"nodeValue")),Some(|cx,t,a| set(cx,t,a,"nodeValue"))),
             "data" => accessor(vm,p,key,Some(|cx,t,_| get(cx,t,"data")),Some(|cx,t,a| set(cx,t,a,"data"))),
             "title" => accessor(vm,p,key,Some(|cx,t,_| get(cx,t,"title")),Some(|cx,t,a| set(cx,t,a,"title"))),
@@ -182,7 +184,25 @@ pub(crate) fn install(vm: &mut Vm, host: &WebHost) {
         }
     }
     let script = host.protos["HTMLScriptElement"];
-    accessor(vm,script,"text",Some(|cx,t,_| get(cx,t,"textContent")),Some(|cx,t,a| set(cx,t,a,"textContent")));
+    accessor(vm,script,"text",Some(|cx,t,_| get(cx,t,"scriptText")),Some(|cx,t,a| set(cx,t,a,"scriptText")));
+    let script_ctor = crate::js_host::own(vm, script, "constructor").as_obj().unwrap();
+    method(vm, script_ctor, "supports", 1, |cx, _, a| {
+        if a.is_empty() { return Err(cx.vm.type_error("HTMLScriptElement.supports requires 1 argument")); }
+        let s = cx.to_string(a[0])?;
+        Ok(JsValue::from_bool(matches!(&*s, "classic" | "module" | "importmap")))
+    });
+    for (proto, names) in [
+        (e, &["before","after","replaceWith","remove","prepend","append","replaceChildren","moveBefore"][..]),
+        (host.protos["CharacterData"], &["before","after","replaceWith","remove"][..]),
+        (host.protos["DocumentType"], &["before","after","replaceWith","remove"][..]),
+    ] {
+        let unsc = vm.alloc_ordinary(None);
+        for &k in names {
+            let atom = vm.atoms.intern(k);
+            vm.define_value(unsc, atom, JsValue::TRUE, PropFlags::DEFAULT);
+        }
+        vm.define_value(proto, makepad_js::Atom::SYM_UNSCOPABLES, JsValue::from_obj(unsc), PropFlags(PropFlags::CONFIGURABLE));
+    }
     let node_ctor = crate::js_host::own(vm,n,"constructor").as_obj().unwrap();
     for (key,value) in NODE_CONSTANTS {
         let key = vm.atoms.intern(key);
@@ -207,21 +227,50 @@ pub(crate) fn install(vm: &mut Vm, host: &WebHost) {
     method(vm,d,"createTextNode",1,|cx,t,a| create(cx,t,a,"text"));
     method(vm,d,"createComment",1,|cx,t,a| create(cx,t,a,"comment"));
     method(vm,d,"createDocumentFragment",0,|cx,t,a| create(cx,t,a,"fragment"));
+    method(vm,d,"open",0,crate::scripts::document_open);
+    method(vm,d,"close",0,crate::scripts::document_close);
     method(vm,d,"write",1,crate::scripts::document_write);
+    method(vm,d,"writeln",1,crate::scripts::document_writeln);
     for p in [d, f] { method(vm,p,"getElementById",1,|cx,t,a| query(cx,t,a,"id")); }
     for p in [d,e,f] {
         method(vm,p,"querySelector",1,|cx,t,a| query(cx,t,a,"first"));
         method(vm,p,"querySelectorAll",1,|cx,t,a| query(cx,t,a,"all"));
+        method(vm,p,"moveBefore",2,crate::dom_node_ops::move_before);
     }
     method(vm,e,"matches",1,|cx,t,a| query(cx,t,a,"matches"));
+    method(vm,e,"webkitMatchesSelector",1,|cx,t,a| query(cx,t,a,"matches"));
     method(vm,e,"closest",1,|cx,t,a| query(cx,t,a,"closest"));
+    for p in [e, host.protos["ShadowRoot"]] {
+        method(vm, p, "setHTMLUnsafe", 1, |cx, t, a| set(cx, t, a, "setHTMLUnsafe"));
+    }
+    let doc_ctor = crate::js_host::own(vm, d, "constructor").as_obj().unwrap();
+    method(vm, doc_ctor, "parseHTMLUnsafe", 1, |cx, _, a| {
+        let html = cx.to_string(arg(a, 0))?.to_string();
+        with_host(cx, |vm, h| {
+            let doc = h.page.dom.create_document();
+            h.detached_roots.insert(doc);
+            h.documents.urls.insert(doc, h.page.url.clone());
+            let mut parser = HtmlParser::new(doc);
+            parser.set_scripting(false);
+            parser.set_max_nodes(Some(h.config.max_dom_nodes));
+            parser.feed(&html);
+            parser.set_eof();
+            loop {
+                match parser.step(&mut h.page.dom) {
+                    makepad_web_dom::ParseStep::ExecuteScript(_) => parser.script_done(),
+                    makepad_web_dom::ParseStep::Done | makepad_web_dom::ParseStep::NeedInput => break,
+                }
+            }
+            Ok(h.wrap_node(vm, doc))
+        })
+    });
     method(vm,n,"hasChildNodes",0,|cx,t,_|with_host(cx,|vm,h|{let n=h.node(vm,t,HostClass::Node)?;Ok(JsValue::from_bool(h.page.dom.first_child(n).is_some()))}));
     method(vm,n,"appendChild",1,|cx,t,a| mutate(cx,t,a,"append"));
     method(vm,n,"insertBefore",2,|cx,t,a| mutate(cx,t,a,"insert"));
     method(vm,n,"replaceChild",2,|cx,t,a| mutate(cx,t,a,"replace"));
     method(vm,n,"removeChild",1,|cx,t,a| mutate(cx,t,a,"removeChild"));
     method(vm,n,"contains",1,|cx,t,a| mutate(cx,t,a,"contains"));
-    for p in [e,host.protos["Text"],host.protos["Comment"]] {
+    for p in [e,host.protos["CharacterData"],host.protos["DocumentType"]] {
         method(vm,p,"remove",0,|cx,t,a| mutate(cx,t,a,"remove"));
     }
 }
@@ -231,10 +280,6 @@ fn first(dom: &Dom, n: NodeId, tag: &str) -> Option<NodeId> {
 }
 fn optional(vm: &mut Vm, h: &mut WebHost, n: Option<NodeId>) -> JsValue {
     n.map_or(JsValue::NULL,|n| h.wrap_node(vm,n))
-}
-fn array(vm: &mut Vm, h: &mut WebHost, nodes: Vec<NodeId>) -> JsValue {
-    let items = nodes.into_iter().map(|n| h.wrap_node(vm,n)).collect();
-    JsValue::from_obj(vm.new_array(items))
 }
 fn name(data: &NodeData) -> String {
     match data {
@@ -246,6 +291,17 @@ fn name(data: &NodeData) -> String {
 }
 
 fn get(cx: &mut JsContext, t: JsValue, key: &str) -> JsResult<JsValue> {
+    if matches!(key, "nodeValue" | "data") {
+        let cdata = with_host(cx, |vm, h| {
+            let n = h.node(vm, t, HostClass::Node)?;
+            Ok((!h.attrs.nodes.contains_key(&n) && h.page.dom.character_data(n).is_some()).then_some(n))
+        })?;
+        if let Some(n) = cdata {
+            if let Some(val) = crate::character_data::read_cdata_js(cx, n)? {
+                return Ok(val);
+            }
+        }
+    }
     with_host(cx, |vm,h| {
         let n = h.node(vm,t,HostClass::Node)?;
         if key=="content" && h.page.dom.template_content(n).is_some(){h.template_document(vm,h.owner_document(n))?;}
@@ -260,15 +316,18 @@ fn get(cx: &mut JsContext, t: JsValue, key: &str) -> JsResult<JsValue> {
             "ownerDocument" => Some(h.owner_document(n)),
             "doctype" => dom.children(n).find(|&c| matches!(dom.node(c).map(|v| &v.data),Some(NodeData::Doctype(_)))),
             "documentElement" => dom.document_element(n),
-            "head" | "body" => dom.document_element(n).and_then(|root| dom.children(root).find(|&c| dom.element_data(c).is_some_and(|e| e.is_html(key) || key=="body" && e.is_html("frameset")))), "currentScript" => h.current_script,
+            "rootElement" => dom.document_element(n).filter(|&el| dom.is_element(el, Namespace::Svg, "svg")),
+            "head" | "body" => dom.document_element(n).and_then(|root| dom.children(root).find(|&c| dom.element_data(c).is_some_and(|e| e.is_html(key) || key=="body" && e.is_html("frameset")))), "currentScript" => h.current_script.filter(|&(d, _)| d == n).map(|(_, s)| s),
             "content" => dom.template_content(n),
             "firstElementChild" => dom.children(n).find(|&n| dom.element_data(n).is_some()),
             "lastElementChild" => dom.children(n).filter(|&n| dom.element_data(n).is_some()).last(),
             "nextElementSibling" => std::iter::successors(node.next_sibling, |&n| dom.next_sibling(n)).find(|&n| dom.element_data(n).is_some()),
             "previousElementSibling" => std::iter::successors(node.prev_sibling, |&n| dom.prev_sibling(n)).find(|&n| dom.element_data(n).is_some()),
-            "childNodes" | "children" => {
-                let nodes = dom.children(n).filter(|&c| key == "childNodes" || dom.element_data(c).is_some()).collect();
-                return Ok(array(vm,h,nodes));
+            "childNodes" => {
+                return Ok(crate::collections_js::wrap_child_nodes(vm, h, n));
+            }
+            "children" => {
+                return Ok(crate::collections_js::wrap_children(vm, h, n));
             }
             "childElementCount" => return Ok(JsValue::number(dom.children(n).filter(|&c| dom.element_data(c).is_some()).count() as f64)),
             "nodeType" if h.attrs.nodes.contains_key(&n)=>return Ok(JsValue::from_i32(2)),
@@ -284,6 +343,7 @@ fn get(cx: &mut JsContext, t: JsValue, key: &str) -> JsResult<JsValue> {
             })),
             "textContent" if matches!(node.data,NodeData::Document{..} | NodeData::Doctype(_)) => return Ok(JsValue::NULL),
             "textContent" => return Ok(vm.new_string(&dom.text_content(n))),
+            "scriptText" => return Ok(vm.new_string(&crate::scripts::child_text_content(dom, n))),
             "nodeValue" | "data" => return Ok(dom.character_data(n).map_or(JsValue::NULL, |s| vm.new_string(s))),
             "innerHTML" => return Ok(vm.new_string(&dom.serialize_children(dom.template_content(n).unwrap_or(n)))),
             "outerHTML" => return Ok(vm.new_string(&dom.serialize_html(n))),
@@ -299,12 +359,19 @@ fn get(cx: &mut JsContext, t: JsValue, key: &str) -> JsResult<JsValue> {
                 return Ok(vm.new_string(&value));
             }
             "localName" => return Ok(vm.new_string(dom.element_data(n).map_or("",|e| e.tag.as_str()))),
-            "readyState" => return Ok(vm.new_string(h.ready_state.as_str())),
+            "readyState" => {
+                let s = if n == p.doc { h.ready_state } else { h.frames.doc_ready_state(n).unwrap_or(crate::scripts::ReadyState::Complete) };
+                return Ok(vm.new_string(s.as_str()));
+            }
             "isConnected" => return Ok(JsValue::from_bool(dom.node(dom.composed_root(n)).is_some_and(|v|v.is_document()))),
             "URL" | "documentURI" => return Ok(vm.new_string(&h.document_url(n).to_string())),
             "baseURI" => return Ok(vm.new_string(&h.document_base(h.owner_document(n)).to_string())),
-            "defaultView" => return Ok(if n==p.doc {JsValue::from_obj(vm.global)} else {JsValue::NULL}),
-            "cookie" => return Ok(vm.new_string(&h.worker.cookie_header_for_js(&p.url))),
+            "defaultView" => {
+                let win = if n == p.doc { Some(h.frames.root_global_or(vm)) } else { h.frames.doc_window(n) };
+                return Ok(win.map_or(JsValue::NULL, JsValue::from_obj));
+            }
+            "cookie" => return cookie_url(h, n).map(|u| vm.new_string(&u.map(|u| h.worker.cookie_header_for_js(&u)).unwrap_or_default()))
+                .map_err(|()| h.dom_exception(vm, "SecurityError", "The document's origin is opaque")),
             "title" => return Ok(vm.new_string(&first(dom,n,"title").map(|t| crate::tree_build::collapsed(&dom.text_content(t))).unwrap_or_default())),
             _ => unreachable!(),
         };
@@ -312,24 +379,38 @@ fn get(cx: &mut JsContext, t: JsValue, key: &str) -> JsResult<JsValue> {
     })
 }
 
-pub(crate) fn reserve(vm: &mut Vm, h: &WebHost, count: usize) -> JsResult<()> {
-    if h.page.dom.node_count().saturating_add(count) > h.config.max_dom_nodes { return Err(vm.range_error("DOM node limit exceeded")); }
+pub(crate) fn maybe_reap_dom(cx: &mut JsContext, count: usize) -> JsResult<()> {
+    let over = with_host(cx, |_, h| {
+        Ok(h.page.dom.node_count().saturating_add(count) > h.config.max_dom_nodes)
+    })?;
+    if over {
+        cx.collect_garbage();
+        with_host(cx, |_, h| { h.last_noop_reap = None; h.reap_detached_dom_force(); Ok(()) })?;
+    }
+    Ok(())
+}
+
+pub(crate) fn reserve(vm: &mut Vm, h: &mut WebHost, count: usize) -> JsResult<()> {
+    if h.page.dom.node_count().saturating_add(count) > h.config.max_dom_nodes {
+        h.reap_detached_dom_force();
+    }
+    if h.page.dom.node_count().saturating_add(count) > h.config.max_dom_nodes {
+        return Err(vm.range_error("DOM node limit exceeded"));
+    }
     Ok(())
 }
 
 pub(crate) fn valid_element_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else { return false };
-    if first.is_ascii_alphabetic() {
-        return !chars.any(|c| matches!(c, '\0' | '\t' | '\n' | '\r' | '\x0c' | ' ' | '/' | '>'));
-    }
-    (!first.is_ascii() || matches!(first, ':' | '_')) && chars.all(|c|
-        !c.is_ascii() || c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':' | '_'))
+    makepad_web_dom::is_valid_element_local_name(name)
 }
 
 fn create(cx: &mut JsContext, this: JsValue, args: &[JsValue], kind: &str) -> JsResult<JsValue> {
     if kind != "fragment" && args.is_empty() { return Err(cx.vm.type_error("Missing node data or name")); }
+    maybe_reap_dom(cx, 3)?;
     let value = if kind == "fragment" { String::new() } else { cx.to_string(arg(args,0))?.to_string() };
+    let raw_utf16 = if matches!(kind, "text" | "comment") && value.contains('\u{FFFD}') {
+        Some(crate::character_data::js_val_to_utf16(cx, arg(args, 0), &value)?)
+    } else { None };
     let doc = with_host(cx,|vm,h| h.document_receiver(vm,this))?;
     let (html,xhtml) = with_host(cx,|_,h| Ok((!h.documents.xml.contains(&doc),h.documents.mime(doc)=="application/xhtml+xml")))?;
     if kind == "element" {
@@ -353,6 +434,7 @@ fn create(cx: &mut JsContext, this: JsValue, args: &[JsValue], kind: &str) -> Js
             "element" => dom.create_element(Namespace::Html,&value.to_ascii_lowercase()),
             "text" => dom.create_text(&value), "comment" => dom.create_comment(&value), _ => dom.create_fragment(),
         };
+        if let Some(units) = raw_utf16 { crate::character_data::store_units(h, node, units); }
         if kind == "element" && !html && !xhtml { h.documents.names.insert(node,(String::new(),None)); }
         h.set_owner(node,doc);
         h.detached_roots.insert(node);
@@ -360,31 +442,42 @@ fn create(cx: &mut JsContext, this: JsValue, args: &[JsValue], kind: &str) -> Js
     })
 }
 
-/// Takes `node` out of its parent, running the removal hooks first.
-pub(crate) fn detach(h: &mut WebHost, node: NodeId) {
-    let owner = h.owner_document(node);
-    h.set_owner(node,owner);
-    crate::traversal::removing(h,node);
-    crate::ranges::removing(h,node);
-    removing(h,node);
-    h.page.dom.detach(node);
-    h.detached_roots.insert(node);
-}
-fn clear(h: &mut WebHost, node: NodeId) {
-    while let Some(c) = h.page.dom.first_child(node) { detach(h,c); }
+/// The URL `document.cookie` of `doc` reads and writes (HTML §3.1.3): None for a cookie-averse
+/// document (no browsing context, or a URL that is not http(s)); Err for an opaque origin.
+fn cookie_url(h: &WebHost, doc: NodeId) -> Result<Option<makepad_web_net::Url>, ()> {
+    let (url, mut d) = (h.document_url(doc), doc);
+    let mut opaque = matches!(h.page.origin, makepad_web_net::Origin::Opaque(_));
+    while d != h.page.doc {
+        let Some(id) = h.frames.frame_of_doc(d).filter(|id| h.frames.by_iframe[id].doc == d) else { return Ok(None) };
+        opaque |= h.page.dom.get_attr(id, "sandbox").is_some_and(|t| !t.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("allow-same-origin")));
+        d = h.owner_document(id);
+    }
+    if !matches!(url.scheme(), "http" | "https") { Ok(None) } else if opaque { Err(()) } else { Ok(Some(url)) }
 }
 
 fn set(cx: &mut JsContext, t: JsValue, args: &[JsValue], key: &str) -> JsResult<JsValue> {
-    let v = arg(args,0);
-    let value = if v.is_null() && matches!(key,"data"|"textContent"|"innerHTML"|"outerHTML"|"nodeValue") { String::new() }
+    let v = crate::trusted_types_js::verify_sink(cx, t, key, arg(args,0))?;
+    let value = if (v.is_nullish() && matches!(key,"textContent"|"nodeValue"))
+        || (v.is_null() && matches!(key,"data"|"innerHTML"|"outerHTML")) { String::new() }
         else { cx.to_string(v)?.to_string() };
+    if matches!(key, "data" | "nodeValue") {
+        let cdata = with_host(cx, |vm, h| {
+            let n = h.node(vm, t, HostClass::Node)?;
+            Ok((!h.attrs.nodes.contains_key(&n) && h.page.dom.character_data(n).is_some()).then_some(n))
+        })?;
+        if let Some(n) = cdata {
+            crate::character_data::write_cdata_js(cx, n, v, &value)?;
+            return mutated(cx, JsValue::UNDEFINED);
+        }
+    }
     let value = with_host(cx, |vm,h| {
         let n = h.node(vm,t,HostClass::Node)?;
         match key {
             "nodeValue" | "textContent" if h.attrs.nodes.contains_key(&n)=>h.attr_set(n,&value),
             "data" | "nodeValue" => crate::ranges::set_data(h,n,&value),
-            "cookie" => { h.worker.set_cookie_from_js(&h.page.url,&value); }
-            "title" | "textContent" => {
+            "cookie" => if let Some(url) = cookie_url(h, n).map_err(|()| h.dom_exception(vm, "SecurityError", "The document's origin is opaque"))? {
+                h.worker.set_cookie_from_js(&url, &value); },
+            "title" | "textContent" | "scriptText" => {
                 let mut target = n;
                 if key == "title" {
                     if let Some(title) = first(&h.page.dom,n,"title") { target = title; }
@@ -400,22 +493,21 @@ fn set(cx: &mut JsContext, t: JsValue, args: &[JsValue], key: &str) -> JsResult<
                 }
                 if h.page.dom.character_data(target).is_some() { crate::ranges::set_data(h,target,&value); }
                 else if h.page.dom.node(target).is_some_and(|n| n.is_element() || n.is_fragment() || n.is_shadow_root()) {
-                    if !value.is_empty() {
+                    let text = if value.is_empty() {
+                        None
+                    } else {
                         if logical_depth(&h.page.dom, target) >= MAX_DOM_DEPTH {
                             return Err(vm.range_error("DOM depth limit exceeded"));
                         }
-                        reserve(vm,h,1)?;
-                    }
-                    clear(h,target);
-                    if !value.is_empty() {
-                        let text = h.page.dom.create_text(&value);
-                        h.page.dom.append_child(target,text).map_err(|_| vm.type_error("Invalid text parent"))?;
-                        inserted(h,text);
-                    }
+                        reserve(vm, h, 1)?;
+                        Some(h.page.dom.create_text(&value))
+                    };
+                    replace_all_nodes(vm, h, target, text, false)?;
                 }
             }
-            "innerHTML" | "outerHTML" => {
+            "innerHTML" | "outerHTML" | "setHTMLUnsafe" => {
                 let outer = key == "outerHTML";
+                let allow_dsd = key == "setHTMLUnsafe";
                 let target = if outer {
                     let Some(parent) = h.page.dom.parent(n) else { return Ok(JsValue::UNDEFINED) };
                     if h.page.dom.node(parent).is_some_and(|n| n.is_document()) { return Err(h.dom_exception(vm,"NoModificationAllowedError","Cannot replace a document child with markup")); }
@@ -429,50 +521,142 @@ fn set(cx: &mut JsContext, t: JsValue, args: &[JsValue], key: &str) -> JsResult<
                     h.page.dom.free_subtree(fragment);
                     return Err(err);
                 }
-                if !outer { clear(h,target); }
                 let queued = h.custom_elements.reactions.len();
                 upgrade_new(h,fragment);
-                let kids: Vec<NodeId> = h.page.dom.children(fragment).collect();
-                let result = h.page.dom.insert_before(target,fragment,outer.then_some(n));
-                if result.is_ok() {
-                    if let Some(&first)=kids.first(){crate::ranges::inserted(h,target,first,kids.len());}
-                    if outer { detach(h,n); }
-                }
-                // A failed insertion frees the parsed nodes: drop their queued upgrades.
+                let result = if outer {
+                    crate::dom_replace::replace_markup(vm, h, target, fragment, n)
+                } else {
+                    replace_all_nodes(vm, h, target, Some(fragment), false)
+                };
                 if result.is_err() { h.custom_elements.reactions.truncate(queued); }
                 h.page.dom.free_subtree(fragment);
-                result.map_err(|_| h.dom_exception(vm,"HierarchyRequestError","Invalid tree insertion"))?;
-                for c in kids { inserted(h,c); }
+                let _kids = result?;
+                let shadows = if allow_dsd { attach_declarative_shadows_in(h, target) } else { Vec::new() };
+                for s in shadows {
+                    upgrade_new(h, s);
+                    if h.is_in_active_doc(target) { crate::frames::connected_subtree(h, s); }
+                }
             }
             _ => unreachable!(),
         }
-        if matches!(key,"textContent"|"innerHTML") { crate::scripts::script_connected(h,n); }
-        h.dirty.hints |= matches!(key,"innerHTML"|"outerHTML");
+        if matches!(key,"textContent"|"scriptText"|"innerHTML"|"setHTMLUnsafe") { crate::scripts::script_connected(h,n); }
         Ok(JsValue::UNDEFINED)
     })?;
     mutated(cx,value)
 }
 
+fn attach_declarative_shadows_in(h: &mut WebHost, root: NodeId) -> Vec<NodeId> {
+    use makepad_web_dom::ShadowMode;
+    let mut created = Vec::new();
+    let mut stack = vec![root];
+    while let Some(cur) = stack.pop() {
+        let templates: Vec<NodeId> = h.page.dom.descendants(cur)
+            .filter(|&n| h.page.dom.element_data(n).is_some_and(|e| e.is_html("template") && e.attr("shadowrootmode").is_some()))
+            .collect();
+        for tmpl in templates {
+            let mode = match h.page.dom.get_attr(tmpl, "shadowrootmode") {
+                Some(m) if m.eq_ignore_ascii_case("open") => ShadowMode::Open,
+                Some(m) if m.eq_ignore_ascii_case("closed") => ShadowMode::Closed,
+                _ => continue,
+            };
+            let (Some(host), Some(content)) = (h.page.dom.parent(tmpl), h.page.dom.template_content(tmpl)) else { continue };
+            let delegates = h.page.dom.has_attr(tmpl, "shadowrootdelegatesfocus");
+            let manual = h.page.dom.get_attr(tmpl, "shadowrootslotassignment").is_some_and(|v| v.eq_ignore_ascii_case("manual"));
+            if let Ok(shadow) = h.page.dom.attach_shadow(host, mode, delegates) {
+                if manual { h.shadow.manual_roots.insert(shadow); }
+                let _ = h.page.dom.append_child(shadow, content);
+                h.page.dom.detach(tmpl);
+                h.page.dom.free_subtree(tmpl);
+                created.push(shadow);
+                stack.push(shadow);
+            }
+        }
+    }
+    created
+}
+
+fn is_simple_css_ident(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    let first_ok = b[0].is_ascii_alphabetic()
+        || b[0] == b'_'
+        || (b[0] == b'-' && b.len() >= 2 && (b[1].is_ascii_alphabetic() || b[1] == b'_' || b[1] == b'-'));
+    first_ok && b.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+}
+
+enum FastSimpleSelector<'a> {
+    Class(&'a str),
+    Id(&'a str),
+    Tag(&'a str),
+}
+
+fn fast_simple_selector(raw: &str) -> Option<FastSimpleSelector<'_>> {
+    // CSS Syntax §4.2 whitespace is strictly ASCII space/tab/LF/CR/FF (never U+00A0 NBSP).
+    let s = raw.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c'));
+    if let Some(cls) = s.strip_prefix('.') {
+        is_simple_css_ident(cls).then_some(FastSimpleSelector::Class(cls))
+    } else if let Some(id) = s.strip_prefix('#') {
+        is_simple_css_ident(id).then_some(FastSimpleSelector::Id(id))
+    } else if is_simple_css_ident(s) {
+        Some(FastSimpleSelector::Tag(s))
+    } else {
+        None
+    }
+}
+
 fn query(cx: &mut JsContext, t: JsValue, a: &[JsValue], op: &str) -> JsResult<JsValue> {
-    let query = cx.to_string(arg(a,0))?;
+    if a.is_empty() { return Err(cx.vm.type_error("Missing selector argument")); }
+    let query = cx.to_string(a[0])?;
     with_host(cx,|vm,h| {
         let n = h.node(vm,t,HostClass::Node)?;
         let dom = &h.page.dom;
-        let result = if op == "id" { dom.get_element_by_id(n,&query) } else {
-            let selectors: SelectorList = parse_selector_str(&query).map_err(|_| h.dom_exception(vm,"SyntaxError","Invalid CSS selector"))?;
-            let matches = |n: &NodeId| dom.element_data(*n).is_some() && selectors.matches(DomElement::new(dom,*n));
+        let result = if op == "id" { dom.get_element_by_id(n,&query) } else if let Some(fast) = fast_simple_selector(&query) {
+            let doc = h.owner_document(n);
+            let xml_doc = h.documents.xml.contains(&doc);
+            let matches = |el: &NodeId| dom.element_data(*el).is_some_and(|e| match fast {
+                FastSimpleSelector::Class(c) => e.has_class(c),
+                FastSimpleSelector::Id(id) => e.id() == Some(id),
+                FastSimpleSelector::Tag(tag) => {
+                    if !xml_doc && h.element_namespace(*el, e.ns).0 == "http://www.w3.org/1999/xhtml" {
+                        e.tag.eq_ignore_ascii_case(tag)
+                    } else {
+                        e.tag == tag
+                    }
+                }
+            });
             match op {
                 "closest" => std::iter::once(n).chain(dom.ancestors(n)).find(matches),
                 "matches" => return Ok(JsValue::from_bool(matches(&n))),
-                "all" => { let nodes = dom.descendants(n).filter(matches).collect(); return Ok(array(vm,h,nodes)); }
-                _ => dom.descendants(n).find(matches),
+                "all" => {
+                    let nodes = dom.descendants(n).filter(|&el| el != n && matches(&el)).collect();
+                    return Ok(crate::collections_js::wrap_node_list(vm, h, nodes));
+                }
+                _ => dom.descendants(n).find(|&el| el != n && matches(&el)),
+            }
+        } else {
+            let selectors = crate::selector_query::parse_query_selector(&query)
+                .map_err(|_| h.dom_exception(vm,"SyntaxError","Invalid CSS selector"))?;
+            let doc = h.owner_document(n);
+            let scope = dom.element_data(n).map(|_| n);
+            let sr = dom.node(n).is_some_and(|nd| nd.is_shadow_root()).then_some(n);
+            let matches = |el: &NodeId| dom.element_data(*el).is_some() && selectors.matches_node(h, scope, doc, sr, *el);
+            match op {
+                "closest" => std::iter::once(n).chain(dom.ancestors(n)).find(matches),
+                "matches" => return Ok(JsValue::from_bool(matches(&n))),
+                "all" => {
+                    let nodes = dom.descendants(n).filter(|&el| el != n && matches(&el)).collect();
+                    return Ok(crate::collections_js::wrap_node_list(vm, h, nodes));
+                }
+                _ => dom.descendants(n).find(|&el| el != n && matches(&el)),
             }
         };
         Ok(optional(vm,h,result))
     })
 }
 
-fn mutate(cx: &mut JsContext, this: JsValue, a: &[JsValue], op: &str) -> JsResult<JsValue> {
+pub(crate) fn mutate(cx: &mut JsContext, this: JsValue, a: &[JsValue], op: &str) -> JsResult<JsValue> {
     let value = with_host(cx,|vm,h| {
         let parent = h.node(vm,this,HostClass::Node)?;
         if op == "remove" { detach(h,parent); return Ok(JsValue::UNDEFINED); }
@@ -518,12 +702,12 @@ pub(crate) fn validate_insert(vm:&mut Vm,h:&WebHost,parent:NodeId,child:NodeId,r
     }
     if reference.is_some_and(|r|dom.parent(r)!=Some(parent)) {return Err(h.dom_exception(vm,"NotFoundError","Reference is not a child of the parent"));}
     let inserted=dom.node(child).unwrap();
-    if inserted.is_document() || inserted.is_shadow_root(){return Err(invalid(vm));}
+    if inserted.is_document() {return Err(invalid(vm));}
     let is_doctype=|n|matches!(dom.node(n).unwrap().data,NodeData::Doctype(_));
     if !parent_node.is_document() {return if is_doctype(child){Err(invalid(vm))}else{Ok(())};}
     let mut elements=0;
     let mut add=|c|{let v=dom.node(c).unwrap(); elements+=usize::from(v.is_element());!v.is_text()};
-    if inserted.is_fragment(){if !dom.children(child).all(&mut add){return Err(invalid(vm));}}
+    if inserted.is_fragment() || inserted.is_shadow_root(){if !dom.children(child).all(&mut add){return Err(invalid(vm));}}
     else if !add(child){return Err(invalid(vm));}
     let mut before=true;
     for c in dom.children(parent) {
@@ -536,22 +720,14 @@ pub(crate) fn validate_insert(vm:&mut Vm,h:&WebHost,parent:NodeId,child:NodeId,r
     Ok(())
 }
 
-pub(crate) fn replace(vm:&mut Vm,h:&mut WebHost,parent:NodeId,child:NodeId,old:NodeId)->JsResult<()> {
-    validate_insert(vm,h,parent,child,Some(old),Some(old))?;
-    check_insert_depth(vm,&h.page.dom,parent,child,Some(old))?;
-    let mut reference=h.page.dom.next_sibling(old);
-    if reference==Some(child){reference=h.page.dom.next_sibling(child);}
-    detach(h,old);
-    insert(vm,h,parent,child,reference)
-}
-
 /// Inserts `child` (a fragment's children when it is one) into `parent`
 /// before `before`: depth checks, then the move with its custom element and
 /// slot hooks, then scripts that became connected.
 pub(crate) fn insert(vm: &mut Vm, h: &mut WebHost, parent: NodeId, child: NodeId, before: Option<NodeId>) -> JsResult<()> {
     if h.attrs.nodes.contains_key(&child) || h.attrs.nodes.contains_key(&parent){return Err(h.dom_exception(vm,"HierarchyRequestError","Cannot insert an attribute or its children"));}
     check_insert_depth(vm, &h.page.dom, parent, child, before)?;
-    let moved = if h.page.dom.node(child).is_some_and(|n| n.is_fragment()) {
+    let is_shadow_frag = h.page.dom.node(child).is_some_and(|n| n.is_shadow_root());
+    let moved = if h.page.dom.node(child).is_some_and(|n| n.is_fragment() || n.is_shadow_root()) {
         h.page.dom.children(child).collect::<Vec<_>>()
     } else { vec![child] };
     if (!h.ranges.is_empty() || !h.traversals.is_empty()) && moved.iter().any(|&n|h.page.dom.parent(n).is_some()) {
@@ -561,52 +737,85 @@ pub(crate) fn insert(vm: &mut Vm, h: &mut WebHost, parent: NodeId, child: NodeId
             crate::ranges::removing(h,n);
         }
     }
+    let old_parents: Vec<(NodeId, Option<NodeId>, bool)> = moved.iter().map(|&n| (n, h.page.dom.parent(n), h.is_in_active_doc(n))).collect();
+    for &(n, old_p, _) in &old_parents {
+        if let Some(old_p) = old_p {
+            crate::html_controls::sync_select_before_move(h, Some(old_p), n);
+            crate::shadow_js::signal_slot_if_empty(h, old_p);
+            h.media.open_popovers.remove(&n);
+            if h.input.focus.is_some_and(|f| h.page.dom.contains(n, f)) {
+                if let Some(old) = h.input.focus.take() {
+                    crate::hover_fast::clear_focus_pseudo(h, old);
+                    h.dirty.style = true;
+                }
+            }
+            crate::observers_js::note_removal_for_transient(h, n, old_p);
+            h.page.dom.attach_transient_observers(n, old_p);
+        }
+    }
     let queued = (h.custom_elements.reactions.len(), h.shadow.pending_slotchanges.len());
     removing(h,child);
-    if let Err(err) = h.page.dom.insert_before(parent,child,before) {
+    let insert_res = if is_shadow_frag {
+        validate_insert(vm, h, parent, child, before, None).and_then(|()| {
+            for &c in &moved {
+                if let Err(err) = h.page.dom.insert_before(parent, c, before) {
+                    return Err(h.dom_exception(vm, &err.to_string(), "Invalid tree insertion"));
+                }
+            }
+            Ok(())
+        })
+    } else {
+        h.page.dom.insert_before(parent,child,before).map_err(|err| h.dom_exception(vm,&err.to_string(),"Invalid tree insertion"))
+    };
+    if let Err(err) = insert_res {
         h.custom_elements.reactions.truncate(queued.0);
         h.shadow.pending_slotchanges.truncate(queued.1);
-        return Err(h.dom_exception(vm,&err.to_string(),"Invalid tree insertion"));
+        return Err(err);
     }
     if let Some(&first)=moved.first(){crate::ranges::inserted(h,parent,first,moved.len());}
-    for c in moved {
+    crate::shadow_js::signal_slot_if_empty(h, parent);
+    if h.is_in_active_doc(parent) && h.page.dom.element_data(parent).is_some_and(|e| crate::scripts::is_script_el(e) && !e.parser_inserted && !e.already_started) {
+        crate::scripts::script_connected(h, parent);
+    }
+    let parent_connected = h.is_in_active_doc(parent);
+    for (c, old_p, was_connected) in old_parents {
         h.detached_roots.remove(&c);
+        if !parent_connected && was_connected {
+            crate::style_patch::prune_cached_styles(h, c, true, true);
+        }
+        crate::html_controls::sync_select_after_change(h, old_p, parent, c);
         inserted(h,c);
-        if h.page.dom.is_connected(h.page.doc,c) {
-            let scripts: Vec<_> = std::iter::once(c).chain(h.page.dom.descendants(c)).filter(|&n|
-                h.page.dom.element_data(n).is_some_and(|e| e.is_html("script") && !e.parser_inserted && !e.already_started)).collect();
-            for n in scripts {
-                crate::scripts::script_connected(h,n);
+        if h.is_in_active_doc(c) {
+            let mut items = Vec::new();
+            let mut stack = vec![c];
+            while let Some(cur) = stack.pop() {
+                if let Some(nonce) = h.page.dom.get_attr(cur, "nonce").filter(|v| !v.is_empty()).map(str::to_owned) {
+                    h.attrs.element_nonces.insert(cur, nonce);
+                    h.page.dom.set_attr(cur, "nonce", "");
+                    h.attrs.sync_plain_set(cur, "nonce", "");
+                }
+                if let Some(e) = h.page.dom.element_data(cur) {
+                    if e.is_html("iframe") || e.is_html("frame") { items.push((cur, true)); }
+                    else if crate::scripts::is_script_el(e) && !e.parser_inserted && !e.already_started { items.push((cur, false)); }
+                }
+                let mut ch: Vec<NodeId> = h.page.dom.children(cur).collect();
+                if let Some(sr) = h.page.dom.shadow_root(cur) { ch.push(sr); }
+                for n in ch.into_iter().rev() { stack.push(n); }
+            }
+            for (n, is_iframe) in items {
+                if is_iframe {
+                    h.frames.discovered.insert(n);
+                    h.frames.pending_setup.insert(n);
+                    h.inline_scripts.push(n);
+                    h.actions.push(crate::js_host::HostAction::FrameNavigate(n));
+                } else {
+                    crate::scripts::script_connected(h, n);
+                }
             }
         }
     }
     crate::scripts::script_connected(h,parent);
-    h.dirty.hints = true;
     Ok(())
-}
-
-/// True when two nodes are equal as `Node.isEqualNode` compares them.
-fn equal_nodes(h: &WebHost, a: NodeId, b: NodeId) -> bool {
-    let dom = &h.page.dom;
-    let mut stack = vec![(a,b)];
-    while let Some((a,b)) = stack.pop() {
-        let (Some(x),Some(y)) = (dom.node(a),dom.node(b)) else { return false };
-        if h.attrs.nodes.get(&a).map(|v|(&v.name,h.attr_value(v))) != h.attrs.nodes.get(&b).map(|v|(&v.name,h.attr_value(v))){return false;}
-        if h.documents.cdata.contains(&a) != h.documents.cdata.contains(&b) || h.documents.instructions.get(&a) != h.documents.instructions.get(&b) { return false; }
-        let same = match (&x.data,&y.data) {
-            (NodeData::Element(p),NodeData::Element(q)) => h.element_namespace(a,p.ns) == h.element_namespace(b,q.ns) && p.tag == q.tag
-                && p.attrs.len() == q.attrs.len() && p.attrs.iter().all(|at| q.attrs.contains(at)),
-            (NodeData::Text(p),NodeData::Text(q)) | (NodeData::Comment(p),NodeData::Comment(q)) => p == q,
-            (NodeData::Doctype(p),NodeData::Doctype(q)) => p.name == q.name && p.public_id == q.public_id && p.system_id == q.system_id,
-            (NodeData::Document {..},NodeData::Document {..}) | (NodeData::Fragment {..},NodeData::Fragment {..})
-                | (NodeData::ShadowRoot {..},NodeData::ShadowRoot {..}) => true,
-            _ => false,
-        };
-        let (ca,cb): (Vec<_>,Vec<_>) = (dom.children(a).collect(),dom.children(b).collect());
-        if !same || ca.len() != cb.len() { return false; }
-        stack.extend(ca.into_iter().zip(cb));
-    }
-    true
 }
 
 fn node_op(cx: &mut JsContext, t: JsValue, a: &[JsValue], op: &str) -> JsResult<JsValue> {
@@ -629,7 +838,7 @@ fn node_op(cx: &mut JsContext, t: JsValue, a: &[JsValue], op: &str) -> JsResult<
             "getRootNode" => if flag { dom.composed_root(n) } else { dom.subtree_root(n) },
             "compareDocumentPosition" => return Ok(JsValue::from_i32(i32::from(dom.compare_document_position(n,other.unwrap())))),
             "isSameNode" => return Ok(JsValue::from_bool(other == Some(n))),
-            "isEqualNode" => return Ok(JsValue::from_bool(other.is_some_and(|o| equal_nodes(h,n,o)))),
+            "isEqualNode" => return Ok(JsValue::from_bool(other.is_some_and(|o| crate::dom_node_ops::equal_nodes(h,n,o)))),
             "normalize" => {
                 crate::ranges::normalize(h,n);
                 return Ok(JsValue::UNDEFINED);
@@ -642,12 +851,39 @@ fn node_op(cx: &mut JsContext, t: JsValue, a: &[JsValue], op: &str) -> JsResult<
                 }
                 if op == "adoptNode" {
                     if node.is_shadow_root() { return Err(h.dom_exception(vm,"HierarchyRequestError","Shadow roots cannot be adopted")); }
+                    let is_hosted_frag = matches!(node.data, NodeData::Fragment { host: Some(_) });
                     let owner = h.owner_document(source);
                     detach(h,source);
-                    h.set_owner(source,n);
+                    if is_hosted_frag {
+                        h.set_owner_explicit(source, n);
+                    } else {
+                        h.set_owner(source, n);
+                    }
+                    let mut stack = vec![source];
+                    let mut template_contents = Vec::new();
+                    while let Some(cur) = stack.pop() {
+                        for d in std::iter::once(cur).chain(h.page.dom.descendants(cur)) {
+                            if let Some(content) = h.page.dom.template_content(d) {
+                                template_contents.push(content);
+                                stack.push(content);
+                            }
+                        }
+                    }
+                    if !template_contents.is_empty() {
+                        h.template_document(vm, n)?;
+                        let td = h.documents.template_docs[&n];
+                        for content in template_contents {
+                            h.set_owner_explicit(content, td);
+                            let desc: Vec<NodeId> = h.page.dom.descendants(content).filter(|&d| d != content).collect();
+                            for d in desc { h.set_owner_explicit(d, td); }
+                        }
+                    }
                     if owner != n { crate::custom_elements_js::adopting(h,source); }
                     source
                 } else {
+                    if h.page.dom.node_count().saturating_add(1024) > h.config.max_dom_nodes {
+                        h.reap_detached_dom_force();
+                    }
                     let copy = h.page.dom.clone_node(source,flag,h.config.max_dom_nodes)
                         .map_err(|_| vm.range_error("DOM node limit exceeded"))?;
                     h.copy_node_info(source,copy);
@@ -666,6 +902,7 @@ fn node_op(cx: &mut JsContext, t: JsValue, a: &[JsValue], op: &str) -> JsResult<
 
 fn create_ns(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     if a.len()<2 {return Err(cx.vm.type_error("Missing namespace or name"));}
+    maybe_reap_dom(cx, 3)?;
     let ns = if a[0].is_nullish() {String::new()} else {cx.to_string(a[0])?.to_string()};
     let name = cx.to_string(a[1])?;
     let doc=with_host(cx,|vm,h|h.document_receiver(vm,t))?;

@@ -24,9 +24,10 @@
 //! Cost: a frame in or a socket call is one lock and work linear in the bytes moved and the
 //! number of sockets (a socket is found by a scan).
 
+use crate::wireguard::{WgAction, WgConfig, WireGuardDevice, WG_MTU};
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The text a connection to the banner port gets: what a live patch of this file changes.
 #[inline(never)]
@@ -41,6 +42,28 @@ pub struct NetConfig {
     pub local_ip: [u8; 4],    // [10, 0, 2, 15]
     pub gateway_mac: [u8; 6], // [0x52, 0x54, 0x00, 0x12, 0x34, 0x02]
     pub gateway_ip: [u8; 4],  // [10, 0, 2, 2]
+    pub subnet_mask: [u8; 4], // [255, 255, 255, 0]
+    pub dns_servers: [[u8; 4]; 2],
+    pub ntp_servers: [[u8; 4]; 2],
+}
+
+impl NetConfig {
+    pub const fn static_ipv4(
+        local_mac: [u8; 6],
+        local_ip: [u8; 4],
+        gateway_mac: [u8; 6],
+        gateway_ip: [u8; 4],
+    ) -> Self {
+        Self {
+            local_mac,
+            local_ip,
+            gateway_mac,
+            gateway_ip,
+            subnet_mask: [255, 255, 255, 0],
+            dns_servers: [[1, 1, 1, 1], [9, 9, 9, 9]],
+            ntp_servers: [[0; 4]; 2],
+        }
+    }
 }
 
 // errno values (Linux), as the socket calls return them, negated.
@@ -72,6 +95,10 @@ pub const POLLHUP: i16 = 0x10;
 pub const OPT_TAKE_ERROR: u32 = 0x100;
 /// `set_opt`: `SO_REUSEADDR`.
 pub const OPT_REUSEADDR: u32 = 0x101;
+/// `set_opt`: `SO_BROADCAST`.
+pub const OPT_BROADCAST: u32 = 0x102;
+/// `set_opt`: `IP_ADD_MEMBERSHIP` (`val` = IPv4 group as native `u32`).
+pub const OPT_ADD_MEMBERSHIP: u32 = 0x103;
 pub const MSG_PEEK: i32 = 2;
 
 const AF_INET: i32 = 2;
@@ -215,6 +242,8 @@ struct Udp {
     remote: Option<Addr>,
     queue: VecDeque<(Addr, Vec<u8>)>,
     queued: usize,
+    broadcast: bool,
+    multicast_groups: Vec<[u8; 4]>,
 }
 
 enum Kind {
@@ -252,7 +281,82 @@ impl Sock {
     }
 }
 
+const ARP_CAP: usize = 64;
+const ARP_TTL_MS: u64 = 300_000;
+const ARP_PENDING_CAP: usize = 16;
+
+#[derive(Clone, Copy)]
+struct ArpEntry {
+    ip: [u8; 4],
+    mac: [u8; 6],
+    expires_ms: u64, // u64::MAX for pre-seeded gateway entry
+}
+
+struct ArpTable {
+    entries: Vec<ArpEntry>,
+    pending: VecDeque<([u8; 4], Vec<u8>)>,
+}
+
+impl ArpTable {
+    fn new(cfg: &NetConfig) -> Self {
+        let mut t = Self { entries: Vec::new(), pending: VecDeque::new() };
+        if cfg.gateway_ip != [0; 4] && cfg.gateway_mac != [0; 6] {
+            t.entries.push(ArpEntry { ip: cfg.gateway_ip, mac: cfg.gateway_mac, expires_ms: u64::MAX });
+        }
+        t
+    }
+
+    fn lookup(&self, ip: [u8; 4], now_ms: u64) -> Option<[u8; 6]> {
+        self.entries
+            .iter()
+            .find(|e| e.ip == ip && e.expires_ms > now_ms)
+            .map(|e| e.mac)
+    }
+
+    fn learn(&mut self, ip: [u8; 4], mac: [u8; 6], now_ms: u64) {
+        if ip == [0; 4] || mac == [0; 6] || (mac[0] & 1) != 0 {
+            return;
+        }
+        let exp = now_ms.saturating_add(ARP_TTL_MS);
+        if let Some(e) = self.entries.iter_mut().find(|e| e.ip == ip) {
+            e.mac = mac;
+            e.expires_ms = exp;
+            return;
+        }
+        if self.entries.len() >= ARP_CAP {
+            if let Some((idx, _)) = self.entries.iter().enumerate().min_by_key(|(_, e)| e.expires_ms) {
+                self.entries.swap_remove(idx);
+            }
+        }
+        self.entries.push(ArpEntry { ip, mac, expires_ms: exp });
+    }
+
+    fn queue_pending(&mut self, next_hop: [u8; 4], ipv4_pkt: Vec<u8>) {
+        if self.pending.len() >= ARP_PENDING_CAP {
+            self.pending.pop_front();
+        }
+        self.pending.push_back((next_hop, ipv4_pkt));
+    }
+
+    fn take_pending(&mut self, ip: [u8; 4]) -> Vec<Vec<u8>> {
+        let mut ready = Vec::new();
+        let mut i = 0;
+        while i < self.pending.len() {
+            if self.pending[i].0 == ip {
+                ready.push(self.pending.remove(i).unwrap().1);
+            } else {
+                i += 1;
+            }
+        }
+        ready
+    }
+}
+
 struct Inner {
+    cfg: NetConfig,
+    arp: ArpTable,
+    wg: Option<WireGuardDevice>,
+    wg_rand_counter: u64,
     socks: Vec<Option<Sock>>,
     next_port: u16,
     isn_counter: u64,
@@ -271,22 +375,63 @@ struct Inner {
 /// The network stack. Shared by every thread that makes socket calls and the one that feeds
 /// it frames and timer ticks.
 pub struct NetStack {
-    cfg: NetConfig,
     inner: Mutex<Inner>,
     changed: Condvar,
 }
 
 impl NetStack {
     pub fn new(cfg: NetConfig, seed: [u8; 32]) -> Self {
+        let arp = ArpTable::new(&cfg);
         NetStack {
-            cfg,
-            inner: Mutex::new(Inner { socks: Vec::new(), next_port: EPHEMERAL_FIRST, isn_counter: 0, seed, ident: 1, tx: Vec::new(), loopback: VecDeque::new(), now: 0, udp_dropped: 0 }),
+            inner: Mutex::new(Inner {
+                cfg,
+                arp,
+                wg: None,
+                wg_rand_counter: 0,
+                socks: Vec::new(),
+                next_port: EPHEMERAL_FIRST,
+                isn_counter: 0,
+                seed,
+                ident: 1,
+                tx: Vec::new(),
+                loopback: VecDeque::new(),
+                now: 0,
+                udp_dropped: 0,
+            }),
             changed: Condvar::new(),
         }
     }
 
-    pub fn config(&self) -> &NetConfig {
-        &self.cfg
+    pub fn config(&self) -> NetConfig {
+        self.lock().cfg
+    }
+
+    /// Dynamically updates link L2/L3 identity (e.g. after DHCP lease bind or renewal).
+    pub fn reconfigure(&self, cfg: NetConfig) {
+        let mut inner = self.lock();
+        inner.cfg = cfg;
+        if cfg.gateway_ip != [0; 4] && cfg.gateway_mac != [0; 6] {
+            let now = inner.now;
+            inner.arp.learn(cfg.gateway_ip, cfg.gateway_mac, now);
+        }
+        drop(inner);
+        self.changed.notify_all();
+    }
+
+    /// Attaches a WireGuard tunnel interface to this stack.
+    pub fn install_wireguard(&self, cfg: WgConfig) {
+        let mut inner = self.lock();
+        inner.wg = Some(WireGuardDevice::new(cfg));
+        drop(inner);
+        self.changed.notify_all();
+    }
+
+    /// Removes the attached WireGuard tunnel interface.
+    pub fn remove_wireguard(&self) {
+        let mut inner = self.lock();
+        inner.wg = None;
+        drop(inner);
+        self.changed.notify_all();
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -296,7 +441,7 @@ impl NetStack {
     /// Ends a call that changed state: frames to this machine are processed, and every
     /// waiter looks again.
     fn done<T>(&self, mut inner: MutexGuard<'_, Inner>, result: T) -> T {
-        inner.run_loopback(&self.cfg);
+        inner.run_loopback();
         drop(inner);
         self.changed.notify_all();
         result
@@ -306,20 +451,20 @@ impl NetStack {
     pub fn on_rx_frame(&self, frame: &[u8], now_ms: u64, tx_out: &mut Vec<Vec<u8>>) {
         let mut inner = self.lock();
         inner.now = inner.now.max(now_ms);
-        inner.input(&self.cfg, frame);
-        inner.run_loopback(&self.cfg);
+        inner.input(frame);
+        inner.run_loopback();
         tx_out.append(&mut inner.tx);
         drop(inner);
         self.changed.notify_all();
     }
 
-    /// Runs the timers due at `now_ms` (retransmissions, TIME_WAIT); the frames to send go
+    /// Runs the timers due at `now_ms` (retransmissions, TIME_WAIT, WireGuard); the frames to send go
     /// to `tx_out`. Returns the milliseconds until the next timer (1000 when none runs).
     pub fn poll_timers(&self, now_ms: u64, tx_out: &mut Vec<Vec<u8>>) -> u64 {
         let mut inner = self.lock();
         inner.now = inner.now.max(now_ms);
-        let next = inner.timers(&self.cfg);
-        inner.run_loopback(&self.cfg);
+        let next = inner.timers();
+        inner.run_loopback();
         tx_out.append(&mut inner.tx);
         drop(inner);
         self.changed.notify_all();
@@ -340,7 +485,7 @@ impl NetStack {
         }
         let kind = match (kind, proto) {
             (SOCK_STREAM, 0 | 6) => Kind::Tcp(Box::new(Tcp::new())),
-            (SOCK_DGRAM, 0 | 17) => Kind::Udp(Udp { remote: None, queue: VecDeque::new(), queued: 0 }),
+            (SOCK_DGRAM, 0 | 17) => Kind::Udp(Udp { remote: None, queue: VecDeque::new(), queued: 0, broadcast: false, multicast_groups: Vec::new() }),
             (SOCK_STREAM | SOCK_DGRAM, _) => return -EPROTONOSUPPORT,
             _ => return -EINVAL,
         };
@@ -363,7 +508,8 @@ impl NetStack {
     pub fn bind(&self, id: u32, ip_be: u32, port: u16) -> i32 {
         let mut inner = self.lock();
         let ip = ip_of(ip_be);
-        if ip != [0; 4] && ip != self.cfg.local_ip && ip[0] != 127 {
+        let wg_ip = inner.wg.as_ref().map(|w| w.tunnel_ip);
+        if ip != [0; 4] && ip != inner.cfg.local_ip && ip[0] != 127 && wg_ip != Some(ip) {
             return -EADDRNOTAVAIL;
         }
         let Some(sock) = inner.sock(id) else { return -EBADF };
@@ -456,7 +602,8 @@ impl NetStack {
             TcpState::Listen | TcpState::Closed => return -EINVAL,
             _ => return -EISCONN,
         }
-        let local_ip = inner.source_ip(&self.cfg, remote.0, inner.sock(id).unwrap().local.0);
+        let local_ip = inner.source_ip(remote.0, inner.sock(id).unwrap().local.0);
+        let mss_for_dst = inner.mss_for_dst(remote.0);
         if !inner.sock(id).unwrap().bound {
             let Some(port) = inner.ephemeral_port(true) else { return -EADDRINUSE };
             let sock = inner.sock_mut(id).unwrap();
@@ -478,8 +625,8 @@ impl NetStack {
         tcp.deadline = Some(now + RTO_MIN_MS);
         let window = tcp.window() as u16;
         tcp.adv_wnd = tcp.window();
-        inner.segment(&self.cfg, local, remote, iss, 0, TCP_SYN, window, Some(MSS as u16), &[]);
-        inner.run_loopback(&self.cfg);
+        inner.segment(local, remote, iss, 0, TCP_SYN, window, Some(mss_for_dst as u16), &[]);
+        inner.run_loopback();
         let result = match inner.sock(id) {
             Some(sock) if sock.tcp().is_some_and(|t| t.state == TcpState::Established) => 0,
             Some(sock) if sock.error != 0 => {
@@ -499,7 +646,7 @@ impl NetStack {
         let mut inner = self.lock();
         let Some(sock) = inner.sock(id) else { return -EBADF as isize };
         if !sock.is_tcp() {
-            let result = inner.send_datagram(&self.cfg, id, data, dst.filter(|d| d.1 != 0).map(|(ip, port)| (ip_of(ip), port)));
+            let result = inner.send_datagram(id, data, dst.filter(|d| d.1 != 0).map(|(ip, port)| (ip_of(ip), port)));
             return self.done(inner, result);
         }
         let error = sock.error;
@@ -520,7 +667,7 @@ impl NetStack {
             return if data.is_empty() { 0 } else { -EAGAIN as isize };
         }
         tcp.tx.extend(&data[..n]);
-        inner.output(&self.cfg, id, false);
+        inner.output(id, false);
         self.done(inner, n as isize)
     }
 
@@ -568,7 +715,7 @@ impl NetStack {
         // A window update once enough came free that the peer should hear of it.
         let window = tcp.window();
         if tcp.synchronized() && (window >= tcp.adv_wnd + WINDOW_UPDATE.min(RX_CAP / 2) || (tcp.adv_wnd < MSS && window >= MSS)) {
-            inner.ack(&self.cfg, id);
+            inner.ack(id);
         }
         self.done(inner, n as isize)
     }
@@ -589,7 +736,7 @@ impl NetStack {
         }
         if how != 0 && !tcp.fin_queued {
             tcp.fin_queued = true;
-            inner.output(&self.cfg, id, false);
+            inner.output(id, false);
         }
         self.done(inner, 0)
     }
@@ -610,7 +757,7 @@ impl NetStack {
                 // Connections nobody accepted are reset.
                 let children: Vec<u32> = inner.children_of(id);
                 for child in children {
-                    inner.reset(&self.cfg, child, 0);
+                    inner.reset(child, 0);
                     inner.socks[child as usize] = None;
                 }
                 inner.socks[id as usize] = None;
@@ -618,13 +765,13 @@ impl NetStack {
             TcpState::Closed | TcpState::SynSent | TcpState::TimeWait => inner.socks[id as usize] = None,
             _ if tcp.dead => inner.socks[id as usize] = None,
             _ if !tcp.rx.is_empty() => {
-                inner.reset(&self.cfg, id, 0);
+                inner.reset(id, 0);
                 inner.socks[id as usize] = None;
             }
             _ => {
                 if !tcp.fin_queued {
                     tcp.fin_queued = true;
-                    inner.output(&self.cfg, id, false);
+                    inner.output(id, false);
                 }
             }
         }
@@ -660,7 +807,7 @@ impl NetStack {
         }
     }
 
-    /// `OPT_TAKE_ERROR`: returns the pending error and clears it. `OPT_REUSEADDR`: sets it.
+    /// `OPT_TAKE_ERROR`, `OPT_REUSEADDR`, `OPT_BROADCAST`, `OPT_ADD_MEMBERSHIP`.
     #[inline(never)]
     pub fn set_opt(&self, id: u32, opt: u32, val: i64) -> i32 {
         let mut inner = self.lock();
@@ -669,6 +816,21 @@ impl NetStack {
             OPT_TAKE_ERROR => std::mem::take(&mut sock.error),
             OPT_REUSEADDR => {
                 sock.reuse = val != 0;
+                0
+            }
+            OPT_BROADCAST => {
+                if let Kind::Udp(u) = &mut sock.kind {
+                    u.broadcast = val != 0;
+                }
+                0
+            }
+            OPT_ADD_MEMBERSHIP => {
+                if let Kind::Udp(u) = &mut sock.kind {
+                    let group = ip_of(val as u32);
+                    if !u.multicast_groups.contains(&group) {
+                        u.multicast_groups.push(group);
+                    }
+                }
                 0
             }
             _ => 0,
@@ -742,47 +904,186 @@ impl Inner {
         u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]])
     }
 
-    fn is_local(cfg: &NetConfig, ip: [u8; 4]) -> bool {
-        ip[0] == 127 || ip == cfg.local_ip
+    fn is_local(&self, ip: [u8; 4]) -> bool {
+        ip[0] == 127
+            || (self.cfg.local_ip != [0; 4] && ip == self.cfg.local_ip)
+            || self.wg.as_ref().is_some_and(|w| ip == w.tunnel_ip)
+    }
+
+    fn is_subnet_broadcast(&self, dst: [u8; 4]) -> bool {
+        if dst == [255; 4] {
+            return true;
+        }
+        let m = u32::from_be_bytes(self.cfg.subnet_mask);
+        let l = u32::from_be_bytes(self.cfg.local_ip);
+        let d = u32::from_be_bytes(dst);
+        m != 0 && m != u32::MAX && l != 0 && (d & m) == (l & m) && (d | m) == u32::MAX
+    }
+
+    fn is_on_link(&self, dst: [u8; 4]) -> bool {
+        let m = u32::from_be_bytes(self.cfg.subnet_mask);
+        let l = u32::from_be_bytes(self.cfg.local_ip);
+        let d = u32::from_be_bytes(dst);
+        m != 0 && l != 0 && (d & m) == (l & m)
+    }
+
+    fn mss_for_dst(&self, dst: [u8; 4]) -> usize {
+        if self.wg.as_ref().is_some_and(|w| w.matches_route(dst)) {
+            WG_MTU - 40
+        } else {
+            MSS
+        }
+    }
+
+    fn wg_rand64(&mut self) -> [u8; 64] {
+        self.wg_rand_counter = self.wg_rand_counter.wrapping_add(1);
+        let a = crate::crypto::sha256(&[&self.seed[..], &self.wg_rand_counter.to_le_bytes(), &self.now.to_le_bytes(), b"wg0"].concat());
+        let b = crate::crypto::sha256(&[&self.seed[..], &self.wg_rand_counter.to_le_bytes(), &self.now.to_le_bytes(), b"wg1"].concat());
+        let mut out = [0u8; 64];
+        out[..32].copy_from_slice(&a);
+        out[32..].copy_from_slice(&b);
+        out
+    }
+
+    fn current_utc_ns() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs().saturating_mul(1_000_000_000).saturating_add(u64::from(d.subsec_nanos())))
+            .unwrap_or(0)
     }
 
     /// The source address for a connection to `remote` from a socket bound to `bound`.
-    fn source_ip(&self, cfg: &NetConfig, remote: [u8; 4], bound: [u8; 4]) -> [u8; 4] {
+    fn source_ip(&self, remote: [u8; 4], bound: [u8; 4]) -> [u8; 4] {
         if bound != [0; 4] {
             bound
         } else if remote[0] == 127 {
             [127, 0, 0, 1]
+        } else if !self.is_subnet_broadcast(remote) && (remote[0] & 0xF0) != 0xE0 {
+            if let Some(wg) = self.wg.as_ref().filter(|w| w.matches_route(remote)) {
+                wg.tunnel_ip
+            } else {
+                self.cfg.local_ip
+            }
         } else {
-            cfg.local_ip
+            self.cfg.local_ip
         }
     }
 
     // --- frames out ----------------------------------------------------------------------------
 
-    /// An IPv4 packet in an Ethernet frame, to the wire or to this machine.
-    fn send_ip(&mut self, cfg: &NetConfig, src: [u8; 4], dst: [u8; 4], proto: u8, l4: &[u8]) {
-        let local = Inner::is_local(cfg, dst);
-        let mut f = Vec::with_capacity(34 + l4.len());
-        f.extend_from_slice(if local { &cfg.local_mac } else { &cfg.gateway_mac });
-        f.extend_from_slice(&cfg.local_mac);
+    fn emit_eth_ipv4(&mut self, dst_mac: [u8; 6], ipv4: &[u8]) {
+        let mut f = Vec::with_capacity(14 + ipv4.len());
+        f.extend_from_slice(&dst_mac);
+        f.extend_from_slice(&self.cfg.local_mac);
         f.extend_from_slice(&[0x08, 0x00]);
+        f.extend_from_slice(ipv4);
+        self.tx.push(f);
+    }
+
+    fn emit_arp(&mut self, op: u16, target_mac: [u8; 6], target_ip: [u8; 4]) {
+        let mut f = Vec::with_capacity(60);
+        f.extend_from_slice(if op == 1 { &[0xFF; 6] } else { &target_mac });
+        f.extend_from_slice(&self.cfg.local_mac);
+        f.extend_from_slice(&[0x08, 0x06]);
+        f.extend_from_slice(&[0, 1, 8, 0, 6, 4]);
+        f.extend_from_slice(&op.to_be_bytes());
+        f.extend_from_slice(&self.cfg.local_mac);
+        f.extend_from_slice(&self.cfg.local_ip);
+        f.extend_from_slice(if op == 1 { &[0; 6] } else { &target_mac });
+        f.extend_from_slice(&target_ip);
+        f.resize(60, 0);
+        self.tx.push(f);
+    }
+
+    fn handle_wg_actions(&mut self, actions: Vec<WgAction>, wg_port: u16) {
+        for act in actions {
+            match act {
+                WgAction::SendUdp { dst_ip, dst_port, payload } => {
+                    let src = self.cfg.local_ip;
+                    let mut u = Vec::with_capacity(8 + payload.len());
+                    u.extend_from_slice(&wg_port.to_be_bytes());
+                    u.extend_from_slice(&dst_port.to_be_bytes());
+                    u.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+                    u.extend_from_slice(&[0, 0]);
+                    u.extend_from_slice(&payload);
+                    let sum = match l4_checksum(src, dst_ip, IP_PROTO_UDP, &u) {
+                        0 => 0xFFFF,
+                        s => s,
+                    };
+                    u[6..8].copy_from_slice(&sum.to_be_bytes());
+                    self.send_ip_raw(src, dst_ip, IP_PROTO_UDP, &u, true);
+                }
+                WgAction::DeliverInnerIp(inner_pkt) => {
+                    self.input_ipv4(&inner_pkt, true);
+                }
+            }
+        }
+    }
+
+    /// An IPv4 packet in an Ethernet frame (or WireGuard tunnel), to the wire or to this machine.
+    fn send_ip(&mut self, src: [u8; 4], dst: [u8; 4], proto: u8, l4: &[u8]) {
+        self.send_ip_raw(src, dst, proto, l4, false);
+    }
+
+    fn send_ip_raw(&mut self, src: [u8; 4], dst: [u8; 4], proto: u8, l4: &[u8], bypass_tunnel: bool) {
+        let local = self.is_local(dst);
         let total = (20 + l4.len()) as u16;
         let ident = self.ident;
         self.ident = self.ident.wrapping_add(1);
         let mut ip = [0x45, 0, (total >> 8) as u8, total as u8, (ident >> 8) as u8, ident as u8, 0x40, 0, 64, proto, 0, 0, src[0], src[1], src[2], src[3], dst[0], dst[1], dst[2], dst[3]];
         let sum = checksum(&[&ip]);
         ip[10..12].copy_from_slice(&sum.to_be_bytes());
-        f.extend_from_slice(&ip);
-        f.extend_from_slice(l4);
+        let mut ipv4 = Vec::with_capacity(20 + l4.len());
+        ipv4.extend_from_slice(&ip);
+        ipv4.extend_from_slice(l4);
+
         if local {
+            let mut f = Vec::with_capacity(14 + ipv4.len());
+            f.extend_from_slice(&self.cfg.local_mac);
+            f.extend_from_slice(&self.cfg.local_mac);
+            f.extend_from_slice(&[0x08, 0x00]);
+            f.extend_from_slice(&ipv4);
             self.loopback.push_back(f);
+            return;
+        }
+        // L2 broadcast & multicast stay on the local link (never tunneled into WireGuard).
+        if self.is_subnet_broadcast(dst) {
+            self.emit_eth_ipv4([0xFF; 6], &ipv4);
+            return;
+        }
+        if (dst[0] & 0xF0) == 0xE0 {
+            let mcast_mac = [0x01, 0x00, 0x5E, dst[1] & 0x7F, dst[2], dst[3]];
+            self.emit_eth_ipv4(mcast_mac, &ipv4);
+            return;
+        }
+        // WireGuard tunnel interception (outer WG packets set bypass_tunnel=true to avoid loops).
+        if !bypass_tunnel && self.wg.as_ref().is_some_and(|w| w.matches_route(dst)) {
+            let now = self.now;
+            let utc_ns = Self::current_utc_ns();
+            let rand = self.wg_rand64();
+            let wg_port = self.wg.as_ref().unwrap().listen_port;
+            let actions = self.wg.as_mut().unwrap().encapsulate(&ipv4, now, utc_ns, &rand);
+            self.handle_wg_actions(actions, wg_port);
+            return;
+        }
+        // L2 MAC resolution: ARP cache (on-link vs gateway).
+        let next_hop = if self.is_on_link(dst) || self.cfg.gateway_ip == [0; 4] {
+            dst
         } else {
-            self.tx.push(f);
+            self.cfg.gateway_ip
+        };
+        if let Some(mac) = self.arp.lookup(next_hop, self.now) {
+            self.emit_eth_ipv4(mac, &ipv4);
+        } else if next_hop == self.cfg.gateway_ip && self.cfg.gateway_mac != [0; 6] {
+            self.emit_eth_ipv4(self.cfg.gateway_mac, &ipv4);
+        } else {
+            self.arp.queue_pending(next_hop, ipv4);
+            self.emit_arp(1, [0; 6], next_hop);
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn segment(&mut self, cfg: &NetConfig, local: Addr, remote: Addr, seq: u32, ack: u32, flags: u8, window: u16, mss: Option<u16>, payload: &[u8]) {
+    fn segment(&mut self, local: Addr, remote: Addr, seq: u32, ack: u32, flags: u8, window: u16, mss: Option<u16>, payload: &[u8]) {
         let hdr_len = if mss.is_some() { 24 } else { 20 };
         let mut t = Vec::with_capacity(hdr_len + payload.len());
         t.extend_from_slice(&local.1.to_be_bytes());
@@ -800,22 +1101,22 @@ impl Inner {
         t.extend_from_slice(payload);
         let sum = l4_checksum(local.0, remote.0, IP_PROTO_TCP, &t);
         t[16..18].copy_from_slice(&sum.to_be_bytes());
-        self.send_ip(cfg, local.0, remote.0, IP_PROTO_TCP, &t);
+        self.send_ip(local.0, remote.0, IP_PROTO_TCP, &t);
     }
 
     /// An ACK of the connection's current state, its window advertised.
-    fn ack(&mut self, cfg: &NetConfig, id: u32) {
+    fn ack(&mut self, id: u32) {
         let sock = self.sock_mut(id).unwrap();
         let local = sock.local;
         let tcp = sock.tcp_mut().unwrap();
         tcp.adv_wnd = tcp.window();
         let (remote, seq, ack, window) = (tcp.remote, tcp.snd_nxt, tcp.rcv_nxt, tcp.window() as u16);
-        self.segment(cfg, local, remote, seq, ack, TCP_ACK, window, None, &[]);
+        self.segment(local, remote, seq, ack, TCP_ACK, window, None, &[]);
     }
 
     /// Resets the connection: a RST goes to the peer (when it was synchronized), the socket
     /// is dead with `error` pending (0: none).
-    fn reset(&mut self, cfg: &NetConfig, id: u32, error: i32) {
+    fn reset(&mut self, id: u32, error: i32) {
         let sock = self.sock_mut(id).unwrap();
         let local = sock.local;
         if error != 0 {
@@ -829,15 +1130,17 @@ impl Inner {
         tcp.deadline = None;
         tcp.tx.clear();
         if send_rst {
-            self.segment(cfg, local, remote, seq, ack, TCP_RST | TCP_ACK, 0, None, &[]);
+            self.segment(local, remote, seq, ack, TCP_RST | TCP_ACK, 0, None, &[]);
         }
     }
 
     /// Sends what the window allows of the unsent data, then the FIN when it is due.
     /// `probe`: a timer for a closed window, which sends one byte into it.
-    fn output(&mut self, cfg: &NetConfig, id: u32, probe: bool) {
+    fn output(&mut self, id: u32, probe: bool) {
         let now = self.now;
         loop {
+            let remote_ip = self.sock(id).unwrap().tcp().unwrap().remote.0;
+            let link_mss = self.mss_for_dst(remote_ip);
             let sock = self.sock_mut(id).unwrap();
             let local = sock.local;
             let tcp = sock.tcp_mut().unwrap();
@@ -852,7 +1155,7 @@ impl Inner {
                 room = 1;
             }
             if unsent > 0 && room > 0 && !tcp.fin_sent {
-                let n = unsent.min(room).min(tcp.peer_mss.min(MSS));
+                let n = unsent.min(room).min(tcp.peer_mss.min(link_mss));
                 let payload: Vec<u8> = tcp.tx.range(sent..sent + n).copied().collect();
                 let flags = TCP_ACK | if n == unsent { TCP_PSH } else { 0 };
                 let (remote, seq, ack) = (tcp.remote, tcp.snd_nxt, tcp.rcv_nxt);
@@ -862,7 +1165,7 @@ impl Inner {
                 if tcp.deadline.is_none() {
                     tcp.deadline = Some(now + tcp.rto);
                 }
-                self.segment(cfg, local, remote, seq, ack, flags, window, None, &payload);
+                self.segment(local, remote, seq, ack, flags, window, None, &payload);
                 if probe {
                     return;
                 }
@@ -885,13 +1188,13 @@ impl Inner {
                 if tcp.deadline.is_none() {
                     tcp.deadline = Some(now + tcp.rto);
                 }
-                self.segment(cfg, local, remote, seq, ack, TCP_FIN | TCP_ACK, window, None, &[]);
+                self.segment(local, remote, seq, ack, TCP_FIN | TCP_ACK, window, None, &[]);
             }
             return;
         }
     }
 
-    fn send_datagram(&mut self, cfg: &NetConfig, id: u32, data: &[u8], dst: Option<Addr>) -> isize {
+    fn send_datagram(&mut self, id: u32, data: &[u8], dst: Option<Addr>) -> isize {
         if data.len() > UDP_MAX_PAYLOAD {
             return -EMSGSIZE as isize;
         }
@@ -905,7 +1208,7 @@ impl Inner {
             sock.bound = true;
         }
         let local = self.sock(id).unwrap().local;
-        let src = self.source_ip(cfg, dst.0, local.0);
+        let src = self.source_ip(dst.0, local.0);
         let mut u = Vec::with_capacity(8 + data.len());
         u.extend_from_slice(&local.1.to_be_bytes());
         u.extend_from_slice(&dst.1.to_be_bytes());
@@ -917,42 +1220,87 @@ impl Inner {
             sum => sum,
         };
         u[6..8].copy_from_slice(&sum.to_be_bytes());
-        self.send_ip(cfg, src, dst.0, IP_PROTO_UDP, &u);
+        self.send_ip(src, dst.0, IP_PROTO_UDP, &u);
         data.len() as isize
     }
 
     // --- frames in ------------------------------------------------------------------------------
 
-    fn run_loopback(&mut self, cfg: &NetConfig) {
+    fn run_loopback(&mut self) {
         while let Some(frame) = self.loopback.pop_front() {
-            self.input(cfg, &frame);
+            self.input(&frame);
         }
     }
 
-    fn input(&mut self, cfg: &NetConfig, f: &[u8]) {
-        if f.len() < 34 || f[12..14] != [0x08, 0x00] {
-            return; // not IPv4 (ARP is the kernel's responder's)
+    fn input(&mut self, f: &[u8]) {
+        if f.len() < 14 {
+            return;
         }
-        let ip = &f[14..];
+        match [f[12], f[13]] {
+            [0x08, 0x06] => self.input_arp(&f[14..]),
+            [0x08, 0x00] => self.input_ipv4(&f[14..], false),
+            _ => {}
+        }
+    }
+
+    fn input_arp(&mut self, arp: &[u8]) {
+        if arp.len() < 28 || arp[0..6] != [0, 1, 8, 0, 6, 4] {
+            return;
+        }
+        let op = u16::from_be_bytes([arp[6], arp[7]]);
+        let sender_mac: [u8; 6] = arp[8..14].try_into().unwrap();
+        let sender_ip: [u8; 4] = arp[14..18].try_into().unwrap();
+        let target_ip: [u8; 4] = arp[24..28].try_into().unwrap();
+        let now = self.now;
+        self.arp.learn(sender_ip, sender_mac, now);
+        let pending = self.arp.take_pending(sender_ip);
+        for pkt in pending {
+            self.emit_eth_ipv4(sender_mac, &pkt);
+        }
+        if op == 1 && self.cfg.local_ip != [0; 4] && target_ip == self.cfg.local_ip {
+            self.emit_arp(2, sender_mac, sender_ip);
+        }
+    }
+
+    fn input_ipv4(&mut self, ip: &[u8], from_tunnel: bool) {
+        if ip.len() < 20 {
+            return;
+        }
         let ihl = usize::from(ip[0] & 0x0F) * 4;
         let total = usize::from(u16::from_be_bytes([ip[2], ip[3]]));
         if ip[0] >> 4 != 4 || ihl < 20 || total < ihl || total > ip.len() || checksum(&[&ip[..ihl]]) != 0 {
             return;
         }
         if u16::from_be_bytes([ip[6], ip[7]]) & 0x3FFF != 0 {
-            return; // a fragment: nothing here sends them, nothing reassembles them
+            return;
         }
         let src: [u8; 4] = ip[12..16].try_into().unwrap();
         let dst: [u8; 4] = ip[16..20].try_into().unwrap();
         let l4 = &ip[ihl..total];
-        // A UDP checksum of 0 is none sent (optional over IPv4, RFC 768).
         let no_udp_checksum = ip[9] == IP_PROTO_UDP && l4.len() >= 8 && l4[6] == 0 && l4[7] == 0;
         if !no_udp_checksum && l4_checksum(src, dst, ip[9], l4) != 0 {
             return;
         }
+        let is_loc = self.is_local(dst);
+        let is_bcast_or_mcast = self.is_subnet_broadcast(dst) || (dst[0] & 0xF0) == 0xE0;
         match ip[9] {
-            IP_PROTO_TCP if Inner::is_local(cfg, dst) && l4.len() >= 20 => self.tcp_input(cfg, src, dst, l4),
-            IP_PROTO_UDP if (Inner::is_local(cfg, dst) || dst == [255; 4]) && l4.len() >= 8 => self.udp_input(src, dst, l4),
+            IP_PROTO_TCP if is_loc && l4.len() >= 20 => self.tcp_input(src, dst, l4),
+            IP_PROTO_UDP if (is_loc || is_bcast_or_mcast) && l4.len() >= 8 => {
+                if !from_tunnel && is_loc {
+                    let sport = u16::from_be_bytes([l4[0], l4[1]]);
+                    let dport = u16::from_be_bytes([l4[2], l4[3]]);
+                    let ulen = usize::from(u16::from_be_bytes([l4[4], l4[5]]));
+                    if ulen >= 8 && ulen <= l4.len() && self.wg.as_ref().is_some_and(|w| w.listen_port == dport) {
+                        let now = self.now;
+                        let utc_ns = Self::current_utc_ns();
+                        let rand = self.wg_rand64();
+                        let actions = self.wg.as_mut().unwrap().on_udp(src, sport, &l4[8..ulen], now, utc_ns, &rand);
+                        self.handle_wg_actions(actions, dport);
+                        return;
+                    }
+                }
+                self.udp_input(src, dst, l4);
+            }
             _ => {}
         }
     }
@@ -964,7 +1312,16 @@ impl Inner {
         if len < 8 || len > u.len() {
             return;
         }
-        let found = self.socks.iter_mut().flatten().find(|s| !s.is_tcp() && s.local.1 == dport && (s.local.0 == [0; 4] || s.local.0 == dst || dst == [255; 4]));
+        let is_mcast = (dst[0] & 0xF0) == 0xE0;
+        let is_bcast = self.is_subnet_broadcast(dst);
+        let found = self.socks.iter_mut().flatten().find(|s| {
+            let Kind::Udp(udp) = &s.kind else { return false };
+            s.local.1 == dport
+                && (s.local.0 == [0; 4]
+                    || s.local.0 == dst
+                    || is_bcast
+                    || (is_mcast && (s.local.0 == [0; 4] || udp.multicast_groups.contains(&dst))))
+        });
         let Some(Sock { kind: Kind::Udp(udp), .. }) = found else { return };
         if udp.remote.is_some_and(|r| r != (src, sport)) {
             return;
@@ -988,19 +1345,19 @@ impl Inner {
     }
 
     /// The answer to a segment no connection takes (RFC 9293 3.10.7.1).
-    fn refuse(&mut self, cfg: &NetConfig, local: Addr, remote: Addr, seq: u32, ack: u32, flags: u8, len: u32) {
+    fn refuse(&mut self, local: Addr, remote: Addr, seq: u32, ack: u32, flags: u8, len: u32) {
         if flags & TCP_RST != 0 {
             return;
         }
         if flags & TCP_ACK != 0 {
-            self.segment(cfg, local, remote, ack, 0, TCP_RST, 0, None, &[]);
+            self.segment(local, remote, ack, 0, TCP_RST, 0, None, &[]);
         } else {
             let seg_len = len + u32::from(flags & TCP_SYN != 0) + u32::from(flags & TCP_FIN != 0);
-            self.segment(cfg, local, remote, 0, seq.wrapping_add(seg_len), TCP_RST | TCP_ACK, 0, None, &[]);
+            self.segment(local, remote, 0, seq.wrapping_add(seg_len), TCP_RST | TCP_ACK, 0, None, &[]);
         }
     }
 
-    fn tcp_input(&mut self, cfg: &NetConfig, src: [u8; 4], dst: [u8; 4], t: &[u8]) {
+    fn tcp_input(&mut self, src: [u8; 4], dst: [u8; 4], t: &[u8]) {
         let remote = (src, u16::from_be_bytes([t[0], t[1]]));
         let local = (dst, u16::from_be_bytes([t[2], t[3]]));
         let seq = u32::from_be_bytes([t[4], t[5], t[6], t[7]]);
@@ -1031,18 +1388,18 @@ impl Inner {
             }
         }
         if let Some(id) = self.find_connection(local, remote) {
-            self.tcp_segment(cfg, id, seq, ack, flags, window, mss, payload);
+            self.tcp_segment(id, seq, ack, flags, window, mss, payload);
             return;
         }
         let Some(listener) = self.find_listener(local) else {
-            self.refuse(cfg, local, remote, seq, ack, flags, payload.len() as u32);
+            self.refuse(local, remote, seq, ack, flags, payload.len() as u32);
             return;
         };
         if flags & TCP_RST != 0 {
             return;
         }
         if flags & TCP_ACK != 0 || flags & TCP_SYN == 0 {
-            self.refuse(cfg, local, remote, seq, ack, flags, payload.len() as u32);
+            self.refuse(local, remote, seq, ack, flags, payload.len() as u32);
             return;
         }
         // A SYN to a listener: a new connection, when the backlog has room.
@@ -1053,6 +1410,7 @@ impl Inner {
         }
         let iss = self.isn();
         let now = self.now;
+        let link_mss = self.mss_for_dst(remote.0);
         let mut tcp = Tcp::new();
         tcp.state = TcpState::SynRcvd;
         tcp.remote = remote;
@@ -1060,7 +1418,7 @@ impl Inner {
         tcp.snd_una = iss;
         tcp.snd_nxt = iss.wrapping_add(1);
         tcp.snd_wnd = window;
-        tcp.peer_mss = mss.unwrap_or(536).clamp(64, MSS);
+        tcp.peer_mss = mss.unwrap_or(536).clamp(64, link_mss);
         tcp.rcv_nxt = seq.wrapping_add(1);
         tcp.parent = Some(listener);
         tcp.deadline = Some(now + RTO_MIN_MS);
@@ -1077,14 +1435,16 @@ impl Inner {
             }
         } as u32;
         let _ = id;
-        self.segment(cfg, local, remote, iss, rcv_nxt, TCP_SYN | TCP_ACK, RX_CAP as u16, Some(MSS as u16), &[]);
+        self.segment(local, remote, iss, rcv_nxt, TCP_SYN | TCP_ACK, RX_CAP as u16, Some(link_mss as u16), &[]);
     }
 
     /// A segment of connection `id`.
     #[allow(clippy::too_many_arguments)]
-    fn tcp_segment(&mut self, cfg: &NetConfig, id: u32, seq: u32, ack: u32, flags: u8, window: u32, mss: Option<usize>, payload: &[u8]) {
+    fn tcp_segment(&mut self, id: u32, seq: u32, ack: u32, flags: u8, window: u32, mss: Option<usize>, payload: &[u8]) {
         let now = self.now;
         let local = self.sock(id).unwrap().local;
+        let remote_ip = self.sock(id).unwrap().tcp().unwrap().remote.0;
+        let link_mss = self.mss_for_dst(remote_ip);
         let tcp = self.sock_mut(id).unwrap().tcp_mut().unwrap();
 
         if tcp.state == TcpState::SynSent {
@@ -1092,13 +1452,13 @@ impl Inner {
             if flags & TCP_ACK != 0 && !ack_ok {
                 if flags & TCP_RST == 0 {
                     let remote = tcp.remote;
-                    self.segment(cfg, local, remote, ack, 0, TCP_RST, 0, None, &[]);
+                    self.segment(local, remote, ack, 0, TCP_RST, 0, None, &[]);
                 }
                 return;
             }
             if flags & TCP_RST != 0 {
                 if ack_ok {
-                    self.reset(cfg, id, ECONNREFUSED);
+                    self.reset(id, ECONNREFUSED);
                 }
                 return;
             }
@@ -1108,13 +1468,13 @@ impl Inner {
             tcp.rcv_nxt = seq.wrapping_add(1);
             tcp.snd_una = ack;
             tcp.snd_wnd = window;
-            tcp.peer_mss = mss.unwrap_or(536).clamp(64, MSS);
+            tcp.peer_mss = mss.unwrap_or(536).clamp(64, link_mss);
             tcp.state = TcpState::Established;
             tcp.deadline = None;
             tcp.retries = 0;
             tcp.rto = RTO_MIN_MS;
-            self.ack(cfg, id);
-            self.output(cfg, id, false);
+            self.ack(id);
+            self.output(id, false);
             return;
         }
 
@@ -1147,9 +1507,9 @@ impl Inner {
             // SYN-RECEIVED): answered with an ACK of what we have.
             if tcp.state == TcpState::SynRcvd {
                 let (remote, iss, rcv_nxt) = (tcp.remote, tcp.iss, tcp.rcv_nxt);
-                self.segment(cfg, local, remote, iss, rcv_nxt, TCP_SYN | TCP_ACK, RX_CAP as u16, Some(MSS as u16), &[]);
+                self.segment(local, remote, iss, rcv_nxt, TCP_SYN | TCP_ACK, RX_CAP as u16, Some(link_mss as u16), &[]);
             } else {
-                self.ack(cfg, id);
+                self.ack(id);
             }
             return;
         }
@@ -1161,7 +1521,7 @@ impl Inner {
         if tcp.state == TcpState::SynRcvd {
             if ack != tcp.snd_nxt {
                 let remote = tcp.remote;
-                self.segment(cfg, local, remote, ack, 0, TCP_RST, 0, None, &[]);
+                self.segment(local, remote, ack, 0, TCP_RST, 0, None, &[]);
                 return;
             }
             tcp.state = TcpState::Established;
@@ -1212,16 +1572,16 @@ impl Inner {
                 if tcp.dup_acks == 3 {
                     // Fast retransmit: the oldest segment again.
                     // Never past what was sent (`snd_nxt`): a small send window holds the rest.
-                    let n = tcp.tx.len().min(tcp.sent_data()).min(tcp.peer_mss.min(MSS));
+                    let n = tcp.tx.len().min(tcp.sent_data()).min(tcp.peer_mss.min(link_mss));
                     if n > 0 {
                         let data: Vec<u8> = tcp.tx.range(..n).copied().collect();
                         let (remote, una, rcv_nxt, wnd) = (tcp.remote, tcp.snd_una, tcp.rcv_nxt, tcp.window() as u16);
-                        self.segment(cfg, local, remote, una, rcv_nxt, TCP_ACK, wnd, None, &data);
+                        self.segment(local, remote, una, rcv_nxt, TCP_ACK, wnd, None, &data);
                     }
                 }
             }
         } else if seq_lt(tcp.snd_nxt, ack) {
-            self.ack(cfg, id); // an ACK of something never sent
+            self.ack(id); // an ACK of something never sent
             return;
         }
         let tcp = self.sock_mut(id).unwrap().tcp_mut().unwrap();
@@ -1262,9 +1622,9 @@ impl Inner {
             }
         }
         if need_ack {
-            self.ack(cfg, id);
+            self.ack(id);
         }
-        self.output(cfg, id, false);
+        self.output(id, false);
     }
 
     /// Frees a socket whose connection ended and whose descriptor is gone.
@@ -1277,8 +1637,15 @@ impl Inner {
     }
 
     /// Runs the timers due now; returns when the next one is due.
-    fn timers(&mut self, cfg: &NetConfig) -> Option<u64> {
+    fn timers(&mut self) -> Option<u64> {
         let now = self.now;
+        if self.wg.is_some() {
+            let utc_ns = Self::current_utc_ns();
+            let rand = self.wg_rand64();
+            let wg_port = self.wg.as_ref().unwrap().listen_port;
+            let actions = self.wg.as_mut().unwrap().poll_timers(now, utc_ns, &rand);
+            self.handle_wg_actions(actions, wg_port);
+        }
         for id in 0..self.socks.len() as u32 {
             let Some(sock) = self.sock_mut(id) else { continue };
             let local = sock.local;
@@ -1287,6 +1654,9 @@ impl Inner {
             let Some(deadline) = tcp.deadline.filter(|&d| d <= now) else { continue };
             let _ = deadline;
             tcp.deadline = None;
+            let remote_ip = tcp.remote.0;
+            let link_mss = self.mss_for_dst(remote_ip);
+            let tcp = self.sock_mut(id).unwrap().tcp_mut().unwrap();
             match tcp.state {
                 TcpState::TimeWait => {
                     tcp.state = TcpState::Closed;
@@ -1297,7 +1667,7 @@ impl Inner {
                 TcpState::FinWait2 => {
                     // The peer never closed its side: the orphan goes.
                     if !user_open {
-                        self.reset(cfg, id, 0);
+                        self.reset(id, 0);
                         self.socks[id as usize] = None;
                     }
                 }
@@ -1307,7 +1677,7 @@ impl Inner {
                         if tcp.parent.is_some() {
                             self.socks[id as usize] = None;
                         } else {
-                            self.reset(cfg, id, ETIMEDOUT);
+                            self.reset(id, ETIMEDOUT);
                         }
                         continue;
                     }
@@ -1315,9 +1685,9 @@ impl Inner {
                     tcp.deadline = Some(now + tcp.rto);
                     let (remote, iss, rcv_nxt) = (tcp.remote, tcp.iss, tcp.rcv_nxt);
                     if tcp.state == TcpState::SynSent {
-                        self.segment(cfg, local, remote, iss, 0, TCP_SYN, RX_CAP as u16, Some(MSS as u16), &[]);
+                        self.segment(local, remote, iss, 0, TCP_SYN, RX_CAP as u16, Some(link_mss as u16), &[]);
                     } else {
-                        self.segment(cfg, local, remote, iss, rcv_nxt, TCP_SYN | TCP_ACK, RX_CAP as u16, Some(MSS as u16), &[]);
+                        self.segment(local, remote, iss, rcv_nxt, TCP_SYN | TCP_ACK, RX_CAP as u16, Some(link_mss as u16), &[]);
                     }
                 }
                 _ if tcp.synchronized() => {
@@ -1327,7 +1697,7 @@ impl Inner {
                         tcp.retries += 1;
                     }
                     if tcp.retries > MAX_RETRIES {
-                        self.reset(cfg, id, if in_flight { ECONNRESET } else { ETIMEDOUT });
+                        self.reset(id, if in_flight { ECONNRESET } else { ETIMEDOUT });
                         self.reap(id);
                         continue;
                     }
@@ -1339,9 +1709,9 @@ impl Inner {
                             tcp.fin_sent = false;
                         }
                         tcp.deadline = Some(now + tcp.rto);
-                        self.output(cfg, id, closed_window);
+                        self.output(id, closed_window);
                     } else {
-                        self.output(cfg, id, true);
+                        self.output(id, true);
                         let tcp = self.sock_mut(id).unwrap().tcp_mut().unwrap();
                         if tcp.deadline.is_none() && !tcp.tx.is_empty() {
                             tcp.deadline = Some(now + tcp.rto);
@@ -1430,8 +1800,8 @@ mod tests {
     const B_MAC: [u8; 6] = [0x52, 0x54, 0, 0x12, 0x34, 0x02];
 
     fn stacks() -> (NetStack, NetStack) {
-        let a = NetStack::new(NetConfig { local_mac: A_MAC, local_ip: [10, 0, 2, 15], gateway_mac: B_MAC, gateway_ip: [10, 0, 2, 2] }, [1; 32]);
-        let b = NetStack::new(NetConfig { local_mac: B_MAC, local_ip: [10, 0, 2, 2], gateway_mac: A_MAC, gateway_ip: [10, 0, 2, 15] }, [2; 32]);
+        let a = NetStack::new(NetConfig::static_ipv4(A_MAC, [10, 0, 2, 15], B_MAC, [10, 0, 2, 2]), [1; 32]);
+        let b = NetStack::new(NetConfig::static_ipv4(B_MAC, [10, 0, 2, 2], A_MAC, [10, 0, 2, 15]), [2; 32]);
         (a, b)
     }
 
@@ -1605,7 +1975,7 @@ mod tests {
         for _ in 0..3 {
             wire.round(&a, &b, &mut |_, _| false);
         }
-        a.lock().reset(&a.cfg, early, 0);
+        a.lock().reset(early, 0);
         wire.round(&a, &b, &mut |_, _| false);
         assert_eq!(b.accept(listener, &mut peer), -EAGAIN, "the reset connection left the listener's queue");
         a.close(early);
@@ -1637,5 +2007,90 @@ mod tests {
         let n = a.recv(ua, &mut buf, 0, &mut from);
         assert_eq!(&buf[..n as usize], b"reply");
         assert_eq!(banner(), "makepad-net v1");
+    }
+
+    #[test]
+    fn arp_multicast_reconfigure_and_wireguard_tunnel() {
+        use crate::wireguard::{CidrV4, WgConfig, WgPeerConfig};
+
+        // 1. Dynamic ARP resolution on-link (gateway_mac=[0;6] so ARP must resolve peer MAC).
+        let cfg_a = NetConfig::static_ipv4([2, 0, 0, 0, 0, 0x0A], [192, 0, 2, 10], [0; 6], [192, 0, 2, 1]);
+        let cfg_b = NetConfig::static_ipv4([2, 0, 0, 0, 0, 0x0B], [192, 0, 2, 20], [0; 6], [192, 0, 2, 1]);
+        let a = NetStack::new(cfg_a, [0x11; 32]);
+        let b = NetStack::new(cfg_b, [0x22; 32]);
+        let mut wire = Wire { now: 100, sent: 0, lost: 0 };
+
+        let ua = a.open(2, 2, 0) as u32;
+        let ub = b.open(2, 2, 0) as u32;
+        assert_eq!(b.bind(ub, 0, 5000), 0);
+        // Send triggers ARP request; pending datagram flushes once B answers ARP reply.
+        assert_eq!(a.send(ua, b"via-arp", Some((addr([192, 0, 2, 20]), 5000))), 7);
+        for _ in 0..4 {
+            wire.round(&a, &b, &mut |_, _| false);
+        }
+        let mut buf = [0u8; 64];
+        let mut from = (0, 0);
+        let n = b.recv(ub, &mut buf, 0, &mut from);
+        assert_eq!(&buf[..n as usize], b"via-arp");
+
+        // 2. Multicast MAC mapping (224.0.0.251 -> 01:00:5e:00:00:fb) & delivery.
+        let mb = b.open(2, 2, 0) as u32;
+        assert_eq!(b.bind(mb, 0, 5353), 0);
+        assert_eq!(b.set_opt(mb, OPT_ADD_MEMBERSHIP, i64::from(addr([224, 0, 0, 251]))), 0);
+        assert_eq!(a.send(ua, b"mdns-ping", Some((addr([224, 0, 0, 251]), 5353))), 9);
+        let mut frames = Vec::new();
+        a.take_tx(&mut frames);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(&frames[0][0..6], &[0x01, 0x00, 0x5E, 0x00, 0x00, 0xFB]);
+        let mut reply_tx = Vec::new();
+        b.on_rx_frame(&frames[0], wire.now, &mut reply_tx);
+        let n = b.recv(mb, &mut buf, 0, &mut from);
+        assert_eq!(&buf[..n as usize], b"mdns-ping");
+
+        // 3. Reconfigure IP dynamically (DHCP bind).
+        let mut new_cfg = a.config();
+        new_cfg.local_ip = [192, 0, 2, 55];
+        a.reconfigure(new_cfg);
+        assert_eq!(a.config().local_ip, [192, 0, 2, 55]);
+
+        // 4. WireGuard L3 tunnel between A (198.51.100.1) and B (198.51.100.2) over UDP 51820.
+        let priv_a = [0x41u8; 32];
+        let priv_b = [0x42u8; 32];
+        let pub_a = crate::crypto::x25519_public(&priv_a);
+        let pub_b = crate::crypto::x25519_public(&priv_b);
+        a.install_wireguard(WgConfig {
+            private_key: priv_a,
+            listen_port: 51820,
+            tunnel_ip: [198, 51, 100, 1],
+            peers: vec![WgPeerConfig {
+                public_key: pub_b,
+                preshared_key: [0x77; 32],
+                endpoint: Some(([192, 0, 2, 20], 51820)),
+                allowed_ips: vec![CidrV4 { network: [198, 51, 100, 0], prefix_len: 24 }],
+                persistent_keepalive_secs: 0,
+            }],
+        });
+        b.install_wireguard(WgConfig {
+            private_key: priv_b,
+            listen_port: 51820,
+            tunnel_ip: [198, 51, 100, 2],
+            peers: vec![WgPeerConfig {
+                public_key: pub_a,
+                preshared_key: [0x77; 32],
+                endpoint: Some(([192, 0, 2, 55], 51820)),
+                allowed_ips: vec![CidrV4 { network: [198, 51, 100, 0], prefix_len: 24 }],
+                persistent_keepalive_secs: 0,
+            }],
+        });
+        let w_srv = b.open(2, 2, 0) as u32;
+        assert_eq!(b.bind(w_srv, addr([198, 51, 100, 2]), 9999), 0);
+        let w_cli = a.open(2, 2, 0) as u32;
+        assert_eq!(a.send(w_cli, b"secret-wg-udp", Some((addr([198, 51, 100, 2]), 9999))), 13);
+        for _ in 0..8 {
+            wire.round(&a, &b, &mut |_, _| false);
+        }
+        let n = b.recv(w_srv, &mut buf, 0, &mut from);
+        assert_eq!(&buf[..n as usize], b"secret-wg-udp");
+        assert_eq!(from.0, addr([198, 51, 100, 1]));
     }
 }

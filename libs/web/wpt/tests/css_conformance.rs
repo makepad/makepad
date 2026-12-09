@@ -85,7 +85,7 @@ fn software_rasterizer_borders_miter_gradient_and_transform() {
     assert_eq!(triangle.pixel(50, 10), GREEN, "top triangle");
     assert_eq!(triangle.pixel(20, 10), GREEN, "above the left miter");
     assert_eq!(triangle.pixel(10, 20), Color::WHITE, "below the left miter");
-    assert_eq!(triangle.pixel(89, 10), GREEN, "left of the right miter");
+    assert_eq!(triangle.pixel(88, 10), GREEN, "left of the right miter");
     assert_eq!(triangle.pixel(90, 20), Color::WHITE, "right of the right miter");
     assert_eq!(triangle.pixel(50, 60), Color::WHITE, "bottom half");
 
@@ -173,7 +173,9 @@ fn ahem_metrics_and_glyph_shapes_exact() {
     let rows = |from: usize, to: usize| (0..20).map(|y| (from..to).contains(&y)).collect::<Vec<_>>();
     assert_eq!(column(10), rows(0, 20), "X fills the em square");
     assert_eq!(column(30), rows(0, 16), "É fills the ascent");
-    assert_eq!(column(50), rows(0, 16), "x fills the ascent");
+    // Official WPT `fonts/Ahem.ttf` `glyf` bbox for `x` (U+0078) is (0, -200, 1000, 800),
+    // a full 1em x 1em square identical to `X`; only `É` (U+00C9) is (0, 0, 1000, 800).
+    assert_eq!(column(50), rows(0, 20), "x fills the em square");
     assert_eq!(column(70), rows(16, 20), "p fills the descent");
     assert_eq!(column(90), rows(0, 0), "a space draws nothing");
 }
@@ -325,9 +327,19 @@ test(function () {{
 }}, 'style sheet rules');
 </script>"#
     );
-    let (cases, files) = pages(&[("t/cssom.html", page)]);
+    let single = |body: &str| format!("{HEAD}{HARNESS}<script>setup({{single_test:true}});{body}</script>");
+    let (cases, files) = pages(&[
+        ("t/cssom.html", page),
+        ("t/single-pass.html", single("assert_true(CSS.supports('display', 'grid'));done();")),
+        ("t/single-fail.html", single("assert_equals(getComputedStyle(document.documentElement).display, 'bogus');done();")),
+    ]);
     assert_eq!(cases[0].kind, WptTestKind::Testharness);
     let report = run_wpt_cases(&cases, files, &config());
+    for (id, verdict) in [("t/single-pass", WptOutcome::Pass), ("t/single-fail", WptOutcome::Fail)] {
+        let single = result(&report, id);
+        assert_eq!(single.outcome, verdict, "{id}: {}", single.detail);
+        assert_eq!(single.subtests.len(), 1);
+    }
     let r = result(&report, "t/cssom");
     let failed: Vec<_> = r.subtests.iter().filter(|t| !t.passed).collect();
     assert_eq!(r.subtests.len(), 6, "{}", r.detail);

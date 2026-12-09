@@ -154,6 +154,11 @@ pub fn compile_stage(ir: &IrModule, entry: FuncId, stage: Stage, io: &DrawIo, op
     makepad_shader::shader_ir_precise::lower_precise(&mut m, true);
     makepad_shader::shader_ir_inline::inline_entry(&mut m, entry, 262_144)?;
     makepad_shader::shader_ir_compute::prune_const_ifs(&mut m, entry);
+    makepad_shader::shader_ir_opt::optimize_entry(
+        &mut m,
+        entry,
+        makepad_shader::shader_ir_opt::IrOptOptions { fast_math: true },
+    );
     let lowered = lower::lower_stage(&m, entry, stage, io, isa)?;
     let sass = crate::compile_mir_pinned(lowered.mir, &ComputeLayout::default(), opts, &lowered.pins)?;
     let mut sph = Sph::for_stage(stage);

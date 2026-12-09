@@ -7,7 +7,9 @@
 
 use std::collections::{HashSet, VecDeque};
 
-use crate::node::{DomError, Namespace, NodeData, NodeId, ShadowMode};
+use crate::node::{
+    AttrNamespace, DomError, Namespace, NodeData, NodeId, ShadowMode, ShadowRootOptions, SlotAssignmentMode,
+};
 use crate::tree::Dom;
 use crate::tree_builder::MAX_TREE_DEPTH;
 
@@ -18,12 +20,37 @@ pub const DOCUMENT_POSITION_CONTAINS: u16 = 0x08;
 pub const DOCUMENT_POSITION_CONTAINED_BY: u16 = 0x10;
 pub const DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC: u16 = 0x20;
 
+/// A PCENChar code point from WHATWG HTML §4.13.2.
+fn is_pcen_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x2D
+            | 0x2E
+            | 0x30..=0x39
+            | 0x5F
+            | 0x61..=0x7A
+            | 0xB7
+            | 0xC0..=0xD6
+            | 0xD8..=0xF6
+            | 0xF8..=0x37D
+            | 0x37F..=0x1FFF
+            | 0x200C..=0x200D
+            | 0x203F..=0x2040
+            | 0x2070..=0x218F
+            | 0x2C00..=0x2FEF
+            | 0x3001..=0xD7FF
+            | 0xF900..=0xFDCF
+            | 0xFDF0..=0xFFFD
+            | 0x10000..=0xEFFFF
+    )
+}
+
 /// A valid custom element name: starts with an ASCII lowercase letter, holds
-/// a hyphen and no ASCII uppercase, and is none of the reserved names.
+/// a hyphen, uses only PCENChar code points, and is none of the reserved names.
 fn is_valid_custom_element_name(tag: &str) -> bool {
     tag.starts_with(|c: char| c.is_ascii_lowercase())
         && tag.contains('-')
-        && !tag.chars().any(|c| c.is_ascii_uppercase())
+        && tag.chars().skip(1).all(is_pcen_char)
         && !matches!(
             tag,
             "annotation-xml"
@@ -70,15 +97,42 @@ impl Dom {
     /// for a non-element, an element the DOM standard does not allow, or a
     /// host that already has one.
     pub fn attach_shadow(&mut self, host: NodeId, mode: ShadowMode, delegates_focus: bool) -> Result<NodeId, DomError> {
+        self.attach_shadow_with_options(
+            host,
+            ShadowRootOptions {
+                mode,
+                delegates_focus,
+                slot_assignment: SlotAssignmentMode::Named,
+                clonable: false,
+                serializable: false,
+            },
+        )
+    }
+
+    /// Attaches a new shadow root to `host` with full WHATWG DOM §4.8
+    /// `ShadowRootInit` options (`slotAssignment`, `clonable`, `serializable`).
+    pub fn attach_shadow_with_options(
+        &mut self,
+        host: NodeId,
+        options: ShadowRootOptions,
+    ) -> Result<NodeId, DomError> {
         let el = self.node(host).ok_or(DomError::InvalidNode)?.as_element().ok_or(DomError::HierarchyRequest)?;
         if !is_valid_shadow_host_tag(el.ns, &el.tag) || el.shadow_root.is_some() {
             return Err(DomError::HierarchyRequest);
         }
-        let root = self.alloc(NodeData::ShadowRoot { host, mode, delegates_focus });
+        let root = self.alloc(NodeData::ShadowRoot {
+            host,
+            mode: options.mode,
+            delegates_focus: options.delegates_focus,
+            slot_assignment: options.slot_assignment,
+            clonable: options.clonable,
+            serializable: options.serializable,
+        });
         if let Some(el) = self.element_mut(host) {
             el.shadow_root = Some(root);
         }
-        self.generation += 1;
+        self.mark_dirty(host, crate::DIRTY_SELF);
+        self.bump(crate::DomDirtyFlags::FRAME_SHADOW);
         Ok(root)
     }
 
@@ -106,6 +160,30 @@ impl Dom {
         matches!(self.node(shadow).map(|n| &n.data), Some(NodeData::ShadowRoot { delegates_focus: true, .. }))
     }
 
+    pub fn shadow_slot_assignment(&self, shadow: NodeId) -> Option<SlotAssignmentMode> {
+        match self.node(shadow)?.data {
+            NodeData::ShadowRoot { slot_assignment, .. } => Some(slot_assignment),
+            _ => None,
+        }
+    }
+
+    pub fn shadow_clonable(&self, shadow: NodeId) -> bool {
+        matches!(self.node(shadow).map(|n| &n.data), Some(NodeData::ShadowRoot { clonable: true, .. }))
+    }
+
+    pub fn shadow_serializable(&self, shadow: NodeId) -> bool {
+        matches!(self.node(shadow).map(|n| &n.data), Some(NodeData::ShadowRoot { serializable: true, .. }))
+    }
+
+    pub fn shadow_options(&self, shadow: NodeId) -> Option<ShadowRootOptions> {
+        match self.node(shadow)?.data {
+            NodeData::ShadowRoot { mode, delegates_focus, slot_assignment, clonable, serializable, .. } => {
+                Some(ShadowRootOptions { mode, delegates_focus, slot_assignment, clonable, serializable })
+            }
+            _ => None,
+        }
+    }
+
     /// The shadow-including root: the root of the tree, then of the host's
     /// tree while that root is a shadow root.
     pub fn composed_root(&self, node: NodeId) -> NodeId {
@@ -128,6 +206,28 @@ impl Dom {
         false
     }
 
+    /// True when `ancestor` is a host-including inclusive ancestor of `node`
+    /// per WHATWG DOM §4.2.3 (climbing parents, `<template>` content hosts, and
+    /// `ShadowRoot` hosts).
+    pub fn is_host_including_inclusive_ancestor(&self, ancestor: NodeId, node: NodeId) -> bool {
+        let mut n = Some(node);
+        while let Some(id) = n {
+            if id == ancestor {
+                return true;
+            }
+            let Some(cur) = self.node(id) else {
+                return false;
+            };
+            n = match (cur.parent, &cur.data) {
+                (Some(p), _) => Some(p),
+                (None, NodeData::Fragment { host }) => *host,
+                (None, NodeData::ShadowRoot { host, .. }) => Some(*host),
+                _ => None,
+            };
+        }
+        false
+    }
+
     /// The DOM standard's "retarget `a` against `b`": `a`, or the host of the
     /// shadow tree it is in, climbing until that tree contains `b`.
     pub fn retarget(&self, a: NodeId, b: NodeId) -> NodeId {
@@ -143,7 +243,7 @@ impl Dom {
 
     /// The `name` of a slot, empty when it has none.
     pub fn slot_name(&self, el: NodeId) -> &str {
-        self.get_attr(el, "name").unwrap_or("")
+        self.element_data(el).and_then(|e| e.attr_ns(AttrNamespace::None, "name")).unwrap_or("")
     }
 
     fn is_slot(&self, n: NodeId) -> bool {
@@ -156,7 +256,70 @@ impl Dom {
 
     /// The slot name a slottable asks for: its `slot` attribute, or empty.
     fn wanted_slot(&self, n: NodeId) -> &str {
-        self.get_attr(n, "slot").unwrap_or("")
+        self.element_data(n).and_then(|e| e.attr_ns(AttrNamespace::None, "slot")).unwrap_or("")
+    }
+
+    /// Manually assigns `nodes` to `<slot>` per WHATWG DOM §4.2.2.3
+    /// (`HTMLSlotElement.assign(...nodes)`). Replaces `slot`'s previous
+    /// manually assigned set, detaching any node previously assigned to
+    /// another slot and ignoring non-slottables and duplicates.
+    pub fn assign_slot(&mut self, slot: NodeId, nodes: &[NodeId]) {
+        if !self.is_slot(slot) {
+            return;
+        }
+        // Every slottable that leaves or joins a slot, and every slot that
+        // loses one, is marked dirty: its assigned nodes changed.
+        if let Some(prev) = self.manual_slots.remove(&slot) {
+            for n in prev {
+                if self.manual_slot_of.get(&n) == Some(&slot) {
+                    self.manual_slot_of.remove(&n);
+                }
+                self.mark_dirty(n, crate::DIRTY_SELF);
+            }
+        }
+        let mut next = Vec::with_capacity(nodes.len());
+        for &n in nodes {
+            if !self.is_slottable(n) || next.contains(&n) {
+                continue;
+            }
+            if let Some(old_slot) = self.manual_slot_of.insert(n, slot) {
+                if old_slot != slot {
+                    if let Some(list) = self.manual_slots.get_mut(&old_slot) {
+                        list.retain(|&x| x != n);
+                        if list.is_empty() {
+                            self.manual_slots.remove(&old_slot);
+                        }
+                    }
+                    self.mark_dirty(old_slot, crate::DIRTY_SELF);
+                }
+            }
+            self.mark_dirty(n, crate::DIRTY_SELF);
+            next.push(n);
+        }
+        if !next.is_empty() {
+            self.manual_slots.insert(slot, next);
+        }
+        self.mark_dirty(slot, crate::DIRTY_SELF);
+        self.bump(crate::DomDirtyFlags::ATTR);
+    }
+
+    /// Drops manual-slot bookkeeping for a node that is being freed.
+    pub(crate) fn forget_manual_slot_node(&mut self, id: NodeId) {
+        if let Some(assigned) = self.manual_slots.remove(&id) {
+            for n in assigned {
+                if self.manual_slot_of.get(&n) == Some(&id) {
+                    self.manual_slot_of.remove(&n);
+                }
+            }
+        }
+        if let Some(slot) = self.manual_slot_of.remove(&id) {
+            if let Some(list) = self.manual_slots.get_mut(&slot) {
+                list.retain(|&x| x != id);
+                if list.is_empty() {
+                    self.manual_slots.remove(&slot);
+                }
+            }
+        }
     }
 
     /// The first slot of each name in a shadow tree, in tree order.
@@ -173,27 +336,54 @@ impl Dom {
         slots
     }
 
-    /// The slot a host's child is assigned to: the first slot in the host's
-    /// shadow tree whose name is the child's `slot` attribute.
+    /// The slot a host's child is assigned to: in named mode, the first slot
+    /// in the host's shadow tree whose name is the child's `slot` attribute;
+    /// in manual mode, the child's manually assigned slot if it lives in the
+    /// host's shadow tree.
     pub fn assigned_slot(&self, node: NodeId) -> Option<NodeId> {
         if !self.is_slottable(node) {
             return None;
         }
         let shadow = self.shadow_root(self.parent(node)?)?;
-        let want = self.wanted_slot(node);
-        self.descendants(shadow).find(|&n| self.is_slot(n) && self.slot_name(n) == want)
+        match self.shadow_slot_assignment(shadow)? {
+            SlotAssignmentMode::Named => {
+                let want = self.wanted_slot(node);
+                self.descendants(shadow).find(|&n| self.is_slot(n) && self.slot_name(n) == want)
+            }
+            SlotAssignmentMode::Manual => {
+                let slot = *self.manual_slot_of.get(&node)?;
+                (self.is_slot(slot) && self.subtree_root(slot) == shadow).then_some(slot)
+            }
+        }
     }
 
-    /// The host's children assigned to `slot`, in tree order.
+    /// The host's children assigned to `slot`, in tree order (named mode) or
+    /// manual-assignment order (manual mode).
     fn slottables(&self, slot: NodeId) -> Vec<NodeId> {
-        let Some(host) = self.shadow_host(self.subtree_root(slot)) else {
+        let shadow = self.subtree_root(slot);
+        let Some(host) = self.shadow_host(shadow) else {
             return Vec::new();
         };
-        let slots = self.first_slots(self.subtree_root(slot));
-        self.children(host)
-            .filter(|&c| self.is_slottable(c))
-            .filter(|&c| slots.iter().find(|&&(s, _)| s == self.wanted_slot(c)).map(|&(_, n)| n) == Some(slot))
-            .collect()
+        match self.shadow_slot_assignment(shadow) {
+            Some(SlotAssignmentMode::Manual) => self
+                .manual_slots
+                .get(&slot)
+                .map(|list| {
+                    list.iter()
+                        .copied()
+                        .filter(|&c| self.is_slottable(c) && self.parent(c) == Some(host))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Some(SlotAssignmentMode::Named) => {
+                let slots = self.first_slots(shadow);
+                self.children(host)
+                    .filter(|&c| self.is_slottable(c))
+                    .filter(|&c| slots.iter().find(|&&(s, _)| s == self.wanted_slot(c)).map(|&(_, n)| n) == Some(slot))
+                    .collect()
+            }
+            None => Vec::new(),
+        }
     }
 
     /// The nodes assigned to a slot. With `flatten`, a slot with none gives
@@ -278,20 +468,25 @@ impl Dom {
     }
 
     /// The DOM standard's "clone a node", without a recursion: copies `root`
-    /// and, when `deep`, its descendants and template contents. Fails with
-    /// `HierarchyRequest` for a shadow root, and when the arena would hold
-    /// more than `max_nodes` nodes (nothing is left allocated then).
+    /// and, when `deep`, its descendants and template contents. Also clones
+    /// `clonable: true` shadow roots (with their full subtrees, per WHATWG
+    /// DOM §4.4 step 2.4). Fails with `HierarchyRequest` for a shadow root,
+    /// and when the arena would hold more than `max_nodes` nodes (nothing is
+    /// left allocated then).
     pub fn clone_node(&mut self, root: NodeId, deep: bool, max_nodes: usize) -> Result<NodeId, DomError> {
         let node = self.node(root).ok_or(DomError::InvalidNode)?;
         if node.is_shadow_root() {
             return Err(DomError::HierarchyRequest);
         }
         let mut copy: Option<NodeId> = None;
-        // Breadth-first: each parent's children are queued, and so appended, in order.
-        let mut queue: VecDeque<(NodeId, Option<NodeId>)> = VecDeque::from([(root, None)]);
-        while let Some((src, parent)) = queue.pop_front() {
+        // Breadth-first: `(src, dst_parent, clone_children)`.
+        let mut queue: VecDeque<(NodeId, Option<NodeId>, bool)> = VecDeque::from([(root, None, deep)]);
+        while let Some((src, parent, clone_children)) = queue.pop_front() {
             let template = self.element_data(src).and_then(|e| e.template_content);
-            let need = if template.is_some() { 2 } else { 1 };
+            let clonable_sr = self
+                .shadow_root(src)
+                .and_then(|sr| self.shadow_options(sr).filter(|o| o.clonable).map(|opts| (sr, opts)));
+            let need = 1 + usize::from(template.is_some()) + usize::from(clonable_sr.is_some());
             if self.node_count() + need > max_nodes {
                 if let Some(c) = copy {
                     self.free_subtree(c);
@@ -303,14 +498,19 @@ impl Dom {
                 Some(p) => self.link(p, dst, None),
                 None => copy = Some(dst),
             }
-            if deep {
-                queue.extend(self.children(src).map(|c| (c, Some(dst))));
+            if let Some((sr, opts)) = clonable_sr {
+                if let Ok(dst_sr) = self.attach_shadow_with_options(dst, opts) {
+                    queue.extend(self.children(sr).map(|c| (c, Some(dst_sr), true)));
+                }
+            }
+            if clone_children {
+                queue.extend(self.children(src).map(|c| (c, Some(dst), true)));
                 if let (Some(from), Some(to)) = (template, self.template_content(dst)) {
-                    queue.extend(self.children(from).map(|c| (c, Some(to))));
+                    queue.extend(self.children(from).map(|c| (c, Some(to), true)));
                 }
             }
         }
-        self.generation += 1;
+        self.bump(crate::DomDirtyFlags::TREE);
         Ok(copy.expect("the root is cloned first"))
     }
 
@@ -320,8 +520,15 @@ impl Dom {
         if a == b {
             return 0;
         }
-        if self.node(a).is_none() || self.node(b).is_none() || self.subtree_root(a) != self.subtree_root(b) {
+        if self.node(a).is_none() || self.node(b).is_none() {
             let order = if a < b { DOCUMENT_POSITION_FOLLOWING } else { DOCUMENT_POSITION_PRECEDING };
+            return DOCUMENT_POSITION_DISCONNECTED | DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC | order;
+        }
+        let (ra, rb) = (self.subtree_root(a), self.subtree_root(b));
+        if ra != rb {
+            // Order by root id so every node in tree A has a consistent
+            // position relative to every node in disconnected tree B.
+            let order = if ra < rb { DOCUMENT_POSITION_FOLLOWING } else { DOCUMENT_POSITION_PRECEDING };
             return DOCUMENT_POSITION_DISCONNECTED | DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC | order;
         }
         if self.contains(a, b) {
@@ -341,6 +548,16 @@ impl Dom {
     /// detached, not freed, so handles to them stay valid; every change
     /// queues its mutation record.
     pub fn normalize(&mut self, root: NodeId) {
+        self.normalize_inner(root, false);
+    }
+
+    /// Like [`Self::normalize`], additionally attaching transient mutation
+    /// observers to removed empty or merged text nodes per WHATWG DOM §4.3.2.
+    pub fn normalize_with_transient(&mut self, root: NodeId) {
+        self.normalize_inner(root, true);
+    }
+
+    fn normalize_inner(&mut self, root: NodeId, transient: bool) {
         if self.node(root).is_none() {
             return;
         }
@@ -360,7 +577,11 @@ impl Dom {
                     continue;
                 }
                 if self.character_data(first).is_some_and(str::is_empty) {
-                    self.detach(first);
+                    if transient {
+                        self.detach_with_transient(first);
+                    } else {
+                        self.detach(first);
+                    }
                     continue;
                 }
                 let mut data = String::new();
@@ -373,7 +594,11 @@ impl Dom {
                     self.append_character_data(first, &data);
                 }
                 for &n in &kids[run_start..i] {
-                    self.detach(n);
+                    if transient {
+                        self.detach_with_transient(n);
+                    } else {
+                        self.detach(n);
+                    }
                 }
             }
         }
@@ -384,7 +609,8 @@ impl Dom {
         if let Some(data) = self.element_mut(el) {
             if data.custom_defined != defined {
                 data.custom_defined = defined;
-                self.generation += 1;
+                self.mark_dirty(el, crate::DIRTY_SELF | crate::DIRTY_PSEUDO);
+                self.bump(crate::DomDirtyFlags::ATTR);
             }
         }
     }

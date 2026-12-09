@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Renderer Slice 1: the wire codec, the resource store, the paint plan and the text measurer.
 
 use makepad_web_renderer::domain_ipc::{
@@ -10,8 +11,8 @@ use makepad_web_renderer::text_measurer::choose_families;
 use makepad_web_renderer::web_surface::{dom_code, dom_key};
 use makepad_web_renderer::wt::{
     BorderRadii, BorderStyle, CanvasHandle, Color, CursorKind, DisplayItem, DisplayList, EdgeSizes,
-    FontSpec, FormControlKind, GradientFill, GradientKind, GradientStop, ImageHandle, PageCommand, PageEvent, PictureRef, Point, Rect,
-    ScrollId, Size, SvgHandle, TextDecoration, TextMeasurer, WebInputEvent,
+    FontSpec, FormControlKind, GradientFill, GradientKind, GradientStop, ImageHandle, PageCommand, PageEvent, PermissionScope, PictureRef, Point, Rect,
+    ScrollId, Size, SvgHandle, TextDecoration, TextMeasurer, Web3dApi, WebInputEvent,
 };
 use makepad_web_renderer::{DisplayListPainter, MakepadTextMeasurer, WebFonts, WebResourceStore, WebSurface};
 use makepad_widgets::makepad_draw::cx_draw::CxDraw;
@@ -59,6 +60,12 @@ fn every_input() -> Vec<WebInputEvent> {
         WebInputEvent::TextInput { text: "na\u{ef}ve \u{1f600}".to_string() },
         WebInputEvent::Resize { width: 1280.0, height: 720.0, dpi: 2.0 },
         WebInputEvent::MouseLeave,
+        WebInputEvent::Copy,
+        WebInputEvent::Cut,
+        WebInputEvent::Paste { text: Some("p\u{e4}ste".to_string()), html: None, png: Some(vec![0x89, b'P', 0]) },
+        WebInputEvent::CompositionStart,
+        WebInputEvent::CompositionUpdate { text: "\u{306b}\u{307b}".to_string() },
+        WebInputEvent::CompositionEnd { text: "\u{65e5}\u{672c}".to_string() },
     ]
 }
 
@@ -75,65 +82,46 @@ fn input_variant(input: &WebInputEvent) -> usize {
         WebInputEvent::TextInput { .. } => 6,
         WebInputEvent::Resize { .. } => 7,
         WebInputEvent::MouseLeave => 8,
+        WebInputEvent::Copy => 9,
+        WebInputEvent::Cut => 10,
+        WebInputEvent::Paste { .. } => 11,
+        WebInputEvent::CompositionStart => 12,
+        WebInputEvent::CompositionUpdate { .. } => 13,
+        WebInputEvent::CompositionEnd { .. } => 14,
     }
 }
 
 fn command_variant(cmd: &PageCommand) -> usize {
     match cmd {
-        PageCommand::Navigate { .. } => 0,
-        PageCommand::LoadHtml { .. } => 1,
-        PageCommand::Reload => 2,
-        PageCommand::Back => 3,
-        PageCommand::Forward => 4,
-        PageCommand::Stop => 5,
-        PageCommand::Input(_) => 6,
-        PageCommand::EvalJs { .. } => 7,
-        PageCommand::SetDarkMode(_) => 8,
+        PageCommand::Navigate { .. } => 0, PageCommand::LoadHtml { .. } => 1, PageCommand::Reload => 2,
+        PageCommand::Back => 3, PageCommand::Forward => 4, PageCommand::Stop => 5,
+        PageCommand::Input(_) => 6, PageCommand::EvalJs { .. } => 7, PageCommand::SetDarkMode(_) => 8,
+        PageCommand::SetMuted(_) => 9, PageCommand::MediaPermissionDecision { .. } => 10, PageCommand::RevokeMediaCapture { .. } => 11,
+        PageCommand::MediaDevicesChanged => 12,
     }
 }
 
 fn event_variant(evt: &PageEvent) -> usize {
     match evt {
-        PageEvent::TitleChanged(_) => 0,
-        PageEvent::UrlChanged(_) => 1,
-        PageEvent::LoadingChanged(_) => 2,
-        PageEvent::CursorChanged(_) => 3,
-        PageEvent::Console { .. } => 4,
-        PageEvent::EvalResult { .. } => 5,
-        PageEvent::Frame(_) => 6,
-        PageEvent::Crashed(_) => 7,
+        PageEvent::TitleChanged(_) => 0, PageEvent::UrlChanged(_) => 1, PageEvent::LoadingChanged(_) => 2,
+        PageEvent::CursorChanged(_) => 3, PageEvent::Console { .. } => 4, PageEvent::EvalResult { .. } => 5,
+        PageEvent::Frame(_) => 6, PageEvent::Crashed(_) => 7, PageEvent::Web3dBlocked { .. } => 8,
+        PageEvent::Web3dActive { .. } => 9,
     }
 }
 
 fn item_variant(item: &DisplayItem) -> usize {
     match item {
-        DisplayItem::PushClip { .. } => 0,
-        DisplayItem::PopClip => 1,
-        DisplayItem::PushOpacity(_) => 2,
-        DisplayItem::PopOpacity => 3,
-        DisplayItem::PushTransform(_) => 4,
-        DisplayItem::PopTransform => 5,
-        DisplayItem::PushScroll { .. } => 6,
-        DisplayItem::PopScroll => 7,
-        DisplayItem::FillRect { .. } => 8,
-        DisplayItem::FillGradient { .. } => 9,
-        DisplayItem::BoxShadow { .. } => 10,
-        DisplayItem::Border { .. } => 11,
-        DisplayItem::TextRun { .. } => 12,
-        DisplayItem::DrawImage { .. } => 13,
-        DisplayItem::DrawSvg { .. } => 14,
-        DisplayItem::DrawCanvas { .. } => 15,
-        DisplayItem::FormControl { .. } => 16,
-        DisplayItem::PushClipShape(_) => 17,
-        DisplayItem::PushFilter { .. } => 18,
-        DisplayItem::PopFilter => 19,
-        DisplayItem::BackdropFilter { .. } => 20,
-        DisplayItem::FillImage { .. } => 21,
-        DisplayItem::PushMask { .. } => 22,
-        DisplayItem::MaskSource { .. } => 23,
-        DisplayItem::PopMask => 24,
-        DisplayItem::PushGroup { .. } => 25,
-        DisplayItem::PopGroup => 26,
+        DisplayItem::PushClip { .. } => 0, DisplayItem::PopClip => 1, DisplayItem::PushOpacity(_) => 2, DisplayItem::PopOpacity => 3,
+        DisplayItem::PushTransform(_) => 4, DisplayItem::PopTransform => 5, DisplayItem::PushScroll { .. } => 6, DisplayItem::PopScroll => 7,
+        DisplayItem::FillRect { .. } => 8, DisplayItem::FillGradient { .. } => 9, DisplayItem::BoxShadow { .. } => 10, DisplayItem::Border { .. } => 11,
+        DisplayItem::TextRun { .. } => 12, DisplayItem::DrawImage { .. } => 13, DisplayItem::DrawSvg { .. } => 14, DisplayItem::DrawCanvas { .. } => 15,
+        DisplayItem::FormControl { .. } => 16, DisplayItem::PushClipShape(_) => 17, DisplayItem::PushFilter { .. } => 18, DisplayItem::PopFilter => 19,
+        DisplayItem::BackdropFilter { .. } => 20, DisplayItem::FillImage { .. } => 21, DisplayItem::PushMask { .. } => 22, DisplayItem::MaskSource { .. } => 23,
+        DisplayItem::PopMask => 24, DisplayItem::PushGroup { .. } => 25, DisplayItem::PopGroup => 26, DisplayItem::DrawVideo { .. } => 27,
+        DisplayItem::PushSvgFilter { .. } => 28, DisplayItem::PushSvgClipPath { .. } => 29, DisplayItem::PushSvgMask { .. } => 30, DisplayItem::PushTransform3D { .. } => 31,
+        DisplayItem::PopTransform3D => 32, DisplayItem::PushScene3D => 33, DisplayItem::BeginPlane3D { .. } => 34, DisplayItem::EndPlane3D => 35,
+        DisplayItem::PopScene3D => 36, DisplayItem::SetImageRendering { .. } => 37,
     }
 }
 
@@ -156,13 +144,16 @@ fn domain_ipc_command_roundtrip() {
         PageCommand::Stop,
         PageCommand::EvalJs { id: u64::MAX, source: "1 + 1".to_string() },
         PageCommand::SetDarkMode(true),
-        PageCommand::SetDarkMode(false),
+        PageCommand::SetDarkMode(false), PageCommand::SetMuted(true), PageCommand::SetMuted(false),
+        PageCommand::MediaPermissionDecision { request_id: 7, audio: PermissionScope::Denied, video: PermissionScope::AllowOnce },
+        PageCommand::MediaPermissionDecision { request_id: u64::MAX, audio: PermissionScope::AllowOrigin, video: PermissionScope::Denied },
+        PageCommand::RevokeMediaCapture { camera: true, mic: false }, PageCommand::MediaDevicesChanged,
         PageCommand::Navigate { url: String::new() },
     ];
     let inputs = every_input();
-    assert!(covers(inputs.iter().map(input_variant), 9), "a WebInputEvent variant is not covered");
+    assert!(covers(inputs.iter().map(input_variant), 15), "a WebInputEvent variant is not covered");
     commands.extend(inputs.into_iter().map(PageCommand::Input));
-    assert!(covers(commands.iter().map(command_variant), 9), "a PageCommand variant is not covered");
+    assert!(covers(commands.iter().map(command_variant), 13), "a PageCommand variant is not covered");
 
     for cmd in &commands {
         let frame = command_frame(cmd);
@@ -349,6 +340,24 @@ fn domain_ipc_display_list_roundtrip() {
         styles: [BorderStyle::None, BorderStyle::Hidden, BorderStyle::Solid, BorderStyle::Solid],
         radii: BorderRadii::ZERO,
     });
+    // SVG references and 3D planes, each mask reading of `luminance`.
+    let (svg, bbox) = (SvgHandle(u64::MAX - 1), Rect::new(1.0, 2.0, 3.0, 4.0));
+    let matrix: [f32; 16] = std::array::from_fn(|i| i as f32 - 0.5);
+    list.items.extend([
+        DisplayItem::PushSvgFilter { bounds: bbox, bbox, svg, filter: "blur(1px) url(#f)".into(), current_color: Color::BLACK },
+        DisplayItem::PushSvgClipPath { bbox, svg, clip_id: "c".into() },
+        DisplayItem::PushSvgMask { bounds: bbox, bbox, svg, mask_id: "m".into(), luminance: None },
+        DisplayItem::PushSvgMask { bounds: bbox, bbox, svg, mask_id: "m".into(), luminance: Some(false) },
+        DisplayItem::PushTransform3D { matrix, backface_hidden: true },
+        DisplayItem::PopTransform3D,
+        DisplayItem::PushScene3D,
+        DisplayItem::BeginPlane3D { matrix, bounds: bbox, backface_hidden: false },
+        DisplayItem::EndPlane3D,
+        DisplayItem::PopScene3D,
+        DisplayItem::SetImageRendering { pixelated: true },
+        DisplayItem::SetImageRendering { pixelated: false },
+    ]);
+    assert!((28..38).all(|v| list.items.iter().any(|i| item_variant(i) == v)), "an SVG, 3D or image-rendering item is not covered");
 
     let events = vec![
         PageEvent::TitleChanged("Example Domain".to_string()),
@@ -365,8 +374,11 @@ fn domain_ipc_display_list_roundtrip() {
         PageEvent::Frame(DisplayList::default()),
         PageEvent::Frame(list.clone()),
         PageEvent::Crashed("out of memory".to_string()),
+        PageEvent::Web3dBlocked { origin: "https://example.org".to_string(), api: Web3dApi::WebGl2 },
+        PageEvent::Web3dActive { origin: "http://localhost:8080".to_string(), api: Web3dApi::WebGpu },
+        PageEvent::Web3dActive { origin: "null".to_string(), api: Web3dApi::WebGl1 },
     ];
-    assert!(covers(events.iter().map(event_variant), 8), "a PageEvent variant is not covered");
+    assert!(covers(events.iter().map(event_variant), 10), "a PageEvent variant is not covered");
     for evt in &events {
         let frame = event_frame(evt);
         let decoded = decode_event(&frame).unwrap_or_else(|err| panic!("event did not decode: {err}"));
@@ -377,7 +389,7 @@ fn domain_ipc_display_list_roundtrip() {
     let frame = event_frame(&PageEvent::Frame(list.clone()));
     let PageEvent::Frame(decoded) = decode_event(&frame).unwrap() else { panic!("a frame decoded as another event") };
     assert_eq!(decoded, list, "the display list changed on the wire");
-    assert_eq!(decoded.items.len(), 201);
+    assert_eq!(decoded.items.len(), 213);
     // A frame cut anywhere is refused, as is a command decoder handed an event.
     for len in (0..frame.len()).step_by(7) {
         assert!(decode_event(&frame[..len]).is_err(), "a list decoded from its first {len} bytes");

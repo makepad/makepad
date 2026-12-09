@@ -109,6 +109,7 @@ pub(crate) struct PipeState {
     pub texture_slots: usize,
     code: GlslPipeline,
     desc: PipelineDesc,
+    render_state: Option<RenderStateDesc>,
     linked: OnceLock<Result<Linked, String>>,
     failure: OnceLock<String>,
     name: String,
@@ -622,6 +623,32 @@ impl Gpu for GlBackend {
         });
     }
     fn buffer_evictable(&mut self, _sid: u32, _id: Id) {}
+    fn buffer_copy(&mut self, s: &mut Session, src: Id, dst: Id, src_off: u64, dst_off: u64, len: u64) {
+        if len == 0 { return; }
+        let Some(sb) = self.buf.get(s.id, src.index).filter(|b| b.gen == src.gen).map(|b| b.obj.clone()) else { s.bad(); return };
+        let Some(db) = self.buf.get(s.id, dst.index).filter(|b| b.gen == dst.gen).map(|b| b.obj.clone()) else { s.bad(); return };
+        if src_off.checked_add(len).is_none_or(|e| e > sb.size) || dst_off.checked_add(len).is_none_or(|e| e > db.size) { s.bad(); return; }
+        self.queue.push(move |r| { let _hold = (&sb, &db); r.copy_buffer(sb.key, src_off, db.key, dst_off, len); });
+    }
+    fn buffer_clear(&mut self, s: &mut Session, id: Id, offset: u64, len: u64) {
+        if len == 0 { return; }
+        let Some(db) = self.buf.get(s.id, id.index).filter(|b| b.gen == id.gen).map(|b| b.obj.clone()) else { s.bad(); return };
+        if offset.checked_add(len).is_none_or(|e| e > db.size) { s.bad(); return; }
+        self.queue.push(move |r| { let _hold = &db; r.clear_buffer(db.key, offset, len); });
+    }
+    fn texture_copy(&mut self, s: &mut Session, src: Id, dst: Id, p: &TextureCopyParams) {
+        if p.extent[0] == 0 || p.extent[1] == 0 { return; }
+        let (Some(st), Some(dt)) = (self.resolve(s, src), self.resolve(s, dst)) else { s.bad(); return };
+        if st.desc.format != dt.desc.format || p.src_mip >= st.desc.mips || p.dst_mip >= dt.desc.mips
+            || p.src_layer >= st.desc.depth || p.dst_layer >= dt.desc.depth { s.bad(); return; }
+        let params = *p;
+        self.queue.push(move |r| { let _hold = (&st, &dt); r.copy_texture_region(st.key, dt.key, params); });
+    }
+    fn texture_generate_mips(&mut self, s: &mut Session, id: Id) {
+        let Some(t) = self.resolve(s, id) else { s.bad(); return };
+        if t.desc.mips <= 1 || format::is_depth(t.desc.format) || format::is_block(t.desc.format) { return; }
+        self.queue.push(move |r| { let _hold = &t; r.generate_texture_mips(t.key); });
+    }
     fn pipeline_create(&mut self, s: &mut Session, id: Id, dialect: u32, blob: &PipelineBlob, _: Attr) -> PipeStatus {
         if dialect != self::dialect::GLSL { return PipeStatus::Failed("GLES takes the GLSL dialect payload".into()); }
         let code = match GlslPipeline::decode(blob.code) { Ok(c) => c, Err(e) => return PipeStatus::Failed(e) };
@@ -637,10 +664,11 @@ impl Gpu for GlBackend {
             return PipeStatus::Failed("GLSL texture slot outside pipeline bindings".into());
         }
         let mut key = blob.code.to_vec();
+        key.extend_from_slice(crate::compute::bytes(blob.raw, blob.desc.render_state).unwrap_or_default());
         for v in [blob.desc.blend, blob.desc.instance_stride, blob.desc.outputs, texture_slots] { key.extend_from_slice(&v.to_le_bytes()); }
         for f in blob.desc.color_formats { key.extend_from_slice(&f.to_le_bytes()); }
         let state = self.programs.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| {
-            let state = Arc::new(PipeState { key: self.prog_keys.alloc(), texture_slots: texture_slots as usize, code, desc: blob.desc, linked: OnceLock::new(), failure: OnceLock::new(), name: s.string(blob.desc.name).unwrap_or("unnamed").to_owned(), epoch: AtomicU64::new(0), queue: self.queue.clone() });
+            let state = Arc::new(PipeState { key: self.prog_keys.alloc(), texture_slots: texture_slots as usize, code, desc: blob.desc, render_state: blob.render_state, linked: OnceLock::new(), failure: OnceLock::new(), name: s.string(blob.desc.name).unwrap_or("unnamed").to_owned(), epoch: AtomicU64::new(0), queue: self.queue.clone() });
             let job = state.clone();
             self.queue.push(move |r| r.compile(&job));
             self.programs.insert(key, Arc::downgrade(&state));

@@ -31,6 +31,9 @@ makepad-image-decode = { version = "0.1.0", path = "../libs/image_decode" }
 [features]
 default = []
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }
+
 [dev-dependencies]
 # The tests' GIFs.
 makepad-gif = { version = "0.1.0", path = "../libs/gif" }

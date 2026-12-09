@@ -1,0 +1,199 @@
+//! CacheStorage and service workers: the `caches` API with its matching options, registration
+//! with its scope rules, the install/activate lifecycle, and fetch interception.
+#![forbid(unsafe_code)]
+
+use makepad_web_net::{MockTransport, NetError, NetLimits, NetTransport, RawHttpRequest, RawHttpResponse, Url};
+use makepad_web_runtime::{PageSession, RuntimeConfig, RuntimeEvent};
+use makepad_web_types::{FixedTextMeasurer, PageCommand, PageEvent, Size};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const ORIGIN: &str = "https://app.example";
+
+/// The mock transport, recording the path of every request it sees.
+struct Recording {
+    mock: MockTransport,
+    paths: Arc<Mutex<Vec<String>>>,
+}
+
+impl NetTransport for Recording {
+    fn round_trip(&self, req: &RawHttpRequest, limits: &NetLimits) -> Result<RawHttpResponse, NetError> {
+        self.paths.lock().unwrap().push(req.url.path().to_string());
+        self.mock.round_trip(req, limits)
+    }
+}
+
+/// A page at `url` whose transport serves `routes` (path or URL, content type, extra headers,
+/// body), and the paths the transport was asked for.
+fn open_page(url: &str, routes: &[(&str, &str, &[(&str, &str)], &str)]) -> (PageSession, Arc<Mutex<Vec<String>>>) {
+    let mut mock = MockTransport::default();
+    let html: &[(&str, &str, &[(&str, &str)], &str)] = &[(url, "text/html", &[], "<!doctype html><body></body>")];
+    for (path, mime, extra, body) in html.iter().chain(routes) {
+        let mut response = RawHttpResponse::new(200, body.as_bytes().to_vec());
+        response.headers = vec![("content-type".into(), mime.to_string())];
+        response.headers.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        let url = if path.starts_with('/') { format!("{ORIGIN}{path}") } else { path.to_string() };
+        mock.insert("GET", &Url::parse(&url).unwrap(), response);
+    }
+    let paths = Arc::new(Mutex::new(Vec::new()));
+    let transport = Recording { mock, paths: paths.clone() };
+    let mut page = PageSession::with_transport(Size::new(800., 600.), RuntimeConfig::default(), transport);
+    page.handle_command(PageCommand::Navigate { url: url.into() }, &mut FixedTextMeasurer);
+    page.poll_until_idle(&mut FixedTextMeasurer, Duration::from_secs(5));
+    (page, paths)
+}
+
+fn eval(page: &mut PageSession, source: &str) -> String {
+    let events = page.handle_command(PageCommand::EvalJs { id: 1, source: source.into() }, &mut FixedTextMeasurer);
+    events.into_iter().find_map(|e| match e {
+        RuntimeEvent::Page(PageEvent::EvalResult { ok: true, value, .. }) => Some(value),
+        RuntimeEvent::Page(PageEvent::EvalResult { ok: false, value, .. }) => panic!("JS threw {value}\nsource:\n{source}"),
+        _ => None,
+    }).expect("EvalResult")
+}
+
+/// Turns the page's event loop until the script has set `done`, then reads `log`.
+fn run_log(page: &mut PageSession, script: &str) -> Vec<String> {
+    eval(page, &format!("window.log = []; window.done = false; (async () => {{ {script} }})()\
+        .catch(e => log.push('error:' + e.name + ':' + e.message)).finally(() => {{ done = true; }}); 0"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while eval(page, "String(done)") != "true" {
+        assert!(Instant::now() < deadline, "timed out; log so far: {}", eval(page, "log.join(' | ')"));
+        page.advance_time(Duration::from_millis(1), true, &mut FixedTextMeasurer);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    eval(page, "log.join('\\n')").lines().map(str::to_owned).collect()
+}
+
+fn hits(paths: &Mutex<Vec<String>>, path: &str) -> usize { paths.lock().unwrap().iter().filter(|p| *p == path).count() }
+
+#[test]
+fn cache_storage_crud_vary_and_options() {
+    let (mut page, _) = open_page(&format!("{ORIGIN}/"), &[]);
+    let log = run_log(&mut page, r#"
+        const text = async r => r ? await r.text() : 'none';
+        const fail = async p => { try { await p; return 'ok'; } catch (e) { return e.name; } };
+        const c = await caches.open('v1');
+        await caches.open('v2');
+        log.push('has:' + await caches.has('v1') + ',' + await caches.has('nope'));
+        log.push('names:' + (await caches.keys()).join());
+        await c.put('/a?x=1', new Response('one', { headers: { 'Content-Type': 'text/plain' } }));
+        await c.put('/enc', new Response('gz', { headers: { Vary: 'Accept-Encoding' } }));
+        await c.put(new Request('/v', { headers: { 'X-Variant': 'red' } }), new Response('red', { headers: { Vary: 'X-Variant' } }));
+        log.push('exact:' + await text(await c.match('/a?x=1#frag')));
+        log.push('search:' + await text(await c.match('/a')) + '/' + await text(await c.match('/a?y=2', { ignoreSearch: true })));
+        log.push('vary-encoding:' + await text(await c.match('/enc')));
+        const variant = v => new Request('/v', { headers: { 'X-Variant': v } });
+        log.push('vary:' + await text(await c.match(variant('blue'))) + '/' + await text(await c.match(variant('red')))
+            + '/' + await text(await c.match(variant('blue'), { ignoreVary: true })));
+        log.push('storage:' + await text(await caches.match('/enc')) + '/' + await text(await caches.match('/enc', { cacheName: 'v2' })));
+        const keys = (await c.keys()).map(r => new URL(r.url).pathname);
+        log.push('all:' + (await c.matchAll()).length + ':' + keys.join());
+        const hit = await c.match('/a?x=1');
+        log.push('response:' + hit.status + ',' + hit.headers.get('content-type') + ',' + (hit instanceof Response));
+        log.push('rejects:' + [
+            await fail(c.put('/star', new Response('x', { headers: { Vary: '*' } }))),
+            await fail(c.put('/part', new Response('x', { status: 206 }))),
+            await fail(c.put(new Request('/post', { method: 'POST', body: 'b' }), new Response('x'))),
+        ].join());
+        const post = new Request('/a?x=1', { method: 'POST', body: 'z' });
+        log.push('method:' + await text(await c.match(post)) + '/' + await text(await c.match(post, { ignoreMethod: true })));
+        log.push('delete:' + await c.delete('/a', { ignoreSearch: true }) + ',' + await c.delete('/a') + ',' + (await c.keys()).length);
+        log.push('drop:' + await caches.delete('v2') + ',' + await caches.delete('v2') + ',' + (await caches.keys()).join());
+    "#);
+    assert_eq!(log, [
+        "has:true,false", "names:v1,v2", "exact:one", "search:none/one", "vary-encoding:gz", "vary:none/red/red",
+        "storage:gz/none", "all:3:/a,/enc,/v", "response:200,text/plain,true", "rejects:TypeError,TypeError,TypeError",
+        "method:none/one", "delete:true,false,2", "drop:true,false,v1",
+    ], "CacheStorage and Cache operations");
+    let (mut plain, _) = open_page("http://plain.example/", &[]);
+    assert_eq!(eval(&mut plain, "[typeof caches, typeof navigator.serviceWorker, isSecureContext].join()"), "undefined,undefined,false",
+        "an insecure origin has neither caches nor service workers");
+}
+
+const APP_SW: &str = r#"
+    self.addEventListener('install', e => {
+        e.waitUntil(caches.open('app-v1')
+            .then(c => c.put('/app/data.json', new Response('{"from":"cache"}', { headers: { 'Content-Type': 'application/json' } })))
+            .then(() => self.skipWaiting()));
+    });
+    self.addEventListener('activate', e => e.waitUntil(clients.claim()));
+    self.addEventListener('fetch', e => {
+        if (new URL(e.request.url).pathname === '/app/data.json') {
+            e.respondWith(caches.match(e.request).then(r => r || Response.error()));
+        }
+    });
+    self.addEventListener('message', e => e.source.postMessage('echo:' + e.data + ':' + (e instanceof ExtendableEvent)));
+"#;
+
+#[test]
+fn service_worker_register_install_activate_and_fetch_intercept() {
+    let (mut page, paths) = open_page(&format!("{ORIGIN}/app/index.html"), &[("/app/sw.js", "text/javascript", &[], APP_SW)]);
+    let log = run_log(&mut page, r#"
+        const sw = navigator.serviceWorker;
+        const reg = await sw.register('sw.js');
+        log.push('registered:' + reg.scope + ',' + (reg instanceof ServiceWorkerRegistration) + ',' + (reg.installing || reg.waiting || reg.active).scriptURL);
+        const ready = await sw.ready;
+        log.push('ready:' + (ready === reg) + ',' + (await sw.getRegistration() === reg) + ',' + (await sw.getRegistrations()).length);
+        if (!sw.controller) await new Promise(r => sw.addEventListener('controllerchange', r, { once: true }));
+        log.push('controller:' + sw.controller.scriptURL + ',' + (sw.controller === reg.active));
+        const res = await fetch('/app/data.json');
+        log.push('fetch:' + res.status + ',' + res.headers.get('content-type') + ',' + (await res.json()).from);
+        const echo = new Promise(r => { sw.onmessage = e => r(e.data); });
+        sw.controller.postMessage('hi');
+        log.push('message:' + await echo);
+        if (reg.active.state !== 'activated') await new Promise(r => reg.active.addEventListener('statechange', r, { once: true }));
+        log.push('state:' + reg.active.state);
+        log.push('cached:' + await (await caches.match('/app/data.json')).text());
+    "#);
+    assert_eq!(log, [
+        "registered:https://app.example/app/,true,https://app.example/app/sw.js",
+        "ready:true,true,1",
+        "controller:https://app.example/app/sw.js,true",
+        "fetch:200,application/json,cache",
+        "message:echo:hi:true",
+        "state:activated",
+        "cached:{\"from\":\"cache\"}",
+    ], "the service worker installs, activates, claims the page and answers its fetch");
+    assert_eq!(hits(&paths, "/app/data.json"), 0, "the service worker answered from its cache, not the network");
+    assert_eq!(hits(&paths, "/app/sw.js"), 1, "the script is fetched once");
+}
+
+const WIDE_SW: &str = r#"
+    self.addEventListener('install', () => self.skipWaiting());
+    self.addEventListener('activate', e => e.waitUntil(clients.claim()));
+    self.addEventListener('fetch', e => { if (e.request.url.endsWith('/made')) e.respondWith(new Response('from-sw')); });
+"#;
+
+#[test]
+fn service_worker_scope_security_and_fallthrough() {
+    let (mut page, paths) = open_page(&format!("{ORIGIN}/index.html"), &[
+        ("/sub/sw.js", "text/javascript", &[], WIDE_SW),
+        ("/wide/sw.js", "text/javascript", &[("Service-Worker-Allowed", "/")], WIDE_SW),
+        ("/text/sw.js", "text/plain", &[], WIDE_SW),
+        ("/made", "text/plain", &[], "from-net"),
+        ("/net.txt", "text/plain", &[], "network"),
+    ]);
+    let log = run_log(&mut page, r#"
+        const sw = navigator.serviceWorker;
+        const outcome = p => p.then(r => 'ok:' + r.scope, e => e.name);
+        log.push('narrow:' + await outcome(sw.register('/sub/sw.js', { scope: '/' })));
+        log.push('cross-origin:' + await outcome(sw.register('https://other.example/sw.js')));
+        log.push('mime:' + await outcome(sw.register('/text/sw.js', { scope: '/text/' })));
+        log.push('none:' + (await sw.getRegistrations()).length);
+        const reg = await sw.register('/wide/sw.js', { scope: '/' });
+        log.push('wide:' + reg.scope);
+        await sw.ready;
+        if (!sw.controller) await new Promise(r => sw.addEventListener('controllerchange', r, { once: true }));
+        log.push('intercepted:' + await (await fetch('/made')).text());
+        log.push('fallthrough:' + await (await fetch('/net.txt')).text());
+        log.push('unregister:' + await reg.unregister() + ',' + (await sw.getRegistrations()).length);
+        log.push('after:' + await (await fetch('/made')).text());
+    "#);
+    assert_eq!(log, [
+        "narrow:SecurityError", "cross-origin:SecurityError", "mime:SecurityError", "none:0",
+        "wide:https://app.example/", "intercepted:from-sw", "fallthrough:network", "unregister:true,0", "after:from-net",
+    ], "scope rules, network fallthrough and unregistration");
+    assert_eq!(hits(&paths, "/made"), 1, "only the request after unregister() reached the network");
+    assert_eq!(hits(&paths, "/net.txt"), 1, "a fetch the worker does not answer goes to the network");
+}

@@ -165,9 +165,20 @@ fn radii_vec(r: wt::BorderRadii) -> Vec4f {
     vec4(r.tl, r.tr, r.br, r.bl)
 }
 
-fn grow_radii(r: wt::BorderRadii, by: f32) -> wt::BorderRadii {
-    // A square corner stays square when its box grows, as CSS has it for spread.
-    let grow = |v: f32| if v > 0.0 { (v + by).max(0.0) } else { 0.0 };
+fn grow_radii(r: wt::BorderRadii, rect: wt::Rect, by: f32) -> wt::BorderRadii {
+    // CSS Backgrounds 3 §7.1.1 / CSSWG #7103: a square corner stays square, and expanding a
+    // radius smaller than the spread distance uses the cubic shape-preserving adjustment,
+    // while preserving full circular/pill arcs (`2*r >= min(w, h)`).
+    let min_side = rect.width.min(rect.height);
+    let grow = |v: f32| {
+        if v <= 0.0 {
+            0.0
+        } else if by > 0.0 && v < by && !(min_side > 0.0 && v * 2.0 >= min_side - 1e-3) {
+            v + by * (1.0 + (v / by - 1.0).powi(3))
+        } else {
+            (v + by).max(0.0)
+        }
+    };
     wt::BorderRadii { tl: grow(r.tl), tr: grow(r.tr), br: grow(r.br), bl: grow(r.bl) }
 }
 
@@ -318,6 +329,7 @@ impl DrawWebBox {
         self.gradient_tile = packed.tile;
         let stops = match fill.kind {
             wt::GradientKind::Radial { radii, .. } if radii.width <= 0.0 || radii.height <= 0.0 => &stops[stops.len() - 1..],
+            _ if fill.repeating && stops[stops.len() - 1].0 - stops[0].0 <= 0.0 => &stops[stops.len() - 1..],
             _ => stops,
         };
         let last = stops.len() - 1;
@@ -332,8 +344,8 @@ impl DrawWebBox {
             self.color2 = at(2).1;
             self.color3 = at(3).1;
             self.vec_a = vec4(at(0).0, at(1).0, at(2).0, at(3).0);
-            let from = if start == 0 { f32::NEG_INFINITY } else { stops[start].0 };
-            let to = if end == last { f32::INFINITY } else { stops[end].0 };
+            let from = if start == 0 { -1e38 } else { stops[start].0 };
+            let to = if end == last { 1e38 } else { stops[end].0 };
             self.aux_rect = vec4(from, to, first, period);
             self.submit(cx, xf, rect, rect, radii, clip);
             if end == last { break; }
@@ -397,8 +409,12 @@ impl DrawWebBox {
             width: (rect.width + grow * 2.0).max(0.0),
             height: (rect.height + grow * 2.0).max(0.0),
         };
-        let caster_radii = fit_radii(grow_radii(radii, grow), caster.width, caster.height);
-        // The integral takes one corner radius: the largest keeps round boxes round.
+        let caster_radii = fit_radii(grow_radii(radii, rect, grow), caster.width, caster.height);
+        if !inset && (caster.width <= 0.0 || caster.height <= 0.0) {
+            return;
+        }
+        // Pass all four corner radii in `vec_a` for exact per-corner Gaussian shadows,
+        // and keep the max corner radius in `params.z`.
         let corner = caster_radii.tl.max(caster_radii.tr).max(caster_radii.br).max(caster_radii.bl);
         let quad = if inset {
             rect
@@ -416,7 +432,27 @@ impl DrawWebBox {
         }
         self.params = vec4(if inset { MODE_SHADOW_INSET } else { MODE_SHADOW }, sigma, corner, 0.0);
         self.color0 = color;
+        self.vec_a = radii_vec(caster_radii);
         self.aux_rect = vec4(caster.x - quad.x, caster.y - quad.y, caster.width, caster.height);
         self.submit(cx, xf, quad, rect, radii, clip);
+    }
+}
+
+#[cfg(test)]
+mod shadow_spread_tests {
+    use super::*;
+
+    #[test]
+    fn grow_radii_matches_css_backgrounds_cubic_and_circular_arc() {
+        let box_rect = wt::Rect::new(0.0, 0.0, 100.0, 100.0);
+        // Zero stays zero; small radius uses cubic formula r + d*(1 + (r/d - 1)^3).
+        let small = grow_radii(wt::BorderRadii { tl: 0.0, tr: 5.0, br: 10.0, bl: 20.0 }, box_rect, 10.0);
+        assert_eq!(small.tl, 0.0);
+        assert!((small.tr - (5.0 + 10.0 * (1.0 - 0.125))).abs() < 1e-4);
+        assert!((small.br - 20.0).abs() < 1e-4);
+        assert!((small.bl - 30.0).abs() < 1e-4);
+        // Full circle (`2*r >= min(w, h)`) expands linearly so it stays circular.
+        let circle = grow_radii(wt::BorderRadii::all(10.0), wt::Rect::new(0.0, 0.0, 20.0, 20.0), 20.0);
+        assert!((circle.tl - 30.0).abs() < 1e-4);
     }
 }

@@ -1,0 +1,16 @@
+[package]
+name = "makepad-web-media-host"
+version = "0.1.0"
+edition = "2021"
+description = "Host MediaDecodeBackend bridging MakepadOS browser media seam to platform decoders, Opus, Vorbis, and lock-free audio mixer"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+makepad-web-types = { path = "../types" }
+makepad-platform = { path = "../../../platform", version = "2.0.0" }
+makepad-video = { package = "makepad-platform-video", path = "../../../platform/video", version = "1.0.0" }
+makepad-opus = { path = "../../opus" }
+makepad-audio-decode = { path = "../../audio_decode" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }

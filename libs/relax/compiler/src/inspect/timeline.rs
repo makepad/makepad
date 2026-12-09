@@ -393,7 +393,7 @@ static QUIET_WOKE: [AtomicU64; QUIET_RING] = [const { AtomicU64::new(0) }; QUIET
 
 fn quiet_wake(woke: &'static str) {
     let n = QUIET.load(Relaxed) as usize;
-    QUIET_WOKE[n % QUIET_RING].store((woke.as_ptr() as u64 & ((1 << 47) - 1)) | ((woke.len().min(u16::MAX as usize) as u64) << 48), Release);
+    QUIET_WOKE[n % QUIET_RING].store(super::activity::pack(woke), Release);
     QUIET.store(n as u64 + 1, Release);
 }
 
@@ -716,8 +716,9 @@ fn wait_trace(begin: bool, kind: &'static str, detail: &'static str, object: u64
         return;
     }
     if begin {
-        // the detail string travels packed in `b`: pointer (47 bits) and length (16 bits)
-        push(Kind::WaitBegin, kind, object, (detail.as_ptr() as u64 & ((1 << 47) - 1)) | ((detail.len().min(0xffff) as u64) << 48));
+        // the detail string travels packed in `b`: pointer (48 bits) and 15-bit length so
+        // pstream::unpack_str decodes the same boundary with bit 63 (SITE) clear
+        push(Kind::WaitBegin, kind, object, super::pstream::pack_str(detail));
     } else {
         push(Kind::WaitEnd, "", 0, 0);
     }
@@ -870,11 +871,7 @@ mod tests {
 }
 
 pub fn detail(b: u64) -> &'static str {
-    let (p, n) = (b & ((1 << 47) - 1), (b >> 48) as usize);
-    if p == 0 || n == 0 {
-        return "";
-    }
-    unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(p as *const u8, n)) }
+    super::activity::unpack(b)
 }
 
 /// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.

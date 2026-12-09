@@ -3,6 +3,9 @@
 //!
 //! I/O is `pread`/`pwrite`/`fdatasync` on the file (through `std`); nothing is cached here.
 
+#[path = "git_pack.rs"]
+pub mod git_pack;
+
 use makepad_os_core::abi::{BootSlotConfig, SLOT_A, SLOT_B, SLOT_FLAG_CONFIRMED, SLOT_FLAG_LAST_ROLLED_BACK};
 use makepad_os_core::hal::HalError;
 use makepad_os_core::store::{
@@ -225,7 +228,75 @@ makepad-kvm disk show <image>
 makepad-kvm disk get <image> <key>
 makepad-kvm disk put <image> <key> <file>
 makepad-kvm disk pack-std <image> <std folder>
+makepad-kvm disk pack-git [--repo <dir>] [--manifest <file>] [--profile <name>] (--out <image> | --out-extent <file>)
 makepad-kvm disk boot-slot <image> stage <a|b> <tries>";
+
+fn pack_git_cmd(args: &[&str]) -> Result<(), String> {
+    let mut repo = Path::new(".");
+    let mut manifest = None;
+    let mut profile = "os-core";
+    let mut out_image = None;
+    let mut out_extent = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--repo" if i + 1 < args.len() => {
+                repo = Path::new(args[i + 1]);
+                i += 2;
+            }
+            "--manifest" if i + 1 < args.len() => {
+                manifest = Some(Path::new(args[i + 1]));
+                i += 2;
+            }
+            "--profile" if i + 1 < args.len() => {
+                profile = args[i + 1];
+                i += 2;
+            }
+            "--out" if i + 1 < args.len() => {
+                out_image = Some(args[i + 1]);
+                i += 2;
+            }
+            "--out-extent" if i + 1 < args.len() => {
+                out_extent = Some(args[i + 1]);
+                i += 2;
+            }
+            pos if !pos.starts_with('-') && out_image.is_none() => {
+                out_image = Some(pos);
+                i += 1;
+            }
+            other => return Err(format!("pack-git: unknown argument `{other}`")),
+        }
+    }
+    let (path, raw_extent) = match (out_image, out_extent) {
+        (Some(path), None) => (path, false),
+        (None, Some(path)) => (path, true),
+        _ => return Err("pack-git: specify exactly one of --out <store.img> and --out-extent <file>".into()),
+    };
+    let default_manifest = repo.join("os/makepad_os/sparse-manifest.toml");
+    let result = git_pack::build_sparse_git_pack(repo, manifest.unwrap_or(&default_manifest), profile)?;
+    let location = if raw_extent {
+        let bytes = &result.extent_image[..result.extent_byte_len as usize];
+        std::fs::write(path, bytes).map_err(|e| format!("{path}: {e}"))?;
+        format!("extent_bytes={}", bytes.len())
+    } else {
+        let mut disk = DiskFile::open(path)?;
+        let (start_block, blocks) = git_pack::install_sparse_git_pack(&mut disk, &result)?;
+        format!("start_block={start_block} blocks={blocks}")
+    };
+    println!(
+        "git pack: profile={} mode={} head={} blobs={} trees={} objs={} ofs_deltas={} pack={} idx={} {location}",
+        profile,
+        if result.real_git_mode { "git" } else { "snapshot" },
+        git_pack::oid_to_hex(&result.head_commit_oid),
+        result.blob_count,
+        result.tree_count,
+        result.object_count,
+        result.ofs_delta_count,
+        result.pack.len(),
+        result.idx.len()
+    );
+    Ok(())
+}
 
 /// `makepad-kvm disk ...`. `gpt` and `esp` have their own subcommands (`gpt_image`, `esp_image`).
 pub fn command(args: &[String]) -> Result<i32, String> {
@@ -251,6 +322,7 @@ pub fn command(args: &[String]) -> Result<i32, String> {
         ["get", path, key] => get(&mut DiskFile::open(path)?, key)?,
         ["put", path, key, file] => put(&mut DiskFile::open(path)?, key, file)?,
         ["pack-std", path, dir] => pack_std(&mut DiskFile::open(path)?, dir)?,
+        ["pack-git", ref rest @ ..] => pack_git_cmd(rest)?,
         ["boot-slot", path, "stage", slot, tries] => stage(&mut DiskFile::open(path)?, slot, tries)?,
         _ => return Err(format!("usage:\n{USAGE}")),
     }

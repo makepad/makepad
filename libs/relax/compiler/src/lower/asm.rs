@@ -125,10 +125,10 @@ fn explicit_reg(arch: Arch, name: &str, reserved_x18: bool) -> Result<PReg, Stri
 
 /// The registers `clobber_abi(abi)` clobbers (rustc_target asm/mod.rs InlineAsmClobberAbi
 /// clobbered_regs) as a mask (PReg::bit).
-fn clobber_abi_mask(arch: Arch, bits: u32, format: rasm::Format, reserved_x18: bool) -> u64 {
+fn clobber_abi_mask(arch: Arch, bits: u32, format: rasm::Format, reserved_x18: bool, no_vec: bool) -> u64 {
     let mut m = 0u64;
     let int = |l: &[u8]| l.iter().fold(0u64, |a, &n| a | 1 << n);
-    let all_vec = 0xffff_ffffu64 << 32;
+    let all_vec = if no_vec { 0 } else { 0xffff_ffffu64 << 32 };
     match arch {
         Arch::X64 => {
             let sysv = int(&[0, 1, 2, 6, 7, 8, 9, 10, 11]) | all_vec;
@@ -368,11 +368,21 @@ impl<'a> Lcx<'a> {
         self.u.foreign_sym(d).ok_or_else(|| format!("sym operand: `{}` has no address on this host", self.u.prog.name(d)))
     }
 
-    /// `const expr`: the integer the expression is (an `Iconst` lowering made).
+    /// `const expr`: the integer the expression is (target CTFE first, else an `Iconst` lowering made).
     fn asm_const(&mut self, x: ExprId) -> Result<i128, String> {
         let t = self.body_ty(x);
-        if !matches!(self.kind(t), TyKind::Int(_)) {
+        let TyKind::Int(p) = self.kind(t) else {
             return Err("invalid type for `const` operand: integers only".to_string());
+        };
+        if self.u.aot_target {
+            if let Some(bytes) = self.u.ctfe_eval_promoted_shared(self.b, x, t) {
+                let (size, signed) = self.u.tcx.tys.int_info(p);
+                let mut raw = [0u8; 16];
+                let n = (size as usize).min(bytes.len());
+                raw[..n].copy_from_slice(&bytes[..n]);
+                let bits = u128::from_le_bytes(raw) as i128;
+                return Ok(if signed && size < 16 { let shift = 128 - size * 8; (bits << shift) >> shift } else { bits });
+            }
         }
         let v = self.lower_expr(x);
         let r = self.to_leaves(v, t);
@@ -484,7 +494,8 @@ impl<'a> Lcx<'a> {
         let mut ins: Vec<VReg> = Vec::new();
         let mut in_regs: Vec<PReg> = Vec::new();
         let mut outs: Vec<(VReg, (Place, TyId), Rep, bool)> = Vec::new();
-        let mut writes: u64 = clobber_abi_mask(arch, spec.options, format, reserved_x18);
+        let no_vec = arch == Arch::X64 && self.u.prog.session.options.target == "x86_64-unknown-none";
+        let mut writes: u64 = clobber_abi_mask(arch, spec.options, format, reserved_x18, no_vec);
         let mut args: Vec<Arg> = Vec::with_capacity(ops.len());
         let mut labels: Vec<(String, ExprId)> = Vec::new();
         for (k, op) in ops.iter().enumerate() {

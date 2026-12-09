@@ -200,11 +200,26 @@ impl DrawVars {
         // a dialect whose compiler a backend registered (`Cx::register_draw_dialect`): its payload
         // from the shader's IR; the text compiled above stays the shader's dedup key
         if let Some(slot) = vm.cx().draw_dialect_slot(dialect) {
+            // Slots identify a particular compiler registration. Replacing the compiler or
+            // changing the emitted source after a live edit retries a previous failure.
+            thread_local! {
+                static FAILED: std::cell::RefCell<std::collections::HashMap<
+                    (u64, LiveId), std::collections::HashSet<CxDrawShaderCode>,
+                >> = Default::default();
+            }
+            let key = (slot, Self::pipeline_state_hash(vm.heap(), io_self));
+            if FAILED.with(|failed| failed.borrow().get(&key).is_some_and(|codes| codes.contains(&mapping.code))) {
+                return None;
+            }
             output.build_dialect(vm, slot);
             if let Some(code) = output.dialect_code() {
                 mapping.hal_code = Some(code.to_vec());
             } else {
-                crate::error!("draw dialect {dialect} shader: {}", output.dialect_error());
+                FAILED.with(|failed| failed.borrow_mut().entry(key).or_default().insert(mapping.code.clone()));
+                let sname = vm.heap().object_type_name_in_chain(io_self)
+                    .map(|id| format!("{id}"))
+                    .unwrap_or_else(|| format!("<obj {}>", io_self.index()));
+                crate::error!("draw dialect {dialect} shader ({sname}): {}", output.dialect_error());
                 return None;
             }
         }

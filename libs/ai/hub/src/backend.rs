@@ -122,8 +122,12 @@ pub struct GenerateParams {
     pub emotion: Option<[f32; 8]>,
 
     // Audio domain (sa3 backend); also the music domain's song duration.
-    /// Clip duration in seconds; `None` = backend default.
+    /// Clip duration in seconds, clamped to the wire's 0.5..=300 s; `None` = backend default.
     pub seconds: Option<f64>,
+    /// `seconds` exactly as the request sent it (unclamped; a non-finite value is kept so the
+    /// backend refuses it rather than taking its default), for a backend with its own
+    /// duration policy: mrt3 takes any length from one 40 ms frame up, with no upper cap.
+    pub requested_seconds: Option<f64>,
 
     // Music domain (music3 backend).
     /// Song lyrics, optionally with `[Verse]`-style section tags on their
@@ -135,6 +139,9 @@ pub struct GenerateParams {
     pub score_mode: String,
     /// Return the planned score without rendering audio (yue2).
     pub score_only: bool,
+    /// Audio-to-audio accompaniment controls (mrt3), as sent; the backend
+    /// validates them. `None` = model defaults.
+    pub accompaniment: Option<crate::realtime_wire::AudioControlUpdateJson>,
 
     // Mesh domain (trellis backend).
     /// FaithC retopo grid resolution for the output GLB; `None` = raw mesh.
@@ -484,11 +491,13 @@ impl GenerateParams {
                 .seconds
                 .filter(|v| v.is_finite())
                 .map(|v| v.clamp(0.5, 300.0)),
+            requested_seconds: request.seconds,
 
             lyrics: request.lyrics.clone().unwrap_or_default(),
             score: request.score.clone().unwrap_or_default(),
             score_mode: request.score_mode.clone().unwrap_or_default(),
             score_only: request.score_only.unwrap_or(false),
+            accompaniment: request.accompaniment.clone(),
 
             // 0 = raw decode mesh (escape hatch — must survive the clamp);
             // None = backend default (trellis: FaithC retopo at 256).
@@ -938,6 +947,33 @@ pub trait ContentBackend: Send {
     #[cfg(feature = "server")]
     fn live_requires_image(&self) -> bool {
         true
+    }
+
+    /// The medium a live session of this backend streams: video frames
+    /// (`live_step`) or audio frames (`live_audio_step`, see
+    /// `crate::realtime_audio`). Decides the session's encodings and which
+    /// binary frames it accepts.
+    #[cfg(feature = "server")]
+    fn live_media_kind(&self) -> LiveMediaKind {
+        LiveMediaKind::Video
+    }
+
+    /// One live audio step (sessions of [`LiveMediaKind::Audio`] only):
+    /// given the next queued input frame (or `None` when an autonomous
+    /// session has no input queued), produce the next output frame. Called
+    /// by `crate::realtime_audio::run_live_audio` on the worker thread, with
+    /// the same speed and residency rules as [`Self::live_step`].
+    #[cfg(feature = "server")]
+    fn live_audio_step(
+        &mut self,
+        frame: LiveAudioIn<'_>,
+        cancel: &CancelToken,
+    ) -> Result<LiveAudioOut, AssetAiError> {
+        let _ = (frame, cancel);
+        Err(AssetAiError::Backend(format!(
+            "{} has no live audio mode",
+            self.model_id()
+        )))
     }
 
     /// One live-session step: given the (optional) init image and the

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! CSS Syntax Level 3 tokenizer.
 //!
 //! [`tokenize`] turns a style sheet (or a declaration list, selector or value)
@@ -66,12 +67,32 @@ impl Token {
 /// Tokenizes `input`. Never fails: malformed input yields `BadString`,
 /// `BadUrl` and `Delim` tokens, as the specification asks.
 pub fn tokenize(input: &str) -> Vec<Token> {
-    let mut chars: Vec<char> = Vec::with_capacity(input.len());
-    let mut it = input.chars().peekable();
-    while let Some(c) = it.next() {
+    tokenize_impl::<false, false>(input, None).0
+}
+
+/// Token starts in the original UTF-8 input, followed by its byte length.
+pub fn tokenize_with_offsets(input: &str) -> (Vec<Token>, Vec<u32>) {
+    tokenize_impl::<true, false>(input, None)
+}
+
+pub(crate) fn tokenize_custom_value(input: &str) -> Vec<Token> {
+    tokenize_impl::<false, true>(input, None).0
+}
+
+/// The optional end positions exclude comments skipped between adjacent tokens.
+pub(crate) fn tokenize_spans(input: &str, ends: &mut Vec<u32>) -> (Vec<Token>, Vec<u32>) {
+    tokenize_impl::<true, false>(input, Some(ends))
+}
+
+fn tokenize_impl<const OFFSETS: bool, const EACH_SPACE: bool>(input: &str, mut ends: Option<&mut Vec<u32>>) -> (Vec<Token>, Vec<u32>) {
+    let mut chars = Vec::with_capacity(input.len());
+    let mut byte_offsets = Vec::new();
+    let mut it = input.char_indices().peekable();
+    while let Some((byte, c)) = it.next() {
+        if OFFSETS { byte_offsets.push(byte as u32); }
         match c {
             '\r' => {
-                if it.peek() == Some(&'\n') {
+                if matches!(it.peek(), Some((_, '\n'))) {
                     it.next();
                 }
                 chars.push('\n');
@@ -84,7 +105,17 @@ pub fn tokenize(input: &str) -> Vec<Token> {
     let mut t = Tokenizer { chars, pos: 0, ranges: false };
     let mut out = Vec::new();
     let mut descriptor = false;
-    while let Some(tok) = t.next_token() {
+    let mut offsets = Vec::new();
+    loop {
+        t.skip_comments();
+        let start = t.pos;
+        let Some(tok) = t.next_token(EACH_SPACE) else { break };
+        if OFFSETS {
+            offsets.push(byte_offsets[start]);
+            if let Some(ends) = ends.as_mut() {
+                ends.push(byte_offsets.get(t.pos).copied().unwrap_or(input.len() as u32));
+            }
+        }
         match &tok {
             Token::Whitespace => {}
             Token::Colon => { t.ranges = descriptor; descriptor = false; }
@@ -97,20 +128,33 @@ pub fn tokenize(input: &str) -> Vec<Token> {
         }
         out.push(tok);
     }
-    out
+    if OFFSETS { offsets.push(input.len() as u32); }
+    (out, offsets)
+}
+
+fn matching_close(t: &Token) -> Option<Token> {
+    match t {
+        Token::Function(_) | Token::LeftParen => Some(Token::RightParen),
+        Token::LeftBracket => Some(Token::RightBracket),
+        Token::LeftBrace => Some(Token::RightBrace),
+        _ => None,
+    }
 }
 
 /// Index of the token that closes the block or function opened at `open`,
 /// or `tokens.len()` when it is never closed.
 pub fn block_end(tokens: &[Token], open: usize) -> usize {
-    let mut depth = 0usize;
-    let mut i = open;
+    let Some(want) = tokens.get(open).and_then(matching_close) else {
+        return open;
+    };
+    let mut stack = vec![want];
+    let mut i = open + 1;
     while i < tokens.len() {
-        if tokens[i].is_open() {
-            depth += 1;
-        } else if tokens[i].is_close() {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
+        if let Some(close) = matching_close(&tokens[i]) {
+            stack.push(close);
+        } else if stack.last() == Some(&tokens[i]) {
+            stack.pop();
+            if stack.is_empty() {
                 return i;
             }
         }
@@ -119,10 +163,63 @@ pub fn block_end(tokens: &[Token], open: usize) -> usize {
     tokens.len()
 }
 
+fn needs_comment_sep(prev: &Token, next: &Token) -> bool {
+    let starts_plus = matches!(
+        next,
+        Token::Number { has_sign: true, value, .. } | Token::Dimension { has_sign: true, value, .. } if *value >= 0.0
+    );
+    let starts_minus = matches!(
+        next,
+        Token::Number { value, .. } | Token::Dimension { value, .. } if *value < 0.0
+    );
+    match prev {
+        Token::Ident(_) => match next {
+            Token::Ident(_) | Token::Function(_) | Token::Url(_) | Token::BadUrl
+            | Token::Delim('-') | Token::Percentage(_) | Token::Cdc | Token::LeftParen => true,
+            Token::Number { .. } | Token::Dimension { .. } => !starts_plus,
+            _ => false,
+        },
+        Token::AtKeyword(_) | Token::Hash { .. } | Token::Dimension { .. } => match next {
+            Token::Ident(_) | Token::Function(_) | Token::Url(_) | Token::BadUrl
+            | Token::Delim('-') | Token::Cdc => true,
+            Token::Number { .. } | Token::Dimension { .. } => !starts_plus && !starts_minus,
+            _ => false,
+        },
+        Token::Number { .. } => match next {
+            Token::Ident(_) | Token::Function(_) | Token::Url(_) | Token::BadUrl
+            | Token::Percentage(_) | Token::Delim('%') => true,
+            Token::Number { .. } | Token::Dimension { .. } => !starts_plus && !starts_minus,
+            _ => false,
+        },
+        Token::Delim('#') | Token::Delim('-') => matches!(
+            next,
+            Token::Ident(_) | Token::Function(_) | Token::Url(_) | Token::BadUrl
+                | Token::Delim('-') | Token::Number { .. } | Token::Percentage(_) | Token::Dimension { .. }
+        ) && !starts_plus,
+        Token::Delim('@') => matches!(
+            next,
+            Token::Ident(_) | Token::Function(_) | Token::Url(_) | Token::BadUrl | Token::Delim('-')
+        ),
+        Token::Delim('.') | Token::Delim('+') => {
+            matches!(next, Token::Number { .. } | Token::Percentage(_) | Token::Dimension { .. })
+                && !starts_plus && !starts_minus
+        }
+        Token::Delim('/') => matches!(next, Token::Delim('*')),
+        _ => false,
+    }
+}
+
 /// Writes tokens back as CSS text.
 pub fn serialize(tokens: &[Token]) -> String {
     let mut s = String::new();
+    let mut prev: Option<&Token> = None;
     for t in tokens {
+        if let Some(p) = prev {
+            if needs_comment_sep(p, t) {
+                s.push_str("/**/");
+            }
+        }
+        prev = Some(t);
         match t {
             Token::Ident(v) => s.push_str(v),
             Token::Function(v) => {
@@ -150,7 +247,18 @@ pub fn serialize(tokens: &[Token]) -> String {
             Token::BadString => s.push_str("\"\""),
             Token::Url(v) => {
                 s.push_str("url(");
-                s.push_str(v);
+                for c in v.chars() {
+                    let code = c as u32;
+                    if matches!(c, ' ' | '\t' | '\n' | '"' | '\'' | '(' | ')' | '\\') {
+                        s.push('\\');
+                        s.push(c);
+                    } else if code <= 0x1F || code == 0x7F {
+                        use std::fmt::Write;
+                        let _ = write!(s, "\\{code:x} ");
+                    } else {
+                        s.push(c);
+                    }
+                }
                 s.push(')');
             }
             Token::BadUrl => s.push_str("url()"),
@@ -262,8 +370,7 @@ impl Tokenizer {
         }
     }
 
-    fn next_token(&mut self) -> Option<Token> {
-        self.skip_comments();
+    fn next_token(&mut self, each_space: bool) -> Option<Token> {
         if self.eof() {
             return None;
         }
@@ -271,7 +378,8 @@ impl Tokenizer {
         let (c1, c2, c3) = (self.at(1), self.at(2), self.at(3));
         let tok = match c {
             c if is_whitespace(c) => {
-                while is_whitespace(self.at(0)) {
+                self.pos += 1;
+                while !each_space && is_whitespace(self.at(0)) {
                     self.pos += 1;
                 }
                 Token::Whitespace

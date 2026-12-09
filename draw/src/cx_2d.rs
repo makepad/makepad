@@ -30,6 +30,8 @@ pub struct Cx2d<'a, 'b> {
     pub(crate) finished_walks: Vec<FinishedWalk>,
     pub(crate) turtle_clips: Vec<(Vec2d, Vec2d)>,
     pub(crate) align_list: Vec<AlignEntry>,
+    /// Draws in a row that used under a quarter of a grown align list ([`Cx2dScratch::trim`]).
+    align_list_idle: u32,
     /// The open `push_clip_rect` clips, innermost last: each one's align-list index and the
     /// clip open inside it (see `Cx2d::open_clip`).
     pub(crate) clip_rects: Vec<(usize, (Vec2d, Vec2d))>,
@@ -101,16 +103,77 @@ struct Cx2dScratch {
     finished_walks: Vec<FinishedWalk>,
     turtle_clips: Vec<(Vec2d, Vec2d)>,
     align_list: Vec<AlignEntry>,
+    align_list_idle: u32,
+    /// The [`Cx2dScratchPool::generation`] of the draw that last returned it.
+    last_used: u64,
     clip_rects: Vec<(usize, (Vec2d, Vec2d))>,
     draw_call_parent_stack: Vec<u64>,
     sploded_hairline_seen: Vec<Rect>,
 }
 
+/// The align list a draw starts with (an entry is about 100 bytes): a few hundred entries make
+/// most frames, and a bigger one grows the list, which the scratch then keeps.
+const ALIGN_LIST_START: usize = 2048;
+/// A grown align list over this many entries is cut back to what its draws use...
+const ALIGN_LIST_KEPT: usize = 16384;
+/// ...once this many draws in a row used under a quarter of it: content that shrank for good,
+/// never a big and a small draw taking turns (which would grow it again every frame).
+const ALIGN_LIST_IDLE_DRAWS: u32 = 240;
+
+impl Cx2dScratch {
+    /// After a draw that used `used` align entries: counts the draws a grown list sat mostly
+    /// empty and cuts it back after [`ALIGN_LIST_IDLE_DRAWS`] of them. The list is empty.
+    fn trim(&mut self, used: usize) {
+        let capacity = self.align_list.capacity();
+        if capacity <= ALIGN_LIST_KEPT || used >= capacity / 4 {
+            self.align_list_idle = 0;
+            return;
+        }
+        self.align_list_idle += 1;
+        if self.align_list_idle >= ALIGN_LIST_IDLE_DRAWS {
+            self.align_list.shrink_to(ALIGN_LIST_START.max(used.next_power_of_two()));
+            self.align_list_idle = 0;
+        }
+    }
+}
+
+/// The scratch of finished draws, the last returned on top: a draw takes the top one, a draw
+/// nested in it the next.
 #[derive(Default)]
-struct Cx2dScratchPool(Vec<Cx2dScratch>);
+struct Cx2dScratchPool {
+    scratch: Vec<Cx2dScratch>,
+    /// Draws returned so far.
+    generation: u64,
+}
+
+impl Cx2dScratchPool {
+    fn take(&mut self) -> Cx2dScratch {
+        self.scratch.pop().unwrap_or_default()
+    }
+
+    /// Returns a finished draw's scratch, `align_used` entries of its align list used
+    /// ([`Cx2dScratch::trim`]). A scratch below the top sits out every draw that nests less
+    /// deep, so its own count never moves: one no draw took for [`ALIGN_LIST_IDLE_DRAWS`] draws
+    /// is cut back here, or a nesting depth reached once would keep its high water for good.
+    fn put(&mut self, mut scratch: Cx2dScratch, align_used: usize) {
+        scratch.trim(align_used);
+        self.generation += 1;
+        scratch.last_used = self.generation;
+        for idle in &mut self.scratch {
+            if idle.align_list.capacity() > ALIGN_LIST_KEPT
+                && self.generation.saturating_sub(idle.last_used) >= ALIGN_LIST_IDLE_DRAWS as u64
+            {
+                idle.align_list.shrink_to(ALIGN_LIST_START);
+                idle.align_list_idle = 0;
+            }
+        }
+        self.scratch.push(scratch);
+    }
+}
 
 impl Drop for Cx2d<'_, '_> {
     fn drop(&mut self) {
+        let align_used = self.align_list.len();
         self.turtles.clear();
         self.finished_rows.clear();
         self.finished_walks.clear();
@@ -119,17 +182,20 @@ impl Drop for Cx2d<'_, '_> {
         self.clip_rects.clear();
         self.draw_call_parent_stack.clear();
         self.sploded_hairline_seen.clear();
-        self.cx.global::<Cx2dScratchPool>().0.push(Cx2dScratch {
+        let scratch = Cx2dScratch {
             turtles: std::mem::take(&mut self.turtles),
             fill_pool: std::mem::take(&mut self.fill_pool),
             finished_rows: std::mem::take(&mut self.finished_rows),
             finished_walks: std::mem::take(&mut self.finished_walks),
             turtle_clips: std::mem::take(&mut self.turtle_clips),
             align_list: std::mem::take(&mut self.align_list),
+            align_list_idle: self.align_list_idle,
+            last_used: 0,
             clip_rects: std::mem::take(&mut self.clip_rects),
             draw_call_parent_stack: std::mem::take(&mut self.draw_call_parent_stack),
             sploded_hairline_seen: std::mem::take(&mut self.sploded_hairline_seen),
-        });
+        };
+        self.cx.global::<Cx2dScratchPool>().put(scratch, align_used);
     }
 }
 
@@ -245,12 +311,12 @@ impl<'a, 'b> DerefMut for Cx2d<'a, 'b> {
 
 impl<'a, 'b> Cx2d<'a, 'b> {
     pub fn new(cx: &'b mut CxDraw<'a>) -> Self {
-        let mut scratch = cx.global::<Cx2dScratchPool>().0.pop().unwrap_or_default();
-        scratch.turtle_clips.reserve(1024usize.saturating_sub(scratch.turtle_clips.len()));
-        scratch.finished_rows.reserve(1024usize.saturating_sub(scratch.finished_rows.len()));
-        scratch.finished_walks.reserve(1024usize.saturating_sub(scratch.finished_walks.len()));
+        let mut scratch = cx.global::<Cx2dScratchPool>().take();
+        scratch.turtle_clips.reserve(256usize.saturating_sub(scratch.turtle_clips.len()));
+        scratch.finished_rows.reserve(256usize.saturating_sub(scratch.finished_rows.len()));
+        scratch.finished_walks.reserve(256usize.saturating_sub(scratch.finished_walks.len()));
         scratch.turtles.reserve(64usize.saturating_sub(scratch.turtles.len()));
-        scratch.align_list.reserve(65536usize.saturating_sub(scratch.align_list.len()));
+        scratch.align_list.reserve(ALIGN_LIST_START.saturating_sub(scratch.align_list.len()));
         scratch.draw_call_parent_stack.reserve(256);
         let mut draw_call_parent_stack = scratch.draw_call_parent_stack;
         // Root scope id.
@@ -268,6 +334,7 @@ impl<'a, 'b> Cx2d<'a, 'b> {
             turtles: scratch.turtles,
             fill_pool: scratch.fill_pool,
             align_list: scratch.align_list,
+            align_list_idle: scratch.align_list_idle,
             clip_rects: scratch.clip_rects,
             draw_call_parent_stack,
             draw_call_parent_next: 2,
@@ -464,4 +531,61 @@ impl<'a, 'b> Cx2d<'a, 'b> {
             .draw_list_will_redraw(self, draw_list_2d.draw_list.id())
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A draw scratch's align list starts small; once grown it stays while big draws come back,
+    /// and is cut back to what its draws use only after a long run of small ones.
+    #[test]
+    fn a_grown_align_list_is_cut_back_only_after_a_long_idle_run() {
+        let mut scratch = Cx2dScratch::default();
+        scratch.align_list.reserve(ALIGN_LIST_START);
+        for _ in 0..ALIGN_LIST_IDLE_DRAWS * 2 { scratch.trim(10); }
+        assert!(scratch.align_list.capacity() >= ALIGN_LIST_START, "the start size is never cut");
+        scratch.align_list.reserve(65536);
+        let grown = scratch.align_list.capacity();
+        for draw in 0..ALIGN_LIST_IDLE_DRAWS * 3 {
+            scratch.trim(if draw % 2 == 1 { 40000 } else { 100 });
+        }
+        assert_eq!(scratch.align_list.capacity(), grown, "big and small draws taking turns keep it");
+        for _ in 0..ALIGN_LIST_IDLE_DRAWS - 1 { scratch.trim(3000); }
+        assert_eq!(scratch.align_list.capacity(), grown, "not cut before the idle run is over");
+        scratch.trim(3000);
+        let cut = scratch.align_list.capacity();
+        assert!((4096..grown / 4).contains(&cut), "cut back to what the draws use: {cut} of {grown}");
+    }
+
+    /// A nested draw's scratch returns first and lies below the outer one's: while every frame
+    /// nests it keeps its grown align list; once frames stop nesting, it is cut back after
+    /// [`ALIGN_LIST_IDLE_DRAWS`] draws returned without it, and not before.
+    #[test]
+    fn a_buried_nested_scratch_is_cut_back_once_frames_stop_nesting() {
+        let mut pool = Cx2dScratchPool::default();
+        let nested_frame = |pool: &mut Cx2dScratchPool| {
+            let outer = pool.take();
+            let mut inner = pool.take();
+            inner.align_list.reserve(65536);
+            pool.put(inner, 40000);
+            pool.put(outer, 100);
+        };
+        let outer_frame = |pool: &mut Cx2dScratchPool| {
+            let outer = pool.take();
+            pool.put(outer, 100);
+        };
+        let buried = |pool: &Cx2dScratchPool| pool.scratch[0].align_list.capacity();
+        nested_frame(&mut pool);
+        let grown = buried(&pool);
+        assert!(grown > ALIGN_LIST_KEPT && pool.scratch.len() == 2);
+        for _ in 0..ALIGN_LIST_IDLE_DRAWS * 2 { nested_frame(&mut pool); }
+        assert_eq!(buried(&pool), grown, "a depth every frame nests to keeps its list");
+        // the last nested frame's outer draw was the first returned without the inner scratch
+        for _ in 0..ALIGN_LIST_IDLE_DRAWS - 2 { outer_frame(&mut pool); }
+        assert_eq!(buried(&pool), grown, "kept until ALIGN_LIST_IDLE_DRAWS draws went by without it");
+        outer_frame(&mut pool);
+        assert!(buried(&pool) <= ALIGN_LIST_START, "cut back once they had: {} of {grown}", buried(&pool));
+        assert_eq!(pool.scratch.len(), 2, "the scratch itself stays for the next nested draw");
+    }
 }

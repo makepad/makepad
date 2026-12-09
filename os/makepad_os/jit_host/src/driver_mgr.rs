@@ -28,11 +28,12 @@
 
 use crate::driver_pal;
 use crate::ensure;
+use fs_common::FsKind;
 use makepad_os_core::abi::KernelPalTable;
 use makepad_os_core::driver::{
-    compute_driver_tree_digest, parse_driver_manifest, verify_driver_safety, verify_driver_trust,
-    DriverExecutionMode, DriverManifest, HardwareInventory, HardwareMatch, SandboxPolicy,
-    SourceSafetyError, TrustError, TrustPolicy, TrustVerdict,
+    compute_driver_tree_digest, parse_driver_manifest, scan_safe_rust_source, verify_driver_safety,
+    verify_driver_trust, DriverExecutionMode, DriverManifest, HardwareInventory, HardwareMatch,
+    SandboxPolicy, SourceSafetyError, TrustError, TrustPolicy, TrustVerdict, UsbDeviceIdent,
 };
 use makepad_os_core::drv::UsbDeviceCap;
 use makepad_os_core::pci::PciDeviceDesc;
@@ -52,6 +53,17 @@ pub const DRIVERS_ROOT: &str = "/drivers";
 /// The driver API crate's root, compiled with the drivers.
 pub const DRIVER_API_ROOT: &str = "/drivers/makepados_driver_api/src/lib.rs";
 const DRIVER_API: &str = "makepados_driver_api";
+/// Lazy-loaded safe-Rust filesystem support crates (compiled on first USB FS mount).
+#[allow(dead_code)]
+pub const FS_COMMON_DIR: &str = "/drivers/fs_common";
+#[allow(dead_code)]
+pub const FS_COMMON_ROOT: &str = "/drivers/fs_common/src/lib.rs";
+#[allow(dead_code)]
+pub const FS_API_ROOT: &str = "/drivers/makepados_fs_api/src/lib.rs";
+#[allow(dead_code)]
+const FS_COMMON: &str = "fs_common";
+#[allow(dead_code)]
+const FS_API: &str = "makepados_fs_api";
 /// The compiler's disk cache, kept in the store across boots.
 pub const CACHE_ROOT: &str = "/cache/relax";
 
@@ -137,6 +149,11 @@ pub struct DriverManager {
     loaded: Vec<Loaded>,
     policy: TrustPolicy,
     sandbox: SandboxPolicy,
+    #[allow(dead_code)]
+    fs_common_handle: Option<TrustedModuleHandle>,
+    #[allow(dead_code)]
+    fs_api_handle: Option<TrustedModuleHandle>,
+    fs_dispatch_entry: Option<u64>,
 }
 
 /// The signature check of this image: no signing key is provisioned yet, so a signature never
@@ -167,6 +184,15 @@ pub fn probe_inventory(pal: &KernelPalTable) -> HardwareInventory {
     inv.roles.push("boot_diag".to_string());
     if !inv.pci.is_empty() {
         inv.roles.push("pci_bus".to_string());
+    }
+    inv.usb = crate::usb_bridge::usb_devices().into_iter().map(|d| UsbDeviceIdent {
+        vendor: d.vendor,
+        product: d.product,
+        class: d.class,
+        ..Default::default()
+    }).collect();
+    if !inv.usb.is_empty() {
+        inv.roles.push("usb".to_string());
     }
     if pal.fb.present == 1 {
         inv.roles.push("framebuffer".to_string());
@@ -373,7 +399,16 @@ impl DriverManager {
         report.prelink = unsafe { jit::prelink_startup_unit(up) };
         report.prelink_ms = t_prelink.elapsed().as_millis();
 
-        let mut mgr = DriverManager { unit, catalog, loaded: Vec::new(), policy, sandbox };
+        let mut mgr = DriverManager {
+            unit,
+            catalog,
+            loaded: Vec::new(),
+            policy,
+            sandbox,
+            fs_common_handle: None,
+            fs_api_handle: None,
+            fs_dispatch_entry: None,
+        };
         let mut roots = Vec::new();
         for ((entry, _mode), &krate) in boot_drivers.iter().zip(&krates) {
             let m = &entry.manifest;
@@ -467,14 +502,16 @@ impl DriverManager {
     /// `on_device_appeared` under policy `policy`.
     pub fn on_device_appeared_with_policy(&mut self, device: HardwareMatch, policy: TrustPolicy) -> Result<HotplugReport, LoadError> {
         let effective_sandbox = match device {
-            HardwareMatch::UsbId { .. } | HardwareMatch::UsbClass { .. } => SandboxPolicy::EnforceSafe,
+            HardwareMatch::UsbId { .. } | HardwareMatch::UsbClass { .. } | HardwareMatch::FsKind(_) => {
+                SandboxPolicy::EnforceSafe
+            }
             _ => self.sandbox,
         };
         self.on_device_appeared_with_policy_and_sandbox(device, policy, effective_sandbox)
     }
 
-    /// `on_device_appeared` with explicit trust and sandbox policies. USB drivers ALWAYS run
-    /// under `SandboxPolicy::EnforceSafe` regardless of `sandbox`.
+    /// `on_device_appeared` with explicit trust and sandbox policies. USB and filesystem drivers
+    /// ALWAYS run under `SandboxPolicy::EnforceSafe` regardless of `sandbox`.
     pub fn on_device_appeared_with_policy_and_sandbox(
         &mut self,
         device: HardwareMatch,
@@ -490,7 +527,10 @@ impl DriverManager {
         let m = &entry.manifest;
         println!("[driver-mgr] device {device:?} appeared: driver {}", m.name);
         let verdict = check_trust(&entry, policy)?;
-        let effective_sandbox = if m.is_usb_driver() || matches!(device, HardwareMatch::UsbId { .. } | HardwareMatch::UsbClass { .. }) {
+        let effective_sandbox = if m.is_usb_driver()
+            || m.is_fs_driver()
+            || matches!(device, HardwareMatch::UsbId { .. } | HardwareMatch::UsbClass { .. } | HardwareMatch::FsKind(_))
+        {
             SandboxPolicy::EnforceSafe
         } else {
             sandbox
@@ -527,6 +567,83 @@ impl DriverManager {
         let i = self.loaded.len() - 1;
         report.probe = self.run_entry(i, true).map_err(LoadError::Compile)?;
         Ok(report)
+    }
+
+    /// Lazy-loads `/drivers/fs_common` (sandboxed safe Rust) and `/drivers/makepados_fs_api`
+    /// (trusted host bridge) once on the first USB filesystem mount, O3-precompiling `fs_dispatch`
+    /// into `/cache/relax`.
+    #[allow(dead_code)]
+    pub fn ensure_fs_runtime(&mut self) -> Result<u64, LoadError> {
+        if let Some(entry) = self.fs_dispatch_entry {
+            return Ok(entry);
+        }
+        let common_files = driver_files(Path::new(FS_COMMON_DIR)).map_err(LoadError::Compile)?;
+        for (rel, bytes) in &common_files {
+            if rel.ends_with(".rs") {
+                let text = std::str::from_utf8(bytes).map_err(|_| {
+                    LoadError::UnsafeForbidden(FS_COMMON.to_string(), SourceSafetyError::InvalidUtf8 { file: rel.clone() })
+                })?;
+                scan_safe_rust_source(rel, text).map_err(|e| LoadError::UnsafeForbidden(FS_COMMON.to_string(), e))?;
+            }
+        }
+
+        let up = self.unit_ptr();
+        let h_common = unsafe { modules::load_sandboxed_driver_crate(up, FS_COMMON, FS_COMMON_ROOT, &[]) }
+            .map_err(|e| LoadError::Compile(format!("{FS_COMMON} does not load: {e}")))?;
+        let _ = unsafe { relax_compiler::cache::register_dynamic_crate(up, h_common.krate) }
+            .map_err(|e| LoadError::Compile(format!("{FS_COMMON} is not under the disk cache: {e}")))?;
+
+        let h_api = unsafe { modules::load_trusted_crate(up, FS_API, FS_API_ROOT, &[FS_COMMON.to_string()]) }
+            .map_err(|e| LoadError::Compile(format!("{FS_API} does not load: {e}")))?;
+        let _ = unsafe { relax_compiler::cache::register_dynamic_crate(up, h_api.krate) }
+            .map_err(|e| LoadError::Compile(format!("{FS_API} is not under the disk cache: {e}")))?;
+
+        let dispatch_slot = self
+            .slot_of(h_api.krate, "fs_dispatch")
+            .ok_or_else(|| LoadError::Compile(format!("{FS_API} defines no `fs_dispatch`")))?;
+        let _ = unsafe { jit::precompile_o3_from(up, &[dispatch_slot], true) };
+        let _ = unsafe { jit::flush_disk_cache(up) }
+            .map_err(|e| LoadError::Compile(format!("the disk cache was not written: {e}")))?;
+        let _ = shim::flush_persistent_cache()
+            .map_err(|e| LoadError::Compile(format!("the cache files did not reach the store: error {e}")))?;
+
+        let unit = &mut self.unit;
+        let entry = owner::call(owner::Class::Program, || unit.entry(dispatch_slot));
+        self.fs_common_handle = Some(h_common);
+        self.fs_api_handle = Some(h_api);
+        self.fs_dispatch_entry = Some(entry);
+        Ok(entry)
+    }
+
+    #[allow(dead_code)]
+    pub fn fs_dispatch_entry(&self) -> Option<u64> {
+        self.fs_dispatch_entry
+    }
+
+    /// Ensures the matching safe-Rust filesystem driver for `kind` is compiled and probed,
+    /// returning its driver name immediately (0 ms) if already loaded.
+    #[allow(dead_code)]
+    pub fn ensure_fs_driver(&mut self, kind: FsKind) -> Result<String, LoadError> {
+        let key = kind.manifest_key().ok_or(LoadError::NoDriver)?;
+        self.ensure_fs_runtime()?;
+        let matcher = HardwareMatch::FsKind(key.to_string());
+        if let Some(existing) = self.catalog.iter().find(|e| {
+            e.manifest.matches_device(&matcher) && self.loaded.iter().any(|l| l.name == e.manifest.name)
+        }) {
+            return Ok(existing.manifest.name.clone());
+        }
+        let report = self.on_device_appeared_with_policy_and_sandbox(matcher, self.policy, SandboxPolicy::EnforceSafe)?;
+        Ok(report.name)
+    }
+
+    /// Unloads a loaded filesystem driver only once `fs_bridge` confirms zero active mounts use it.
+    #[allow(dead_code)]
+    pub fn unload_fs_driver(&mut self, name: &str) -> Result<u64, String> {
+        let active = crate::fs_bridge::active_mounts_for_driver(name);
+        if active != 0 {
+            return Err(format!("{name} still backs {active} mounted volume(s)"));
+        }
+        self.unload_driver(name)
     }
 
     /// Runs driver `name`'s remove entry, retires its host capability handles, and takes its code

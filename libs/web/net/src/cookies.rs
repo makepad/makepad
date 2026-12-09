@@ -1,11 +1,12 @@
-use crate::{url::canonical_domain, Host, Origin, PublicSuffixList, Url};
+#![forbid(unsafe_code)]
+
+mod persist;
+pub use persist::SharedCookieJar;
+
+use crate::{client::is_potentially_trustworthy, Host, Origin, PublicSuffixList, Url};
 use makepad_civil_time::{days_in_month, from_ymd, now_secs, MONTH_ABBR};
 use std::cmp::Reverse;
 use std::collections::HashMap;
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LockResult, Mutex, MutexGuard};
 
 pub const MAX_COOKIE_BYTES: usize = 4096;
 pub const MAX_COOKIES_PER_DOMAIN: usize = 50;
@@ -38,6 +39,51 @@ pub enum SameSite {
     None,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CookieInfo {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    pub host_only: bool,
+    pub path: String,
+    /// Unix timestamp in seconds; `None` = Session cookie.
+    pub expires: Option<i64>,
+    pub secure: bool,
+    pub http_only: bool,
+    pub same_site: SameSite,
+    pub size_bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CookieRejectReason {
+    InvalidSchemeOrCtl, MissingHost, InvalidPair, ThirdPartySameSite, JsHttpOnly, NonAsciiDomain,
+    DomainMismatch, PublicSuffixDomain, SecureOnInsecureOrigin, SameSiteNoneWithoutSecure,
+    SecurePrefixWithoutSecure, HostPrefixViolation, InsecureOverwriteSecure, JsOverwriteHttpOnly,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CookieSetOutcome {
+    pub name: String,
+    pub domain: String,
+    pub host_only: bool,
+    pub path: String,
+    pub same_site: SameSite,
+    pub secure: bool,
+    pub http_only: bool,
+    pub partitioned: bool,
+    pub expired: bool,
+    pub accepted: bool,
+    pub rejected: Option<CookieRejectReason>,
+}
+
+impl CookieSetOutcome {
+    fn invalid(reason: CookieRejectReason) -> Self {
+        Self { name: String::new(), domain: String::new(), host_only: true, path: String::new(),
+            same_site: SameSite::Lax, secure: false, http_only: false, partitioned: false,
+            expired: false, accepted: false, rejected: Some(reason) }
+    }
+}
+
 #[derive(Debug)]
 struct Cookie {
     name: String,
@@ -55,6 +101,10 @@ struct Cookie {
     same_site: SameSite,
 }
 impl Cookie {
+    fn matches_host(&self, host: &str) -> bool {
+        host == self.domain || (!self.host_only && domain_matches(host, &self.domain))
+    }
+
     fn same_key(&self, other: &Self) -> bool {
         self.name == other.name && self.domain == other.domain
             && self.host_only == other.host_only && self.path == other.path
@@ -88,8 +138,14 @@ fn valid_pair(name: &str, value: &str, limit: usize) -> bool {
         && name.chars().count() + value.chars().count() <= limit
         && !name.contains([';', '=']) && !value.contains(';') && !has_ctl(name) && !has_ctl(value)
 }
+fn is_ip_host(host: &str) -> bool {
+    host.starts_with('[') || host.parse::<std::net::Ipv4Addr>().is_ok()
+}
 fn domain_matches(host: &str, domain: &str) -> bool {
-    host == domain || host.strip_suffix(domain).is_some_and(|s| s.ends_with('.'))
+    host == domain
+        || (!is_ip_host(host)
+            && !is_ip_host(domain)
+            && host.strip_suffix(domain).is_some_and(|s| s.ends_with('.')))
 }
 fn path_matches(path: &str, prefix: &str) -> bool {
     path == prefix
@@ -185,6 +241,63 @@ impl CookieJar {
     pub fn persistent_revision(&self) -> u64 {
         self.persistent_rev
     }
+
+    /// Live cookies applicable to this host, across every path and scheme.
+    pub fn count_for_host(&self, host: &str) -> usize {
+        let host = host.trim().to_ascii_lowercase();
+        let now = now_secs();
+        self.cookies.iter().filter(|c| c.matches_host(&host) && c.expires.is_none_or(|t| t > now)).count()
+    }
+
+    /// Live cookies applicable to this host, sorted by domain, path and name.
+    pub fn cookies_for_host(&self, host: &str) -> Vec<CookieInfo> {
+        let host = host.trim().to_ascii_lowercase();
+        let now = now_secs();
+        let mut cookies: Vec<_> = self.cookies.iter()
+            .filter(|c| c.matches_host(&host) && c.expires.is_none_or(|t| t > now))
+            .map(|c| CookieInfo {
+                name: c.name.clone(),
+                value: c.value.clone(),
+                domain: c.domain.clone(),
+                host_only: c.host_only,
+                path: c.path.clone(),
+                expires: c.expires,
+                secure: c.secure,
+                http_only: c.http_only,
+                same_site: c.same_site,
+                // Each Latin-1 character represents one wire byte.
+                size_bytes: c.name.chars().count() + c.value.chars().count(),
+            }).collect();
+        cookies.sort_by(|a, b| (&a.domain, &a.path, &a.name).cmp(&(&b.domain, &b.path, &b.name)));
+        cookies
+    }
+
+    /// Delete one exact key from this jar.
+    pub fn delete_cookie(&mut self, domain: &str, host_only: bool, path: &str, name: &str) -> bool {
+        let Some(index) = self.cookies.iter().position(|c| {
+            c.domain == domain && c.host_only == host_only && c.path == path && c.name == name
+        }) else {
+            return false;
+        };
+        if self.cookies.remove(index).expires.is_some() {
+            self.persistent_rev += 1;
+        }
+        true
+    }
+
+    /// Removes session and persistent cookies applicable to this host, across all paths.
+    pub fn clear_for_host(&mut self, host: &str) -> usize {
+        let host = host.trim().to_ascii_lowercase();
+        let before = self.cookies.len();
+        let mut persistent = false;
+        self.cookies.retain(|c| {
+            let remove = c.matches_host(&host);
+            persistent |= remove && c.expires.is_some();
+            !remove
+        });
+        if persistent { self.persistent_rev += 1; }
+        before - self.cookies.len()
+    }
     pub fn set_cookie(&mut self, url: &Url, field: &str) -> bool {
         self.set_cookie_at(url, field, now_secs())
     }
@@ -203,25 +316,34 @@ impl CookieJar {
     ) -> bool {
         self.store(url, field, now_secs(), same_site_or_navigation, true)
     }
-    fn store(
+    pub fn set_from_response_detailed(&mut self, url: &Url, field: &str, same_site_or_navigation: bool) -> CookieSetOutcome {
+        self.store_detailed(url, field, now_secs(), same_site_or_navigation, true)
+    }
+
+    fn store(&mut self, url: &Url, field: &str, now: i64, same_site_or_navigation: bool, http: bool) -> bool {
+        self.store_detailed(url, field, now, same_site_or_navigation, http).accepted
+    }
+
+    pub fn store_detailed(
         &mut self,
         url: &Url,
         field: &str,
         now: i64,
         same_site_or_navigation: bool,
         http: bool,
-    ) -> bool {
+    ) -> CookieSetOutcome {
+        use CookieRejectReason::*;
         if !matches!(url.scheme(), "http" | "https") || has_ctl(field) {
-            return false;
+            return CookieSetOutcome::invalid(InvalidSchemeOrCtl);
         }
-        let Some(host) = url.host() else { return false };
+        let Some(host) = url.host() else { return CookieSetOutcome::invalid(MissingHost) };
         let host_name = host.to_string();
         let mut attrs = field.split(';');
         let pair = attrs.next().unwrap_or_default();
         let (name, value) = pair.split_once('=').unwrap_or(("", pair));
         let (name, value) = (name.trim_matches([' ', '\t']), value.trim_matches([' ', '\t']));
         if !valid_pair(name, value, self.limits.max_cookie_bytes) {
-            return false;
+            return CookieSetOutcome::invalid(InvalidPair);
         }
         let default_path =
             url.path()
@@ -242,6 +364,7 @@ impl CookieJar {
             same_site: SameSite::Lax,
         };
         let (mut domain_attr, mut path_attr, mut age) = (None, None, None);
+        let mut partitioned = false;
         for attr in attrs {
             let (k, v) = attr.split_once('=').unwrap_or((attr, ""));
             let v = v.trim_matches([' ', '\t']);
@@ -264,6 +387,7 @@ impl CookieJar {
                         age = Some(n);
                     }
                 }
+                "partitioned" => partitioned = true,
                 "secure" => cookie.secure = true,
                 "httponly" => cookie.http_only = true,
                 "samesite" => {
@@ -278,41 +402,47 @@ impl CookieJar {
                 _ => {}
             }
         }
-        if (!same_site_or_navigation && cookie.same_site != SameSite::None)
-            || (!http && cookie.http_only)
-        {
-            return false;
+        let outcome = |c: &Cookie, rejected: Option<CookieRejectReason>| CookieSetOutcome {
+            name: c.name.clone(), domain: c.domain.clone(), host_only: c.host_only, path: c.path.clone(),
+            same_site: c.same_site, secure: c.secure, http_only: c.http_only, partitioned,
+            expired: c.expires.is_some_and(|t| t <= now), accepted: rejected.is_none(), rejected,
+        };
+        if !same_site_or_navigation && cookie.same_site != SameSite::None {
+            return outcome(&cookie, Some(ThirdPartySameSite));
         }
+        if !http && cookie.http_only { return outcome(&cookie, Some(JsHttpOnly)); }
         if let Some(attr) = domain_attr {
             if !attr.is_ascii() {
-                return false;
+                return outcome(&cookie, Some(NonAsciiDomain));
             }
             let domain = attr.to_ascii_lowercase();
             if !domain_matches(&host_name, &domain) {
-                return false;
+                return outcome(&cookie, Some(DomainMismatch));
             }
             if !matches!(host, Host::Domain(_)) {
                 if domain != host_name {
-                    return false;
+                    return outcome(&cookie, Some(DomainMismatch));
                 }
-                cookie.host_only = false;
+                // RFC 6265bis §5.7: IP-literal cookies stay host-only even when
+                // Domain matches the request host verbatim.
+                cookie.host_only = true;
             } else if self.suffixes.registrable(&domain).is_some() {
                 cookie.host_only = false;
                 cookie.domain = domain;
             } else if domain != host_name {
-                return false;
+                return outcome(&cookie, Some(PublicSuffixDomain));
             }
         }
-        if (cookie.secure && url.scheme() != "https")
-            || (cookie.same_site == SameSite::None && !cookie.secure)
-            || (has_prefix_ignore_case(name, "__Secure-") && !cookie.secure)
-            || (has_prefix_ignore_case(name, "__Host-")
-                && (!cookie.secure || domain_attr.is_some() || path_attr != Some("/")))
-        {
-            return false;
-        }
+        let secure_origin = is_potentially_trustworthy(url);
+        let rejection = if cookie.secure && !secure_origin { Some(SecureOnInsecureOrigin) }
+            else if cookie.same_site == SameSite::None && !cookie.secure { Some(SameSiteNoneWithoutSecure) }
+            else if has_prefix_ignore_case(name, "__Secure-") && !cookie.secure { Some(SecurePrefixWithoutSecure) }
+            else if has_prefix_ignore_case(name, "__Host-") && (!cookie.secure || domain_attr.is_some() || path_attr != Some("/")) {
+                Some(HostPrefixViolation)
+            } else { None };
+        if rejection.is_some() { return outcome(&cookie, rejection); }
         self.cookies.retain(|c| c.expires.is_none_or(|t| t > now));
-        if url.scheme() != "https"
+        if !secure_origin
             && self.cookies.iter().any(|c| {
                 c.secure
                     && c.name == name
@@ -321,7 +451,7 @@ impl CookieJar {
                     && path_matches(&cookie.path, &c.path)
             })
         {
-            return false;
+            return outcome(&cookie, Some(InsecureOverwriteSecure));
         }
         if let Some(age) = age {
             cookie.expires = Some(now.saturating_add(age));
@@ -335,9 +465,10 @@ impl CookieJar {
             .iter()
             .position(|c| c.same_key(&cookie));
         if !http && index.is_some_and(|i| self.cookies[i].http_only) {
-            return false;
+            return outcome(&cookie, Some(JsOverwriteHttpOnly));
         }
         let expired = cookie.expires.is_some_and(|t| t <= now);
+        let accepted = outcome(&cookie, None);
         let mut persistent_changed = cookie.expires.is_some();
         match (index, expired) {
             (Some(i), true) => {
@@ -358,12 +489,14 @@ impl CookieJar {
                 self.cookies.push(cookie);
                 persistent_changed |= self.enforce_limits(&domain);
             }
-            (None, true) => {}
+            (None, true) => {
+                persistent_changed = false;
+            }
         }
         if persistent_changed {
             self.persistent_rev += 1;
         }
-        true
+        accepted
     }
     fn group_key<'a>(&self, domain: &'a str) -> &'a str {
         self.suffixes.registrable(domain).unwrap_or(domain)
@@ -450,7 +583,7 @@ impl CookieJar {
     }
     /// Like `cookie_header` at a given time, recording the access for LRU eviction.
     pub fn cookie_header_at(&mut self, url: &Url, now: i64) -> String {
-        self.select_mut(url, true, true, false, now)
+        self.select_mut(url, true, true, false, now, None)
     }
     fn selected(&self, url: &Url, http: bool, same_site: bool, lax_navigation: bool, now: i64) -> Vec<usize> {
         if !matches!(url.scheme(), "http" | "https") {
@@ -459,12 +592,13 @@ impl CookieJar {
         let Some(host) = url.host().map(ToString::to_string) else {
             return Vec::new();
         };
+        let secure_origin = is_potentially_trustworthy(url);
         let mut selected: Vec<usize> = (0..self.cookies.len())
             .filter(|&i| {
                 let c = &self.cookies[i];
-                (host == c.domain || (!c.host_only && domain_matches(&host, &c.domain)))
+                c.matches_host(&host)
                     && path_matches(url.path(), &c.path)
-                    && (!c.secure || url.scheme() == "https")
+                    && (!c.secure || secure_origin)
                     && (http || !c.http_only)
                     && c.expires.is_none_or(|t| t > now)
                     && (same_site
@@ -507,8 +641,16 @@ impl CookieJar {
         same_site: bool,
         lax_navigation: bool,
         now: i64,
+        diag_names: Option<&mut String>,
     ) -> String {
         let selected = self.selected(url, http, same_site, lax_navigation, now);
+        // A nameless cookie serializes as just its value, which may itself contain '='.
+        // Capture names while selection still distinguishes the two.
+        if let Some(names) = diag_names {
+            for &i in &selected {
+                crate::diag::append_cookie_name(names, &self.cookies[i].name);
+            }
+        }
         for &i in &selected {
             self.cookies[i].last_access = now;
         }
@@ -516,462 +658,44 @@ impl CookieJar {
     }
 }
 
-// Persistence: a versioned JSON file of the persistent (non-session) cookies.
-//
-// {"version":1,"cookies":[{"name":"SOCS","value":"...","domain":"google.com",
-//   "host_only":false,"path":"/","expires":1812345678,"created_at":1796500000,
-//   "last_access":1796500000,"secure":true,"http_only":false,"same_site":"Lax"}]}
-
-const PERSIST_VERSION: i64 = 1;
-
-fn json_string(out: &mut String, s: &str) {
-    use std::fmt::Write as _;
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
-enum Json {
-    Null,
-    Bool(bool),
-    Int(i64),
-    Str(String),
-    Arr(Vec<Json>),
-    Obj(Vec<(String, Json)>),
-}
-
-/// A strict JSON reader for the cookie file. Numbers are integers only; any
-/// other number, a raw control byte or trailing data makes the file invalid.
-struct JsonReader<'a> {
-    s: &'a [u8],
-    pos: usize,
-    depth: usize,
-}
-impl JsonReader<'_> {
-    fn parse(text: &str) -> Option<Json> {
-        let mut r = JsonReader {
-            s: text.as_bytes(),
-            pos: 0,
-            depth: 0,
-        };
-        let value = r.value()?;
-        r.ws();
-        (r.pos == r.s.len()).then_some(value)
-    }
-    fn ws(&mut self) {
-        while matches!(self.s.get(self.pos), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-            self.pos += 1;
-        }
-    }
-    fn peek(&mut self) -> Option<u8> {
-        self.ws();
-        self.s.get(self.pos).copied()
-    }
-    fn literal(&mut self, word: &str, value: Json) -> Option<Json> {
-        let end = self.pos + word.len();
-        (self.s.get(self.pos..end)? == word.as_bytes()).then(|| {
-            self.pos = end;
-            value
-        })
-    }
-    fn value(&mut self) -> Option<Json> {
-        match self.peek()? {
-            b'{' | b'[' if self.depth >= 16 => None,
-            b'{' => {
-                self.pos += 1;
-                self.depth += 1;
-                let mut fields = Vec::new();
-                if self.peek()? == b'}' {
-                    self.pos += 1;
-                } else {
-                    loop {
-                        self.ws();
-                        let key = self.string()?;
-                        if self.peek()? != b':' {
-                            return None;
-                        }
-                        self.pos += 1;
-                        fields.push((key, self.value()?));
-                        match self.peek()? {
-                            b',' => self.pos += 1,
-                            b'}' => {
-                                self.pos += 1;
-                                break;
-                            }
-                            _ => return None,
-                        }
-                    }
-                }
-                self.depth -= 1;
-                Some(Json::Obj(fields))
-            }
-            b'[' => {
-                self.pos += 1;
-                self.depth += 1;
-                let mut items = Vec::new();
-                if self.peek()? == b']' {
-                    self.pos += 1;
-                } else {
-                    loop {
-                        items.push(self.value()?);
-                        match self.peek()? {
-                            b',' => self.pos += 1,
-                            b']' => {
-                                self.pos += 1;
-                                break;
-                            }
-                            _ => return None,
-                        }
-                    }
-                }
-                self.depth -= 1;
-                Some(Json::Arr(items))
-            }
-            b'"' => self.string().map(Json::Str),
-            b't' => self.literal("true", Json::Bool(true)),
-            b'f' => self.literal("false", Json::Bool(false)),
-            b'n' => self.literal("null", Json::Null),
-            b'-' | b'0'..=b'9' => {
-                let start = self.pos;
-                self.pos += usize::from(self.s[self.pos] == b'-');
-                while self.s.get(self.pos).is_some_and(u8::is_ascii_digit) {
-                    self.pos += 1;
-                }
-                if matches!(self.s.get(self.pos), Some(b'.' | b'e' | b'E')) {
-                    return None;
-                }
-                std::str::from_utf8(&self.s[start..self.pos]).ok()?.parse().ok().map(Json::Int)
-            }
-            _ => None,
-        }
-    }
-    fn hex4(&mut self) -> Option<u32> {
-        let digits = self.s.get(self.pos..self.pos + 4)?;
-        self.pos += 4;
-        if !digits.iter().all(u8::is_ascii_hexdigit) {
-            return None;
-        }
-        u32::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
-    }
-    fn string(&mut self) -> Option<String> {
-        if self.s.get(self.pos) != Some(&b'"') {
-            return None;
-        }
-        self.pos += 1;
-        let mut out = String::new();
-        loop {
-            let start = self.pos;
-            while self.s.get(self.pos).is_some_and(|&b| b != b'"' && b != b'\\' && b >= 0x20) {
-                self.pos += 1;
-            }
-            // The stops are ASCII, so the slice is on character boundaries.
-            out.push_str(std::str::from_utf8(&self.s[start..self.pos]).ok()?);
-            match *self.s.get(self.pos)? {
-                b'"' => {
-                    self.pos += 1;
-                    return Some(out);
-                }
-                b'\\' => {
-                    let escape = *self.s.get(self.pos + 1)?;
-                    self.pos += 2;
-                    out.push(match escape {
-                        b'"' => '"',
-                        b'\\' => '\\',
-                        b'/' => '/',
-                        b'b' => '\u{8}',
-                        b'f' => '\u{c}',
-                        b'n' => '\n',
-                        b'r' => '\r',
-                        b't' => '\t',
-                        b'u' => {
-                            let hi = self.hex4()?;
-                            let code = match hi {
-                                0xD800..=0xDBFF => {
-                                    if self.s.get(self.pos..self.pos + 2)? != b"\\u" {
-                                        return None;
-                                    }
-                                    self.pos += 2;
-                                    let lo = self.hex4()?;
-                                    if !(0xDC00..=0xDFFF).contains(&lo) {
-                                        return None;
-                                    }
-                                    0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
-                                }
-                                0xDC00..=0xDFFF => return None,
-                                code => code,
-                            };
-                            char::from_u32(code)?
-                        }
-                        _ => return None,
-                    });
-                }
-                _ => return None,
-            }
-        }
-    }
-}
-
-fn field<'a>(fields: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
-    fields.iter().find(|(k, _)| k == key).map(|(_, v)| v)
-}
-
-impl CookieJar {
-    /// The persistent cookies alive at `now`, oldest first. Session cookies
-    /// are never written.
-    pub fn to_persistent_json(&self, now: i64) -> String {
-        let mut cookies: Vec<&Cookie> = self
-            .cookies
-            .iter()
-            .filter(|c| c.expires.is_some_and(|t| t > now))
-            .collect();
-        cookies.sort_by_key(|c| (c.created_at, c.seq));
-        let mut out = format!("{{\"version\":{PERSIST_VERSION},\"cookies\":[");
-        for (i, c) in cookies.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            out.push_str("{\"name\":");
-            json_string(&mut out, &c.name);
-            out.push_str(",\"value\":");
-            json_string(&mut out, &c.value);
-            out.push_str(",\"domain\":");
-            json_string(&mut out, &c.domain);
-            out.push_str(&format!(
-                ",\"host_only\":{},\"path\":",
-                c.host_only
-            ));
-            json_string(&mut out, &c.path);
-            out.push_str(&format!(
-                ",\"expires\":{},\"created_at\":{},\"last_access\":{},\"secure\":{},\"http_only\":{},\"same_site\":\"{}\"}}",
-                c.expires.unwrap_or(0),
-                c.created_at,
-                c.last_access,
-                c.secure,
-                c.http_only,
-                match c.same_site {
-                    SameSite::Strict => "Strict",
-                    SameSite::Lax => "Lax",
-                    SameSite::None => "None",
-                }
-            ));
-        }
-        out.push_str("]}");
-        out
-    }
-    /// Loads a jar written by `to_persistent_json`. A corrupt, truncated or
-    /// unknown-version file gives an empty jar; invalid cookies are skipped.
-    pub fn from_persistent_json(json: &str, now: i64) -> Self {
-        Self::from_persistent_json_with(json, now, PublicSuffixList::default(), CookieLimits::default())
-    }
-    pub fn from_persistent_json_with(
-        json: &str,
-        now: i64,
-        suffixes: PublicSuffixList,
-        limits: CookieLimits,
-    ) -> Self {
-        let mut jar = Self {
-            suffixes,
-            limits,
-            ..Self::default()
-        };
-        let Some(Json::Obj(root)) = JsonReader::parse(json) else {
-            return jar;
-        };
-        if !matches!(field(&root, "version"), Some(Json::Int(PERSIST_VERSION))) {
-            return jar;
-        }
-        let Some(Json::Arr(items)) = field(&root, "cookies") else {
-            return jar;
-        };
-        for item in items {
-            let Json::Obj(fields) = item else { continue };
-            if let Some(cookie) = jar.loaded_cookie(fields, now) {
-                jar.cookies.retain(|c| !c.same_key(&cookie));
-                jar.cookies.push(cookie);
-            }
-        }
-        // Stable: file order breaks ties in creation time.
-        jar.cookies.sort_by_key(|c| c.created_at);
-        for (seq, c) in jar.cookies.iter_mut().enumerate() {
-            c.seq = seq as u64;
-        }
-        jar.next_seq = jar.cookies.len() as u64;
-        jar.enforce_all();
-        jar
-    }
-    /// One cookie from the file, re-checked against the rules `store` enforces.
-    fn loaded_cookie(&self, fields: &[(String, Json)], now: i64) -> Option<Cookie> {
-        let text = |k| match field(fields, k)? {
-            Json::Str(v) => Some(v.as_str()),
-            _ => None,
-        };
-        let flag = |k| match field(fields, k)? {
-            Json::Bool(v) => Some(*v),
-            _ => None,
-        };
-        let int = |k| match field(fields, k)? {
-            Json::Int(v) => Some(*v),
-            _ => None,
-        };
-        let (name, value, domain, path) = (text("name")?, text("value")?, text("domain")?, text("path")?);
-        let (host_only, secure, http_only) = (flag("host_only")?, flag("secure")?, flag("http_only")?);
-        let (expires, created_at) = (int("expires")?, int("created_at")?);
-        let last_access = int("last_access").unwrap_or(created_at);
-        let same_site = match text("same_site")? {
-            "Strict" => SameSite::Strict,
-            "Lax" => SameSite::Lax,
-            "None" => SameSite::None,
-            _ => return None,
-        };
-        if !valid_pair(name, value, self.limits.max_cookie_bytes)
-            || expires <= now
-            || !path.starts_with('/')
-            || canonical_domain(domain).ok().as_deref() != Some(domain)
-            || (!host_only && !domain.starts_with('[') && domain.parse::<std::net::Ipv4Addr>().is_err()
-                && self.suffixes.registrable(domain).is_none())
-            || (same_site == SameSite::None && !secure)
-            || (has_prefix_ignore_case(name, "__Secure-") && !secure)
-            || (has_prefix_ignore_case(name, "__Host-") && (!secure || !host_only || path != "/"))
-        {
-            return None;
-        }
-        Some(Cookie {
-            name: name.into(),
-            value: value.into(),
-            domain: domain.into(),
-            host_only,
-            path: path.into(),
-            expires: Some(expires.min(now.saturating_add(self.limits.max_lifetime_secs))),
-            created_at,
-            last_access,
-            seq: 0,
-            secure,
-            http_only,
-            same_site,
-        })
-    }
-}
-
-#[derive(Debug)]
-struct PersistSink {
-    path: PathBuf,
-    io_lock: Mutex<()>,
-    flushed_rev: AtomicU64,
-}
-
-/// A cookie jar shared by every tab and worker of a browser profile, with
-/// optional atomic persistence of its persistent cookies to a file.
-#[derive(Debug)]
-pub struct SharedCookieJar {
-    jar: Mutex<CookieJar>,
-    persist: Option<PersistSink>,
-}
-impl Default for SharedCookieJar {
-    fn default() -> Self {
-        Self::in_memory()
-    }
-}
-impl SharedCookieJar {
-    pub fn in_memory() -> Self {
-        Self::new(CookieJar::default())
-    }
-    pub fn new(jar: CookieJar) -> Self {
-        Self {
-            jar: Mutex::new(jar),
-            persist: None,
-        }
-    }
-    /// Loads `path` if it exists; later `flush_if_dirty` calls write it.
-    /// An unreadable or corrupt file starts an empty jar.
-    pub fn load_or_create(path: PathBuf) -> Self {
-        let jar = match std::fs::read_to_string(&path) {
-            Ok(text) => CookieJar::from_persistent_json(&text, now_secs()),
-            Err(err) => {
-                if err.kind() != io::ErrorKind::NotFound {
-                    eprintln!("[web-net] cookie store {} unreadable, starting empty: {err}", path.display());
-                }
-                CookieJar::default()
-            }
-        };
-        let flushed_rev = AtomicU64::new(jar.persistent_revision());
-        Self {
-            jar: Mutex::new(jar),
-            persist: Some(PersistSink {
-                path,
-                io_lock: Mutex::new(()),
-                flushed_rev,
-            }),
-        }
-    }
-    pub fn path(&self) -> Option<&Path> {
-        self.persist.as_ref().map(|p| p.path.as_path())
-    }
-    pub fn lock(&self) -> LockResult<MutexGuard<'_, CookieJar>> {
-        self.jar.lock()
-    }
-    /// Writes the persistent cookies if they changed since the last write:
-    /// a sibling temp file, fsync, then rename over the store. The jar lock
-    /// is never held across disk I/O.
-    pub fn flush_if_dirty(&self) -> io::Result<()> {
-        let Some(sink) = &self.persist else {
-            return Ok(());
-        };
-        let (rev, json) = {
-            let jar = self.lock().unwrap_or_else(|e| e.into_inner());
-            let rev = jar.persistent_revision();
-            if rev <= sink.flushed_rev.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            (rev, jar.to_persistent_json(now_secs()))
-        };
-        let _io = sink.io_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if rev <= sink.flushed_rev.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        if let Some(dir) = sink.path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir)?;
-        }
-        let mut tmp_name = sink.path.file_name().unwrap_or_default().to_os_string();
-        tmp_name.push(format!(".tmp.{}.{rev}", std::process::id()));
-        let tmp = sink.path.with_file_name(tmp_name);
-        let write = || -> io::Result<()> {
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options.open(&tmp)?;
-            file.write_all(json.as_bytes())?;
-            file.sync_all()?;
-            drop(file);
-            std::fs::rename(&tmp, &sink.path)
-        };
-        if let Err(err) = write() {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err);
-        }
-        sink.flushed_rev.fetch_max(rev, Ordering::AcqRel);
-        Ok(())
-    }
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clearing_host_persists_domain_cookie_deletions_and_keeps_other_hosts() {
+        let dir = std::env::temp_dir().join(format!("cookie-host-clear-{}", std::process::id()));
+        let path = dir.join("cookies.json");
+        let shared = SharedCookieJar::load_or_create(path.clone());
+        let parent = Url::parse("https://example.test/").unwrap();
+        let child = Url::parse("https://a.example.test/account").unwrap();
+        let sibling = Url::parse("https://b.example.test/").unwrap();
+        {
+            let mut jar = shared.lock().unwrap();
+            assert!(jar.set_cookie(&parent, "private=1; Max-Age=86400"));
+            assert!(jar.set_cookie(&parent, "shared=1; Domain=example.test; HttpOnly; Secure; Max-Age=86400"));
+            assert!(jar.set_cookie(&sibling, "sibling=1; Max-Age=86400"));
+            assert!(jar.set_cookie(&child, "session=1; Path=/account"));
+            assert!(jar.set_cookie_at(&child, "expired=1; Max-Age=1", now_secs() - 10));
+        }
+        shared.flush_if_dirty().unwrap();
+        {
+            let mut jar = shared.lock().unwrap();
+            assert_eq!(jar.count_for_host(" A.EXAMPLE.TEST "), 2);
+            let rev = jar.persistent_revision();
+            assert_eq!(jar.clear_for_host("A.EXAMPLE.TEST"), 3, "also dispose of expired records");
+            assert!(jar.persistent_revision() > rev);
+            assert_eq!(jar.clear_for_host("a.example.test"), 0);
+        }
+        shared.flush_if_dirty().unwrap();
+        let reloaded = SharedCookieJar::load_or_create(path);
+        let jar = reloaded.lock().unwrap();
+        assert_eq!(jar.cookie_header(&child), "");
+        assert_eq!(jar.cookie_header(&parent), "private=1");
+        assert_eq!(jar.cookie_header(&sibling), "sibling=1");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn subresource_cookies_respect_httponly_and_same_site() {
@@ -986,5 +710,42 @@ mod tests {
         assert_eq!(jar.cookie_header_for_request(&url, &same), "a=1; b=2; c=3");
         assert_eq!(jar.cookie_header_for_request(&url, &cross), "c=3");
         assert_eq!(jar.cookie_header_for_js(&url), "b=2");
+    }
+
+    #[test]
+    fn cookie_jar_list_and_delete_single_cookie_preserves_siblings() {
+        let mut jar = CookieJar::default();
+        let url = Url::parse("https://a.example.test/account/x").unwrap();
+        assert!(jar.set_cookie(&url, "zeta=1; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=3600"));
+        assert!(jar.set_cookie(&url, "alpha=22; Path=/"));
+        assert!(jar.set_cookie(&url, "deep=3; Path=/account"));
+        assert!(jar.set_cookie(&url, "wide=4; Domain=example.test; Path=/; SameSite=None; Secure; Max-Age=3600"));
+        assert!(jar.set_cookie_at(&url, "gone=1; Max-Age=1", now_secs() - 10));
+        let list = jar.cookies_for_host(" A.Example.Test ");
+        let keys = |list: &[CookieInfo]| -> Vec<(String, String, String)> {
+            list.iter().map(|c| (c.domain.clone(), c.path.clone(), c.name.clone())).collect()
+        };
+        let key = |d: &str, p: &str, n: &str| (d.to_string(), p.to_string(), n.to_string());
+        let (host, site) = ("a.example.test", "example.test");
+        assert_eq!(
+            keys(&list),
+            [key(host, "/", "alpha"), key(host, "/", "zeta"), key(host, "/account", "deep"), key(site, "/", "wide")],
+            "live cookies only, sorted by domain, path and name"
+        );
+        let (alpha, zeta, wide) = (&list[0], &list[1], &list[3]);
+        assert!(zeta.secure && zeta.http_only && zeta.host_only && zeta.same_site == SameSite::Strict);
+        assert!(zeta.expires.is_some_and(|t| t > now_secs()), "Max-Age gives an expiry");
+        assert!(!alpha.secure && !alpha.http_only && alpha.expires.is_none(), "a session cookie");
+        assert_eq!((alpha.value.as_str(), alpha.size_bytes), ("22", 7));
+        assert!(!wide.host_only && wide.same_site == SameSite::None);
+
+        let rev = jar.persistent_revision();
+        assert!(!jar.delete_cookie(host, false, "/", "alpha"), "host_only is part of the key");
+        assert!(jar.delete_cookie(host, true, "/", "alpha"));
+        assert_eq!(jar.persistent_revision(), rev, "a session cookie is not persisted");
+        assert!(jar.delete_cookie(host, true, "/", "zeta"));
+        assert_eq!(jar.persistent_revision(), rev + 1, "a persistent cookie's removal is");
+        assert!(!jar.delete_cookie(host, true, "/", "zeta"), "already gone");
+        assert_eq!(keys(&jar.cookies_for_host(host)), [key(host, "/account", "deep"), key(site, "/", "wide")]);
     }
 }

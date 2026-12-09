@@ -43,13 +43,15 @@ fn pal() -> &'static KernelPalTable {
 /// programs are compiled.
 pub fn init(table: &'static KernelPalTable) -> Result<(), String> {
     PAL.store(table as *const KernelPalTable as *mut KernelPalTable, Ordering::Release);
-    let symbols: [(&'static str, usize); 7] = [
+    let symbols: [(&'static str, usize); 9] = [
         ("mkp_net_rx_frame", table.net_rx_frame as *const () as usize),
         ("mkp_net_tx_frame", table.net_tx_frame as *const () as usize),
         ("mkp_net_mac", table.net_mac as *const () as usize),
         ("mkp_monotonic_ns", table.monotonic_ns as *const () as usize),
         ("mkp_getrandom", table.getrandom as *const () as usize),
         ("mkp_wall_clock_secs", table.wall_clock_secs as *const () as usize),
+        ("mkp_wall_clock_ns", table.wall_clock_ns as *const () as usize),
+        ("mkp_wall_clock_adjust", table.wall_clock_adjust as *const () as usize),
         ("mkp_net_register_ops", mkp_net_register_ops as *const () as usize),
     ];
     for (name, addr) in symbols {
@@ -104,6 +106,7 @@ extern "C" fn mkp_net_register_ops(ops: *const NetSocketOps) -> i32 {
         sock_wait: ops.sock_wait,
         sock_set_opt: ops.sock_set_opt,
         sock_get_addr: ops.sock_get_addr,
+        sock_resolve: ops.sock_resolve,
     };
     let bridge: &'static Bridge = Box::leak(Box::new(Bridge { scope, ops: copy }));
     if BRIDGE.compare_exchange(std::ptr::null_mut(), bridge as *const Bridge as *mut Bridge, Ordering::SeqCst, Ordering::SeqCst).is_err() {
@@ -124,6 +127,7 @@ extern "C" fn mkp_net_register_ops(ops: *const NetSocketOps) -> i32 {
         sock_wait,
         sock_set_opt,
         sock_get_addr,
+        sock_resolve,
     }));
     if !unsafe { shim::register_net_ops(native) } {
         return -EBUSY;
@@ -202,4 +206,8 @@ extern "C" fn sock_set_opt(ctx: *mut u8, id: u32, opt: u32, val: i64) -> i32 {
 
 extern "C" fn sock_get_addr(ctx: *mut u8, id: u32, peer: u32, out_ip_be: *mut u32, out_port: *mut u16) -> i32 {
     in_net(ctx, |o| (o.sock_get_addr)(o.ctx, id, peer, out_ip_be, out_port))
+}
+
+extern "C" fn sock_resolve(ctx: *mut u8, name: *const u8, name_len: usize, out_ips: *mut [u8; 4], max_ips: usize) -> i32 {
+    in_net(ctx, |o| (o.sock_resolve)(o.ctx, name, name_len, out_ips, max_ips))
 }

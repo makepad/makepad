@@ -211,6 +211,7 @@ pub fn parse_info_refs_response(
                 }
                 break;
             }
+            PktLine::Delim | PktLine::ResponseEnd => continue,
             PktLine::Data(data) => {
                 let line = trim_line_end(data);
 
@@ -319,6 +320,29 @@ pub fn parse_info_refs_response(
     })
 }
 
+/// Options for Smart HTTP v1/v2 `git-upload-pack` fetch requests (incremental `have`,
+/// `shallow <oid>` boundaries, `deepen`, partial-clone `filter`, and `thin-pack`).
+#[derive(Debug, Clone)]
+pub struct UploadPackOptions {
+    pub have: Vec<ObjectId>,
+    pub shallow: Vec<ObjectId>,
+    pub depth: Option<u32>,
+    pub filter: Option<String>,
+    pub thin_pack: bool,
+}
+
+impl Default for UploadPackOptions {
+    fn default() -> Self {
+        Self {
+            have: Vec::new(),
+            shallow: Vec::new(),
+            depth: None,
+            filter: None,
+            thin_pack: true,
+        }
+    }
+}
+
 pub fn build_upload_pack_request(
     remote_url: &str,
     target_oid: ObjectId,
@@ -326,18 +350,35 @@ pub fn build_upload_pack_request(
     have: &[ObjectId],
     depth: Option<u32>,
 ) -> Result<GitHttpRequest, GitError> {
+    let opts = UploadPackOptions {
+        have: have.to_vec(),
+        shallow: Vec::new(),
+        depth,
+        filter: None,
+        thin_pack: true,
+    };
+    build_upload_pack_request_with_options(remote_url, target_oid, capabilities, &opts)
+}
+
+pub fn build_upload_pack_request_with_options(
+    remote_url: &str,
+    target_oid: ObjectId,
+    capabilities: &[String],
+    opts: &UploadPackOptions,
+) -> Result<GitHttpRequest, GitError> {
     let has_cap = |name: &str| {
         capabilities
             .iter()
             .any(|cap| cap == name || cap.starts_with(&format!("{}=", name)))
     };
 
-    if depth.is_some() && !has_cap("shallow") {
+    if (opts.depth.is_some() || !opts.shallow.is_empty()) && !has_cap("shallow") {
         return Err(GitError::InvalidRef(
             "remote does not advertise shallow capability".to_string(),
         ));
     }
 
+    let use_filter = opts.filter.is_some() && has_cap("filter");
     let mut want_caps = Vec::new();
     if has_cap("side-band-64k") {
         want_caps.push("side-band-64k".to_string());
@@ -347,11 +388,14 @@ pub fn build_upload_pack_request(
     if has_cap("ofs-delta") {
         want_caps.push("ofs-delta".to_string());
     }
-    if has_cap("thin-pack") {
+    if opts.thin_pack && has_cap("thin-pack") {
         want_caps.push("thin-pack".to_string());
     }
     if has_cap("no-progress") {
         want_caps.push("no-progress".to_string());
+    }
+    if use_filter {
+        want_caps.push("filter".to_string());
     }
 
     let mut body = Vec::new();
@@ -363,17 +407,29 @@ pub fn build_upload_pack_request(
     };
     write_pkt_line(&mut body, want_line.as_bytes())?;
 
+    // Shallow boundary negotiation (must appear after `want` and before `deepen` / flush-pkt).
+    for oid in &opts.shallow {
+        write_pkt_line(&mut body, format!("shallow {}\n", oid.to_hex()).as_bytes())?;
+    }
+
     // Optional depth negotiation section. This is part of the want-list and
     // must be sent before the first flush-pkt.
-    if let Some(depth) = depth {
+    if let Some(depth) = opts.depth {
         write_pkt_line(&mut body, format!("deepen {}\n", depth).as_bytes())?;
     }
 
-    // End of want/deepen section.
+    // Optional partial-clone object filter.
+    if use_filter {
+        if let Some(spec) = &opts.filter {
+            write_pkt_line(&mut body, format!("filter {}\n", spec).as_bytes())?;
+        }
+    }
+
+    // End of want/shallow/deepen/filter section.
     write_flush(&mut body);
 
-    // \"have\" section for incremental updates.
-    for oid in have {
+    // "have" section for incremental updates.
+    for oid in &opts.have {
         write_pkt_line(&mut body, format!("have {}\n", oid.to_hex()).as_bytes())?;
     }
 
@@ -392,6 +448,63 @@ pub fn build_upload_pack_request(
                 "Accept".to_string(),
                 "application/x-git-upload-pack-result".to_string(),
             ),
+            ("User-Agent".to_string(), "makepad-git/0.1".to_string()),
+        ],
+        body,
+    })
+}
+
+/// Build a Git Smart HTTP Protocol v2 `command=fetch` request supporting `shallow <oid>`,
+/// `have <oid>`, `thin-pack`, `ofs-delta`, and partial-clone `filter`.
+pub fn build_v2_fetch_request(
+    remote_url: &str,
+    wants: &[ObjectId],
+    opts: &UploadPackOptions,
+) -> Result<GitHttpRequest, GitError> {
+    if wants.is_empty() {
+        return Err(GitError::InvalidRef("v2 fetch requires at least one want OID".to_string()));
+    }
+    let mut body = Vec::new();
+    write_pkt_line(&mut body, b"command=fetch\n")?;
+    write_pkt_line(&mut body, b"agent=makepad-git/0.1\n")?;
+    write_pkt_line(&mut body, b"object-format=sha1\n")?;
+    write_delim(&mut body);
+    if opts.thin_pack {
+        write_pkt_line(&mut body, b"thin-pack\n")?;
+    }
+    write_pkt_line(&mut body, b"ofs-delta\n")?;
+    write_pkt_line(&mut body, b"no-progress\n")?;
+    for oid in &opts.shallow {
+        write_pkt_line(&mut body, format!("shallow {}\n", oid.to_hex()).as_bytes())?;
+    }
+    if let Some(depth) = opts.depth {
+        write_pkt_line(&mut body, format!("deepen {}\n", depth).as_bytes())?;
+    }
+    if let Some(spec) = &opts.filter {
+        write_pkt_line(&mut body, format!("filter {}\n", spec).as_bytes())?;
+    }
+    for oid in wants {
+        write_pkt_line(&mut body, format!("want {}\n", oid.to_hex()).as_bytes())?;
+    }
+    for oid in &opts.have {
+        write_pkt_line(&mut body, format!("have {}\n", oid.to_hex()).as_bytes())?;
+    }
+    write_pkt_line(&mut body, b"done\n")?;
+    write_flush(&mut body);
+
+    Ok(GitHttpRequest {
+        method: GitHttpMethod::Post,
+        url: format!("{}/git-upload-pack", normalize_remote_url(remote_url)),
+        headers: vec![
+            (
+                "Content-Type".to_string(),
+                "application/x-git-upload-pack-request".to_string(),
+            ),
+            (
+                "Accept".to_string(),
+                "application/x-git-upload-pack-result".to_string(),
+            ),
+            ("Git-Protocol".to_string(), "version=2".to_string()),
             ("User-Agent".to_string(), "makepad-git/0.1".to_string()),
         ],
         body,
@@ -459,6 +572,11 @@ pub fn extract_pack_from_response(response: &GitHttpResponse) -> Result<Option<V
             || data.starts_with(b"ACK ")
             || data.starts_with(b"shallow ")
             || data.starts_with(b"unshallow ")
+            || data == b"packfile\n"
+            || data == b"acknowledgments\n"
+            || data == b"shallow-info\n"
+            || data == b"wanted-refs\n"
+            || data == b"ready\n"
         {
             continue;
         }
@@ -629,20 +747,27 @@ enum ParsedPackEntryKind {
 }
 
 #[derive(Debug, Clone)]
-struct ResolvedPackObject {
-    kind: ObjectKind,
-    data: Vec<u8>,
-    oid: ObjectId,
+pub(crate) struct ResolvedPackObject {
+    pub(crate) kind: ObjectKind,
+    pub(crate) data: Vec<u8>,
+    pub(crate) oid: ObjectId,
 }
 
 /// A pack parsed and every object resolved (deltas applied), in memory.
-struct ResolvedPack {
+pub(crate) struct ResolvedPack {
     /// The entries' offsets in pack order.
-    offsets: Vec<u64>,
-    checksum_at: usize,
-    by_offset: HashMap<u64, ResolvedPackObject>,
+    pub(crate) offsets: Vec<u64>,
+    pub(crate) checksum_at: usize,
+    pub(crate) by_offset: HashMap<u64, ResolvedPackObject>,
     /// Whether a base came from outside the pack (a thin pack).
-    used_external: bool,
+    pub(crate) used_external: bool,
+}
+
+pub(crate) fn parse_and_resolve_pack(
+    pack_data: &[u8],
+    external: &mut dyn FnMut(&ObjectId) -> Option<Object>,
+) -> Result<ResolvedPack, GitError> {
+    parse_and_resolve(pack_data, external, &mut NoopHttpSyncHooks)
 }
 
 fn parse_and_resolve(
@@ -886,6 +1011,16 @@ pub fn unpack_pack(
         let obj = r.by_offset.remove(o).expect("resolved");
         (obj.oid, Object { kind: obj.kind, data: obj.data })
     }).collect())
+}
+
+/// Verify an incoming fetched thin pack against `base_lookup` (e.g. a base `MKPGIT01` extent
+/// plus earlier overlay extents) and produce a `.idx` v2 overlay without exploding into loose
+/// objects.
+pub fn import_thin_pack_as_overlay(
+    pack_bytes: &[u8],
+    base_lookup: impl FnMut(&ObjectId) -> Option<(ObjectKind, Vec<u8>)>,
+) -> Result<crate::pack::VerifiedOverlayPack, GitError> {
+    crate::pack::verify_and_index_thin_pack(pack_bytes, base_lookup)
 }
 
 /// Import a fetch into an existing object store, resolving thin deltas there.
@@ -1202,6 +1337,8 @@ fn write_delim(out: &mut Vec<u8>) {
 #[derive(Debug)]
 enum PktLine<'a> {
     Flush,
+    Delim,
+    ResponseEnd,
     Data(&'a [u8]),
 }
 
@@ -1234,6 +1371,12 @@ impl<'a> PktLineReader<'a> {
 
         if line_len == 0 {
             return Ok(Some(PktLine::Flush));
+        }
+        if line_len == 1 {
+            return Ok(Some(PktLine::Delim));
+        }
+        if line_len == 2 {
+            return Ok(Some(PktLine::ResponseEnd));
         }
         if line_len < 4 {
             return Err(GitError::InvalidRef(
@@ -1384,5 +1527,343 @@ mod tests {
             _ => panic!("expected done data pkt"),
         }
         assert!(rd.next().unwrap().is_none());
+    }
+
+    #[test]
+    fn git_http_shallow_thin_pack_fetch_delta_only() {
+        use std::collections::BTreeMap;
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::process::{Command, Stdio};
+
+        let git = |dir: &Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "MakepadOS Test")
+                .env("GIT_AUTHOR_EMAIL", "test@makepad.dev")
+                .env("GIT_COMMITTER_NAME", "MakepadOS Test")
+                .env("GIT_COMMITTER_EMAIL", "test@makepad.dev")
+                .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+                .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        // 1. Build a real Git repo with commit #1 (large realistic kernel main.rs + sibling files)
+        //    and commit #2 (a 1-line edit to os/makepad_os/kernel/src/main.rs).
+        let remote_dir = crate::test_support::tempdir().unwrap();
+        let root = remote_dir.path();
+        git(root, &["init", "-b", "main"]);
+        git(root, &["config", "uploadpack.allowFilter", "true"]);
+
+        let kernel_main = root.join("os/makepad_os/kernel/src/main.rs");
+        fs::create_dir_all(kernel_main.parent().unwrap()).unwrap();
+        let mut kernel_src = String::new();
+        for i in 0..400 {
+            kernel_src.push_str(&format!(
+                "pub fn kernel_routine_{i:03}(a: u64, b: u64) -> u64 {{ a.wrapping_mul({i} + 1).wrapping_add(b) }}\n"
+            ));
+        }
+        kernel_src.push_str("pub const KERNEL_BANNER: &str = \"MakepadOS commit-1\";\n");
+        fs::write(&kernel_main, &kernel_src).unwrap();
+
+        let std_lib = root.join("libs/relax/compiler/std/core/src/lib.rs");
+        fs::create_dir_all(std_lib.parent().unwrap()).unwrap();
+        let mut std_src = String::new();
+        for i in 0..300 {
+            std_src.push_str(&format!("pub const STD_CONST_{i:03}: usize = {i} * 17;\n"));
+        }
+        fs::write(&std_lib, &std_src).unwrap();
+
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "commit 1"]);
+        let commit1_hex = git(root, &["rev-parse", "HEAD"]);
+        let commit1 = ObjectId::from_hex(&commit1_hex).unwrap();
+
+        // Snapshot commit #1 objects into an in-memory base object map (simulating MKPGIT01).
+        let base_repo = Repository::open(root).unwrap();
+        let mut base_objects: HashMap<ObjectId, (ObjectKind, Vec<u8>)> = HashMap::new();
+        fn collect_tree_objs(
+            repo: &mut Repository,
+            tree_oid: ObjectId,
+            out: &mut HashMap<ObjectId, (ObjectKind, Vec<u8>)>,
+        ) {
+            let obj = repo.read_object(&tree_oid).unwrap();
+            let tree = crate::tree::parse_tree(&obj.data).unwrap();
+            out.insert(tree_oid, (obj.kind, obj.data));
+            for entry in tree.entries {
+                if entry.is_tree() {
+                    collect_tree_objs(repo, entry.oid, out);
+                } else {
+                    let b = repo.read_object(&entry.oid).unwrap();
+                    out.insert(entry.oid, (b.kind, b.data));
+                }
+            }
+        }
+        let mut base_repo = base_repo;
+        let c1_obj = base_repo.read_object(&commit1).unwrap();
+        let c1_parsed = crate::commit::parse_commit(&c1_obj.data).unwrap();
+        base_objects.insert(commit1, (c1_obj.kind, c1_obj.data));
+        collect_tree_objs(&mut base_repo, c1_parsed.tree, &mut base_objects);
+
+        // Make commit #2: 1-line edit to os/makepad_os/kernel/src/main.rs.
+        let kernel_src_v2 = kernel_src.replace("MakepadOS commit-1", "MakepadOS commit-2");
+        assert_ne!(kernel_src, kernel_src_v2);
+        fs::write(&kernel_main, &kernel_src_v2).unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "commit 2: 1-line edit"]);
+        let commit2_hex = git(root, &["rev-parse", "HEAD"]);
+        let commit2 = ObjectId::from_hex(&commit2_hex).unwrap();
+        let blob2_hex = git(root, &["rev-parse", "HEAD:os/makepad_os/kernel/src/main.rs"]);
+        let blob2_oid = ObjectId::from_hex(&blob2_hex).unwrap();
+
+        // 2. Spawn a real loopback Smart HTTP server delegating to `git upload-pack --stateless-rpc`.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let repo_path = root.to_path_buf();
+        let server_thread = std::thread::spawn(move || {
+            // Serve 3 requests: GET /info/refs, POST /git-upload-pack (v1), POST /git-upload-pack (v2).
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let header_end = loop {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break raw.len();
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = find_subslice(&raw, b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head_str = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                let mut lines = head_str.lines();
+                let req_line = lines.next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                let mut content_len = 0usize;
+                let mut git_proto: Option<String> = None;
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        } else if k.eq_ignore_ascii_case("git-protocol") {
+                            git_proto = Some(v.trim().to_string());
+                        }
+                    }
+                }
+                while raw.len() < header_end + content_len {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let req_body = &raw[header_end..header_end + content_len];
+
+                let resp_body = if method == "GET" && path.starts_with("/info/refs") {
+                    let mut cmd = Command::new("git");
+                    cmd.args(["upload-pack", "--stateless-rpc", "--advertise-refs"])
+                        .arg(&repo_path);
+                    let out = cmd.output().unwrap();
+                    assert!(out.status.success());
+                    let mut body = Vec::new();
+                    write_pkt_line(&mut body, b"# service=git-upload-pack\n").unwrap();
+                    write_flush(&mut body);
+                    body.extend_from_slice(&out.stdout);
+                    body
+                } else {
+                    let mut cmd = Command::new("git");
+                    cmd.args(["upload-pack", "--stateless-rpc"])
+                        .arg(&repo_path)
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped());
+                    if let Some(proto) = &git_proto {
+                        cmd.env("GIT_PROTOCOL", proto);
+                    }
+                    let mut child = cmd.spawn().unwrap();
+                    child.stdin.as_mut().unwrap().write_all(req_body).unwrap();
+                    drop(child.stdin.take());
+                    let out = child.wait_with_output().unwrap();
+                    assert!(
+                        out.status.success(),
+                        "git upload-pack failed: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    out.stdout
+                };
+
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp_body.len()
+                );
+                stream.write_all(header.as_bytes()).unwrap();
+                stream.write_all(&resp_body).unwrap();
+                let _ = stream.flush();
+            }
+        });
+
+        let send_http = |req: &GitHttpRequest| -> GitHttpResponse {
+            let url_path = req
+                .url
+                .strip_prefix(&format!("http://{addr}"))
+                .unwrap_or("/");
+            let method = match req.method {
+                GitHttpMethod::Get => "GET",
+                GitHttpMethod::Post => "POST",
+            };
+            let mut raw = format!("{method} {url_path} HTTP/1.1\r\nHost: {addr}\r\n");
+            for (k, v) in &req.headers {
+                raw.push_str(&format!("{k}: {v}\r\n"));
+            }
+            raw.push_str(&format!("Content-Length: {}\r\nConnection: close\r\n\r\n", req.body.len()));
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream.write_all(raw.as_bytes()).unwrap();
+            stream.write_all(&req.body).unwrap();
+            stream.flush().unwrap();
+            let mut resp = Vec::new();
+            stream.read_to_end(&mut resp).unwrap();
+            let sep = find_subslice(&resp, b"\r\n\r\n").unwrap();
+            let head = String::from_utf8_lossy(&resp[..sep]);
+            let status_code = head
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse::<u16>()
+                .unwrap();
+            GitHttpResponse {
+                status_code,
+                headers: Vec::new(),
+                body: resp[sep + 4..].to_vec(),
+            }
+        };
+
+        let remote_url = format!("http://{addr}");
+        let info_req = build_info_refs_request(&remote_url, None);
+        let info_resp = send_http(&info_req);
+        let remote_head = parse_info_refs_response(&info_resp, Some("main")).unwrap();
+        assert_eq!(remote_head.oid, commit2);
+        assert_eq!(remote_head.ref_name.as_deref(), Some("refs/heads/main"));
+
+        // 3a. Smart HTTP v1 fetch with `shallow <commit1>` + `have <commit1>` + `thin-pack`.
+        let opts = UploadPackOptions {
+            have: vec![commit1],
+            shallow: vec![commit1],
+            depth: None,
+            filter: None,
+            thin_pack: true,
+        };
+        let v1_req = build_upload_pack_request_with_options(
+            &remote_url,
+            remote_head.oid,
+            &remote_head.capabilities,
+            &opts,
+        )
+        .unwrap();
+        let v1_resp = send_http(&v1_req);
+        let v1_wire_bytes = v1_resp.body.len();
+        assert!(
+            v1_wire_bytes < 4096,
+            "v1 thin delta transfer must be < 4 KiB (got {v1_wire_bytes} bytes; full kernel main.rs alone is {} bytes)",
+            kernel_src.len()
+        );
+        let v1_pack = extract_pack_from_response(&v1_resp).unwrap().expect("pack present");
+        let overlay = import_thin_pack_as_overlay(&v1_pack, |oid| base_objects.get(oid).cloned()).unwrap();
+        assert!(overlay.is_thin, "overlay pack must use REF_DELTA against base pack");
+        assert!(overlay.objects.iter().any(|(oid, kind)| *oid == commit2 && *kind == ObjectKind::Commit));
+        assert!(overlay.objects.iter().any(|(oid, kind)| *oid == blob2_oid && *kind == ObjectKind::Blob));
+
+        // Verify resolved commit #2 blob matches edited kernel_src_v2 byte-for-byte.
+        let unpacked = unpack_pack(&overlay.pack, &mut |oid| {
+            base_objects.get(oid).map(|(k, d)| Object { kind: *k, data: d.clone() })
+        })
+        .unwrap();
+        let resolved_blob = unpacked
+            .iter()
+            .find(|(oid, _)| *oid == blob2_oid)
+            .map(|(_, o)| o.data.as_slice())
+            .expect("commit #2 kernel main.rs blob resolved");
+        assert_eq!(resolved_blob, kernel_src_v2.as_bytes());
+
+        // Verify corrupt trailer SHA-1 is rejected.
+        let mut tampered_pack = v1_pack.clone();
+        let last = tampered_pack.len() - 1;
+        tampered_pack[last] ^= 0xFF;
+        assert!(import_thin_pack_as_overlay(&tampered_pack, |oid| base_objects.get(oid).cloned()).is_err());
+
+        // 3b. Smart HTTP v2 fetch with `shallow <commit1>` + `have <commit1>` + `thin-pack`.
+        let v2_req = build_v2_fetch_request(&remote_url, &[remote_head.oid], &opts).unwrap();
+        let v2_resp = send_http(&v2_req);
+        let v2_wire_bytes = v2_resp.body.len();
+        assert!(
+            v2_wire_bytes < 4096,
+            "v2 thin delta transfer must be < 4 KiB (got {v2_wire_bytes} bytes)"
+        );
+        let v2_pack = extract_pack_from_response(&v2_resp).unwrap().expect("v2 pack present");
+        let overlay_v2 = import_thin_pack_as_overlay(&v2_pack, |oid| base_objects.get(oid).cloned()).unwrap();
+        assert!(overlay_v2.is_thin);
+        assert!(overlay_v2.objects.iter().any(|(oid, _)| *oid == commit2));
+
+        server_thread.join().unwrap();
+
+        // 4. Crash-consistency invariant test (overlay extent -> manifest -> HEAD ref):
+        //    Power cut after persisting overlay extent #1 but BEFORE manifest commit leaves
+        //    commit #1 100% intact; committing manifest then HEAD flips cleanly to commit #2.
+        struct CrashStore {
+            extents: BTreeMap<u64, Vec<u8>>,
+            kv: BTreeMap<String, Vec<u8>>,
+        }
+        let mut store = CrashStore {
+            extents: BTreeMap::new(),
+            kv: BTreeMap::new(),
+        };
+        store.kv.insert("/git/HEAD".into(), b"ref: refs/heads/main\n".to_vec());
+        store.kv.insert("/git/refs/heads/main".into(), format!("{commit1_hex}\n").into_bytes());
+        store.kv.insert("/git/packs/manifest.bin".into(), Vec::new());
+
+        let resolve_head = |s: &CrashStore| -> ObjectId {
+            let head_ref = String::from_utf8(s.kv["/git/HEAD"].clone()).unwrap();
+            let target = head_ref.trim().strip_prefix("ref: ").unwrap();
+            let key = format!("/git/{target}");
+            let hex = String::from_utf8(s.kv[&key].clone()).unwrap();
+            ObjectId::from_hex(hex.trim()).unwrap()
+        };
+
+        // Step A: persist overlay extent (still unreferenced!).
+        let overlay_id = 0x4D4B_5047_0000_0001u64;
+        store.extents.insert(overlay_id, overlay.pack.clone());
+        // Simulated power cut BEFORE manifest commit:
+        assert_eq!(resolve_head(&store), commit1, "power cut before manifest commit must preserve commit #1");
+        assert!(store.kv["/git/packs/manifest.bin"].is_empty());
+
+        // Step B: commit manifest pointing to overlay extent; power cut before ref update still sees commit #1!
+        store.kv.insert("/git/packs/manifest.bin".into(), overlay_id.to_le_bytes().to_vec());
+        assert_eq!(resolve_head(&store), commit1, "power cut before ref update must still preserve commit #1");
+
+        // Step C: atomic ref flip to commit #2.
+        store.kv.insert("/git/refs/remotes/origin/main".into(), format!("{commit2_hex}\n").into_bytes());
+        store.kv.insert("/git/refs/heads/main".into(), format!("{commit2_hex}\n").into_bytes());
+        assert_eq!(resolve_head(&store), commit2, "atomic ref flip must expose commit #2");
+        eprintln!(
+            "git_http_shallow_thin_pack_fetch_delta_only: v1_wire={}B v2_wire={}B pack={}B idx={}B",
+            v1_wire_bytes,
+            v2_wire_bytes,
+            overlay.pack.len(),
+            overlay.idx.len()
+        );
     }
 }

@@ -222,6 +222,7 @@ fn subtype(codec: StreamVideoCodec) -> windows::core::GUID {
     match codec {
         StreamVideoCodec::H264 => MFVideoFormat_H264,
         StreamVideoCodec::Hevc => MFVideoFormat_HEVC,
+        StreamVideoCodec::Vp9 | StreamVideoCodec::Av1 => MFVideoFormat_H264,
     }
 }
 
@@ -564,6 +565,9 @@ pub struct WindowsStreamEncoder {
 impl WindowsStreamEncoder {
     /// `fast`: the encoder's fastest encode (a live view's `StreamTuning::sharp` off).
     fn new(options: &VideoStreamEncoderOptions, fast: bool) -> Result<Self, VideoFileError> {
+        if matches!(options.codec, StreamVideoCodec::Vp9 | StreamVideoCodec::Av1) {
+            return Err(VideoFileError::new("Windows stream encoder does not support VP9/AV1"));
+        }
         ensure_media_foundation()?;
         let (hardware, hardware_note) = match unsafe { HardwareMft::open(options, fast) } {
             Ok(Some(hw)) => (Some(hw), String::new()),

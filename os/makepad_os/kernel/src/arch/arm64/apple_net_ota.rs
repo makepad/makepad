@@ -1,0 +1,378 @@
+//! Stage-2 UDP OTA responder on `NET_SAFE_UDP_PORT` (9000): answers `Ping`, `Reboot`, and
+//! chunked `MKPU` `KernelKexec` uploads straight into `KexecRx` without buffering the 120-byte
+//! header in the kexec staging area.
+use super::super::{
+    apple_kexec::{Prepared, SmpKexecHandoff},
+    timer,
+};
+use super::apple_hw::{self, DMA_OWNER_DCP, DMA_OWNER_SERROR};
+use super::apple_m0_contract::{PING_CAP_AP_WDT_OK, PING_CAP_REPORTED};
+use super::KexecRx;
+use core::fmt::Write;
+use makepad_os_core::{
+    abi::NET_SAFE_UDP_PORT,
+    apple_adt::MAX_FDT_SIZE,
+    apple_silicon::ApplePlatformInfo,
+    arm64::{authorize_ota_header, parse_ota_key},
+    dtb::{DtbMemRegion, DtbRegionList},
+    kernel_verify::KEXEC_MAX_BYTES,
+    net_proto::{build_udp, parse_chunk, ChunkHeader, Endpoint, NetDevice, CHUNK_MAX_DATA, ETH_MAX_FRAME},
+    ota::{
+        OtaAck, OtaHeader, OtaStatus, OtaStreamParser, ParseStep, PushKind, OTA_FLAG_EXPECT_ACK,
+        OTA_FLAG_SIGNED, OTA_HEADER_LEN, OTA_MAGIC, OTA_VERSION,
+    },
+};
+
+const PING_CAP_HOTLOAD_OK: u32 = 1 << 3;
+const STALE_PEER_NS: u64 = 3_000_000_000;
+const FINAL_ACK_REPEATS: usize = 3;
+
+/// Extract a single valid `mkp_ota_key=<64-hex>` from `/chosen/bootargs`.
+/// Fails closed (`None`) if absent, malformed, or repeated.
+fn parse_bootargs_ota_key(bootargs: Option<&str>) -> Option<[u8; 32]> {
+    let mut found = None;
+    for token in bootargs?.split_ascii_whitespace() {
+        if token == "mkp_ota_key" {
+            return None;
+        }
+        if let Some(hex) = token.strip_prefix("mkp_ota_key=") {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(parse_ota_key(hex)?);
+        }
+    }
+    found
+}
+
+#[derive(Clone)]
+pub struct NetOtaContext {
+    pub chip: u16,
+    pub ram: DtbRegionList,
+    pub reserved: DtbRegionList,
+    pub fb: Option<DtbMemRegion>,
+    pub epoch: u32,
+    pub capability: u32,
+    pub ota_key: Option<[u8; 32]>,
+    pub smp_handoff: Option<SmpKexecHandoff>,
+}
+
+impl NetOtaContext {
+    pub fn new(chip: u16, info: &ApplePlatformInfo, kexec_allowed: bool, bootargs: Option<&str>) -> Self {
+        let ota_key = parse_bootargs_ota_key(bootargs);
+        let net_kexec_ready = kexec_allowed && ota_key.is_some();
+        let capability = (u32::from(chip) << 16)
+            | PING_CAP_REPORTED
+            | (1 << 2)
+            | 1
+            | if net_kexec_ready { PING_CAP_HOTLOAD_OK } else { 0 }
+            | if super::apple_wdt::ap_wdt_ok() { PING_CAP_AP_WDT_OK } else { 0 };
+        Self {
+            chip,
+            ram: info.memory,
+            reserved: info.reserved_memory,
+            fb: info.simplefb.map(|f| DtbMemRegion { base: f.phys_base, size: f.size }),
+            epoch: timer::counter() as u32,
+            capability,
+            ota_key,
+            smp_handoff: None,
+        }
+    }
+
+    pub fn configure_smp_kexec(&mut self, safe: bool, handoff: Option<SmpKexecHandoff>) {
+        if safe {
+            self.smp_handoff = handoff;
+        } else {
+            self.capability &= !PING_CAP_HOTLOAD_OK;
+            self.smp_handoff = None;
+        }
+    }
+}
+
+struct ActiveUpload {
+    peer: Endpoint,
+    header: OtaHeader,
+    total_len: u32,
+    received: u32,
+    next_seq: u32,
+    last_progress_ns: u64,
+    parser: OtaStreamParser,
+    staging: KexecRx,
+}
+
+pub struct NetOta {
+    ctx: NetOtaContext,
+    upload: Option<ActiveUpload>,
+    pub kexec: Option<Prepared>,
+    pub reboot: bool,
+}
+
+impl NetOta {
+    pub fn new(ctx: NetOtaContext) -> Self {
+        Self { ctx, upload: None, kexec: None, reboot: false }
+    }
+
+    pub fn has_key(&self) -> bool { self.ctx.ota_key.is_some() }
+
+    pub fn configure_smp_kexec(&mut self, safe: bool, handoff: Option<SmpKexecHandoff>) {
+        self.ctx.configure_smp_kexec(safe, handoff);
+    }
+
+    pub fn on_udp(
+        &mut self,
+        dev: &mut dyn NetDevice,
+        local: &Endpoint,
+        peer: Endpoint,
+        dst_port: u16,
+        payload: &[u8],
+        ident: &mut u16,
+        log: &mut dyn Write,
+    ) -> bool {
+        if dst_port != NET_SAFE_UDP_PORT || self.kexec.is_some() || self.reboot {
+            return false;
+        }
+        if let Some((chunk, data)) = parse_chunk(payload) {
+            return self.on_chunk(dev, local, peer, chunk, data, ident, log);
+        }
+        if payload.len() == OTA_HEADER_LEN && payload[..4] == OTA_MAGIC {
+            return self.on_control(dev, local, peer, payload, ident, log);
+        }
+        false
+    }
+
+    fn send_ack(
+        &self,
+        dev: &mut dyn NetDevice,
+        local: &Endpoint,
+        peer: Endpoint,
+        ack: OtaAck,
+        ident: &mut u16,
+    ) -> bool {
+        let mut frame = [0u8; ETH_MAX_FRAME];
+        let src = Endpoint::new(local.mac, local.ip, NET_SAFE_UDP_PORT);
+        let Some(n) = build_udp(&mut frame, &src, &peer, *ident, &ack.to_bytes()) else { return false };
+        *ident = ident.wrapping_add(1);
+        dev.send(&frame[..n])
+    }
+
+    fn send_final_ack(
+        &self,
+        dev: &mut dyn NetDevice,
+        local: &Endpoint,
+        peer: Endpoint,
+        ack: OtaAck,
+        ident: &mut u16,
+    ) {
+        for _ in 0..FINAL_ACK_REPEATS {
+            let _ = self.send_ack(dev, local, peer, ack, ident);
+            timer::delay_us(200);
+        }
+        let start = timer::monotonic_ns();
+        while !dev.tx_idle() && timer::monotonic_ns().saturating_sub(start) < 20_000_000 {
+            core::hint::spin_loop();
+        }
+        // Let the last ACK leave the PHY wire before quiescing the NIC.
+        timer::delay_us(3_000);
+    }
+
+    fn on_control(
+        &mut self,
+        dev: &mut dyn NetDevice,
+        local: &Endpoint,
+        peer: Endpoint,
+        bytes: &[u8],
+        ident: &mut u16,
+        log: &mut dyn Write,
+    ) -> bool {
+        let raw: &[u8; OTA_HEADER_LEN] = bytes.try_into().unwrap();
+        let h = OtaHeader::from_bytes(raw);
+        let (status, detail) = if h.version != OTA_VERSION {
+            (OtaStatus::BadMagicOrVersion, 0)
+        } else if h.header_crc32 != h.compute_crc32() {
+            (OtaStatus::BadHeaderCrc, 0)
+        } else if h.payload_len != 0 || h.flags & !(OTA_FLAG_EXPECT_ACK | OTA_FLAG_SIGNED) != 0 {
+            (OtaStatus::BadPayload, 0)
+        } else if let Err(status) = authorize_ota_header(self.ctx.ota_key.as_ref(), &h) {
+            (status, 0)
+        } else {
+            match h.push_kind() {
+                Some(PushKind::Ping) => (OtaStatus::Ok, self.ctx.capability),
+                Some(PushKind::Reboot) => {
+                    let _ = writeln!(log, "[net-ota] Authenticated Reboot requested over Ethernet");
+                    let ack = OtaAck::new(OtaStatus::Ok, h.seq, self.ctx.epoch, 0);
+                    self.send_final_ack(dev, local, peer, ack, ident);
+                    self.reboot = true;
+                    return true;
+                }
+                _ => (OtaStatus::UnsupportedKind, 0),
+            }
+        };
+        let ack = OtaAck::new(status, h.seq, self.ctx.epoch, detail);
+        self.send_ack(dev, local, peer, ack, ident)
+    }
+
+    fn on_chunk(
+        &mut self,
+        dev: &mut dyn NetDevice,
+        local: &Endpoint,
+        peer: Endpoint,
+        h: ChunkHeader,
+        data: &[u8],
+        ident: &mut u16,
+        log: &mut dyn Write,
+    ) -> bool {
+        let end = u64::from(h.offset) + data.len() as u64;
+        if data.is_empty() || data.len() > CHUNK_MAX_DATA || (h.total_len as usize) < OTA_HEADER_LEN || end > u64::from(h.total_len) {
+            return self.send_ack(dev, local, peer, OtaAck::new(OtaStatus::BadMagicOrVersion, h.seq, self.ctx.epoch, 0), ident);
+        }
+        let now = timer::monotonic_ns();
+        if h.seq == 0 && h.offset == 0 {
+            let Some(head) = data.first_chunk::<OTA_HEADER_LEN>().map(OtaHeader::from_bytes) else {
+                return self.send_ack(dev, local, peer, OtaAck::new(OtaStatus::BadMagicOrVersion, h.seq, self.ctx.epoch, 0), ident);
+            };
+            let payload_len = head.payload_len as usize;
+            let reject = if head.magic != OTA_MAGIC || head.version != OTA_VERSION {
+                Some(OtaStatus::BadMagicOrVersion)
+            } else if head.header_crc32 != head.compute_crc32() {
+                Some(OtaStatus::BadHeaderCrc)
+            } else if head.flags & !(OTA_FLAG_EXPECT_ACK | OTA_FLAG_SIGNED) != 0 {
+                Some(OtaStatus::BadPayload)
+            } else if let Err(status) = authorize_ota_header(self.ctx.ota_key.as_ref(), &head) {
+                Some(status)
+            } else if head.push_kind() != Some(PushKind::KernelKexec)
+                || self.ctx.capability & PING_CAP_HOTLOAD_OK == 0
+                || apple_hw::dma_owners_outstanding() & (DMA_OWNER_DCP | DMA_OWNER_SERROR) != 0
+            {
+                Some(OtaStatus::UnsupportedKind)
+            } else if payload_len.checked_add(OTA_HEADER_LEN) != Some(h.total_len as usize) {
+                Some(OtaStatus::BadPayload)
+            } else if payload_len > KEXEC_MAX_BYTES + MAX_FDT_SIZE {
+                Some(OtaStatus::PayloadTooLarge)
+            } else if payload_len < 64 {
+                Some(OtaStatus::BadPayload)
+            } else {
+                None
+            };
+            if let Some(status) = reject {
+                return self.send_ack(dev, local, peer, OtaAck::new(status, head.seq, self.ctx.epoch, 0), ident);
+            }
+            if let Some(cur) = self.upload.as_ref() {
+                if cur.peer == peer && cur.header == head && cur.received >= data.len() as u32 {
+                    return self.send_ack(dev, local, peer, OtaAck::new(OtaStatus::ChunkAck, h.seq, self.ctx.epoch, cur.received), ident);
+                }
+                if cur.peer != peer && now.saturating_sub(cur.last_progress_ns) < STALE_PEER_NS {
+                    return false;
+                }
+            }
+            self.upload = None;
+            let Some(mut staging) = KexecRx::new(payload_len) else {
+                return self.send_ack(dev, local, peer, OtaAck::new(OtaStatus::OutOfMemory, head.seq, self.ctx.epoch, 0), ident);
+            };
+            let mut parser = OtaStreamParser::new(KEXEC_MAX_BYTES + MAX_FDT_SIZE);
+            let mut header_ready = false;
+            for &b in &data[..OTA_HEADER_LEN] {
+                match parser.push_header_byte(b) {
+                    ParseStep::NeedMore => {}
+                    ParseStep::HeaderReady(_) => header_ready = true,
+                    ParseStep::Error(e) => {
+                        return self.send_ack(dev, local, peer, OtaAck::new(e, head.seq, self.ctx.epoch, 0), ident);
+                    }
+                    ParseStep::FrameComplete(_) => {
+                        return self.send_ack(dev, local, peer, OtaAck::new(OtaStatus::BadPayload, head.seq, self.ctx.epoch, 0), ident);
+                    }
+                }
+            }
+            if !header_ready {
+                return self.send_ack(dev, local, peer, OtaAck::new(OtaStatus::BadPayload, head.seq, self.ctx.epoch, 0), ident);
+            }
+            let tail = &data[OTA_HEADER_LEN..];
+            let step = if tail.is_empty() {
+                ParseStep::NeedMore
+            } else {
+                parser.push_payload_chunk(tail, staging.bytes())
+            };
+            let up = ActiveUpload {
+                peer,
+                header: head,
+                total_len: h.total_len,
+                received: data.len() as u32,
+                next_seq: 1,
+                last_progress_ns: now,
+                parser,
+                staging,
+            };
+            return self.handle_step(dev, local, peer, h.seq, up, step, ident, log);
+        }
+
+        let Some(mut up) = self.upload.take() else {
+            return false;
+        };
+        if up.peer != peer {
+            self.upload = Some(up);
+            return false;
+        }
+        if h.total_len != up.total_len || h.seq != up.next_seq || h.offset != up.received {
+            let received = up.received;
+            self.upload = Some(up);
+            return self.send_ack(dev, local, peer, OtaAck::new(OtaStatus::ChunkAck, h.seq, self.ctx.epoch, received), ident);
+        }
+        let step = up.parser.push_payload_chunk(data, up.staging.bytes());
+        up.received = end as u32;
+        up.next_seq += 1;
+        up.last_progress_ns = now;
+        self.handle_step(dev, local, peer, h.seq, up, step, ident, log)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_step(
+        &mut self,
+        dev: &mut dyn NetDevice,
+        local: &Endpoint,
+        peer: Endpoint,
+        chunk_seq: u32,
+        up: ActiveUpload,
+        step: ParseStep,
+        ident: &mut u16,
+        log: &mut dyn Write,
+    ) -> bool {
+        match step {
+            ParseStep::NeedMore => {
+                let received = up.received;
+                self.upload = Some(up);
+                self.send_ack(dev, local, peer, OtaAck::new(OtaStatus::ChunkAck, chunk_seq, self.ctx.epoch, received), ident)
+            }
+            ParseStep::Error(e) => {
+                self.send_ack(dev, local, peer, OtaAck::new(e, up.header.seq, self.ctx.epoch, 0), ident)
+            }
+            ParseStep::HeaderReady(_) => {
+                self.send_ack(dev, local, peer, OtaAck::new(OtaStatus::InternalError, up.header.seq, self.ctx.epoch, 0), ident)
+            }
+            ParseStep::FrameComplete(head) => {
+                if apple_hw::dma_owners_outstanding() & (DMA_OWNER_DCP | DMA_OWNER_SERROR) != 0 {
+                    let _ = writeln!(log, "[net-ota] kexec refused: DCP DMA or pending SError");
+                    return self.send_ack(dev, local, peer, OtaAck::new(OtaStatus::UnsupportedKind, head.seq, self.ctx.epoch, 0), ident);
+                }
+                match Prepared::new(
+                    up.staging,
+                    self.ctx.chip,
+                    self.ctx.ram.as_slice(),
+                    self.ctx.reserved.as_slice(),
+                    self.ctx.fb,
+                    self.ctx.smp_handoff.as_ref(),
+                ) {
+                    Ok(plan) => {
+                        let _ = writeln!(log, "[net-ota] KernelKexec prepared ({} bytes), sending ACK", head.payload_len);
+                        let ack = OtaAck::new(OtaStatus::Ok, head.seq, self.ctx.epoch, 0);
+                        self.send_final_ack(dev, local, peer, ack, ident);
+                        self.kexec = Some(plan);
+                        true
+                    }
+                    Err(msg) => {
+                        let _ = writeln!(log, "[net-ota] kexec refused: {msg}");
+                        self.send_ack(dev, local, peer, OtaAck::new(OtaStatus::BadPayload, head.seq, self.ctx.epoch, 0), ident)
+                    }
+                }
+            }
+        }
+    }
+}

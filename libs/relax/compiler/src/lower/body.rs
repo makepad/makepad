@@ -156,6 +156,64 @@ impl<'a> Lcx<'a> {
                 _ => {}
             }
         }
+        if self.u.aot_target {
+            let path = self.u.prog.def_path(def);
+            if path == "core::panicking::panic_at" {
+                let Some(panic_def) = self.u.aot_panic_handler else {
+                    self.err(self.pos, "AOT kernel requires a #[panic_handler] function".to_string());
+                    self.term(Term::Unreachable);
+                    return;
+                };
+                let Some(pi_def) = self.u.tcx.lang_items.get(LangItem::PanicInfo) else {
+                    self.err(self.pos, "core is missing #[lang = \"panic_info\"]".to_string());
+                    self.term(Term::Unreachable);
+                    return;
+                };
+                let pi_ty = self.u.tcx.tys.intern(TyKind::Adt(pi_def, crate::types::List::EMPTY, crate::types::RegionArgsId::EMPTY));
+                let l = self.layout(pi_ty);
+                let slot = self.f.slot(l.size.max(1), l.align.max(1));
+                let addr = self.f.vreg(Cls::I);
+                self.emit(Inst::SlotAddr(addr, slot));
+                let li_args = self.b.pat_local[&self.b.param_pats[0].0];
+                let ty_args = self.body_pty(self.b.param_pats[0]);
+                let pl_args = self.local_place(li_args);
+                let val_args = self.read_place(&pl_args, ty_args);
+                self.write_place(&Place::Mem(addr, l.fields[0] as i32), ty_args, val_args);
+                let li_loc = self.b.pat_local[&self.b.param_pats[1].0];
+                let ty_loc = self.body_pty(self.b.param_pats[1]);
+                let pl_loc = self.local_place(li_loc);
+                let val_loc = self.read_place(&pl_loc, ty_loc);
+                self.write_place(&Place::Mem(addr, l.fields[1] as i32), ty_loc, val_loc);
+                let panic_slot = self.u.fn_id(FnKey::Inst(panic_def, Vec::new()));
+                self.emit(Inst::Call(Callee::Fn(panic_slot), vec![addr], Vec::new()));
+                self.term(Term::Unreachable);
+                return;
+            }
+            if path == "core::heap::handle_alloc_error" {
+                if let Some(handler) = self.u.aot_alloc_error_handler {
+                    let li_layout = self.b.pat_local[&self.b.param_pats[0].0];
+                    let ty_layout = self.body_pty(self.b.param_pats[0]);
+                    let pl_layout = self.local_place(li_layout);
+                    let val_layout = self.read_place(&pl_layout, ty_layout);
+                    let id = self.u.fn_id(FnKey::Inst(handler, Vec::new()));
+                    let _ = self.emit_call(Callee::Fn(id), vec![(val_layout, ty_layout)], ret);
+                    self.term(Term::Unreachable);
+                    return;
+                }
+                if let Some(panic_str) = self.u.core_path(&["panicking", "panic_str"]) {
+                    let msg = b"memory allocation failed";
+                    let msg_sym = self.u.lit_sym(msg);
+                    let file_path = self.u.prog.file_paths[self.b.file as usize].clone();
+                    let (line, col) = self.u.prog.files[self.b.file as usize].location(self.pos);
+                    let loc_sym = crate::lower::glue::location_const(self.u, &file_path, line as u32, col as u32);
+                    let args = vec![self.sym_val(msg_sym), self.iconst(msg.len() as i64), self.sym_val(loc_sym)];
+                    let id = self.u.fn_id(FnKey::Inst(panic_str, Vec::new()));
+                    self.emit(Inst::Call(Callee::Fn(id), args, Vec::new()));
+                }
+                self.term(Term::Unreachable);
+                return;
+            }
+        }
         if let (Some(bid), true) = (body, fsig.asyncness) {
             // `async fn`: returns its body's coroutine, which owns every parameter
             self.pos = ast.block(bid).lo;

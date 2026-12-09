@@ -1,5 +1,6 @@
 //! One compositor reader publishes the newest snapshot. Each viewer keeps its own reference
 //! picture, so a slow socket can coalesce compositor updates without losing a reference.
+use crate::encoder::VideoEncoder;
 use crate::fleet_auth::FleetServerAuth;
 use crate::h264_ipcm::H264IpcmEncoder;
 use crate::wire::{self, ClientMsg, Inbox, ScreenInfo, ServerMsg};
@@ -31,6 +32,17 @@ pub trait DesktopBackend: Send + Sync + 'static {
     fn wall_secs(&self) -> u64;
     fn random32(&self) -> [u8; 32];
     fn should_stop(&self) -> bool;
+    /// Name reported in `ServerMsg::Welcome.server`.
+    fn server_name(&self) -> &str {
+        "makepados"
+    }
+    /// Creates a per-session video encoder (defaults to universal CPU `H264IpcmEncoder`;
+    /// MakepadOS overrides this to select hardware NVENC when an NVIDIA GPU is active).
+    fn create_encoder(&self, width: u32, height: u32) -> Result<Box<dyn VideoEncoder>, String> {
+        Ok(Box::new(H264IpcmEncoder::new(width, height).map_err(str::to_string)?))
+    }
+    /// Called on authenticated client keepalives and encoded frames.
+    fn on_session_active(&self) {}
 }
 
 struct HeldInput<'a> {
@@ -263,7 +275,7 @@ impl DeskLinkServer {
         }
         println!("desklink: session {id} authenticated over {:?}", tls.conn().version());
         let (w, h) = self.backend.screen_size();
-        let mut encoder = H264IpcmEncoder::new(w, h).map_err(io::Error::other)?;
+        let mut encoder = self.backend.create_encoder(w, h).map_err(io::Error::other)?;
         send(
             &mut tls,
             ServerMsg::Welcome {
@@ -274,20 +286,20 @@ impl DeskLinkServer {
                 stream: [w, h],
                 input: true,
                 input_note: String::new(),
-                server: "makepados".into(),
+                server: self.backend.server_name().into(),
             },
         )?;
         send(
             &mut tls,
             ServerMsg::Rate {
                 fps: 60,
-                kbps: 0,
+                kbps: encoder.kbps(),
                 limit: wire::limit::FIXED,
                 full_chroma: false,
-                codec: wire::pref::H264,
+                codec: encoder.codec(),
                 preset: wire::pref::SHARP,
                 streams: 1,
-                why: "H.264 I_PCM".into(),
+                why: encoder.name().into(),
             },
         )?;
         let mut held = HeldInput::new(self.backend.as_ref());
@@ -314,7 +326,10 @@ impl DeskLinkServer {
                         force = true;
                     }
                     ClientMsg::RequestKeyframe | ClientMsg::SelectScreen { index: 0 } => force = true,
-                    ClientMsg::Ping { client_ns } => send(&mut tls, ServerMsg::Pong { client_ns, server_ns: self.backend.clock_ns() })?,
+                    ClientMsg::Ping { client_ns } => {
+                        self.backend.on_session_active();
+                        send(&mut tls, ServerMsg::Pong { client_ns, server_ns: self.backend.clock_ns() })?;
+                    }
                     ClientMsg::Key { down, keycode, mods } => held.key(down, keycode, mods),
                     ClientMsg::Button { down, button } => held.button(down, button),
                     ClientMsg::Pointer { x, y } => self.backend.inject_pointer(x, y, held.mods()),
@@ -341,6 +356,7 @@ impl DeskLinkServer {
                 if force || !paused && encoder.is_dirty(&f.pixels) {
                     let (key, _) = encoder.encode_frame(&f.pixels, force, &mut access_unit);
                     let encoded = self.backend.clock_ns();
+                    self.backend.on_session_active();
                     wire::write_all(
                         &mut tls,
                         &wire::encode_video(
@@ -350,7 +366,7 @@ impl DeskLinkServer {
                             encoded,
                             self.backend.clock_ns(),
                             (0, 1, 0, 0),
-                            wire::pref::H264,
+                            encoder.codec(),
                             &access_unit,
                         ),
                     )?;

@@ -16,9 +16,10 @@ use super::{mm_heap, RacyCell};
 use core::arch::asm;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use makepad_os_core::abi::{VA_DMA_BASE, VA_HHDM_BASE, VA_KERNEL_BASE, VA_MMIO_BASE};
-use makepad_os_core::arm64::{block_desc, desc_is_valid, desc_pa, page_desc, table_desc, va_index, va_is_canonical, va_is_high, PteFlags, BLOCK_2M, DESC_SW_OWNED, DESC_TABLE_OR_PAGE, PAGE_SIZE};
+use makepad_os_core::arm64::{block_desc, desc_is_valid, desc_pa, page_desc, table_desc, va_index, va_is_canonical, va_is_high, PteFlags, BLOCK_2M, DESC_SW_OWNED, DESC_TABLE_OR_PAGE};
+pub use makepad_os_core::arm64::PAGE_SIZE;
 use makepad_os_core::hal::HalError;
-use makepad_os_core::sync::TicketSpinLock;
+use makepad_os_core::sync::{IrqGuard, IrqSpinLock};
 
 pub const OFF_L0_LO: usize = 0x0000;
 pub const OFF_L1_LO: usize = 0x1000;
@@ -65,7 +66,9 @@ static KERNEL_END_VA: AtomicU64 = AtomicU64::new(0);
 /// Set once the direct map covers RAM.
 static HHDM_READY: AtomicU64 = AtomicU64::new(0);
 
-static LOCK: TicketSpinLock<()> = TicketSpinLock::new(());
+/// Guards every table walk and change. IRQs and FIQs stay masked while it is held, so an
+/// interrupt handler on this core can never spin on it against its own holder.
+static LOCK: IrqSpinLock<(), super::Arm64> = IrqSpinLock::new(());
 
 extern "C" {
     static __kernel_end: u8;
@@ -173,19 +176,56 @@ pub fn tlbi_va(va: u64) {
     unsafe { asm!("dsb ishst", "tlbi vaae1is, {}", "dsb ish", "isb", in(reg) (va >> 12) & 0xFFF_FFFF_FFFF, options(nostack, preserves_flags)) }
 }
 
+/// Software-retained `PROT_NONE` leaf: bit 0 (`VALID`) is clear so hardware always faults,
+/// while bit 1 (`DESC_TABLE_OR_PAGE`) marks a live physical frame retained across `PROT_NONE`.
+#[inline]
+fn desc_is_retained(d: u64) -> bool {
+    !desc_is_valid(d) && (d & DESC_TABLE_OR_PAGE) != 0
+}
+
+#[inline]
+fn desc_is_live(d: u64) -> bool {
+    desc_is_valid(d) || desc_is_retained(d)
+}
+
+#[inline]
+fn retained_desc(d: u64) -> u64 {
+    desc_pa(d) | DESC_TABLE_OR_PAGE | (d & DESC_SW_OWNED)
+}
+
 /// Maps one 4 KiB page. `owned`: the frame belongs to the mapping (freed by `unmap_page`).
 pub fn map_page_owned(va: u64, pa: u64, flags: PteFlags, owned: bool) -> Result<(), HalError> {
-    if va % PAGE_SIZE != 0 || pa % PAGE_SIZE != 0 {
+    map_pages_owned(va, &[(pa, owned)], flags)
+}
+
+/// Installs consecutive 4 KiB leaves under one lock. Ownership transfers only on success.
+pub fn map_pages_owned(base_va: u64, pages: &[(u64, bool)], flags: PteFlags) -> Result<(), HalError> {
+    if base_va % PAGE_SIZE != 0 || pages.iter().any(|&(pa, _)| pa % PAGE_SIZE != 0) {
         return Err(HalError::UnalignedAddress);
     }
+    if pages.is_empty() { return Ok(()); }
+    let last = (pages.len() as u64 - 1).checked_mul(PAGE_SIZE).ok_or(HalError::InvalidArg)?;
+    base_va.checked_add(last).ok_or(HalError::InvalidArg)?;
     let _g = LOCK.lock();
-    let e = entry_ptr(va, 3, true)?;
-    // SAFETY: a level-3 entry of a live table.
-    unsafe {
-        if desc_is_valid(e.read_volatile()) {
-            return Err(HalError::AlreadyMapped);
+    for (i, &(pa, owned)) in pages.iter().enumerate() {
+        let va = base_va + i as u64 * PAGE_SIZE;
+        let result = entry_ptr(va, 3, true).and_then(|e| {
+            // SAFETY: the lock protects this live L3 entry.
+            unsafe {
+                if desc_is_live(e.read_volatile()) { return Err(HalError::AlreadyMapped); }
+                e.write_volatile(page_desc(pa, flags) | if owned { DESC_SW_OWNED } else { 0 });
+            }
+            Ok(())
+        });
+        if let Err(err) = result {
+            for prev in (base_va..va).step_by(PAGE_SIZE as usize) {
+                let e = entry_ptr(prev, 3, false).unwrap();
+                // SAFETY: we installed every leaf in this prefix under the same lock.
+                unsafe { e.write_volatile(0) };
+            }
+            if i != 0 { tlbi_all_el1is(); }
+            return Err(err);
         }
-        e.write_volatile(page_desc(pa, flags) | if owned { DESC_SW_OWNED } else { 0 });
     }
     dsb_ishst();
     // SAFETY: a barrier.
@@ -193,36 +233,85 @@ pub fn map_page_owned(va: u64, pa: u64, flags: PteFlags, owned: bool) -> Result<
     Ok(())
 }
 
+struct CopyTables;
+
+impl makepad_os_core::paging::copy_tables::Tables for CopyTables {
+    unsafe fn child(&self, parent: u64, slot: usize) -> Result<Option<u64>, HalError> {
+        let d = unsafe { table_ptr(parent).add(slot).read_volatile() };
+        if d == 0 { Ok(None) } else if d & 3 == 3 { Ok(Some(desc_pa(d))) } else { Err(HalError::AlreadyMapped) }
+    }
+    fn alloc_zeroed(&mut self) -> Option<u64> {
+        let pa = mm_heap::alloc_frames(0)?;
+        unsafe { core::ptr::write_bytes(phys_to_virt(pa) as *mut u8, 0, PAGE_SIZE as usize); }
+        Some(pa)
+    }
+    fn free(&mut self, pa: u64) { mm_heap::free_frames(pa, 0); }
+    unsafe fn link(&mut self, parent: u64, slot: usize, child: u64) {
+        dsb_ishst();
+        unsafe { table_ptr(parent).add(slot).write_volatile(table_desc(child)); }
+    }
+}
+
+pub fn prepare_copy_tables(plan: &mut makepad_os_core::paging::copy_tables::Plan, base: u64, end: u64) -> Result<(), HalError> {
+    let _guard = LOCK.lock();
+    unsafe { plan.prepare(&mut CopyTables, root_pa(base), base, end)?; }
+    dsb_ishst();
+    Ok(())
+}
+
+/// REGIONS serializes publication with demand faults. Tables have been prepared and old
+/// translations invalidated. An RK allocator frame may span several hardware pages.
+pub fn publish_copy_pages(base: u64, frames: &[u64], flags: Option<PteFlags>) {
+    let _guard = LOCK.lock();
+    let mut va = base;
+    for &pa in frames {
+        for off in (0..mm_heap::PAGE).step_by(PAGE_SIZE as usize) {
+            let phys = pa + off as u64;
+            let desc = flags.map_or(phys | DESC_TABLE_OR_PAGE, |f| page_desc(phys, f));
+            let owned = off + PAGE_SIZE as usize == mm_heap::PAGE;
+            let e = entry_ptr(va, 3, false).expect("prepared copy table");
+            unsafe { e.write_volatile(desc | if owned { DESC_SW_OWNED } else { 0 }); }
+            va += PAGE_SIZE;
+        }
+    }
+    dsb_ishst();
+    unsafe { asm!("isb", options(nostack, preserves_flags)); }
+}
+
 pub fn map_page(va: u64, pa: u64, flags: PteFlags) -> Result<(), HalError> {
     map_page_owned(va, pa, flags, false)
 }
 
-/// Removes a page mapping; returns its frame and whether the mapping owned it.
+/// Removes a page mapping (valid or `PROT_NONE`-retained); returns its frame and ownership.
 pub fn unmap_page(va: u64) -> Result<(u64, bool), HalError> {
     let _g = LOCK.lock();
     let e = entry_ptr(va, 3, false)?;
     // SAFETY: a level-3 entry of a live table.
     let d = unsafe { e.read_volatile() };
-    if !desc_is_valid(d) {
+    if !desc_is_live(d) {
         return Err(HalError::NotMapped);
     }
     unsafe { e.write_volatile(0) };
-    tlbi_va(va);
+    if desc_is_valid(d) {
+        tlbi_va(va);
+    }
     Ok((desc_pa(d), d & DESC_SW_OWNED != 0))
 }
 
-/// Changes a mapped page's kind (W^X stays: a kind is never both).
+/// Changes a mapped or `PROT_NONE`-retained page's kind (W^X stays: a kind is never both).
 pub fn protect_page(va: u64, flags: PteFlags) -> Result<(), HalError> {
     let _g = LOCK.lock();
     let e = entry_ptr(va, 3, false)?;
     // SAFETY: a level-3 entry of a live table.
     let d = unsafe { e.read_volatile() };
-    if !desc_is_valid(d) {
+    if !desc_is_live(d) {
         return Err(HalError::NotMapped);
     }
-    // Break before make: invalid, flush, then the new entry.
-    unsafe { e.write_volatile(0) };
-    tlbi_va(va);
+    if desc_is_valid(d) {
+        // Break before make: invalid, flush, then the new entry.
+        unsafe { e.write_volatile(0) };
+        tlbi_va(va);
+    }
     unsafe { e.write_volatile(page_desc(desc_pa(d), flags) | (d & DESC_SW_OWNED)) };
     dsb_ishst();
     // SAFETY: a barrier.
@@ -230,8 +319,151 @@ pub fn protect_page(va: u64, flags: PteFlags) -> Result<(), HalError> {
     Ok(())
 }
 
+/// Marks a mapped page inaccessible (`PROT_NONE`) while retaining its physical frame so a
+/// subsequent `protect_page` atomically restores the exact contents without zeroing.
+fn retain_none_page(va: u64) -> Result<(), HalError> {
+    let _g = LOCK.lock();
+    let e = entry_ptr(va, 3, false)?;
+    let d = unsafe { e.read_volatile() };
+    if !desc_is_live(d) {
+        return Err(HalError::NotMapped);
+    }
+    if desc_is_valid(d) {
+        unsafe { e.write_volatile(retained_desc(d)) };
+        tlbi_va(va);
+    }
+    Ok(())
+}
+
+const BATCH_TLBI_THRESHOLD_PAGES: u64 = 64;
+const CHUNK: usize = 128;
+// Image teardown starts at its first frame. A batch must never end inside a frame.
+const _: () = assert!(CHUNK * PAGE_SIZE as usize % mm_heap::PAGE == 0);
+
+pub fn tlbi_all_el1is() {
+    // SAFETY: invalidate stage-1 translations across the inner-shareable domain.
+    unsafe { asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack, preserves_flags)) }
+}
+
+pub fn unmap_range_batched(base: u64, len: u64, mut on_freed: impl FnMut(u64)) {
+    let pages = len.div_ceil(PAGE_SIZE);
+    if pages < BATCH_TLBI_THRESHOLD_PAGES {
+        // An ELF frame owns its first leaf. By the next owner (or the end of the
+        // range), every sibling of the previous owner has finished invalidation.
+        let mut pending = None;
+        for page in 0..pages {
+            if let Ok((pa, true)) = unmap_page(base + page * PAGE_SIZE) {
+                if let Some(prev) = pending.replace(pa) { on_freed(prev); }
+            }
+        }
+        if let Some(pa) = pending { on_freed(pa); }
+        return;
+    }
+    for first in (0..pages).step_by(CHUNK) {
+        let mut freed = [0u64; CHUNK];
+        let mut n = 0;
+        {
+            let _guard = LOCK.lock();
+            let mut cleared = false;
+            for page in first..pages.min(first + CHUNK as u64) {
+                let Ok(e) = entry_ptr(base + page * PAGE_SIZE, 3, false) else { continue };
+                // SAFETY: the lock protects this live L3 entry through the invalidation.
+                let d = unsafe { e.read_volatile() };
+                if !desc_is_live(d) { continue; }
+                unsafe { e.write_volatile(0) };
+                if desc_is_valid(d) { cleared = true; }
+                if d & DESC_SW_OWNED != 0 {
+                    freed[n] = desc_pa(d);
+                    n += 1;
+                }
+            }
+            if cleared { tlbi_all_el1is(); }
+        }
+        for &pa in &freed[..n] { on_freed(pa); }
+    }
+}
+
+pub fn protect_range_batched(base: u64, len: u64, flags: Option<PteFlags>, retain: bool, on_freed: impl FnMut(u64)) -> Result<(), HalError> {
+    if flags.is_none() && !retain {
+        unmap_range_batched(base, len, on_freed);
+        return Ok(());
+    }
+    let pages = len.div_ceil(PAGE_SIZE);
+    if pages < BATCH_TLBI_THRESHOLD_PAGES {
+        // One locked walk per page: no unlocked check that another core could invalidate
+        // before `protect_page` takes the lock.
+        for page in 0..pages {
+            let va = base + page * PAGE_SIZE;
+            let rc = match flags {
+                Some(flags) => protect_page(va, flags),
+                None => retain_none_page(va),
+            };
+            match rc {
+                Ok(()) | Err(HalError::NotMapped) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        return Ok(());
+    }
+    for first in (0..pages).step_by(CHUNK) {
+        let mut entries = [(core::ptr::null_mut::<u64>(), 0u64); CHUNK];
+        let mut n = 0;
+        let mut any_valid = false;
+        let _guard = LOCK.lock();
+        // Validate the walks before breaking any mappings. An error must leave the chunk intact.
+        for page in first..pages.min(first + CHUNK as u64) {
+            let e = match entry_ptr(base + page * PAGE_SIZE, 3, false) {
+                Ok(e) => e,
+                Err(HalError::NotMapped) => continue,
+                Err(e) => return Err(e),
+            };
+            let d = unsafe { e.read_volatile() };
+            if desc_is_live(d) {
+                any_valid |= desc_is_valid(d);
+                entries[n] = (e, d);
+                n += 1;
+            }
+        }
+        if n == 0 { continue; }
+        match flags {
+            Some(flags) => {
+                // SAFETY: the same lock protects each recorded L3 entry across break-before-make.
+                if any_valid {
+                    for &(e, d) in &entries[..n] {
+                        if desc_is_valid(d) { unsafe { e.write_volatile(0) }; }
+                    }
+                    tlbi_all_el1is();
+                }
+                for &(e, d) in &entries[..n] {
+                    unsafe { e.write_volatile(page_desc(desc_pa(d), flags) | (d & DESC_SW_OWNED)) };
+                }
+                dsb_ishst();
+                unsafe { asm!("isb", options(nostack, preserves_flags)) };
+            }
+            None => {
+                if any_valid {
+                    for &(e, d) in &entries[..n] {
+                        if desc_is_valid(d) { unsafe { e.write_volatile(retained_desc(d)) }; }
+                    }
+                    tlbi_all_el1is();
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The physical address `va` translates to, from the tables (not the TLB).
 pub fn translate(va: u64) -> Option<u64> {
+    let guard = LOCK.lock();
+    translate_locked(&guard, va)
+}
+
+/// `translate` with `LOCK` already held: no other core can free a table mid-walk.
+fn translate_locked(_guard: &IrqGuard<'_, (), super::Arm64>, va: u64) -> Option<u64> {
+    if !va_is_canonical(va) {
+        return None;
+    }
     let mut table = root_pa(va);
     for level in 0..4 {
         // SAFETY: walking live tables.
@@ -247,6 +479,41 @@ pub fn translate(va: u64) -> Option<u64> {
         table = desc_pa(d);
     }
     None
+}
+
+/// Calls `f(va, pa)` for each mapped page of the `pages` pages from `va_start` (aligned down).
+/// The walk runs under `LOCK` in chunks of `WALK_CHUNK` pages; `f` runs after each chunk with
+/// the lock dropped (IRQs and FIQs back on), so it may take other locks or fault.
+pub fn for_each_mapped_page(va_start: u64, pages: usize, mut f: impl FnMut(u64, u64)) {
+    const WALK_CHUNK: usize = 32;
+    let base = va_start & !(PAGE_SIZE - 1);
+    let mut first = 0;
+    while first < pages {
+        let mut found = [(0u64, 0u64); WALK_CHUNK];
+        let mut n = 0;
+        let end = pages.min(first + WALK_CHUNK);
+        let mut wrapped = false;
+        {
+            let guard = LOCK.lock();
+            for i in first..end {
+                let Some(va) = (i as u64).checked_mul(PAGE_SIZE).and_then(|off| base.checked_add(off)) else {
+                    wrapped = true;
+                    break;
+                };
+                if let Some(pa) = translate_locked(&guard, va) {
+                    found[n] = (va, pa);
+                    n += 1;
+                }
+            }
+        }
+        for &(va, pa) in &found[..n] {
+            f(va, pa);
+        }
+        if wrapped {
+            return;
+        }
+        first = end;
+    }
 }
 
 /// Maps `[va, va + len)` to `[pa, ..)`: 2 MiB blocks where both are aligned, pages elsewhere.
@@ -286,8 +553,11 @@ pub fn map_mmio(pa: u64, len: u64) -> Result<u64, HalError> {
     let end = (pa + len).next_multiple_of(PAGE_SIZE);
     let mut p = start;
     while p < end {
-        if translate(mmio_va(p)).is_none() {
-            map_page(mmio_va(p), p, PteFlags::DeviceMmio)?;
+        // `map_page` checks under the lock: a page or a 2 MiB device-window block already
+        // there answers `AlreadyMapped`, which keeps it.
+        match map_page(mmio_va(p), p, PteFlags::DeviceMmio) {
+            Ok(()) | Err(HalError::AlreadyMapped) => {}
+            Err(e) => return Err(e),
         }
         p += PAGE_SIZE;
     }
@@ -313,9 +583,7 @@ pub fn map_dma_nc(pa: u64, len: u64) -> Result<u64, HalError> {
 }
 
 pub fn unmap_dma_nc(va: u64, len: u64) {
-    for off in (0..len.next_multiple_of(PAGE_SIZE)).step_by(PAGE_SIZE as usize) {
-        let _ = unmap_page(va + off);
-    }
+    unmap_range_batched(va, len.next_multiple_of(PAGE_SIZE), |_| {});
 }
 
 fn dline() -> usize {
@@ -345,7 +613,14 @@ macro_rules! dcache_op {
 
 dcache_op!(dcache_clean_invalidate_range, "civac", "Writes back and drops the lines over `[va, va + len)` (`dc civac`).");
 dcache_op!(dcache_clean_range, "cvac", "Writes back the lines over `[va, va + len)` to the point of coherency (`dc cvac`), before a device reads them.");
+dcache_op!(dcache_clean_pou_range, "cvau", "Writes back lines to the point of unification (`dc cvau`) for instruction fetch.");
 dcache_op!(dcache_invalidate_range, "ivac", "Drops the lines over `[va, va + len)` (`dc ivac`), before the CPU reads what a device wrote. Partial lines at the ends are lost: buffers are line-aligned.");
+
+/// Invalidates instruction caches across the inner-shareable domain after code is clean to PoU.
+pub fn icache_invalidate_all() {
+    // SAFETY: cache maintenance for instruction-fetch visibility.
+    unsafe { asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack, preserves_flags)) };
+}
 
 /// Makes freshly written code visible to instruction fetch on every core.
 pub fn icache_sync_range(va: u64, len: usize) {

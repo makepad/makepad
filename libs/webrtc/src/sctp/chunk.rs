@@ -82,10 +82,11 @@ impl<'a> Iterator for Records<'a> {
 
 pub(super) fn put_tlv(out: &mut Vec<u8>, kind: u16, value: &[u8]) {
     out.resize((out.len() + 3) & !3, 0);
-    let len = u16::try_from(value.len() + 4).expect("outgoing SCTP record length");
+    let len = u16::try_from(value.len().saturating_add(4)).unwrap_or(u16::MAX);
+    let body_len = usize::from(len).saturating_sub(4).min(value.len());
     out.extend_from_slice(&kind.to_be_bytes());
     out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(value);
+    out.extend_from_slice(&value[..body_len]);
     // The next parameter or the containing chunk supplies the trailing padding.
 }
 
@@ -132,6 +133,8 @@ pub(super) enum Chunk<'a> {
     CookieEcho(&'a [u8]),
     CookieAck,
     ShutdownComplete(u8),
+    ReConfig(&'a [u8]),
+    ForwardTsn(&'a [u8]),
     Unknown(Tlv<'a>),
 }
 
@@ -205,6 +208,8 @@ impl<'a> Chunk<'a> {
             10 => Self::CookieEcho(v),
             11 if v.is_empty() => Self::CookieAck,
             14 if v.is_empty() => Self::ShutdownComplete(flags),
+            130 if flags == 0 && valid_tlvs(v) => Self::ReConfig(v),
+            192 if flags == 0 && v.len() >= 4 && (v.len() - 4) % 4 == 0 => Self::ForwardTsn(v),
             0..=11 | 14 => return Err(()),
             _ => Self::Unknown(tlv),
         })
@@ -272,13 +277,21 @@ impl<'a> Chunk<'a> {
             }
             Self::CookieAck => (11, 0),
             Self::ShutdownComplete(flags) => (14, flags),
+            Self::ReConfig(body) => {
+                out.extend_from_slice(body);
+                (130, 0)
+            }
+            Self::ForwardTsn(body) => {
+                out.extend_from_slice(body);
+                (192, 0)
+            }
             Self::Unknown(tlv) => {
                 out.extend_from_slice(tlv.value);
                 let [kind, flags] = tlv.kind.to_be_bytes();
                 (kind, flags)
             }
         };
-        let len = u16::try_from(out.len() - start).expect("outgoing SCTP chunk length");
+        let len = u16::try_from(out.len().saturating_sub(start)).unwrap_or(u16::MAX);
         out[start] = kind;
         out[start + 1] = flags;
         out[start + 2..start + 4].copy_from_slice(&len.to_be_bytes());
@@ -312,7 +325,7 @@ impl<'a> Packet<'a> {
     }
 
     pub fn chunks(&self) -> impl Iterator<Item = Chunk<'a>> + '_ {
-        Records(self.chunks).map(|tlv| Chunk::parse(tlv.unwrap()).unwrap())
+        Records(self.chunks).filter_map(|tlv| Chunk::parse(tlv.ok()?).ok())
     }
 }
 

@@ -3,10 +3,10 @@
 use super::typed_array::TypedArrayKind;
 use super::{arg, methods};
 use crate::error::{ErrorKind, JsResult};
-use crate::object::{utf16_len, ObjectKind, PropFlags};
+use crate::js_string::StrBuf;
+use crate::object::{utf16_len, ObjectKind, PropFlags, TypedArrayInfo};
 use crate::value::{JsValue, ObjId};
 use crate::vm::{JsContext, Vm};
-use std::rc::Rc;
 
 pub(super) fn install(vm: &mut Vm) {
     let ctor = vm.realm.typed_ctors[TypedArrayKind::Uint8 as usize];
@@ -152,7 +152,7 @@ fn writable(cx: &mut JsContext, array: ObjId) -> JsResult<()> {
 
 /// The buffer and byte range of an attached Uint8Array.
 fn bounds(cx: &mut JsContext, array: ObjId) -> JsResult<(ObjId, usize, usize)> {
-    if let ObjectKind::TypedArray { buffer, byte_offset, len, .. } = cx.vm.heap.obj(array).kind {
+    if let Some(TypedArrayInfo { buffer, byte_offset, len, .. }) = cx.vm.heap.obj(array).kind.typed_array() {
         let reaches = !(len == 0 && cx.vm.heap.out_of_bounds(buffer, array));
         if reaches && cx.vm.buffer_len(buffer).is_some_and(|n| byte_offset + len <= n) {
             return Ok((buffer, byte_offset, len));
@@ -161,9 +161,9 @@ fn bounds(cx: &mut JsContext, array: ObjId) -> JsResult<(ObjId, usize, usize)> {
     Err(cx.vm.type_error("Expected an attached typed array that its buffer still reaches"))
 }
 
-fn text_arg(cx: &mut JsContext, v: JsValue) -> JsResult<Rc<str>> {
+fn text_arg(cx: &mut JsContext, v: JsValue) -> JsResult<StrBuf> {
     match v.as_str_id() {
-        Some(id) => Ok(cx.vm.str_of(id).clone()),
+        Some(id) => Ok(cx.vm.heap.str_buf(id)),
         None => Err(cx.vm.type_error("Expected a string")),
     }
 }
@@ -186,7 +186,7 @@ fn choice(cx: &mut JsContext, opts: Option<JsValue>, name: &str, allowed: &[&str
     if v.is_undefined() {
         return Ok(0);
     }
-    let found = v.as_str_id().and_then(|id| allowed.iter().position(|a| **a == **cx.vm.str_of(id)));
+    let found = v.as_str_id().and_then(|id| allowed.iter().position(|a| *a == cx.vm.str_of(id)));
     found.ok_or_else(|| cx.vm.type_error(&format!("Invalid {name} option")))
 }
 
@@ -209,7 +209,8 @@ fn to_base64(cx: &mut JsContext, this: JsValue, a: &[JsValue]) -> JsResult<JsVal
     cx.vm.charge_fuel(len as u64 / 64 + 1)?;
     cx.vm.check_string_len(len.div_ceil(3).saturating_mul(4))?;
     let mut out = String::with_capacity(len.div_ceil(3) * 4);
-    for chunk in cx.vm.bytes(buffer)[start..start + len].chunks(3) {
+    let data = cx.vm.read_buffer_range(buffer, start, len);
+    for chunk in data.chunks(3) {
         let bits = chunk.iter().fold(0u32, |acc, &b| (acc << 8) | b as u32) << (8 * (3 - chunk.len()));
         for i in 0..4 {
             if i <= chunk.len() {
@@ -228,7 +229,7 @@ fn to_hex(cx: &mut JsContext, this: JsValue, _: &[JsValue]) -> JsResult<JsValue>
     cx.vm.charge_fuel(len as u64 / 64 + 1)?;
     cx.vm.check_string_len(len.saturating_mul(2))?;
     let mut out = String::with_capacity(len * 2);
-    for &b in &cx.vm.bytes(buffer)[start..start + len] {
+    for b in cx.vm.read_buffer_range(buffer, start, len) {
         out.push(char::from_digit(b as u32 >> 4, 16).unwrap_or('0'));
         out.push(char::from_digit(b as u32 & 15, 16).unwrap_or('0'));
     }
@@ -236,7 +237,7 @@ fn to_hex(cx: &mut JsContext, this: JsValue, _: &[JsValue]) -> JsResult<JsValue>
 }
 
 /// The text and decoder settings of `fromBase64` and `setFromBase64`.
-fn base64_args(cx: &mut JsContext, a: &[JsValue]) -> JsResult<(Rc<str>, bool, LastChunk)> {
+fn base64_args(cx: &mut JsContext, a: &[JsValue]) -> JsResult<(StrBuf, bool, LastChunk)> {
     let text = text_arg(cx, arg(a, 0))?;
     let opts = options(cx, arg(a, 1))?;
     let url = choice(cx, opts, "alphabet", &ALPHABETS)? == 1;
@@ -266,7 +267,7 @@ fn finish_new(cx: &mut JsContext, decoded: Decoded) -> JsResult<JsValue> {
 /// returns `{ read, written }`.
 fn finish_set(cx: &mut JsContext, target: (ObjId, usize), decoded: Decoded) -> JsResult<JsValue> {
     let (buffer, start) = target;
-    cx.vm.bytes_mut(buffer)[start..start + decoded.bytes.len()].copy_from_slice(&decoded.bytes);
+    cx.vm.write_buffer_range(buffer, start, &decoded.bytes);
     if let Some(message) = decoded.error {
         return Err(syntax_error(cx, message));
     }

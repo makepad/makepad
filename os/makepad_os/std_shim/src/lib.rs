@@ -14,33 +14,72 @@
 //!
 //! Every exported C name is also in `unwind::HOST_SYMBOLS`, which is what `dlsym` serves to
 //! code the JIT compiles.
-#![no_std]
+#![cfg_attr(not(test), no_std)]
 #![no_builtins]
 #![allow(clippy::missing_safety_doc)]
 
 extern crate alloc;
 
 mod fs_store;
+mod fs_store_lazy;
+pub use fs_store::{ensure_git_mount, git_mount_has_std, source_overlay_gen, with_source_fence, end_boot_io_prof, format_boot_io_prof, set_boot_io_main, vault_fs};
+pub(crate) mod sync;
+pub(crate) use sync::SignalMutex as Lock;
+// The allocator's engine builds for host tests too; only its C entry points are resident.
 #[path = "alloc.rs"]
-mod heap;
+pub(crate) mod heap;
+#[cfg(not(test))]
 mod math;
-mod mem;
-mod net_sock;
-mod net_stub;
-mod pthread;
-mod syscall;
-mod unwind;
+#[cfg(test)]
+pub mod math;
+mod time_tz;
 
+#[cfg(test)]
+fn env_tz() -> Option<makepad_os_core::wall_clock::PosixTz> {
+    std::env::var("TZ").ok().and_then(|spec| makepad_os_core::wall_clock::PosixTz::parse(spec.as_bytes()))
+}
+
+#[cfg(test)]
+pub(crate) use fs_store::{__errno_location, net_sock, pal, pthread, set_errno, syscall, Console,
+    EEXIST, EFAULT, EINVAL, ENODEV, ENOENT, ENOSPC, ENOTSOCK};
+#[cfg(test)]
+pub(crate) const EOPNOTSUPP: i32 = 95;
+
+// The host test harness uses its own libc and thread pointer. Only the resident
+// image exports malloc, pthread, exit and the other kernel-backed C entry points.
+#[cfg(not(test))]
+pub use resident::*;
+#[cfg(not(test))]
+#[path = ""]
+mod resident {
+use super::fs_store;
+use super::heap;
+use super::Lock;
+pub(crate) mod mem;
+pub(crate) mod mnt;
+pub(crate) mod net_sock;
+pub(crate) mod net_stub;
+pub(crate) mod pthread;
+pub(crate) mod syscall;
+pub(crate) mod unwind;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_void};
-use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 #[cfg(target_arch = "aarch64")]
 use makepad_os_core::abi::JIT_TCB_SIZE;
 use makepad_os_core::abi::{KernelPalTable, JIT_TCB_ERRNO, KERNEL_PAL_MAGIC, KERNEL_PAL_VERSION};
 
-pub use fs_store::{flush_persistent_cache, invalidate_ram_path};
+pub use fs_store::{
+    flush_persistent_cache, git_commercial_head_oid, git_commercial_tree_oid, git_head_oid,
+    git_tree_oid, invalidate_ram_path,
+    makepad_os_git_head_oid, makepad_os_git_tree_oid, makepad_os_overlay_digest,
+    makepad_os_reload_git_mount, overlay_diff_sha256, store_free_bytes,
+};
+pub use mnt::{
+    list_mounts, mount_vfs, unmount_vfs, MountedFsOps, VfsStat, VfsStatVfs, VFS_KIND_DIR,
+    VFS_KIND_OTHER, VFS_KIND_REGULAR, VFS_KIND_SYMLINK,
+};
 pub use net_sock::{register_net_ops, unregister_net_ops, NetSocketOps};
 pub use pthread::{current_domain_fs_cap, set_domain_fs_cap};
 pub use unwind::register_host_symbol;
@@ -58,9 +97,10 @@ pub(crate) const ENOMEM: i32 = 12;
 pub(crate) const EACCES: i32 = 13;
 pub(crate) const EFAULT: i32 = 14;
 pub(crate) const EEXIST: i32 = 17;
+pub(crate) const EXDEV: i32 = 18;
+pub(crate) const ENODEV: i32 = 19;
 pub(crate) const ENOTDIR: i32 = 20;
 pub(crate) const EISDIR: i32 = 21;
-pub(crate) const EXDEV: i32 = 18;
 pub(crate) const EINVAL: i32 = 22;
 pub(crate) const EMFILE: i32 = 24;
 pub(crate) const ENOTTY: i32 = 25;
@@ -72,6 +112,7 @@ pub(crate) const ERANGE: i32 = 34;
 pub(crate) const ENAMETOOLONG: i32 = 36;
 pub(crate) const ENOSYS: i32 = 38;
 pub(crate) const ENOTEMPTY: i32 = 39;
+pub(crate) const ELOOP: i32 = 40;
 pub(crate) const ENOTSOCK: i32 = 88;
 pub(crate) const EMSGSIZE: i32 = 90;
 pub(crate) const ENOPROTOOPT: i32 = 92;
@@ -94,6 +135,10 @@ pub(crate) fn pal() -> &'static KernelPalTable {
     unsafe { &*PAL.load(Ordering::Relaxed) }
 }
 
+pub(crate) fn installed_page_size() -> usize {
+    unsafe { PAL.load(Ordering::Acquire).as_ref() }.map_or(0, |p| p.page_size as usize)
+}
+
 /// A value several threads reach that the code around it keeps consistent itself.
 pub(crate) struct Racy<T>(pub UnsafeCell<T>);
 
@@ -105,62 +150,6 @@ impl<T> Racy<T> {
     }
     pub fn get(&self) -> *mut T {
         self.0.get()
-    }
-}
-
-/// A short lock for this library's own tables. Whoever holds one is never interrupted by a
-/// signal handler (`pthread::hold_signals`): a handler that calls back into the library finds
-/// every lock free. Nothing sleeps or calls out to the image's code while holding one.
-pub(crate) struct Lock<T> {
-    held: AtomicBool,
-    value: UnsafeCell<T>,
-}
-
-unsafe impl<T: Send> Sync for Lock<T> {}
-unsafe impl<T: Send> Send for Lock<T> {}
-
-pub(crate) struct Guard<'a, T> {
-    lock: &'a Lock<T>,
-}
-
-impl<T> Lock<T> {
-    pub const fn new(value: T) -> Self {
-        Self { held: AtomicBool::new(false), value: UnsafeCell::new(value) }
-    }
-
-    pub fn lock(&self) -> Guard<'_, T> {
-        pthread::hold_signals();
-        let mut spins = 0u32;
-        while self.held.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            core::hint::spin_loop();
-            spins += 1;
-            if spins >= 64 {
-                // The holder may be a thread this core took the processor from.
-                (pal().thread_yield)();
-                spins = 0;
-            }
-        }
-        Guard { lock: self }
-    }
-}
-
-impl<T> Deref for Guard<'_, T> {
-    type Target = T;
-    fn deref(&self) -> &T {
-        unsafe { &*self.lock.value.get() }
-    }
-}
-
-impl<T> DerefMut for Guard<'_, T> {
-    fn deref_mut(&mut self) -> &mut T {
-        unsafe { &mut *self.lock.value.get() }
-    }
-}
-
-impl<T> Drop for Guard<'_, T> {
-    fn drop(&mut self) {
-        self.lock.held.store(false, Ordering::Release);
-        pthread::release_signals();
     }
 }
 
@@ -300,6 +289,16 @@ static ENV: Lock<Env> = Lock::new(Env { vars: Vec::new() });
 #[no_mangle]
 pub static mut environ: *mut *mut c_char = core::ptr::null_mut();
 
+pub(crate) fn env_tz() -> Option<makepad_os_core::wall_clock::PosixTz> {
+    let env = ENV.lock();
+    unsafe {
+        let entry = env.vars[env.find(b"TZ")?];
+        let spec = &cstr(entry)[3..];
+        if spec.is_empty() { Some(makepad_os_core::wall_clock::PosixTz::UTC) }
+        else { makepad_os_core::wall_clock::PosixTz::parse(spec) }
+    }
+}
+
 /// What the image starts with: a home at the root, a temp folder in RAM, and the word to the
 /// compiler that code it emits stays within SSE: the kernel saves the FXSAVE state only.
 const INITIAL_ENV: [&[u8]; 6] = [b"HOME=/", b"PATH=/", b"TMPDIR=/tmp", b"USER=makepad", b"RELAX_NO_AVX=1", b"RELAX_NO_AVX512=1"];
@@ -333,6 +332,7 @@ impl Env {
             }
         }
         self.publish();
+        if name == b"TZ" { crate::time_tz::invalidate(); }
     }
 
     unsafe fn set(&mut self, name: &[u8], value: &[u8]) -> bool {
@@ -388,6 +388,7 @@ pub unsafe extern "C" fn unsetenv(name: *const c_char) -> c_int {
         env.vars.remove(i);
     }
     env.publish();
+    if name == b"TZ" { crate::time_tz::invalidate(); }
     0
 }
 
@@ -403,6 +404,7 @@ pub unsafe extern "C" fn putenv(entry: *mut c_char) -> c_int {
                 env.vars.remove(i);
             }
             env.publish();
+            if text == b"TZ" { crate::time_tz::invalidate(); }
         }
     }
     0
@@ -438,7 +440,8 @@ pub extern "C" fn c_exit(code: c_int) -> ! {
 
 #[no_mangle]
 pub extern "C" fn _exit(code: c_int) -> ! {
-    (pal().kernel_exit)(code)
+    let lock_result = crate::vault_fs::lock_for_exit();
+    (pal().kernel_exit)(if lock_result < 0 && code == 0 { 1 } else { code })
 }
 
 #[no_mangle]
@@ -462,7 +465,7 @@ pub unsafe fn init(table: *const KernelPalTable) {
     if (*table).version != KERNEL_PAL_VERSION {
         // A kernel of another build: the entries both versions have keep their places, so it
         // can be told and asked to end the image; none of the others is called.
-        let line = b"[shim] the kernel's table is not version 4: makepad-jit and the kernel are of different builds\n";
+        let line = b"[shim] makepad-jit requires kernel PAL v14\n";
         ((*table).console_write)(line.as_ptr(), line.len());
         ((*table).kernel_exit)(1);
     }
@@ -504,4 +507,5 @@ pub fn stdout_total() -> u64 {
 /// how many.
 pub fn stdout_tail(since: u64, out: &mut [u8]) -> usize {
     fs_store::stdout_tail(since, out)
+}
 }

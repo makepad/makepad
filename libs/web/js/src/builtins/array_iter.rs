@@ -1,7 +1,10 @@
 //! The callback and copy methods of `Array.prototype`: the iteration
 //! family, `reduce`, the change-by-copy methods and `flat`/`flatMap`.
 
-use super::array::{actual_index, append, callback, has_index, new_rooted_array, sort, this_object, Out};
+use super::array::{
+    actual_index, append, callback, delete_index, has_index, new_rooted_array, set_index, sort, this_object, Out,
+};
+use super::array_fast::{dense_elem_if_present, fast_to_reversed, fast_with_value};
 use super::{arg, relative_index};
 use crate::error::JsResult;
 use crate::value::{JsValue, ObjId};
@@ -56,16 +59,21 @@ fn each(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue], mode: Each, den
     for offset in 0..len {
         let i = if backwards { len - 1 - offset } else { offset };
         cx.vm.tick()?;
-        if !visits_holes && !has_index(cx, o, i)? {
-            if let (Each::Map, Some(out)) = (mode, out.as_mut()) {
-                out.push(cx, JsValue::HOLE)?;
+        let v = if let Some(v) = dense_elem_if_present(cx.vm, o, i) {
+            v
+        } else {
+            if !visits_holes && !has_index(cx, o, i)? {
+                if let (Each::Map, Some(out)) = (mode, out.as_mut()) {
+                    out.push(cx, JsValue::HOLE)?;
+                }
+                continue;
             }
-            continue;
-        }
-        let v = cx.get_index(obj, i)?;
+            cx.get_index(obj, i)?
+        };
         let mark = cx.vm.temp_roots.len();
         cx.root(v);
-        let r = cx.call(f, this_arg, &[v, JsValue::number(i as f64), obj])?;
+        let idx_val = if i <= i32::MAX as usize { JsValue::from_i32(i as i32) } else { JsValue::number(i as f64) };
+        let r = cx.call(f, this_arg, &[v, idx_val, obj])?;
         cx.vm.temp_roots.truncate(mark);
         let truthy = cx.vm.truthy(r);
         match (mode, out.as_mut()) {
@@ -126,8 +134,14 @@ fn fold(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue], from_right: boo
         loop {
             cx.vm.tick()?;
             match order.next() {
-                Some(i) if dense || has_index(cx, o, i)? => break cx.get_index(obj, i)?,
-                Some(_) => {}
+                Some(i) => {
+                    if let Some(v) = dense_elem_if_present(cx.vm, o, i) {
+                        break v;
+                    }
+                    if dense || has_index(cx, o, i)? {
+                        break cx.get_index(obj, i)?;
+                    }
+                }
                 None => return Err(cx.vm.type_error("Reduce of empty array with no initial value")),
             }
         }
@@ -137,11 +151,16 @@ fn fold(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue], from_right: boo
         cx.vm.tick()?;
         cx.vm.temp_roots.truncate(mark);
         cx.root(acc);
-        if !dense && !has_index(cx, o, i)? {
-            continue;
-        }
-        let v = cx.get_index(obj, i)?;
-        acc = cx.call(f, JsValue::UNDEFINED, &[acc, v, JsValue::number(i as f64), obj])?;
+        let v = if let Some(v) = dense_elem_if_present(cx.vm, o, i) {
+            v
+        } else {
+            if !dense && !has_index(cx, o, i)? {
+                continue;
+            }
+            cx.get_index(obj, i)?
+        };
+        let idx_val = if i <= i32::MAX as usize { JsValue::from_i32(i as i32) } else { JsValue::number(i as f64) };
+        acc = cx.call(f, JsValue::UNDEFINED, &[acc, v, idx_val, obj])?;
     }
     Ok(acc)
 }
@@ -186,10 +205,13 @@ fn copy_elements(cx: &mut JsContext<'_>, source: JsValue, range: impl Iterator<I
 }
 
 pub(super) fn to_reversed(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let (_,obj) = this_object(cx,this)?;
-    let len = copy_length(cx,obj,0)?;
+    let (o, obj) = this_object(cx, this)?;
+    let len = copy_length(cx, obj, 0)?;
+    if let Some(fast) = fast_to_reversed(cx, o, len)? {
+        return Ok(fast);
+    }
     let arr = new_rooted_array(cx);
-    copy_elements(cx,obj,(0..len).rev(),arr)?;
+    copy_elements(cx, obj, (0..len).rev(), arr)?;
     Ok(JsValue::from_obj(arr))
 }
 
@@ -204,14 +226,17 @@ pub(super) fn to_sorted(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue])
 }
 
 pub(super) fn with_value(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let (_,obj) = this_object(cx,this)?;
+    let (o, obj) = this_object(cx, this)?;
     let len = cx.length_of(obj)?;
-    check_copy_length(cx,len)?;
-    let Some(i) = actual_index(cx,arg(args,0),len)? else {return Err(cx.vm.range_error("Array index out of range"));};
+    check_copy_length(cx, len)?;
+    let Some(i) = actual_index(cx, arg(args, 0), len)? else { return Err(cx.vm.range_error("Array index out of range")); };
+    if let Some(fast) = fast_with_value(cx, o, len, i, arg(args, 1))? {
+        return Ok(fast);
+    }
     let arr = new_rooted_array(cx);
-    copy_elements(cx,obj,0..i,arr)?;
-    append(cx.vm,arr,arg(args,1));
-    copy_elements(cx,obj,i+1..len,arr)?;
+    copy_elements(cx, obj, 0..i, arr)?;
+    append(cx.vm, arr, arg(args, 1));
+    copy_elements(cx, obj, i + 1..len, arr)?;
     Ok(JsValue::from_obj(arr))
 }
 
@@ -273,4 +298,70 @@ pub(super) fn flat_map(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) 
     let len = cx.length_of(obj)?;
     let f = callback(cx,arg(args,0))?;
     flatten(cx,o,obj,len,1,Some((f,arg(args,1))))
+}
+
+/// A stable merge sort whose comparison may throw.
+pub(super) fn merge_sort(
+    cx: &mut JsContext<'_>,
+    items: &mut Vec<JsValue>,
+    less: &mut dyn FnMut(&mut JsContext<'_>, JsValue, JsValue) -> JsResult<bool>,
+) -> JsResult<()> {
+    let n = items.len();
+    let mut buf = items.clone();
+    let mut width = 1;
+    while width < n {
+        let mut start = 0;
+        while start < n {
+            let mid = (start + width).min(n);
+            let end = (start + 2 * width).min(n);
+            let (mut i, mut j, mut k) = (start, mid, start);
+            while i < mid && j < end {
+                cx.vm.tick()?;
+                if less(cx, items[j], items[i])? {
+                    buf[k] = items[j];
+                    j += 1;
+                } else {
+                    buf[k] = items[i];
+                    i += 1;
+                }
+                k += 1;
+            }
+            buf[k..k + mid - i].copy_from_slice(&items[i..mid]);
+            k += mid - i;
+            buf[k..k + end - j].copy_from_slice(&items[j..end]);
+            start = end;
+        }
+        std::mem::swap(items, &mut buf);
+        width *= 2;
+    }
+    Ok(())
+}
+
+pub(super) fn at(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+    let (_, obj) = this_object(cx, this)?;
+    let len = cx.length_of(obj)?;
+    match actual_index(cx, arg(args, 0), len)? {
+        Some(i) => cx.get_index(obj, i),
+        None => Ok(JsValue::UNDEFINED),
+    }
+}
+
+pub(super) fn copy_within(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+    let (o, obj) = this_object(cx, this)?;
+    let len = cx.length_of(obj)?;
+    let target = relative_index(cx, arg(args, 0), len, 0)?;
+    let start = relative_index(cx, arg(args, 1), len, 0)?;
+    let end = relative_index(cx, arg(args, 2), len, len)?;
+    let count = end.saturating_sub(start).min(len - target);
+    for j in 0..count {
+        cx.vm.tick()?;
+        let i = if target > start && target < start + count { count - 1 - j } else { j };
+        if has_index(cx, o, start + i)? {
+            let v = cx.get_index(obj, start + i)?;
+            set_index(cx, obj, target + i, v)?;
+        } else {
+            delete_index(cx, o, target + i)?;
+        }
+    }
+    Ok(obj)
 }

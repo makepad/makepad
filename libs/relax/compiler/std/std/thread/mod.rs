@@ -389,6 +389,7 @@ fn spawn_native<F: FnOnce() -> T + Send, T: Send>(stack_size: usize, start: Box<
 /// The program's closure, under the thread's recovery point: its value goes to the packet.
 fn run_main<F: FnOnce() -> T, T>(p: *mut u8) {
     let start = unsafe { &mut *(p as *mut ThreadStart<F, T>) };
+    set_current(start.thread.clone());
     crate::panic::prepare_payload();
     if let Some(f) = start.main.take() {
         let r = f();
@@ -408,7 +409,6 @@ fn thread_start<F: FnOnce() -> T, T>(arg: *mut u8) {
             unsafe { __relax_domain_name(name.as_ptr() as *const u8); }
         }
     }
-    set_current(start.thread.clone());
     let panicked = sys::rt::catch_panic(run_main::<F, T>, &mut *start as *mut ThreadStart<F, T> as *mut u8, false);
     if panicked {
         let payload: Box<dyn Any + Send> = crate::panic::take_payload();

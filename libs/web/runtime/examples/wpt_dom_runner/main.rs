@@ -39,7 +39,13 @@ fn html(path: &str, source: &str) -> String {
     if !path.ends_with(".js") {
         return source.to_owned();
     }
-    let mut html = format!("<!doctype html><meta charset=utf-8>{}", script(HARNESS));
+    // Matches WPT's WindowHtmlHandler / AnyHtmlHandler boilerplate: `<div id=log></div>`
+    // opens `<body>` before META scripts and the test script run so `document.body` is live.
+    let mut html = format!(
+        "<!doctype html><meta charset=utf-8>{}{}<div id=log></div>",
+        script(HARNESS),
+        script("/resources/testharnessreport.js"),
+    );
     for url in meta(source, "script") {
         html.push_str(&script(url));
     }
@@ -150,6 +156,8 @@ impl NetTransport for Fixtures {
             "svg" => "image/svg+xml",
             "png" => "image/png",
             "jpg" => "image/jpeg",
+            "gif" => "image/gif",
+            "bmp" => "image/bmp",
             "txt" => "text/plain",
             _ => "application/octet-stream",
         };

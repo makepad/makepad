@@ -203,3 +203,38 @@ fn nonnull_pointers() {
     // optimized rustc's result
     assert_eq!(h, 0xc4bb_dfeb_6da3_37a3);
 }
+
+#[repr(C)]
+struct Fields { prefix: u32, field: [u32; 4] }
+
+#[inline(never)]
+fn chunk_heads(block: &[u8]) -> u32 {
+    let mut sum = 0;
+    for chunk in block.chunks_exact(4) { sum += chunk[0] as u32; }
+    sum
+}
+
+#[inline(never)]
+fn increment_field(s: &mut Fields) {
+    for word in (&mut s.field).iter_mut() { *word = word.wrapping_add(1); }
+}
+
+#[inline(never)]
+fn raw_field_nonzero(s: &Fields) -> bool {
+    // The fold already knows the base is non-null. Only the kind of projection
+    // distinguishes this from the safe field reference in increment_field.
+    let p = s as *const Fields;
+    unsafe { (&raw const (*p).field as usize) != 0 }
+}
+
+#[test]
+fn chunks_and_field_projections() {
+    let mut s = Fields { prefix: 77, field: [0, 1, 4, u32::MAX] };
+    let bytes = [2, 0, 0, 0, 5, 0, 0, 0, 8];
+    for n in 0..=bytes.len() {
+        assert_eq!(chunk_heads(&bytes[..n]), [0, 2, 7][n / 4]);
+    }
+    increment_field(&mut s);
+    assert_eq!((s.prefix, s.field), (77, [1, 2, 5, 0]));
+    assert!(raw_field_nonzero(&s));
+}

@@ -5,24 +5,38 @@
 //! - `__mkp_dho900_capture`: arms SCU, performs XDMA C2H DMA scatter-gather readout, unpacks CH1..CH4
 //! - `__mkp_dho900_panel_read`: non-blocking read of raw bytes from Front-Panel MCU UART0
 //! - `__mkp_dho900_panel_write`: write raw bytes (LEDs / power-cancel / UI-loaded) to UART0
+//!
+//! `dso-acquisition` owns the XDMA engine and the FPGA (`ACQ_BRIDGE`) for its whole capture,
+//! up to 150 ms. `app-main` never takes that lock: `configure` publishes the settings to a
+//! wait-free mailbox (`PENDING_CFG`), and the acquisition thread applies them before its next
+//! capture.
+
+#[path = "dho900_cfg_mailbox.rs"]
+mod cfg_mailbox;
 
 use crate::hal_mali::{PalClock, PalMmio};
+use cfg_mailbox::{AcqConfig, PendingAcqConfig};
 use dho900_fpga::acq_tpu_wpu::{
     self as acq, CaptureConfig, CaptureError, FrameError, FrameSource, Levels, Timebase, Trigger,
     HEADER_WORDS,
 };
-use dho900_fpga::adc_spu::reg::{
-    ADC_CTRL, DDR_STATUS, FRAME_CTRL, SCU_CTRL, SCU_MODE, SPU_CTRL,
+use dho900_fpga::adc_spu::{
+    self,
+    reg::{
+        ADC_CTRL, ADC_GAIN, CORE_ALIGN, DDR_STATUS, FRAME_CTRL, SCU_CTRL, SCU_MODE, SPU_CTRL,
+    },
+    AdcRegs,
 };
 use dho900_fpga::bus::{Fpga, MmioFpga};
 use dho900_fpga::fpga_boot::{REG_VERSION, VERSION_MAIN};
 use dho900_input::uart::{Dw8250, UART0_BASE};
 use dho900_input::UartBus;
 use makepad_os_core::abi::{KernelPalTable, PciDeviceDesc, DMA_FLAG_BELOW_4G};
-use makepad_os_core::drv::DmaMem;
+use makepad_os_core::drv::{Clock, DmaMem};
 use makepad_os_std_shim as shim;
 use rk3399_pcie_xdma::pcie_rc::{XDMA_DEVICE, XDMA_VENDOR};
 use rk3399_pcie_xdma::xdma::{Bar1Bus, Completion, DmaRing, Xdma};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::Mutex;
 
 const EINVAL: i32 = 22;
@@ -156,18 +170,39 @@ struct AcqBridge {
     ch_mask: u8,
     points: u32,
     auto_trig: bool,
+    timebase_ps: u64,
     captures: i64,
+    /// The `PENDING_CFG` generation on the hardware.
+    applied_gen: u32,
 }
 
+/// Held by `dso-acquisition` across a capture; `app-main` never takes it.
 static ACQ_BRIDGE: Mutex<Option<AcqBridge>> = Mutex::new(None);
+/// The bridge is up: `configure` publishes instead of answering `ENODEV`.
+static ACQ_READY: AtomicBool = AtomicBool::new(false);
+static ACQ_PAL: AtomicPtr<KernelPalTable> = AtomicPtr::new(core::ptr::null_mut());
+/// The newest settings `configure` published, for the next capture.
+static PENDING_CFG: PendingAcqConfig = PendingAcqConfig::new();
 static PANEL_UART: Mutex<Option<Dw8250<PalMmio>>> = Mutex::new(None);
 
-/// Probe Xilinx XDMA (`10ee:7022`) BAR0/BAR1, initialize the Zynq FPGA acquisition bridge and
-/// Front-Panel MCU UART0, and register all four `__mkp_dho900_*` C-ABI symbols with `std_shim`.
+/// Confirmation word for the stock-boot request across the JIT C ABI.
+pub const DHO900_REBOOT_STOCK_MAGIC: u64 = 0x5249_474F_4C5F_5354;
+
+#[no_mangle]
+pub extern "C" fn __mkp_dho900_reboot_to_stock(confirm_magic: u64) -> i32 {
+    if confirm_magic != DHO900_REBOOT_STOCK_MAGIC { return -EINVAL; }
+    // SAFETY: init publishes a static kernel PAL with Release ordering.
+    let Some(pal) = (unsafe { ACQ_PAL.load(Ordering::Acquire).as_ref() }) else { return -ENODEV };
+    if pal.version < 11 { return -38; }
+    (pal.reboot_mode)(makepad_os_core::abi::REBOOT_STOCK_ANDROID)
+}
+
+/// Register the host symbols, initialize the front panel and probe the FPGA acquisition bridge.
 pub fn init(pal: &'static KernelPalTable) {
-    // Always register the 4 host symbols so JITted code links cleanly even if PCIe is absent.
+    // Always register the host symbols so JITted code links cleanly even if PCIe is absent.
     for (name, addr) in [
         ("__mkp_dho900_configure", __mkp_dho900_configure as *const () as usize),
+        ("__mkp_dho900_reboot_to_stock", __mkp_dho900_reboot_to_stock as *const () as usize),
         ("__mkp_dho900_capture", __mkp_dho900_capture as *const () as usize),
         ("__mkp_dho900_panel_read", __mkp_dho900_panel_read as *const () as usize),
         ("__mkp_dho900_panel_write", __mkp_dho900_panel_write as *const () as usize),
@@ -185,6 +220,8 @@ pub fn init(pal: &'static KernelPalTable) {
             *guard = Some(Dw8250::new(PalMmio::from_pa(UART0_BASE)));
         }
     }
+
+    ACQ_PAL.store(pal as *const KernelPalTable as *mut KernelPalTable, Ordering::Release);
 
     // Probe PCIe bus for Xilinx XDMA (`10ee:7022`) via `KernelPalTable`.
     let mut acq_guard = ACQ_BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
@@ -232,11 +269,8 @@ pub fn init(pal: &'static KernelPalTable) {
     let bar1 = Bar1Bus::new(PalMmio::from_va(bar1_va));
     let ver = bar1.rd(REG_VERSION);
     let ddr_st = bar1.rd(DDR_STATUS);
-    let spu_c = bar1.rd(SPU_CTRL);
-    let frm_c = bar1.rd(FRAME_CTRL);
     let adc_c = bar1.rd(ADC_CTRL);
-    let scu_c = bar1.rd(SCU_CTRL);
-    let scu_m = bar1.rd(SCU_MODE);
+    let core_align_live = bar1.rd(CORE_ALIGN);
 
     if ver != VERSION_MAIN || (ddr_st & (1 << 29)) == 0 {
         println!("[dho900-bridge] FPGA not in MAIN/DDR-ready state (ver={ver:#x}, ddr={ddr_st:#x})");
@@ -257,16 +291,45 @@ pub fn init(pal: &'static KernelPalTable) {
     };
 
     let mut fpga = Fpga::new(MmioFpga(Bar1Bus::new(PalMmio::from_va(bar1_va))));
-    // Seed write-only register shadows from live FPGA registers to preserve boot calibration.
-    fpga.sh.set(SPU_CTRL, spu_c);
-    fpga.sh.set(FRAME_CTRL, frm_c | 0x2000_0000);
-    fpga.sh.set(ADC_CTRL, adc_c);
-    fpga.sh.set(SCU_CTRL, scu_c);
-    let scu_mode_init = (scu_m & !((1 << 26) | (1 << 24))) | (1 << 23);
-    fpga.sh.set(SCU_MODE, scu_mode_init);
-    fpga.wr(SCU_MODE, scu_mode_init);
-
     let clock = PalClock::new(pal);
+
+    // SPU_CTRL (0x1000) and FRAME_CTRL (0x1010) are write-only on Zynq silicon (reads return
+    // stale BAR1 bus data from DDR_STATUS); seed them and ADC_GAIN/SCU registers to their clean
+    // post-cold-boot idle values so RMW calls never re-assert SPU_ADC_SYNC or leave segmented /
+    // high-MEMSEL state behind from a prior OS boot.
+    fpga.sh.set(SPU_CTRL, 0);
+    fpga.wr(SPU_CTRL, 0);
+    fpga.sh.set(FRAME_CTRL, 0x2000_0000);
+    fpga.wr(FRAME_CTRL, 0x2000_0000);
+    let adc_ctrl_init = (adc_c & 0xff0f_ffff) | (0xf << 20) | 1;
+    fpga.sh.set(ADC_CTRL, adc_ctrl_init);
+    fpga.wr(ADC_CTRL, adc_ctrl_init);
+    fpga.sh.set(ADC_GAIN, 0x5555_5555);
+    fpga.wr(ADC_GAIN, 0x5555_5555);
+    fpga.sh.set(CORE_ALIGN, core_align_live);
+    fpga.sh.set(SCU_CTRL, 0);
+    fpga.wr(SCU_CTRL, 0);
+    fpga.sh.set(SCU_MODE, 1 << 23);
+    fpga.wr(SCU_MODE, 1 << 23);
+    fpga.sh.set(acq::scu::REC, 0);
+    fpga.wr(acq::scu::REC, 0);
+    fpga.wr(acq::scu::SCAN, 0);
+    for lane in 0..4 {
+        fpga.wr(acq::wpu::GAIN[lane], 1024);
+        fpga.wr(acq::wpu::OFFSET[lane], 0);
+    }
+
+    // Align ADC core preambles once so 4-channel pairs always unpack in [CH1, CH2, CH3, CH4]
+    // order across reboots/kexecs, preserving the boot sync-delay in ADC reg 0x06 and restoring
+    // ADC_CTRL bit range afterwards (matching `adc_spu::cold_boot` steps 16 & 18).
+    let mut adc = AdcRegs::new();
+    adc.r[0x06] = adc_spu::adc_read(&mut fpga, &clock, 0x06);
+    let pre0 = adc_spu::core_alignment(&mut fpga, &clock, &mut adc);
+    fpga.rmw(ADC_CTRL, |s| (s & 0xff0f_ffff) | (0xf << 20) | 1);
+    clock.wait(1_000_000);
+
+    acq::stop(&mut fpga, &clock);
+    acq::set_segment(&mut fpga, 0, 1000);
     acq::set_timebase(
         &mut fpga,
         &clock,
@@ -282,7 +345,8 @@ pub fn init(pal: &'static KernelPalTable) {
 
     let (h2c, c2h) = xdma.channels();
     println!(
-        "[dho900-bridge] LIVE XDMA (h2c={h2c}, c2h={c2h}) + Zynq FPGA ver={ver:#x} ddr={ddr_st:#x}"
+        "[dho900-bridge] LIVE XDMA (h2c={h2c}, c2h={c2h}) + Zynq FPGA ver={ver:#x} ddr={ddr_st:#x} align={:#x} pre0={pre0:#x}",
+        fpga.rd(CORE_ALIGN)
     );
     *acq_guard = Some(AcqBridge {
         pal,
@@ -293,8 +357,11 @@ pub fn init(pal: &'static KernelPalTable) {
         ch_mask: 0x1,
         points: 1000,
         auto_trig: true,
+        timebase_ps: 100_000_000,
         captures: 0,
+        applied_gen: 0,
     });
+    ACQ_READY.store(true, Ordering::Release);
 }
 
 /// Configure FPGA/ADC acquisition parameters. Returns `0` on success or negative errno.
@@ -309,14 +376,14 @@ pub extern "C" fn __mkp_dho900_configure(
     trig_level_v: f64,
     auto_trig: u8,
 ) -> i32 {
-    let mut guard = ACQ_BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(eng) = guard.as_mut() else {
+    if !ACQ_READY.load(Ordering::Acquire) {
         return -ENODEV;
-    };
+    }
 
     let mask = if ch_mask & 0x0f == 0 { 0x01 } else { ch_mask & 0x0f };
+    let ratio = acq::ratio_for_mask(mask);
     let depth = points.clamp(64, 1_000_000);
-    let rate = rate_hz.max(1_000);
+    let rate = rate_hz.clamp(1_000, acq::max_rate_hz(ratio));
     let vpd = if volts_per_div.is_finite() && volts_per_div > 0.0 {
         volts_per_div
     } else {
@@ -329,33 +396,60 @@ pub extern "C" fn __mkp_dho900_configure(
     } else {
         0
     };
-    let auto_on = auto_trig != 0;
+    let timebase_ps = (u128::from(depth) * 1_000_000_000_000u128 / (u128::from(rate) * 10))
+        .clamp(1_000, 100_000_000_000_000) as u64;
 
+    // Wait-free, even while `dso-acquisition` is inside a capture: the next capture applies it.
+    PENDING_CFG.publish(AcqConfig {
+        ch_mask: mask,
+        rate_hz: rate,
+        points: depth,
+        scale_nv,
+        trig_ch: trig_source,
+        trig_rising: trig_rising != 0,
+        level_nv,
+        auto_trig: auto_trig != 0,
+        timebase_ps,
+    });
+    // SAFETY: `ACQ_PAL` is null or the kernel's table, which lives as long as the kernel.
+    if let Some(pal) = unsafe { ACQ_PAL.load(Ordering::Acquire).as_ref() } {
+        (pal.futex_wake)(PENDING_CFG.dirty_gen_ptr(), 1);
+    }
+    0
+}
+
+/// Puts the newest published settings on the hardware, unless they are there already. Runs on
+/// `dso-acquisition`, between captures.
+fn apply_pending_config(eng: &mut AcqBridge) {
+    let Some((generation, cfg)) = PENDING_CFG.snapshot_if_dirty(eng.applied_gen) else {
+        return;
+    };
     let clock = PalClock::new(eng.pal);
+    acq::stop(&mut eng.fpga, &clock);
+    acq::set_segment(&mut eng.fpga, 0, cfg.points);
     acq::set_timebase(
         &mut eng.fpga,
         &clock,
-        &Timebase { ch_mask: mask, rate_hz: rate, depth, post_points: depth / 2, k: 1 },
+        &Timebase { ch_mask: cfg.ch_mask, rate_hz: cfg.rate_hz, depth: cfg.points, post_points: cfg.points / 2, k: 1 },
     );
     let unity = acq::wpu_gain(1.0, None);
     for ch in 0..4 {
-        if mask & (1 << ch) != 0 {
-            acq::set_channel_gain(&mut eng.fpga, mask, ch, &unity);
+        if cfg.ch_mask & (1 << ch) != 0 {
+            acq::set_channel_gain(&mut eng.fpga, cfg.ch_mask, ch, &unity);
         }
     }
     acq::set_trigger(
         &mut eng.fpga,
-        &Trigger::Edge { ch: trig_source, rising: trig_rising != 0, level_nv },
-        &Levels::new(scale_nv),
+        &Trigger::Edge { ch: cfg.trig_ch, rising: cfg.trig_rising, level_nv: cfg.level_nv },
+        &Levels::new(cfg.scale_nv),
     );
-    let timebase_ps = (u128::from(depth) * 1_000_000_000_000u128 / (u128::from(rate) * 10))
-        .clamp(1_000, 100_000_000_000_000) as u64;
-    acq::set_auto(&mut eng.fpga, auto_on, timebase_ps, 0);
+    acq::set_auto(&mut eng.fpga, cfg.auto_trig, cfg.timebase_ps, 0);
 
-    eng.ch_mask = mask;
-    eng.points = depth;
-    eng.auto_trig = auto_on;
-    0
+    eng.ch_mask = cfg.ch_mask;
+    eng.points = cfg.points;
+    eng.auto_trig = cfg.auto_trig;
+    eng.timebase_ps = cfg.timebase_ps;
+    eng.applied_gen = generation;
 }
 
 /// Capture one live acquisition frame via XDMA C2H and unpack per-channel `u16` samples into
@@ -377,6 +471,7 @@ pub extern "C" fn __mkp_dho900_capture(
     let Some(eng) = guard.as_mut() else {
         return -i64::from(ENODEV);
     };
+    apply_pending_config(eng);
 
     let eff_mask = if ch_mask & 0x0f != 0 { ch_mask & 0x0f } else { eng.ch_mask };
     let pts = eng.points.min(cap_per_ch.saturating_add(HEADER_WORDS as u32)).max(64);
@@ -395,7 +490,7 @@ pub extern "C" fn __mkp_dho900_capture(
         first: 0,
         points: pts,
         timeout_ns: 120_000_000,
-        force_after_ns: eng.auto_trig.then_some(30_000_000),
+        force_after_ns: eng.auto_trig.then(|| acq::adaptive_force_after_ns(eng.timebase_ps)),
     };
     let mut src = XdmaFrameSource {
         xdma: &mut eng.xdma,
@@ -406,6 +501,7 @@ pub extern "C" fn __mkp_dho900_capture(
 
     match acq::capture(&mut eng.fpga, &clock, &mut src, &cfg) {
         Ok(cap) => {
+            crate::perf_telemetry::note_acq_frame((eng.pal.monotonic_ns)(), cap.forced);
             eng.captures = eng.captures.saturating_add(1).max(1);
             let unpacked = acq::unpack(&cap.frame, eff_mask, HEADER_WORDS);
             let cap_usize = cap_per_ch as usize;
@@ -430,7 +526,13 @@ pub extern "C" fn __mkp_dho900_capture(
             }
             eng.captures
         }
-        Err(CaptureError::NoTrigger) => 0,
+        Err(CaptureError::NoTrigger) => {
+            // Settings published during the wait are on the hardware before the next arm.
+            if PENDING_CFG.dirty_gen() != eng.applied_gen {
+                apply_pending_config(eng);
+            }
+            0
+        }
         Err(CaptureError::Frame) => -i64::from(EIO),
     }
 }

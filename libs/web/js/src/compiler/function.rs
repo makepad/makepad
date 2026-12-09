@@ -2,6 +2,16 @@
 
 use super::*;
 
+fn declared_function_stmt(ast: &Ast, mut s: StmtId) -> Option<(StmtId, FuncNodeId)> {
+    loop {
+        match ast.stmt(s) {
+            Stmt::Labeled(_, body) => s = *body,
+            Stmt::FuncDecl(f) => return Some((s, *f)),
+            _ => return None,
+        }
+    }
+}
+
 /// Annex B.3.3: the plain function declarations nested in blocks of `stmts`
 /// (a function or script body) that also get a function-scoped `var`. One
 /// qualifies when a `var` of its name would hoist without an early error:
@@ -19,10 +29,10 @@ fn collect_annex_b_functions(ast: &Ast, stmts: &[StmtId], enclosing: &mut Vec<At
             }
         }
         for &s in stmts {
-            if let Stmt::FuncDecl(f) = ast.stmt(s) {
-                let node = ast.func(*f);
+            if let Some((fn_stmt, f)) = declared_function_stmt(ast, s) {
+                let node = ast.func(f);
                 if let Some(name) = node.name.filter(|n| !node.is_async && !node.is_generator && !enclosing.contains(n)) {
-                    out.push((s, name));
+                    out.push((fn_stmt, name));
                 }
             }
         }
@@ -48,10 +58,16 @@ fn collect_annex_b_stmt(ast: &Ast, s: StmtId, enclosing: &mut Vec<Atom>, out: &m
     };
     match ast.stmt(s) {
         Stmt::Block(list) => collect_annex_b_functions(ast, list, enclosing, true, out),
-        Stmt::If(_, then, other) => {
-            collect_annex_b_stmt(ast, *then, enclosing, out);
-            if let Some(o) = other {
-                collect_annex_b_stmt(ast, *o, enclosing, out);
+        Stmt::If(..) => {
+            let mut cur = s;
+            while let Stmt::If(_, then, other) = *ast.stmt(cur) {
+                collect_annex_b_stmt(ast, then, enclosing, out);
+                let Some(next) = other else { break };
+                cur = next;
+                if !matches!(ast.stmt(cur), Stmt::If(..)) {
+                    collect_annex_b_stmt(ast, cur, enclosing, out);
+                    break;
+                }
             }
         }
         Stmt::While(_, body) | Stmt::DoWhile(body, _) | Stmt::Labeled(_, body) | Stmt::With(_, body) => {
@@ -96,8 +112,13 @@ impl Compiler<'_> {
     /// Compiles one function node. `self_binding` gives a named function
     /// expression its own name, in a scope around its parameters and body.
     pub(super) fn function(&mut self, id: FuncNodeId, name_hint: Option<Atom>, self_binding: bool) -> CResult<FuncId> {
+        if self.lazy_root.is_some() && self.fns.len() == 1 {
+            // A child of a deferred compile keeps the id it already has.
+            return self.replay_kid(id);
+        }
         let ast = self.ast;
         let node = ast.func(id);
+        let dynamic_outer = self.chain.has_dynamic_envs();
         let is_script = node.kind == FuncKind::Script;
         let is_module = node.kind == FuncKind::Module;
         let in_function = match node.kind {
@@ -117,6 +138,10 @@ impl Compiler<'_> {
             FuncKind::Script => matches!(self.mode, CompileMode::DirectEval(site) if site.class_initializer),
             _ => node.class_initializer,
         };
+        let (in_function, allow_super_call, class_initializer) = match &self.lazy_root {
+            Some(root) if self.fns.is_empty() => root.context(),
+            _ => (in_function, allow_super_call, class_initializer),
+        };
         let simple = node.params.iter().all(|p| p.name().is_some());
         let has_nfe_scope = self_binding && node.name.is_some();
         self.fns.push(FnState {
@@ -135,20 +160,30 @@ impl Compiler<'_> {
             is_arrow: node.kind == FuncKind::Arrow,
             this_slot: None,
             ops: Vec::new(),
+            ic_atoms: Vec::new(),
             consts: Vec::new(),
             str_consts: HashMap::new(),
             children: Vec::new(),
             line_table: Vec::new(),
-            callee_names: Vec::new(),
+            callees: Vec::new(),
+            callee_pool: String::new(),
+            callee_source: None,
+            has_source_span: matches!(ast.func_source(id), Some(FnSource::Span { .. })),
             line: 0,
             control: Vec::new(),
             completion: None,
             body_scope_depth: 1 + usize::from(has_nfe_scope) + usize::from(!simple),
             annex_b_fns: HashSet::new(),
+            strict_ranges: Vec::new(),
             using: Vec::new(),
+            dynamic: false,
+            kids: Vec::new(),
         });
         let saved_labels = std::mem::take(&mut self.labels);
         self.chain.push_func();
+        if let Some(root) = self.lazy_root.as_ref().filter(|_| self.fns.len() == 1) {
+            self.chain.seed_upvalues(&root.body.seed, &root.stub.upvalue_descs);
+        }
         if is_script {
             if let CompileMode::DirectEval(site) = self.mode {
                 self.chain.seed_eval(site);
@@ -209,6 +244,7 @@ impl Compiler<'_> {
         }
         if !node.strict && !is_script && (if simple { node.has_direct_eval() } else { node.param_has_direct_eval }) {
             let env_slot = self.temp()?;
+            self.f().dynamic = true;
             self.chain.set_dynamic_env(env_slot, false);
             self.emit(Op::InitEvalEnv(env_slot));
         }
@@ -271,9 +307,22 @@ impl Compiler<'_> {
             let mut top_lex: Vec<Atom> =
                 lexical_decls(ast, &node.body).into_iter().filter(|(_, k)| k.is_lexical()).map(|(n, _)| n).collect();
             collect_annex_b_functions(ast, &node.body, &mut top_lex, false, &mut annex_b);
-            // `arguments` gets no new binding (B.3.3.1); the copy on
-            // evaluation still reaches the function's own `arguments`.
-            annex_b.retain(|(_, name)| !param_names.contains(name) && (*name != Atom::ARGUMENTS || has_arguments));
+            // Annex B §B.3.2.1 + §10.2.11 step 22.f: when `argumentsObjectNeeded`
+            // is true, `"arguments"` is appended to `parameterNames`, so block
+            // `function arguments()` is NOT hoisted to the function's var scope.
+            let top_has_fn_arguments = node.body.iter().any(|&s| {
+                crate::scope::declared_function(ast, s)
+                    .is_some_and(|f| ast.func(f).name == Some(Atom::ARGUMENTS))
+            });
+            let arguments_object_needed = !class_initializer
+                && !is_script
+                && !is_module
+                && node.kind != FuncKind::Arrow
+                && !param_names.contains(&Atom::ARGUMENTS)
+                && (!simple || !top_has_fn_arguments);
+            annex_b.retain(|(_, name)| {
+                !param_names.contains(name) && (*name != Atom::ARGUMENTS || !arguments_object_needed)
+            });
             self.f().annex_b_fns = annex_b.iter().map(|(s, _)| s.0).collect();
         }
         self.f().binding_params = false;
@@ -313,6 +362,7 @@ impl Compiler<'_> {
             }
             if !simple && !node.strict && node.body_has_direct_eval {
                 let slot = self.temp()?;
+                self.f().dynamic = true;
                 self.chain.set_dynamic_env(slot, false);
                 self.emit(Op::InitEvalEnv(slot));
             }
@@ -338,23 +388,81 @@ impl Compiler<'_> {
         if has_nfe_scope {
             self.chain.pop_scope();
         }
+        let seed = self.chain.upvalue_names();
         let (local_count, upvalue_descs) = self.chain.pop_func();
         self.labels = saved_labels;
-        let state = self.fns.pop().expect("function state");
+        let mut state = self.fns.pop().expect("function state");
+        peephole::optimize(&mut state);
         let name = node.name.or(name_hint).unwrap_or(Atom::EMPTY);
-        let name_str = self.heap.alloc_string(self.atoms.to_rc(name));
+        let name_str = match &self.lazy_root {
+            Some(root) if self.fns.is_empty() => root.stub.name_str,
+            _ => self.heap.alloc_string(self.atoms.to_rc(name)),
+        };
+        let dynamic = state.dynamic || !state.eval_sites.is_empty() || !state.dynamic_vars.is_empty();
+        let kids = std::mem::take(&mut state.kids);
+        let lazy_ctx = crate::lazy::LC_SELF_BINDING * u8::from(self_binding)
+            | crate::lazy::LC_IN_FUNCTION * u8::from(in_function)
+            | crate::lazy::LC_ALLOW_SUPER_CALL * u8::from(allow_super_call)
+            | crate::lazy::LC_CLASS_INITIALIZER * u8::from(class_initializer);
         let source = self.fn_source(id);
         let eval_var_env_upvalue = match self.mode {
             CompileMode::DirectEval(site) if is_script => site.own_eval_env_index.unwrap_or(0),
             _ => 0,
         };
-        let code = FunctionBytecode {
-            module_id: self.module_id,
-            is_async: node.is_async,
-            is_generator: node.is_generator,
+        let gc_atoms = collect_gc_atoms(
+            name,
+            &state.ops,
+            &state.ic_atoms,
+            &state.eval_sites,
+            &state.dynamic_vars,
+        );
+        let uses_arguments = (!is_module && node.uses_arguments && node.kind != FuncKind::Arrow)
+            || node.params.iter().any(|p| matches!(p, Pattern::Rest(_)));
+        let is_eval = is_script && matches!(self.mode, CompileMode::DirectEval(_) | CompileMode::IndirectEval(_));
+        let mut flags = 0;
+        for (on, bit) in [
+            (node.is_generator, crate::bytecode::FN_GENERATOR),
+            (node.is_async, crate::bytecode::FN_ASYNC),
+            (node.strict, crate::bytecode::FN_STRICT),
+            (node.kind == FuncKind::Arrow, crate::bytecode::FN_ARROW),
+            (uses_arguments, crate::bytecode::FN_USES_ARGUMENTS),
+            (is_eval, crate::bytecode::FN_EVAL),
+        ] {
+            if on {
+                flags |= bit;
+            }
+        }
+        let rare = RareFuncMeta {
             this_slot: if state.is_derived_ctor { state.this_slot } else { None },
+            template_sites: state.template_sites.into_boxed_slice(),
+            eval_sites: state.eval_sites.into_boxed_slice(),
+            dynamic_vars: state.dynamic_vars.into_boxed_slice(),
+            mapped_params: mapped_params.into_boxed_slice(),
+            strict_ranges: state.strict_ranges.into_boxed_slice(),
+            eval_var_env_upvalue,
+        };
+        let callee_src = state.callee_source.and_then(|i| self.source_ids[i as usize]);
+        let cold = ColdFuncMeta {
+            source,
+            line_table: state.line_table.into_boxed_slice(),
+            callee_spans: state.callees.into_boxed_slice(),
+            callee_src,
+            callee_pool: state.callee_pool.into_boxed_str(),
+            module_id: self.module_id,
+            rare: None,
+            lazy: None,
+        };
+        let code = FunctionBytecode {
+            ops: state.ops.into_boxed_slice(),
+            ic_atoms: state.ic_atoms.into_boxed_slice(),
+            gc_atoms,
+            consts: state.consts.into_boxed_slice(),
+            upvalue_descs: upvalue_descs.into_boxed_slice(),
+            children: state.children.into_boxed_slice(),
+            cold: cold.boxed(rare),
             name,
             name_str,
+            source_name: self.source_name,
             formal_length: node
                 .params
                 .iter()
@@ -362,26 +470,11 @@ impl Compiler<'_> {
                 .count() as u16,
             param_count: node.params.len() as u16,
             local_count,
-            strict: node.strict,
-            is_arrow: node.kind == FuncKind::Arrow,
             kind: node.kind,
-            uses_arguments: (!is_module && node.uses_arguments && node.kind != FuncKind::Arrow)
-                || node.params.iter().any(|p| matches!(p, Pattern::Rest(_))),
-            ops: state.ops,
-            template_sites: state.template_sites,
-            eval_sites: state.eval_sites,
-            dynamic_vars: state.dynamic_vars,
-            consts: state.consts,
-            upvalue_descs,
-            children: state.children,
-            line_table: state.line_table,
-            callee_names: state.callee_names,
-            source_name: self.source_name,
-            source,
-            mapped_params,
-            eval_var_env_upvalue,
+            flags,
         };
-        Ok(self.heap.alloc_func(code))
+        let shape = lazy::Finished { seed, kids, dynamic: dynamic || dynamic_outer, ctx: lazy_ctx };
+        self.finish_function(id, code, shape)
     }
 
     /// Annex B.3.3: evaluating a hoisted block function declaration copies
@@ -390,12 +483,44 @@ impl Compiler<'_> {
         self.load_ident(name)?;
         let depth = self.f().body_scope_depth;
         let hidden = self.chain.hide_from(depth);
-        // A script-level copy is skipped at run time when a global lexical
-        // binding took the name (B.3.3.2).
-        let global = matches!(self.mode, CompileMode::Script) && self.chain.resolve(name) == Resolved::Global;
-        let r = if global {
-            self.emit(Op::StoreAnnexBGlobal(name));
-            Ok(())
+        let strict = self.f().strict;
+        let r = if self.is_script() {
+            match self.mode {
+                // A script-level copy is skipped at run time when a global lexical
+                // binding took the name (B.3.3.2).
+                CompileMode::Script if self.chain.resolve(name) == Resolved::Global => {
+                    self.emit(Op::StoreAnnexBGlobal(name));
+                    Ok(())
+                }
+                CompileMode::DirectEval(site) if !strict => {
+                    // Annex B.3.3.3: write to the nearest VariableEnvironment,
+                    // bypassing any enclosing `with` object environments.
+                    let in_var_env = site
+                        .bindings
+                        .iter()
+                        .any(|b| b.name == name && site.envs[..b.env_depth as usize].iter().all(|e| e.is_with));
+                    if in_var_env {
+                        match self.chain.resolve_static(name) {
+                            Resolved::Upvalue { index, .. } => {
+                                self.emit(Op::SetUpvalue(index));
+                                Ok(())
+                            }
+                            Resolved::Local { slot, .. } => {
+                                self.emit(Op::SetLocal(slot));
+                                Ok(())
+                            }
+                            _ => self.store_ident(name),
+                        }
+                    } else if site.has_own_eval_env {
+                        self.emit(Op::StoreAnnexBEvalVar(name));
+                        Ok(())
+                    } else {
+                        self.emit(Op::SetGlobal(name));
+                        Ok(())
+                    }
+                }
+                _ => self.store_ident(name),
+            }
         } else {
             self.store_ident(name)
         };
@@ -404,4 +529,41 @@ impl Compiler<'_> {
         self.emit(Op::Pop);
         Ok(())
     }
+}
+
+/// Collects and deduplicates all non-predefined, non-index `Atom`s referenced by
+/// a compiled function so GC marks `FunctionBytecode` without scanning `ops`.
+fn collect_gc_atoms(
+    name: Atom,
+    ops: &[Op],
+    ic_atoms: &[Atom],
+    eval_sites: &[crate::bytecode::DirectEvalSite],
+    dynamic_vars: &[crate::bytecode::DynamicVar],
+) -> Box<[Atom]> {
+    let mut atoms = Vec::new();
+    let mut push = |a: Atom| {
+        if a.as_index().is_none() && !crate::atom::AtomTable::is_predefined(a) {
+            atoms.push(a);
+        }
+    };
+    push(name);
+    for op in ops {
+        if let Some(a) = op.atom() {
+            push(a);
+        }
+    }
+    for &a in ic_atoms {
+        push(a);
+    }
+    for site in eval_sites {
+        for b in &site.bindings {
+            push(b.name);
+        }
+    }
+    for var in dynamic_vars {
+        push(var.name);
+    }
+    atoms.sort_unstable_by_key(|a| a.0);
+    atoms.dedup();
+    atoms.into_boxed_slice()
 }

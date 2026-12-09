@@ -3,7 +3,7 @@ use super::{arg, constructor, getter, methods};
 use crate::atom::Atom;
 use crate::error::{ErrorKind, JsException, JsResult};
 use crate::gc::GcTracer;
-use crate::object::{ObjectKind, PropFlags, SlotValue};
+use crate::object::{ObjectKind, PromiseAllElemData, PropFlags, SlotValue};
 use crate::value::{JsValue, ObjId};
 use crate::vm::{JsContext, Vm};
 use std::cell::Cell;
@@ -90,9 +90,8 @@ impl Vm {
     pub(crate) fn helper(&mut self, kind: ObjectKind, length: i32) -> ObjId {
         let o = self.alloc_object(Some(self.realm.function_proto), kind);
         let empty = self.new_string("");
-        let obj = self.heap.obj_mut(o);
-        obj.shape = self.realm.fn_shape;
-        obj.slots = vec![SlotValue::Data(JsValue::from_i32(length)), SlotValue::Data(empty)];
+        let fn_shape = self.realm.fn_shape;
+        self.heap.obj_mut(o).init_inline_2(fn_shape, JsValue::from_i32(length), empty);
         o
     }
     pub(crate) fn resolving_functions(&mut self, promise: ObjId) -> (ObjId, ObjId) {
@@ -309,11 +308,7 @@ fn capability(cx: &mut JsContext, c: JsValue) -> JsResult<Capability> {
         cx.root(JsValue::from_obj(state));
         let executor = cx.vm.alloc_object(
             Some(cx.vm.realm.function_proto),
-            ObjectKind::BoundFn {
-                target: cx.vm.realm.capability_executor,
-                bound_this: JsValue::from_obj(state),
-                bound_args: vec![],
-            },
+            ObjectKind::new_bound_fn(cx.vm.realm.capability_executor, JsValue::from_obj(state), vec![]),
         );
         // A GetCapabilitiesExecutor function: `length` 2 and an empty `name`.
         let flags = PropFlags(PropFlags::CONFIGURABLE);
@@ -424,20 +419,26 @@ fn reject(cx: &mut JsContext, c: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     cx.call(JsValue::from_obj(cap.reject), JsValue::UNDEFINED, &[arg(a, 0)])?;
     Ok(JsValue::from_obj(cap.promise))
 }
-/// `Promise.try(f, ...args)`: a throw rejects, a value resolves.
+/// `Promise.try(f, ...args)` (ECMA-262 §27.2.4.8): calls `f` first; a throw
+/// rejects through a fresh capability of `this`, while a normal completion
+/// goes through `PromiseResolve(this, v)` (avoiding wrapping a same-constructor
+/// promise).
 fn promise_try(cx: &mut JsContext, c: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     if !c.is_object() {
         return Err(cx.vm.type_error("Expected an object"));
     }
-    let cap = capability(cx, c)?;
-    let (settle, v) = match cx.call(arg(a, 0), JsValue::UNDEFINED, a.get(1..).unwrap_or_default()) {
-        Ok(v) => (cap.resolve, v),
-        Err(JsException::Thrown(e)) => (cap.reject, e),
+    let v = match cx.call(arg(a, 0), JsValue::UNDEFINED, a.get(1..).unwrap_or_default()) {
+        Ok(v) => v,
+        Err(JsException::Thrown(e)) => {
+            cx.root(e);
+            let cap = capability(cx, c)?;
+            cx.call(JsValue::from_obj(cap.reject), JsValue::UNDEFINED, &[e])?;
+            return Ok(JsValue::from_obj(cap.promise));
+        }
         Err(e) => return Err(e),
     };
     cx.root(v);
-    cx.call(JsValue::from_obj(settle), JsValue::UNDEFINED, &[v])?;
-    Ok(JsValue::from_obj(cap.promise))
+    resolve(cx, c, &[v])
 }
 fn with_resolvers(cx: &mut JsContext, c: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
     let cap = capability(cx, c)?;
@@ -503,8 +504,10 @@ fn element<const MODE: u8>(cx: &mut JsContext, cap: Capability, state: ObjId, in
         let called = Rc::new(Cell::new(false));
         let n = own(cx.vm, state, Atom::SIZE).as_number().unwrap() + 1.;
         save(cx.vm, state, Atom::SIZE, JsValue::number(n));
-        let mut handler =
-            |mode| cx.vm.helper(ObjectKind::PromiseAllElement { state, index, mode, called: called.clone() }, 1);
+        let mut handler = |mode| {
+            let data = PromiseAllElemData { state, index, mode, called: called.clone() };
+            cx.vm.helper(ObjectKind::PromiseAllElement(Box::new(data)), 1)
+        };
         if MODE == ALL {
             yes = handler(PromiseElemMode::AllFulfill)
         }
@@ -616,11 +619,11 @@ pub(crate) fn invoke_internal(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> 
             cx.root(JsValue::from_obj(thunk));
             return then_method(cx, p, &[JsValue::from_obj(thunk)]);
         }
-        ObjectKind::PromiseAllElement { state, index, mode, called } => {
-            if called.replace(true) {
+        ObjectKind::PromiseAllElement(data) => {
+            if data.called.replace(true) {
                 return Ok(JsValue::UNDEFINED);
             }
-            let (s, i, m) = (*state, *index, *mode);
+            let (s, i, m) = (data.state, data.index, data.mode);
             let list = own(cx.vm, s, Atom::VALUE).as_obj().unwrap();
             let value = if matches!(m, PromiseElemMode::AllSettledFulfill | PromiseElemMode::AllSettledReject) {
                 let ok = m == PromiseElemMode::AllSettledFulfill;

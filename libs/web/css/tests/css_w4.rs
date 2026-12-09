@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use makepad_web_css::{
     parse_stylesheet, PseudoState, SelectorElement, StyleEngine, ViewportCtx,
 };
@@ -139,9 +140,9 @@ fn container_chains_select_the_nearest_eligible_ancestor() {
     let vp = ViewportCtx::default();
     let el = Element::new("p");
     let entries = [
-        ContainerEntry { names: vec!["Outer".into()], kind: ContainerType::Size, size: Some(Size::new(300.0, 200.0)) },
-        ContainerEntry { names: vec!["Rail".into()], kind: ContainerType::InlineSize, size: Some(Size::new(200.0, 400.0)) },
-        ContainerEntry { names: vec!["Rail".into()], kind: ContainerType::Normal, size: Some(Size::ZERO) },
+        ContainerEntry { tree: None, names: vec!["Outer".into()], kind: ContainerType::Size, size: Some(Size::new(300.0, 200.0)) },
+        ContainerEntry { tree: None, names: vec!["Rail".into()], kind: ContainerType::InlineSize, size: Some(Size::new(200.0, 400.0)) },
+        ContainerEntry { tree: None, names: vec!["Rail".into()], kind: ContainerType::Normal, size: Some(Size::ZERO) },
     ];
     let compute = |ancestors| engine.compute_style_scoped_cq(
         el, None, &[], vp, None, ShadowStyleCtx::default(), ContainerScope { ancestors },
@@ -278,30 +279,30 @@ fn registered_properties_supply_initial_and_block_inheritance() {
          div { width: var(--own); border-left-width: var(--bad, 7px); border-left-style: solid }"));
     assert!(engine.registry().get("--bad").is_none(), "a typed rule without an initial value is dropped");
     let root = computed(&engine, "div", None, "--own: 20px; --down: red; --any: x y; --plain: 1");
-    assert_eq!([custom(&root, "--own"), custom(&root, "--down"), custom(&root, "--any")], ["20px", "red", "x y"]);
+    assert_eq!([custom(&root, "--own"), custom(&root, "--down"), custom(&root, "--any")], ["20px", "rgb(255, 0, 0)", "x y"]);
     let child = computed(&engine, "div", Some(&root), "");
     assert_eq!(custom(&child, "--own"), "5px", "a non-inheriting registered property restarts at its initial value");
-    assert_eq!(custom(&child, "--down"), "red", "an inheriting one takes the parent's value");
+    assert_eq!(custom(&child, "--down"), "rgb(255, 0, 0)", "an inheriting one takes the parent's value");
     assert_eq!(custom(&child, "--any"), "", "the universal syntax has no initial value to restart at");
     assert_eq!(custom(&child, "--plain"), "1", "an unregistered property inherits as before");
     assert_eq!(child.box_style.width.resolve(0.0), Some(5.0), "var() reads the initial value, not a fallback");
     assert_eq!(child.box_style.border_width.left, 7.0, "an unregistered name still takes its fallback");
     // Invalid at computed-value time: the declaration is as if `unset` (Properties and Values 1 §2.4).
     let invalid = computed(&engine, "div", Some(&root), "--own: red; --down: 3px");
-    assert_eq!([custom(&invalid, "--own"), custom(&invalid, "--down")], ["5px", "red"]);
+    assert_eq!([custom(&invalid, "--own"), custom(&invalid, "--down")], ["5px", "rgb(255, 0, 0)"]);
     let keywords = computed(&engine, "div", Some(&root), "--own: inherit; --down: initial");
-    assert_eq!([custom(&keywords, "--own"), custom(&keywords, "--down")], ["20px", "teal"]);
+    assert_eq!([custom(&keywords, "--own"), custom(&keywords, "--down")], ["20px", "rgb(0, 128, 128)"]);
     let top = computed(&engine, "div", None, "");
-    assert_eq!([custom(&top, "--own"), custom(&top, "--down")], ["5px", "teal"], "the root starts at the initial values");
+    assert_eq!([custom(&top, "--own"), custom(&top, "--down")], ["5px", "rgb(0, 128, 128)"], "the root starts at the initial values");
     // A `var()` in another custom property reads what the name computes to on this element: the
     // initial value of one that does not inherit, never the parent's (the `--tw-*` pattern).
     let through = computed(&engine, "div", Some(&root), "--a: var(--own); --c: var(--down); width: var(--a)");
-    assert_eq!([custom(&through, "--a"), custom(&through, "--c")], ["5px", "red"]);
+    assert_eq!([custom(&through, "--a"), custom(&through, "--c")], ["5px", "rgb(255, 0, 0)"]);
     assert_eq!(through.box_style.width.resolve(0.0), Some(5.0), "the parent's 20px does not leak through --a");
     let chained = computed(&engine, "div", Some(&root), "--own: inherit; --a: var(--own); --any: initial; --c: var(--any, none)");
     assert_eq!([custom(&chained, "--a"), custom(&chained, "--c")], ["20px", "none"], "`inherit` still reads the parent's value");
     let invalid = computed(&engine, "div", Some(&root), "--own: red; --a: var(--own); --down: initial; --c: var(--down)");
-    assert_eq!([custom(&invalid, "--a"), custom(&invalid, "--c")], ["5px", "teal"], "its readers see the initial value too");
+    assert_eq!([custom(&invalid, "--a"), custom(&invalid, "--c")], ["5px", "rgb(0, 128, 128)"], "its readers see the initial value too");
     // A script registration wins over the rule of the same name and refuses a second one.
     let rule = |initial: &str| makepad_web_css::PropertyRule::new("--own", "<length>", true, Some(&makepad_web_css::tokenize(initial))).unwrap();
     assert_eq!(engine.register_property(rule("9px")), Ok(()));
@@ -423,13 +424,14 @@ fn mask_shorthand_expands_like_background() {
     };
     let all = ["mask-image", "mask-position", "mask-size", "mask-repeat", "mask-origin", "mask-clip", "mask-composite", "mask-mode"];
     assert_eq!(read("mask: url(a.png) 10px 20px / 30px no-repeat content-box intersect luminance, url(b.png) padding-box no-clip", &all),
-        "url(\"a.png\"), url(\"b.png\") | 10px 20px, 0% 0% | 30px, auto | no-repeat, repeat | content-box, padding-box \
+        "url(\"a.png\"), url(\"b.png\") | 10px 20px, 0% 0% | 30px auto, auto | no-repeat, repeat | content-box, padding-box \
          | content-box, no-clip | intersect, add | luminance, match-source", "one box sets origin and clip; `no-clip` only the clip");
     assert_eq!(read("mask-mode: alpha; mask-clip: content-box; mask: none", &all),
         "none | 0% 0% | auto | repeat | border-box | border-box | add | match-source", "the shorthand resets what it leaves out");
     assert_eq!(read("-webkit-mask-image: url(a.png); -webkit-mask-composite: source-in; mask-origin: fill-box",
-        &["mask-image", "mask-composite", "mask-origin"]), "url(\"a.png\") | intersect | content-box");
-    for bad in ["mask: red", "mask: url(a.png) fixed", "mask: url(a.png) exclude", "mask-composite: subtract",
+        &["mask-image", "mask-composite", "mask-origin"]), "url(\"a.png\") | intersect | fill-box");
+    assert_eq!(read("mask-composite: subtract, exclude", &["mask-composite"]), "subtract, exclude");
+    for bad in ["mask: red", "mask: url(a.png) fixed", "mask-composite: source-over",
         "mask: url(a.png) border-box content-box no-clip", "mask-mode: alpha luminance"] {
         assert_eq!(read(&format!("mask-image: url(keep.png); {bad}"), &["mask-image", "mask-composite", "mask-mode"]),
             "url(\"keep.png\") | add | match-source", "{bad} is dropped");

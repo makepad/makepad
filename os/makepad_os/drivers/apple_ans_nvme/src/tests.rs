@@ -311,3 +311,90 @@ fn errors_shutdown_and_release() {
     let dma_after = dev.release();
     assert_eq!(dma_after.live_count(), 0, "every queue, TCB array and buffer was freed");
 }
+
+#[test]
+fn sart_v2_and_v3_preserves_iboot_slots_and_cleans_up() {
+    use crate::sart::{config_reg, paddr_reg, size_reg, AppleSart, SartGen, SART_MAX_ENTRIES};
+    for gen in [SartGen::V2, SartGen::V3] {
+        let mmio = MockMmio::new();
+        // iBoot's carve-outs in slots 0..4.
+        for i in 0..4 {
+            mmio.set(config_reg(i), if gen == SartGen::V3 { 0xFF } else { 0xFF00_0010 });
+            mmio.set(paddr_reg(i), 0x10_0000 + i as u32);
+            mmio.set(size_reg(i), 0x10);
+        }
+        let iboot: Vec<u32> = (0..4).flat_map(|i| [config_reg(i), paddr_reg(i), size_reg(i)]).map(|r| mmio.get(r)).collect();
+        let mut sart = AppleSart::new(mmio.clone(), gen);
+        assert_eq!(sart.add_region(0x8_1000_1000 + 0x800, 0x4000), Err(HalError::UnalignedAddress), "{gen:?}: a PA off the 4 KiB granule");
+        assert_eq!(sart.add_region(0x8_1000_0000, 0x4100), Err(HalError::UnalignedAddress), "{gen:?}: a length off the granule");
+        assert_eq!(sart.add_region(0x8_1000_0000, 0), Err(HalError::InvalidArg));
+        mmio.clear_writes();
+        assert_eq!(sart.add_region(0x8_1000_0000, 2 << 20), Ok(4), "{gen:?}: the first free slot after iBoot's");
+        let order: Vec<u32> = mmio.writes().iter().map(|w| w.0).collect();
+        match gen {
+            SartGen::V3 => {
+                assert_eq!(order, [paddr_reg(4), size_reg(4), config_reg(4)], "V3: PADDR, SIZE, then CONFIG last");
+                assert_eq!((mmio.get(paddr_reg(4)), mmio.get(size_reg(4)), mmio.get(config_reg(4))), (0x81_0000, 512, 0xFF));
+            }
+            SartGen::V2 => {
+                assert_eq!(order, [paddr_reg(4), config_reg(4)], "V2: PADDR, then CONFIG (flags | size) last");
+                assert_eq!((mmio.get(paddr_reg(4)), mmio.get(config_reg(4))), (0x81_0000, 0xFF00_0200));
+            }
+        }
+        assert_eq!(sart.add_region(0x9_0000_0000, 0x4000), Err(HalError::InvalidArg), "{gen:?}: one OS region at a time");
+        sart.remove_os_region();
+        assert_eq!((mmio.get(config_reg(4)), mmio.get(paddr_reg(4)), mmio.get(size_reg(4))), (0, 0, 0), "{gen:?}: the OS slot is cleared");
+        let after: Vec<u32> = (0..4).flat_map(|i| [config_reg(i), paddr_reg(i), size_reg(i)]).map(|r| mmio.get(r)).collect();
+        assert_eq!(after, iboot, "{gen:?}: iBoot's slots were never written");
+        assert!(mmio.writes().iter().all(|w| [config_reg(4), paddr_reg(4), size_reg(4)].contains(&w.0)), "{gen:?}: only slot 4 was touched");
+        sart.remove_os_region();
+
+        for i in 0..SART_MAX_ENTRIES {
+            mmio.set(config_reg(i), 0xFF);
+        }
+        assert_eq!(AppleSart::new(mmio.clone(), gen).add_region(0x8_1000_0000, 0x4000), Err(HalError::OutOfMemory), "{gen:?}: a full SART");
+    }
+}
+
+#[test]
+fn ans_store_mount_refuses_apfs_and_formats_only_with_mkpfmt01() {
+    use crate::store_gate::{store_plan, StorePlan};
+    use makepad_os_core::store::{workspace_len, Store};
+
+    // macOS only: refused, nothing mounted, not a byte written.
+    let disk = mac_only();
+    let (mut dev, _, _, ans) = start(disk.clone());
+    assert_eq!(store_plan(&mut dev), Ok(StorePlan::Refused));
+    assert!(ans.borrow().writes().is_empty() && ans.borrow().flash == disk, "an APFS-only disk stays byte-identical");
+
+    // A store partition with no store and no request: left alone.
+    let disk = mac_with_store();
+    let (mut dev, _, _, ans) = start(disk.clone());
+    assert_eq!(store_plan(&mut dev), Ok(StorePlan::LeaveUnformatted), "no MKPFMT01: no auto-format");
+    assert!(ans.borrow().writes().is_empty() && ans.borrow().flash == disk);
+
+    // A request naming another partition is no request.
+    let mut wrong = mac_with_store();
+    assert!(gpt::encode_format_request(&mut wrong[STORE.0 as usize * LBA..], &[0xd1; 16], &[9; 16]));
+    assert_eq!(store_plan(&mut start(wrong).0), Ok(StorePlan::LeaveUnformatted));
+
+    // A valid request for exactly this disk and partition: formatted, then a KV pair persists.
+    let mut disk = mac_with_store();
+    assert!(gpt::encode_format_request(&mut disk[STORE.0 as usize * LBA..], &[0xd1; 16], &[2; 16]));
+    let apfs = disk[APFS.0 as usize * LBA..(APFS.1 as usize + 1) * LBA].to_vec();
+    let (mut dev, _, _, ans) = start(disk);
+    assert_eq!(store_plan(&mut dev), Ok(StorePlan::Format));
+    let mut ws = vec![0u8; workspace_len(dev.block_count())];
+    let mut store = Store::format(dev, &mut ws).expect("format the requested partition");
+    store.put_kv(b"hello", b"m4").unwrap();
+    store.flush().unwrap();
+    let mut dev = store.into_device();
+    assert_eq!(store_plan(&mut dev), Ok(StorePlan::Mount), "a formatted partition mounts");
+    let mut ws = vec![0u8; workspace_len(dev.block_count())];
+    let mut store = Store::mount(dev, &mut ws).unwrap();
+    let mut out = [0u8; 8];
+    assert_eq!(store.get_kv(b"hello", &mut out).map(|n| &out[..n]), Ok(&b"m4"[..]));
+    let flash = &ans.borrow().flash;
+    assert_eq!(&flash[APFS.0 as usize * LBA..(APFS.1 as usize + 1) * LBA], &apfs[..], "the APFS container is byte-identical");
+    assert!(ans.borrow().writes().iter().all(|&(slba, nlb)| slba >= STORE.0 && slba + u64::from(nlb) - 1 <= STORE.1), "every write stayed in the store partition");
+}

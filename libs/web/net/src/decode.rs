@@ -55,10 +55,15 @@ pub fn decode_body(mut body: Vec<u8>, encodings: &str, limit: usize) -> Result<V
     if body.is_empty() {
         return Ok(body);
     }
-    if !encodings.trim().is_empty() {
+    if !encodings.trim_matches([' ', '\t']).is_empty() {
         // RFC 9110 §5.6.1.2: recipients ignore empty list elements.
-        for coding in encodings.split(',').rev().filter(|c| !c.trim().is_empty()) {
-            body = match coding.trim().to_ascii_lowercase().as_str() {
+        for coding in encodings
+            .split(',')
+            .rev()
+            .map(|c| c.trim_matches([' ', '\t']))
+            .filter(|c| !c.is_empty())
+        {
+            body = match coding.to_ascii_lowercase().as_str() {
                 "identity" => body,
                 "gzip" | "x-gzip" => inflate(&body, limit, gzip_decompress, true)?,
                 "deflate" => match inflate(&body, limit, zlib_decompress, false) {

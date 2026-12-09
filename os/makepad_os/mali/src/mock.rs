@@ -1,5 +1,5 @@
 //! Register-level + 4-level LPAE MMU-walking Mock Mali-T860 MP4 (Midgard v5, r2p0) simulator
-//! for host tests (`#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`).
+//! for host tests. Shared register and RAM images use separate mutexes.
 //!
 //! When a job chain is kicked via `JS_COMMAND_NEXT = START`, `MockMaliHw`:
 //! 1. Reads `AS_TRANSTAB` and walks the real 4-level LPAE page tables in simulated physical RAM.
@@ -9,17 +9,18 @@
 //! 5. Validates `JOB_TYPE_VERTEX` -> `JOB_TYPE_TILER` dependency ordering and descriptor pointers.
 
 use alloc::collections::BTreeMap;
-use alloc::rc::Rc;
+extern crate std;
+use self::std::sync::{Arc, Mutex};
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::{Cell, RefCell};
+use core::sync::atomic::{AtomicU64, Ordering};
 use makepad_os_core::drv::{Clock, Mmio};
 
 use crate::desc::{
-    JobHeader, JobType, WriteValueType, FBD_TAG_MFBD,
+    IndexType, JobHeader, JobType, WriteValueType, FBD_TAG_MFBD,
 };
 use crate::mmu::{
-    va_indices, PAGE_MASK, PA_MASK, PTE_AP_READ, PTE_AP_WRITE, PTE_TYPE_PAGE,
+    va_indices, PAGE_MASK, PAGE_SIZE, PA_MASK, PTE_AP_READ, PTE_AP_WRITE, PTE_TYPE_PAGE,
     PTE_TYPE_TABLE,
 };
 use crate::regs::{gpu, job, mmu as mmu_reg, JsStatus, GPU_ID_T860_R2P0, NUM_JS};
@@ -28,15 +29,15 @@ use crate::{GpuAlloc, GpuBuf};
 /// Deterministic virtual clock for tests (`wait` advances time instantaneously).
 #[derive(Default)]
 pub struct FakeClock {
-    pub now: Cell<u64>,
+    pub now: AtomicU64,
 }
 
 impl Clock for FakeClock {
     fn now_ns(&self) -> u64 {
-        self.now.get()
+        self.now.load(Ordering::Relaxed)
     }
     fn wait(&self, ns: u64) {
-        self.now.set(self.now.get() + ns.max(1));
+        self.now.fetch_add(ns.max(1), Ordering::Relaxed);
     }
 }
 
@@ -125,29 +126,29 @@ impl SimRam {
 /// Safe `GpuAlloc` backed by a shared [`SimRam`].
 #[derive(Clone)]
 pub struct MockGpuAlloc {
-    pub ram: Rc<RefCell<SimRam>>,
+    pub ram: Arc<Mutex<SimRam>>,
 }
 
 impl MockGpuAlloc {
-    pub fn new(ram: Rc<RefCell<SimRam>>) -> Self {
+    pub fn new(ram: Arc<Mutex<SimRam>>) -> Self {
         Self { ram }
     }
 }
 
 impl GpuAlloc for MockGpuAlloc {
     fn alloc_gpu(&mut self, size: usize, align: usize) -> Option<GpuBuf> {
-        self.ram.borrow_mut().alloc(size, align)
+        self.ram.lock().unwrap().alloc(size, align)
     }
 
     fn read_buf(&self, buf: &GpuBuf, offset: usize, dst: &mut [u8]) {
         assert!(offset + dst.len() <= buf.len, "MockGpuAlloc read out of bounds");
-        let ok = self.ram.borrow().read_pa(buf.pa + offset as u64, dst);
+        let ok = self.ram.lock().unwrap().read_pa(buf.pa + offset as u64, dst);
         assert!(ok, "MockGpuAlloc read_pa failed");
     }
 
     fn write_buf(&mut self, buf: &GpuBuf, offset: usize, src: &[u8]) {
         assert!(offset + src.len() <= buf.len, "MockGpuAlloc write out of bounds");
-        let ok = self.ram.borrow_mut().write_pa(buf.pa + offset as u64, src);
+        let ok = self.ram.lock().unwrap().write_pa(buf.pa + offset as u64, src);
         assert!(ok, "MockGpuAlloc write_pa failed");
     }
 }
@@ -157,7 +158,7 @@ struct MockState {
     writes: Vec<(u32, u32)>,
     executed: Vec<ExecutedJob>,
     as_commands: Vec<(u32, u32)>,
-    ram: Rc<RefCell<SimRam>>,
+    ram: Arc<Mutex<SimRam>>,
 }
 
 impl MockState {
@@ -181,7 +182,7 @@ impl MockState {
         if transtab & 0x3 != mmu_reg::TRANSTAB_ADRMODE_TABLE {
             return Err(0xC0); // L0 translation fault
         }
-        let ram = self.ram.borrow();
+        let ram = self.ram.lock().unwrap();
         let idx = va_indices(gpu_va);
         let mut table_pa = transtab & PA_MASK;
 
@@ -203,6 +204,61 @@ impl MockState {
         Ok((leaf & PA_MASK) | (gpu_va & !PAGE_MASK))
     }
 
+    fn validate_tiler_indices(&self, as_nr: u32, job_va: u64, job_pa: u64) -> Result<(), (u32, u64)> {
+        let (inv_count, inv_shifts, draw_word, prim_index_count, indices_va) = {
+            let ram = self.ram.lock().unwrap();
+            let fault = (JsStatus::RAW_JOB_READ_FAULT, job_va);
+            (
+                ram.read_u32_pa(job_pa + 0x20).ok_or(fault)?,
+                ram.read_u32_pa(job_pa + 0x24).ok_or(fault)?,
+                ram.read_u32_pa(job_pa + 0x28).ok_or(fault)?,
+                ram.read_u32_pa(job_pa + 0x34).ok_or(fault)?,
+                ram.read_u64_pa(job_pa + 0x38).ok_or(fault)?,
+            )
+        };
+        let index_type = (draw_word >> 8) & 7;
+        if index_type == IndexType::None as u32 || indices_va == 0 {
+            return Ok(());
+        }
+        let width = match index_type {
+            t if t == IndexType::Uint8 as u32 => 1,
+            t if t == IndexType::Uint16 as u32 => 2,
+            t if t == IndexType::Uint32 as u32 => 4,
+            _ => return Err((JsStatus::RAW_DATA_INVALID_FAULT, indices_va)),
+        };
+        let wg_z_shift = (inv_shifts >> 22) & 0x3f;
+        let inv_max = if wg_z_shift >= 32 { inv_count } else { inv_count & ((1 << wg_z_shift) - 1) };
+        let byte_count = (u64::from(prim_index_count) + 1) * width as u64;
+        let end = indices_va.checked_add(byte_count).ok_or((JsStatus::RAW_DATA_INVALID_FAULT, indices_va))?;
+
+        // Walk and lock once per page. Carry a partial index across a page boundary.
+        let mut va = indices_va;
+        let mut index = [0; 4];
+        let mut filled = 0;
+        while va < end {
+            let pa = self.walk_lpae(as_nr, va, false).map_err(|code| (code, va))?;
+            let page_len = (end - va).min(PAGE_SIZE as u64 - (va & !PAGE_MASK)) as usize;
+            let ram = self.ram.lock().unwrap();
+            let mut pos = 0;
+            while pos < page_len {
+                let n = (width - filled).min(page_len - pos);
+                if !ram.read_pa(pa + pos as u64, &mut index[filled..filled + n]) {
+                    return Err((JsStatus::RAW_JOB_READ_FAULT, va + pos as u64));
+                }
+                pos += n;
+                filled += n;
+                if filled == width {
+                    if u32::from_le_bytes(index) > inv_max {
+                        return Err((JsStatus::RAW_DATA_INVALID_FAULT, va + pos as u64 - width as u64));
+                    }
+                    filled = 0;
+                }
+            }
+            va += page_len as u64;
+        }
+        Ok(())
+    }
+
     fn fail_slot(&mut self, slot: u32, as_nr: u32, code: u32, fault_va: u64, job_pa: Option<u64>) {
         self.set(job::js_reg(slot, job::JS_STATUS), code);
         self.set(mmu_reg::as_reg(as_nr, mmu_reg::AS_FAULTSTATUS), code);
@@ -210,7 +266,7 @@ impl MockState {
         self.set(gpu::GPU_FAULTSTATUS, code);
         self.set64(gpu::GPU_FAULTADDRESS_LO, fault_va);
         if let Some(pa) = job_pa {
-            let mut ram = self.ram.borrow_mut();
+            let mut ram = self.ram.lock().unwrap();
             let _ = ram.write_u32_pa(pa, code);
             let _ = ram.write_u64_pa(pa + 8, fault_va);
         }
@@ -246,7 +302,7 @@ impl MockState {
                 }
             };
             let mut hdr_bytes = [0u8; JobHeader::SIZE];
-            if !self.ram.borrow().read_pa(job_pa, &mut hdr_bytes) {
+            if !self.ram.lock().unwrap().read_pa(job_pa, &mut hdr_bytes) {
                 self.fail_slot(slot, as_nr, JsStatus::RAW_JOB_READ_FAULT, cur_va, None);
                 return;
             }
@@ -269,8 +325,8 @@ impl MockState {
 
             match hdr.job_type {
                 JobType::WriteValue => {
-                    let target_va = self.ram.borrow().read_u64_pa(job_pa + 0x20).unwrap_or(0);
-                    let val_type = self.ram.borrow().read_u32_pa(job_pa + 0x28).unwrap_or(0);
+                    let target_va = self.ram.lock().unwrap().read_u64_pa(job_pa + 0x20).unwrap_or(0);
+                    let val_type = self.ram.lock().unwrap().read_u32_pa(job_pa + 0x28).unwrap_or(0);
                     let target_pa = match self.walk_lpae(as_nr, target_va, true) {
                         Ok(pa) => pa,
                         Err(code) => {
@@ -283,12 +339,12 @@ impl MockState {
                     } else if val_type == WriteValueType::CycleCounter as u32 {
                         0x0000_0000_0001_0000
                     } else {
-                        self.ram.borrow().read_u64_pa(job_pa + 0x30).unwrap_or(0)
+                        self.ram.lock().unwrap().read_u64_pa(job_pa + 0x30).unwrap_or(0)
                     };
-                    self.ram.borrow_mut().write_u64_pa(target_pa, val);
+                    self.ram.lock().unwrap().write_u64_pa(target_pa, val);
                 }
                 JobType::Fragment => {
-                    let fbd_tagged = self.ram.borrow().read_u64_pa(job_pa + 0x28).unwrap_or(0);
+                    let fbd_tagged = self.ram.lock().unwrap().read_u64_pa(job_pa + 0x28).unwrap_or(0);
                     if fbd_tagged & FBD_TAG_MFBD == 0 {
                         self.fail_slot(slot, as_nr, JsStatus::RAW_DATA_INVALID_FAULT, fbd_tagged, Some(job_pa));
                         return;
@@ -301,31 +357,26 @@ impl MockState {
                             return;
                         }
                     };
-                    // Read width/height from MFBD word 9 (`0x24`) and RT0 at `+0x80`.
-                    let (w, h, rt_flags, fb_va, stride, clear_word) = {
-                        let ram = self.ram.borrow();
-                        let wh = ram.read_u32_pa(mfbd_pa + 0x24).unwrap_or(0);
+                    // Read width/height from MFBD word 8 (`0x20`) and RT0 at `+0x80`.
+                    let (w, h, rt_fmt, fb_va, stride, clear_word) = {
+                        let ram = self.ram.lock().unwrap();
+                        let wh = ram.read_u32_pa(mfbd_pa + 0x20).unwrap_or(0);
                         let w = (wh & 0xFFFF) + 1;
                         let h = ((wh >> 16) & 0xFFFF) + 1;
                         let rt_pa = mfbd_pa + 0x80;
-                        let rt_flags = ram.read_u32_pa(rt_pa).unwrap_or(0);
-                        let fb_va = ram.read_u64_pa(rt_pa + 0x08).unwrap_or(0);
-                        let stride = ram.read_u32_pa(rt_pa + 0x10).unwrap_or(0);
+                        let rt_fmt = ram.read_u32_pa(rt_pa + 0x04).unwrap_or(0);
+                        let fb_va = ram.read_u64_pa(rt_pa + 0x20).unwrap_or(0);
+                        let stride = ram.read_u32_pa(rt_pa + 0x28).unwrap_or(0) & !0xF;
                         let clear_word = ram.read_u32_pa(rt_pa + 0x30).unwrap_or(0);
-                        (w, h, rt_flags, fb_va, stride, clear_word)
+                        (w, h, rt_fmt, fb_va, stride, clear_word)
                     };
                     // Simulate clear writeback on the first & last pixel of the linear framebuffer
                     // (translating each touched page through LPAE!).
-                    if rt_flags & crate::desc::MfbdColorTarget::FLAG_CLEAR_ENABLE != 0 && fb_va != 0 {
-                        // Convert internal RGBA8 clear word to BGRA8 for simulated linear writeback.
-                        let r = clear_word & 0xFF;
-                        let g = (clear_word >> 8) & 0xFF;
-                        let b = (clear_word >> 16) & 0xFF;
-                        let a = (clear_word >> 24) & 0xFF;
-                        let bgra = b | (g << 8) | (r << 16) | (a << 24);
+                    if rt_fmt & (1 << 31) != 0 && fb_va != 0 {
+                        let bgra = clear_word;
                         for y in 0..h {
                             let row_va = fb_va + (y as u64) * (stride as u64);
-                            for x in (0..w).step_by(w.max(1) as usize - 1).chain(core::iter::once(w - 1)) {
+                            for x in (0..w).step_by((w as usize - 1).max(1)).chain(core::iter::once(w - 1)) {
                                 let px_va = row_va + (x as u64) * 4;
                                 let px_pa = match self.walk_lpae(as_nr, px_va, true) {
                                     Ok(pa) => pa,
@@ -334,7 +385,7 @@ impl MockState {
                                         return;
                                     }
                                 };
-                                self.ram.borrow_mut().write_u32_pa(px_pa, bgra);
+                                self.ram.lock().unwrap().write_u32_pa(px_pa, bgra);
                                 if w == 1 {
                                     break;
                                 }
@@ -346,12 +397,12 @@ impl MockState {
                     // Validate key pointers in DrawPayload (`+0x40` from JobHeader) via LPAE.
                     let payload_pa = job_pa + 0x40;
                     let (pos_va, rsd_va, vp_va, fbd_tagged) = {
-                        let ram = self.ram.borrow();
+                        let ram = self.ram.lock().unwrap();
                         (
                             ram.read_u64_pa(payload_pa + 0x10).unwrap_or(0),
-                            ram.read_u64_pa(payload_pa + 0x20).unwrap_or(0),
-                            ram.read_u64_pa(payload_pa + 0x48).unwrap_or(0),
-                            ram.read_u64_pa(payload_pa + 0x58).unwrap_or(0),
+                            ram.read_u64_pa(payload_pa + 0x38).unwrap_or(0),
+                            ram.read_u64_pa(payload_pa + 0x60).unwrap_or(0),
+                            ram.read_u64_pa(payload_pa + 0x70).unwrap_or(0),
                         )
                     };
                     for &(va, wr) in &[(pos_va, hdr.job_type == JobType::Vertex), (rsd_va, false), (vp_va, false)] {
@@ -372,6 +423,10 @@ impl MockState {
                             self.fail_slot(slot, as_nr, code, mfbd_va, Some(job_pa));
                             return;
                         }
+                        if let Err((code, va)) = self.validate_tiler_indices(as_nr, cur_va, job_pa) {
+                            self.fail_slot(slot, as_nr, code, va, Some(job_pa));
+                            return;
+                        }
                     }
                 }
                 JobType::Null | JobType::CacheFlush | JobType::Compute => {}
@@ -382,7 +437,7 @@ impl MockState {
             }
 
             // Mark job completed in memory and record trace.
-            self.ram.borrow_mut().write_u32_pa(job_pa, JsStatus::RAW_DONE);
+            self.ram.lock().unwrap().write_u32_pa(job_pa, JsStatus::RAW_DONE);
             completed_indices.push(hdr.job_index);
             self.executed.push(ExecutedJob {
                 slot,
@@ -405,13 +460,13 @@ impl MockState {
 /// Cloneable handle to the Mock Mali-T860 MP4 MMIO block.
 #[derive(Clone)]
 pub struct MockMaliHw {
-    state: Rc<RefCell<MockState>>,
+    state: Arc<Mutex<MockState>>,
 }
 
 impl MockMaliHw {
     /// Construct a Mali-T860 MP4 r2p0 simulator paired with a `ram_bytes`-sized simulated RAM.
     pub fn new(ram_bytes: usize) -> (Self, MockGpuAlloc) {
-        let ram = Rc::new(RefCell::new(SimRam::new(0x1000_0000, ram_bytes)));
+        let ram = Arc::new(Mutex::new(SimRam::new(0x1000_0000, ram_bytes)));
         let mut regs = BTreeMap::new();
         regs.insert(gpu::GPU_ID, GPU_ID_T860_R2P0);
         regs.insert(gpu::L2_FEATURES, 0x0710_0206);
@@ -425,7 +480,7 @@ impl MockMaliHw {
         regs.insert(gpu::L2_PRESENT_LO, 0x01);
 
         let hw = Self {
-            state: Rc::new(RefCell::new(MockState {
+            state: Arc::new(Mutex::new(MockState {
                 regs,
                 writes: Vec::new(),
                 executed: Vec::new(),
@@ -437,27 +492,27 @@ impl MockMaliHw {
     }
 
     pub fn get_reg(&self, off: u32) -> u32 {
-        self.state.borrow().get(off)
+        self.state.lock().unwrap().get(off)
     }
 
     pub fn set_reg(&self, off: u32, val: u32) {
-        self.state.borrow_mut().set(off, val);
+        self.state.lock().unwrap().set(off, val);
     }
 
     pub fn writes(&self) -> Vec<(u32, u32)> {
-        self.state.borrow().writes.clone()
+        self.state.lock().unwrap().writes.clone()
     }
 
     pub fn executed_jobs(&self) -> Vec<ExecutedJob> {
-        self.state.borrow().executed.clone()
+        self.state.lock().unwrap().executed.clone()
     }
 
     pub fn as_commands(&self) -> Vec<(u32, u32)> {
-        self.state.borrow().as_commands.clone()
+        self.state.lock().unwrap().as_commands.clone()
     }
 
-    pub fn ram(&self) -> Rc<RefCell<SimRam>> {
-        self.state.borrow().ram.clone()
+    pub fn ram(&self) -> Arc<Mutex<SimRam>> {
+        self.state.lock().unwrap().ram.clone()
     }
 }
 
@@ -469,7 +524,7 @@ impl Mmio for MockMaliHw {
         self.r32(off & !3) as u16
     }
     fn r32(&self, off: u32) -> u32 {
-        self.state.borrow().get(off)
+        self.state.lock().unwrap().get(off)
     }
     fn w8(&self, off: u32, v: u8) {
         self.w32(off, u32::from(v));
@@ -478,7 +533,7 @@ impl Mmio for MockMaliHw {
         self.w32(off, u32::from(v));
     }
     fn w32(&self, off: u32, v: u32) {
-        let mut st = self.state.borrow_mut();
+        let mut st = self.state.lock().unwrap();
         st.writes.push((off, v));
         match off {
             gpu::GPU_COMMAND => {
@@ -559,6 +614,77 @@ mod tests {
     use crate::MaliError;
 
     #[test]
+    fn active_slot_faults_confirm_stop_or_escalate_to_reset() {
+        #[derive(Clone, Copy, Debug)]
+        enum Signal { Timeout, Mmu, Job }
+
+        struct FaultHw {
+            hw: MockMaliHw,
+            signal: Signal,
+            stops: bool,
+            soft_reset_works: bool,
+        }
+        impl Mmio for FaultHw {
+            fn r8(&self, off: u32) -> u8 { self.hw.r8(off) }
+            fn r16(&self, off: u32) -> u16 { self.hw.r16(off) }
+            fn r32(&self, off: u32) -> u32 { self.hw.r32(off) }
+            fn w8(&self, off: u32, v: u8) { self.hw.w8(off, v) }
+            fn w16(&self, off: u32, v: u16) { self.hw.w16(off, v) }
+            fn w32(&self, off: u32, v: u32) {
+                let slot = JS_FRAGMENT;
+                let status = job::js_reg(slot, job::JS_STATUS);
+                if off == job::js_reg(slot, job::JS_COMMAND_NEXT) && v == job::CMD_START {
+                    self.hw.set_reg(status, JsStatus::RAW_ACTIVE);
+                    match self.signal {
+                        Signal::Timeout => {}
+                        Signal::Mmu => self.hw.set_reg(mmu_reg::MMU_IRQ_RAWSTAT, mmu_reg::irq_page_fault(0)),
+                        Signal::Job => self.hw.set_reg(job::JOB_IRQ_RAWSTAT, job::irq_done(slot)),
+                    }
+                    return;
+                }
+                self.hw.w32(off, v);
+                if off == job::js_reg(slot, job::JS_COMMAND) && v == job::CMD_HARD_STOP && self.stops {
+                    self.hw.set_reg(status, JsStatus::RAW_DONE);
+                }
+                if off == gpu::GPU_COMMAND && self.hw.get_reg(status) == JsStatus::RAW_ACTIVE {
+                    if v == gpu::CMD_SOFT_RESET && !self.soft_reset_works {
+                        self.hw.set_reg(gpu::GPU_IRQ_RAWSTAT, 0);
+                    } else if v == gpu::CMD_SOFT_RESET || v == gpu::CMD_HARD_RESET {
+                        self.hw.set_reg(gpu::GPU_IRQ_RAWSTAT, gpu::IRQ_RESET_COMPLETED);
+                        self.hw.set_reg(status, 0);
+                    }
+                }
+            }
+        }
+        struct FastClock(FakeClock);
+        impl Clock for FastClock {
+            fn now_ns(&self) -> u64 { self.0.now_ns() }
+            fn wait(&self, ns: u64) { self.0.wait(ns.max(1_000_000)) }
+        }
+        for signal in [Signal::Timeout, Signal::Mmu, Signal::Job] {
+            for (stops, soft_reset_works) in [(true, true), (false, true), (false, false)] {
+                let (hw, alloc) = MockMaliHw::new(4 * PAGE_SIZE);
+                let clock = FastClock(FakeClock::default());
+                let fault_hw = FaultHw { hw: hw.clone(), signal, stops, soft_reset_works };
+                let dev = MaliDevice::init(fault_hw, &clock, alloc).unwrap();
+                let first = hw.writes().len();
+                let err = dev.submit_chain(&clock, JS_FRAGMENT, 0x1000, None).unwrap_err();
+                let fault = match (stops, err) {
+                    (true, MaliError::JobFault(f)) | (false, MaliError::GpuHung(f)) => f,
+                    (_, e) => panic!("unexpected {signal:?} outcome with stops={stops}: {e:?}"),
+                };
+                assert_eq!(fault.js_status, JsStatus::Active, "preserve the original {signal:?} fault");
+                assert_ne!(hw.get_reg(job::js_reg(JS_FRAGMENT, job::JS_STATUS)), JsStatus::RAW_ACTIVE);
+                let writes = hw.writes();
+                let recovery = &writes[first..];
+                assert!(recovery.contains(&(job::js_reg(JS_FRAGMENT, job::JS_COMMAND), job::CMD_HARD_STOP)));
+                assert_eq!(recovery.contains(&(gpu::GPU_COMMAND, gpu::CMD_SOFT_RESET)), !stops);
+                assert_eq!(recovery.contains(&(gpu::GPU_COMMAND, gpu::CMD_HARD_RESET)), !stops && !soft_reset_works);
+            }
+        }
+    }
+
+    #[test]
     fn lpae_four_level_walk_and_permissions() {
         let (_hw, mut alloc) = MockMaliHw::new(2 * 1024 * 1024);
         let mut mmu = MaliMmu::new(&mut alloc).unwrap();
@@ -613,7 +739,7 @@ mod tests {
         assert_eq!((flags >> 1) & 0x7F, JobType::Fragment as u16);
         assert_eq!(flags & (1 << 8), 1 << 8, "barrier");
         assert_eq!(flags & (1 << 9), 1 << 9, "invalidate_cache");
-        assert_eq!(flags & (1 << 11), 1 << 11, "enable_texture_mapper");
+        assert_eq!(flags & (1 << 12), 1 << 12, "enable_texture_mapper");
         assert_eq!(u16::from_le_bytes([raw[0x12], raw[0x13]]), 7);
         assert_eq!(u16::from_le_bytes([raw[0x14], raw[0x15]]), 3);
         assert_eq!(u16::from_le_bytes([raw[0x16], raw[0x17]]), 5);
@@ -630,12 +756,12 @@ mod tests {
         );
         assert_eq!(u64::from_le_bytes(fb[0x28..0x30].try_into().unwrap()), fbd_va | 1);
 
-        // MFBD + MfbdColorTarget layout.
+        // MFBD + MfbdColorTarget layout (Midgard v5 verified).
         let mfbd = Mfbd::new(1024, 600, MidgardTiler::disabled());
         let mb = mfbd.to_bytes();
-        assert_eq!(u16::from_le_bytes([mb[0x24], mb[0x25]]), 1023);
-        assert_eq!(u16::from_le_bytes([mb[0x26], mb[0x27]]), 599);
-        assert_eq!(u16::from_le_bytes([mb[0x44], mb[0x45]]), MidgardTiler::HIERARCHY_DISABLED);
+        assert_eq!(u16::from_le_bytes([mb[0x20], mb[0x21]]), 1023);
+        assert_eq!(u16::from_le_bytes([mb[0x22], mb[0x23]]), 599);
+        assert_eq!(u16::from_le_bytes([mb[0x3C], mb[0x3D]]), MidgardTiler::HIERARCHY_DISABLED);
 
         let rt = MfbdColorTarget::new_linear(
             0x2000_0000,
@@ -644,9 +770,10 @@ mod tests {
             Some([1.0, 0.5, 0.0, 1.0]),
         );
         let rb = rt.to_bytes();
-        assert_eq!(u64::from_le_bytes(rb[0x08..0x10].try_into().unwrap()), 0x2000_0000);
-        assert_eq!(u32::from_le_bytes(rb[0x10..0x14].try_into().unwrap()), 4096);
-        assert_eq!(u32::from_le_bytes(rb[0x30..0x34].try_into().unwrap()), 0xFF00_80FF);
+        assert_eq!(u64::from_le_bytes(rb[0x20..0x28].try_into().unwrap()), 0x2000_0000);
+        assert_eq!(u32::from_le_bytes(rb[0x28..0x2C].try_into().unwrap()), 4096);
+        // Pre-swizzled BGRA8888 clear word (`B=0x00, G=0x80, R=0xFF, A=0xFF` -> `0xFFFF_8000`).
+        assert_eq!(u32::from_le_bytes(rb[0x30..0x34].try_into().unwrap()), 0xFFFF_8000);
 
         // RSD shader pointer carries first_tag in low 4 bits.
         let rsd = RendererStateDescriptor::new(0x1002_0000, 0x9, 4, 2);
@@ -673,7 +800,7 @@ mod tests {
         assert_eq!(u32::from_le_bytes(tex[0x28..0x2C].try_into().unwrap()), 1024);
 
         let samp = Sampler::new(FilterMode::Linear, WrapMode::ClampToEdge, WrapMode::Repeat).to_bytes();
-        assert_eq!(u16::from_le_bytes([samp[0], samp[1]]), 1 << 8); // Linear + NORM_COORDS
+        assert_eq!(u16::from_le_bytes([samp[0], samp[1]]), 1 << 5); // Linear (bits 0..1=0) + normalized_coords (bit 5)
         assert_eq!(u32::from_le_bytes(samp[8..12].try_into().unwrap()) & 0xFF, 0x89);
     }
 
@@ -928,5 +1055,110 @@ mod tests {
 
         dev.submit_frame(&clock, fb.pa, w, h, stride, ColorTargetFormat::Xrgb8888Linear, Some([0.0, 0.0, 0.0, 1.0]), &[draw]).unwrap();
         assert_eq!(hw.executed_jobs().len(), 3);
+    }
+
+    fn submit_indexed_draw<const N: usize>(
+        ram_bytes: usize,
+        vertex_count: u32,
+        instance_count: u32,
+        index_type: IndexType,
+        indices: &[[u8; N]],
+    ) -> (MaliDevice<MockMaliHw, MockGpuAlloc>, u64) {
+        let (hw, alloc) = MockMaliHw::new(ram_bytes);
+        let clock = FakeClock::default();
+        let mut dev = MaliDevice::init(hw, &clock, alloc).unwrap();
+        let fb = dev.alloc.alloc_gpu(PAGE_SIZE, PAGE_SIZE).unwrap();
+        let code = dev.alloc.alloc_gpu(PAGE_SIZE, PAGE_SIZE).unwrap();
+        let ib = dev.alloc.alloc_gpu(indices.as_flattened().len(), PAGE_SIZE).unwrap();
+        dev.alloc.write_buf(&ib, 0, indices.as_flattened());
+        dev.map_identity_and_flush(&clock, ib.pa, ib.len, MapFlags::DMA_RO).unwrap();
+        dev.map_identity_and_flush(&clock, code.pa, code.len, MapFlags::SHADER_RX).unwrap();
+        let stage = MaliStageCode {
+            code_va: code.pa, first_tag: 0x8, work_reg_count: 2, uniform_reg_count: 0,
+            uses_discard: false, reads_fragcoord: false,
+        };
+        let draw = MaliDrawCall {
+            vertex_shader: stage, fragment_shader: stage, draw_mode: DrawMode::Triangles,
+            vertex_count, instance_count, draw_start: 0,
+            index_buf: Some((ib.pa, index_type, indices.len() as u32)),
+            attributes: &[], attribute_meta: &[],
+            varying_meta: &[AttributeMeta::new(1, MaliFormat::Rg32F, swizzle::RG01, 0)],
+            varying_stride: 32, push_uniforms_va: 0, ubos: &[], textures: &[], samplers: &[],
+            blend: BlendMode::PremultipliedAlpha, viewport: None,
+        };
+        dev.submit_frame(&clock, fb.pa, 16, 16, 64, ColorTargetFormat::Bgra8888Linear, None, &[draw]).unwrap();
+        (dev, ib.pa)
+    }
+
+    #[test]
+    fn tiler_prefix_invocation_covers_sparse_ring_vertex_count_above_index_count() {
+        let indices: Vec<_> = (0..90_900u32)
+            .chain(94_488..95_028) // slot 30 tail
+            .chain(95_046..98_094) // slot 31
+            .map(u32::to_le_bytes)
+            .collect();
+        assert_eq!(indices.len(), 94_488);
+        let (dev, idx_va) = submit_indexed_draw(32 * 1024 * 1024, 98_112, 1, IndexType::Uint32, &indices);
+        let jobs = dev.mmio.executed_jobs();
+        assert_eq!((jobs[0].job_type, jobs[1].job_type), (JobType::Vertex, JobType::Tiler));
+        let (vs, tiler) = (jobs[0].gpu_va, jobs[1].gpu_va);
+        let ram = dev.alloc.ram.lock().unwrap();
+        assert_eq!(ram.read_u32_pa(vs + 0x20), Some(98_111));
+        assert_eq!(ram.read_u32_pa(tiler + 0x20), Some(98_111), "must cover slot 31 through vertex 98,093");
+        assert_eq!(ram.read_u32_pa(tiler + 0x34), Some(94_487));
+        assert_eq!(ram.read_u64_pa(tiler + 0x38), Some(idx_va));
+    }
+
+    #[test]
+    fn tiler_prefix_preserves_indexed_quad_when_index_count_exceeds_vertex_count() {
+        let indices = [0, 1, 2, 2, 1, 3].map(u16::to_le_bytes);
+        let (dev, idx_va) = submit_indexed_draw(8 * 1024 * 1024, 4, 8, IndexType::Uint16, &indices);
+        let jobs = dev.mmio.executed_jobs();
+        assert_eq!(jobs[1].job_type, JobType::Tiler);
+        let tiler = jobs[1].gpu_va;
+        let last_index_va = idx_va + 10;
+        {
+            let mut ram = dev.alloc.ram.lock().unwrap();
+            assert_eq!(ram.read_u32_pa(tiler + 0x20), Some(5 | (7 << 3)));
+            assert_eq!((ram.read_u32_pa(tiler + 0x24).unwrap() >> 22) & 0x3f, 3);
+            assert_eq!(ram.read_u32_pa(tiler + 0x34), Some(5));
+            // Index 6 exceeds the vertex field even though it fits the packed invocation word.
+            assert!(ram.write_pa(last_index_va, &6u16.to_le_bytes()));
+        }
+        let err = dev.submit_chain(&FakeClock::default(), JS_VERTEX_TILER, jobs[0].gpu_va, None).unwrap_err();
+        let MaliError::JobFault(fault) = err else { panic!("expected index fault, got {err:?}") };
+        assert_eq!(fault.js_status, JsStatus::DataInvalidFault);
+        assert_eq!(fault.as_fault_address, last_index_va);
+    }
+
+    #[test]
+    fn attribute_meta_encodes_midgard_f16_formats() {
+        assert_eq!(MaliFormat::R16F as u8, 0xC7);
+        assert_eq!(MaliFormat::Rg16F as u8, 0xCF);
+        assert_eq!(MaliFormat::Rgb16F as u8, 0xD7);
+        assert_eq!(MaliFormat::Rgba16F as u8, 0xDF);
+        for (lanes, f16_fmt, f32_fmt) in [
+            (1u8, MaliFormat::R16F, MaliFormat::R32F),
+            (2u8, MaliFormat::Rg16F, MaliFormat::Rg32F),
+            (3u8, MaliFormat::Rgb16F, MaliFormat::Rgb32F),
+            (4u8, MaliFormat::Rgba16F, MaliFormat::Rgba32F),
+        ] {
+            assert_eq!(MaliFormat::f16_lanes(lanes), f16_fmt);
+            assert_eq!(MaliFormat::lanes_for(lanes, true), f16_fmt);
+            assert_eq!(MaliFormat::lanes_for(lanes, false), f32_fmt);
+            assert_eq!(f32_fmt as u8 + 0x20, f16_fmt as u8);
+            let meta = AttributeMeta::new(1, f16_fmt, swizzle::RGBA, 16);
+            let bytes = meta.to_bytes();
+            let w0 = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+            let off = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+            assert_eq!(w0 & 0x1FF, 1);
+            assert_eq!((w0 >> 9) & 1, 1);
+            assert_eq!(((w0 >> 10) & 0x0FFF) as u16, swizzle::RGBA);
+            assert_eq!((w0 >> 22) as u8, f16_fmt as u8);
+            assert_eq!(off, 16);
+        }
+        let candidate = AttributeMeta::with_raw_format(1, 0xDF, swizzle::RGBA, 16).to_bytes();
+        let w0 = u32::from_le_bytes(candidate[..4].try_into().unwrap());
+        assert_eq!(w0 >> 22, 0xDF, "raw format byte in the hardware descriptor");
     }
 }

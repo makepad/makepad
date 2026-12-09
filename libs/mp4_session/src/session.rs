@@ -1496,6 +1496,7 @@ mod tests {
         let file_codec = match codec {
             StreamVideoCodec::H264 => VideoFileCodec::H264,
             StreamVideoCodec::Hevc => VideoFileCodec::H265,
+            StreamVideoCodec::Vp9 | StreamVideoCodec::Av1 => return None,
         };
         let opened = VideoFileEncoder::new(path.to_str().unwrap(), VideoFileEncoderOptions {
             codec: file_codec, width: 96, height: 64, fps_num: 25, fps_den: 1, keyframe_only,

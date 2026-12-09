@@ -569,26 +569,30 @@ fn directory_discovery_and_fixture_filtering() {
     let dir = TempDir::new("test262");
     let lang = dir.0.join("test/language/import");
     let intl = dir.0.join("test/built-ins/Segmenter");
+    let staging = dir.0.join("test/staging/draft");
     std::fs::create_dir_all(&lang).unwrap();
     std::fs::create_dir_all(&intl).unwrap();
+    std::fs::create_dir_all(&staging).unwrap();
     std::fs::write(lang.join("b-main.js"), "/*---\ndescription: imports a disk fixture\nflags: [module]\n---*/\nimport { v } from './dep_FIXTURE.js';\nassert.sameValue(v, 3);\n").unwrap();
     std::fs::write(lang.join("dep_FIXTURE.js"), "export var v = 3;\n").unwrap();
     std::fs::write(lang.join("a-plain.js"), "/*---\ndescription: plain\n---*/\nassert.sameValue(1 + 1, 2);\n").unwrap();
     std::fs::write(lang.join("notes.txt"), "not a test").unwrap();
-    std::fs::write(intl.join("segment.js"), "/*---\ndescription: intl\nfeatures: [Intl.Segmenter]\n---*/\nnew Intl.Segmenter();\n").unwrap();
+    std::fs::write(intl.join("segment.js"), "/*---\ndescription: intl\nfeatures: [Intl.Segmenter]\n---*/\nassert.sameValue(typeof new Intl.Segmenter().segment, 'function');\n").unwrap();
+    std::fs::write(staging.join("proposal.js"), "/*---\ndescription: staging draft\n---*/\nthrow new Error('skipped');\n").unwrap();
     let cases = discover_test262_dir(&dir.0, None, true).unwrap();
     let ids: Vec<&str> = cases.iter().map(|c| c.id.as_str()).collect();
-    assert_eq!(ids, ["built-ins/Segmenter/segment.js", "language/import/a-plain.js", "language/import/b-main.js"]);
+    assert_eq!(ids, ["built-ins/Segmenter/segment.js", "language/import/a-plain.js", "language/import/b-main.js", "staging/draft/proposal.js"]);
     assert_eq!(cases[1].category, "language/import");
-    assert!(cases[0].skip_reason.as_deref().is_some_and(|r| r.contains("Intl.Segmenter")));
+    assert!(cases[0].skip_reason.is_none());
     assert!(cases[1].skip_reason.is_none());
+    assert!(cases[3].skip_reason.as_deref().is_some_and(|r| r.contains("staging/")));
     let only = discover_test262_dir(&dir.0, Some("language"), false).unwrap();
     assert_eq!(only.len(), 2);
     let config = Test262RunConfig { test262_root: Some(dir.0.clone()), threads: 2, ..Default::default() };
     let report = run_test262_cases(&cases, Arc::new(HashMap::new()), &config);
     let outcomes: Vec<Test262Outcome> = report.results.iter().map(|r| r.outcome).collect();
-    assert_eq!(outcomes, [Test262Outcome::Skip, Test262Outcome::Pass, Test262Outcome::Pass], "{:?}", report.results);
-    assert_eq!((report.skipped, report.executed), (1, 2));
+    assert_eq!(outcomes, [Test262Outcome::Pass, Test262Outcome::Pass, Test262Outcome::Pass, Test262Outcome::Skip], "{:?}", report.results);
+    assert_eq!((report.skipped, report.executed), (1, 3));
 }
 
 #[test]

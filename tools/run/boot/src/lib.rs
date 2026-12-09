@@ -25,49 +25,75 @@ macro_rules! print {
     ($($t:tt)+) => {{ use ::std::io::Write as _; let _ = ::std::io::stdout().write_fmt(format_args!($($t)+)); }};
 }
 
+pub mod baremetal;
+#[cfg(feature = "desktop")]
 mod caption;
+#[cfg(feature = "desktop")]
 mod document;
+#[cfg(feature = "desktop")]
 mod dump;
+#[cfg(feature = "desktop")]
 mod field;
 mod gpu;
+#[cfg(feature = "desktop")]
 mod groups;
+#[cfg(feature = "desktop")]
 mod icon;
+#[cfg(feature = "desktop")]
 mod layer;
+#[cfg(feature = "desktop")]
 mod layout;
+#[cfg(feature = "desktop")]
 mod ring;
 mod text;
 
+pub use baremetal::{
+    BootProgressChannel, BootProgressSnapshot, BootStage, GalaxyBootConfig, GalaxyBootScreen,
+};
+#[cfg(feature = "desktop")]
 use document::{Program, BAKE, ERROR_BAND, FIELD, GLYPH, ICON, LATTICE, PIPE_BANK_SIZE, STARS};
+#[cfg(feature = "desktop")]
 use gpu::{DrawSite, InstanceBuffer, InstanceBuffers};
+#[cfg(feature = "desktop")]
 pub use groups::order as order_diagnostics;
+#[cfg(feature = "desktop")]
 pub use icon::Icon;
+#[cfg(feature = "desktop")]
 pub use ring::{
     ai_tip_text as ring_ai_tip, append_ai_note as ring_append_ai,
     format_elapsed as ring_format_elapsed, summary as ring_summary, AiState as RingAiState,
     AiStatus as RingAiStatus, Alert as RingAlert, Want as RingWant,
 };
+#[cfg(feature = "desktop")]
 pub use layer::Want as LayerWant;
+#[cfg(feature = "desktop")]
 use makepad_hal::{
     backend_id, buffer_kind, clock_ns, dialect, event_tag, format, info_flags, input, lifecycle,
-    pass_load, session::HOST, target, usage, window_kind, window_state, window_style, Attr, CmdWriter, EventBuf, EventQueue,
+    pass_load, session::HOST, target, usage, window_kind, window_state, window_style, Attr, EventBuf, EventQueue,
     FrameMeta, Hal, HalEvent, HalInfo, Id, Pass, RawEvent,
 };
+use makepad_hal::CmdWriter;
+#[cfg(feature = "desktop")]
 use makepad_script::{id, LiveId};
+#[cfg(feature = "desktop")]
 pub use relax_base::{
     diag::Diagnostic,
     run_state::{HostUpdate, HostUpdatePhase, Mode, State},
 };
+#[cfg(feature = "desktop")]
 use std::{
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "desktop")]
 pub const DEFAULT_DOCUMENT: &str = include_str!("../resources/boot.splash");
 
 /// Shell/HAL data, in the same logical points as Geom and RawEvent coordinates.
 /// Android's dpi factor is densityDpi / 160 (420 dpi -> 2.625 pixels/dp).
 /// Insets are left, top, right, bottom: the union of cutout, bars and keyboard.
+#[cfg(feature = "desktop")]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Environment {
     pub insets: [f32; 4],
@@ -76,6 +102,7 @@ pub struct Environment {
     pub reduce_motion: bool,
 }
 
+#[cfg(feature = "desktop")]
 impl Default for Environment {
     fn default() -> Self {
         Self {
@@ -87,6 +114,7 @@ impl Default for Environment {
     }
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Restart,
@@ -105,6 +133,7 @@ pub enum Action {
     Maximize,
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Clone)]
 pub struct Document {
     /// where it came from (diagnostics name it)
@@ -115,6 +144,7 @@ pub struct Document {
     /// a source tree (a tree of another build may hold a document in another format).
     pub live: bool,
 }
+#[cfg(feature = "desktop")]
 impl Document {
     pub fn bundled() -> Self {
         Self {
@@ -126,6 +156,7 @@ impl Document {
 }
 
 /// Input is interpreted by Relax itself, never by the document or renderer.
+#[cfg(feature = "desktop")]
 pub enum Event {
     KeyDown(RawEvent),
     Text(String),
@@ -142,6 +173,7 @@ pub enum Event {
     },
 }
 
+#[cfg(feature = "desktop")]
 pub fn diagnostic_text(diagnostic: &Diagnostic) -> String {
     let mut text = if diagnostic.file.is_empty() {
         diagnostic.message.clone()
@@ -166,6 +198,7 @@ pub fn diagnostic_text(diagnostic: &Diagnostic) -> String {
     text
 }
 
+#[cfg(feature = "desktop")]
 struct TextLine {
     run: Arc<text::Shaped>,
     position: [f32; 2],
@@ -173,6 +206,7 @@ struct TextLine {
     fixed: bool,
 }
 
+#[cfg(feature = "desktop")]
 struct Card {
     rect: [f32; 4],
     action: Action,
@@ -184,6 +218,7 @@ struct Card {
     fixed: bool,
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Default)]
 struct Layout {
     panel: [f32; 4],
@@ -201,6 +236,7 @@ struct Layout {
     content_height: f32,
 }
 
+#[cfg(feature = "desktop")]
 struct Renderer {
     active: Option<Program>,
     pending: Option<Program>,
@@ -229,6 +265,7 @@ struct Renderer {
     instances: InstanceBuffers,
 }
 
+#[cfg(feature = "desktop")]
 pub struct Boot {
     window: Option<Id>,
     geometry: [f32; 4],
@@ -306,6 +343,7 @@ pub struct Boot {
     lattice: Option<Id>,
 }
 
+#[cfg(feature = "desktop")]
 impl Boot {
     /// An `exact` launch size (`MAKEPAD_WINDOW`) bypasses display fitting and fixes the rect
     /// through adoption. A `remembered` rect stands unless the app requests a position and size.
@@ -1476,6 +1514,7 @@ impl Boot {
     }
 }
 
+#[cfg(feature = "desktop")]
 impl Boot {
     /// Whether the boot window shows the Ignition Field (no errors or parked panic to list).
     pub fn field_mode(&self) -> bool {
@@ -2465,11 +2504,14 @@ impl Boot {
 /// The value noise's lattice (`lattice_uv` in boot.splash, which derives its size from where the
 /// noise is read): `hash21` of each integer point from -32 to 31, so a shader's value noise is one
 /// bilinear tap.
+#[cfg(feature = "desktop")]
 const LATTICE_TEXTURE: Id = Id::new(24, 1);
+#[cfg(feature = "desktop")]
 const LATTICE_SIZE: u32 = 64;
 
 /// Fill the noise lattice with `program`'s `ignition_lattice` (on the GPU that samples it, with
 /// its own `hash21`), when no frame of this program on this device has.
+#[cfg(feature = "desktop")]
 fn fill_lattice(writer: &mut CmdWriter, program: &Program, filled: &mut Option<Id>, rows: &mut InstanceBuffer) {
     let pipe = &program.pipes[LATTICE];
     if *filled == Some(pipe.id) {
@@ -2509,6 +2551,7 @@ fn upload_quad(writer: &mut CmdWriter) {
 }
 
 /// The window layer's textures: made at `size` (window pixels), or destroyed (`None`).
+#[cfg(feature = "desktop")]
 fn layer_textures(writer: &mut CmdWriter, layer: &layer::Layer, size: Option<[u32; 2]>) {
     for (index, divide) in [
         (layer::APP, 1),
@@ -2532,6 +2575,7 @@ fn layer_textures(writer: &mut CmdWriter, layer: &layer::Layer, size: Option<[u3
     }
 }
 
+#[cfg(feature = "desktop")]
 impl Layout {
     /// The cards on screen at `scroll`: the list's cards that meet the clip, and the fixed ones
     /// (last). A member row lies inside its group's card and comes after it.
@@ -2545,22 +2589,28 @@ impl Layout {
 }
 
 /// `Card::accent` of a window button of the caption.
+#[cfg(feature = "desktop")]
 const CAPTION_BUTTON: f32 = 4.0;
 /// `error_band.accent` of the caption's ground (the app's caption bar colour).
+#[cfg(feature = "desktop")]
 const CAPTION_GROUND: f32 = 7.0;
 
 /// 0xRRGGBBAA as the document's colours.
+#[cfg(feature = "desktop")]
 fn rgba(c: u32) -> [f32; 4] {
     [(c >> 24) as f32 / 255.0, ((c >> 16) & 0xff) as f32 / 255.0, ((c >> 8) & 0xff) as f32 / 255.0, (c & 0xff) as f32 / 255.0]
 }
 /// `error_band.accent` of the JIT ring (ring.rs) and of its tooltip's plate.
+#[cfg(feature = "desktop")]
 const RING: f32 = 5.0;
+#[cfg(feature = "desktop")]
 const TIP: f32 = 6.0;
 
 /// A frame of `window`'s badge layer (`target::BADGES`): one pass over the whole window (`size`
 /// points) in window pixels, loading what is under it, with the draws `draw` writes (none: the
 /// layer ends). The HAL draws it over every frame the window presents. A dump reads the window
 /// back with it, as presented.
+#[cfg(feature = "desktop")]
 fn badge_frame(writer: &mut CmdWriter, frame: &mut u64, dump: Option<&mut dump::Dump>, window: Id, dpi: f32, size: [f32; 2], draw: impl FnOnce(&mut CmdWriter)) {
     *frame += 1;
     writer.frame_begin(*frame, FrameMeta { build_start_ns: makepad_hal::clock_ns(), ..Default::default() });
@@ -2577,13 +2627,16 @@ fn badge_frame(writer: &mut CmdWriter, frame: &mut u64, dump: Option<&mut dump::
 
 /// The start screen's frames while it fades over the app (`Boot::veil`), off a display's
 /// beats.
+#[cfg(feature = "desktop")]
 const VEIL_FRAME: Duration = Duration::from_nanos(16_666_667);
 
 /// A display beat asked for and not come for this long is asked for again (`Boot::ask_beat`),
 /// as the app asks again.
+#[cfg(feature = "desktop")]
 const REASK: Duration = Duration::from_millis(500);
 
 /// What a frame of the window draws (`Boot::presents`).
+#[cfg(feature = "desktop")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Presents {
     Field,
@@ -2591,6 +2644,7 @@ enum Presents {
 }
 
 /// A badge id of `slot` (one slot per badge, made on first use), a new generation each time.
+#[cfg(feature = "desktop")]
 fn next_badge(slot: &mut Option<Id>) -> Id {
     let s = *slot.get_or_insert_with(|| Hal::global().with_world(|w| w.host_window_id()));
     *slot = Some(Id::new(s.index, s.gen.wrapping_add(1).max(1)));
@@ -2599,6 +2653,7 @@ fn next_badge(slot: &mut Option<Id>) -> Id {
 
 /// The glyph a window button of the caption shows (document `error_band.action`): 0 minimise,
 /// 1 maximise / restore, 2 close; as traffic lights (`lights`) 3 close, 4 minimise, 5 maximise.
+#[cfg(feature = "desktop")]
 fn button_glyph(action: Action, lights: bool) -> f32 {
     match (action, lights) {
         (Action::Minimize, false) => 0.0,
@@ -2610,6 +2665,7 @@ fn button_glyph(action: Action, lights: bool) -> f32 {
     }
 }
 
+#[cfg(feature = "desktop")]
 fn contains(rect: [f32; 4], point: [f32; 2]) -> bool {
     point[0] >= rect[0]
         && point[1] >= rect[1]

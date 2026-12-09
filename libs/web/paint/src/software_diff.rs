@@ -46,9 +46,12 @@ impl FuzzySpec {
     };
 
     /// True when both the largest channel difference and the number of
-    /// differing pixels fall in their ranges.
+    /// differing pixels fall in their ranges, or when zero pixels differ
+    /// and the rule permits zero differing pixels.
     pub fn matches(&self, diff: &PixelDiff) -> bool {
-        self.max_difference.contains(diff.max_channel_delta as u32) && self.total_pixels.contains(diff.diff_pixels)
+        (diff.diff_pixels == 0 && self.total_pixels.min == 0)
+            || (self.max_difference.contains(diff.max_channel_delta as u32)
+                && self.total_pixels.contains(diff.diff_pixels))
     }
 }
 

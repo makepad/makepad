@@ -1,32 +1,16 @@
-//! The `unit` style of `Intl.NumberFormat` and its `formatRange` and
-//! `formatRangeToParts` (ECMA-402 §15.5, §6.6).
-//!
-//! A unit is one of the sanctioned simple units or `A-per-B` of two of
-//! them, held as indices into `UNITS`. Its text follows the number: the
-//! numerator's name in the plural form the number takes, then the
-//! denominator as ` per <name>` or `/<symbol>`.
-//!
-//! A range formats both ends and shares what they have in common. The unit
-//! or currency name is written once, after the end. Sign, currency symbol,
-//! percent sign and compact suffix are written once too when both ends have
-//! the same ones and they are more than one character together (`USD 1–2`,
-//! `3–5 thousand`); a single character is repeated, with the dash spaced
-//! (`$3 – $5`, `3% – 5%`). Ends that format alike collapse to `~` and one
-//! of them.
+//! The `unit` style of `Intl.NumberFormat` and its `formatRange` / `formatRangeToParts`
+//! (ECMA-402 §15.5, §6.6).
 
-use super::number::{format_number, layers, value_digits, NumberFormat};
+use super::number::{format_math_val, layers, NumberFormat};
+use super::number_dec::{to_intl_math_value, MathVal};
 use super::{record, text_of, this_data, IntlData, Part, NUMBER};
 use crate::builtins::{arg, methods};
 use crate::error::JsResult;
 use crate::value::JsValue;
 use crate::vm::{JsContext, Vm};
 
-/// A numerator and, for `A-per-B`, a denominator: indices into `UNITS`.
 pub type Unit = (u8, Option<u8>);
 
-/// Identifier; long singular and plural; short singular and plural with
-/// their spacing; narrow; and the symbol after `/` in the short and the
-/// narrow display where it is not the short singular (CLDR `en`).
 type Row = (&'static str, &'static str, &'static str, &'static str, &'static str, &'static str, &'static str, &'static str);
 const UNITS: [Row; 45] = [
     ("acre", "acre", "acres", " ac", " ac", "ac", "", ""),
@@ -76,8 +60,7 @@ const UNITS: [Row; 45] = [
     ("year", "year", "years", " yr", " yrs", "y", "y", ""),
 ];
 
-/// `IsWellFormedUnitIdentifier`, giving the unit.
-pub(super) fn parse(identifier: &str) -> Option<Unit> {
+pub(crate) fn parse(identifier: &str) -> Option<Unit> {
     let find = |id: &str| UNITS.iter().position(|row| row.0 == id).map(|at| at as u8);
     match identifier.split_once("-per-") {
         Some((numerator, denominator)) => Some((find(numerator)?, Some(find(denominator)?))),
@@ -85,7 +68,7 @@ pub(super) fn parse(identifier: &str) -> Option<Unit> {
     }
 }
 
-pub(super) fn identifier(unit: Unit) -> String {
+pub(crate) fn identifier(unit: Unit) -> String {
     let numerator = UNITS[unit.0 as usize].0;
     match unit.1 {
         Some(denominator) => format!("{numerator}-per-{}", UNITS[denominator as usize].0),
@@ -93,48 +76,71 @@ pub(super) fn identifier(unit: Unit) -> String {
     }
 }
 
-/// What follows a number of `unit`, with the space before it if it takes
-/// one. `one` picks the singular.
-pub(super) fn suffix(unit: Unit, display: &str, one: bool) -> String {
+pub(crate) fn affixes_for_locale(unit: Unit, display: &str, one: bool, lang: &str, region: &str) -> (String, String) {
     let row = UNITS[unit.0 as usize];
+    let per_opt = unit.1.map(|at| UNITS[at as usize]);
+    if let (Some(_), "kilometer", "hour") = (per_opt, row.0, per_opt.map_or("", |p| p.0)) {
+        match (lang, region, display) {
+            ("de", _, "long") => return (String::new(), " Kilometer pro Stunde".into()),
+            ("de", _, _) => return (String::new(), " km/h".into()),
+            ("ja", _, "long") => return ("時速".into(), "キロメートル".into()),
+            ("ja", _, _) => return (String::new(), " km/h".into()),
+            ("ko", _, "long") => return ("시속 ".into(), "킬로미터".into()),
+            ("ko", _, _) => return (String::new(), "km/h".into()),
+            ("zh", "TW" | "HK", "long") => return ("每小時".into(), " 公里".into()),
+            ("zh", "TW" | "HK", "short") => return (String::new(), " 公里/小時".into()),
+            ("zh", "TW" | "HK", _) => return (String::new(), "公里/小時".into()),
+            _ => {}
+        }
+    }
     let own = match display {
         "long" => format!(" {}", if one { row.1 } else { row.2 }),
         "narrow" => row.5.into(),
         _ => String::from(if one { row.3 } else { row.4 }),
     };
-    let Some(per) = unit.1.map(|at| UNITS[at as usize]) else { return own };
+    let Some(per) = per_opt else { return (String::new(), own) };
     let joined = match (row.0, per.0) {
         ("mile", "hour") => "mph",
         ("mile", "gallon") => "mpg",
         _ => "",
     };
-    match display {
+    let suf = match display {
         "long" => format!("{own} per {}", per.1),
         "short" if !joined.is_empty() => format!(" {joined}"),
         _ if !joined.is_empty() => joined.into(),
         "narrow" if !per.7.is_empty() => format!("{own}/{}", per.7),
         _ if !per.6.is_empty() => format!("{own}/{}", per.6),
         _ => format!("{own}/{}", per.3.trim_start()),
-    }
+    };
+    (String::new(), suf)
 }
 
-/// The parts of the range from `x` to `y`, each with its source. An end is
-/// its digits and whether it is negative, as `format_number` takes them.
-fn range_parts(nf: &NumberFormat, x: (&str, bool), y: (&str, bool)) -> Vec<(Part, String, &'static str)> {
+fn range_parts(nf: &NumberFormat, x: &MathVal, y: &MathVal) -> Vec<(Part, String, &'static str)> {
     let mut out = Vec::new();
-    let mut put = |parts: Vec<(Part, String)>, source| out.extend(parts.into_iter().map(|(kind, text)| (kind, text, source)));
-    let alone = format_number(nf, x.0, x.1);
-    if text_of(&alone) == text_of(&format_number(nf, y.0, y.1)) {
+    let mut put = |parts: Vec<(Part, String)>, source| {
+        out.extend(parts.into_iter().map(|(kind, text)| (kind, text, source)));
+    };
+    let alone = format_math_val(nf, x);
+    if text_of(&alone) == text_of(&format_math_val(nf, y)) {
         put(vec![("approximatelySign", "~".into())], "shared");
         put(alone, "shared");
         return out;
     }
-    let (a, b) = (layers(nf, x.0, x.1, true), layers(nf, y.0, y.1, true));
+    let (a, b) = (layers(nf, x, true), layers(nf, y, true));
+    let lang = nf.data_locale.split('-').next().unwrap_or("en");
     let affixes: usize = a.prefix.iter().chain(&a.suffix).map(|part| part.1.chars().count()).sum();
-    let shared = a.prefix == b.prefix && a.suffix == b.suffix && affixes > 1;
-    // An affix written at both ends, or an exponent, sets the dash apart.
-    let spaced = (!shared && affixes > 0) || a.exponent;
-    let dash = vec![("literal", String::from(if spaced { " \u{2013} " } else { "\u{2013}" }))];
+    // Postfix currency locales (like `pt-PT`: `"3 - 5\u{a0}€"`) share postfix currency!
+    let postfix_shared = a.prefix == b.prefix && a.suffix == b.suffix && !a.suffix.is_empty() && a.prefix.is_empty() && nf.style == "currency";
+    let shared = postfix_shared || (a.prefix == b.prefix && a.suffix == b.suffix && affixes > 1);
+    let spaced = (!shared && affixes > 0) || a.exponent || lang == "pt";
+    let dash_str = if lang == "pt" {
+        " - "
+    } else if spaced {
+        " \u{2013} "
+    } else {
+        "\u{2013}"
+    };
+    let dash = vec![("literal", String::from(dash_str))];
     if shared {
         put(a.prefix, "shared");
         put(a.number, "startRange");
@@ -154,19 +160,18 @@ fn range_parts(nf: &NumberFormat, x: (&str, bool), y: (&str, bool)) -> Vec<(Part
     out
 }
 
-/// `formatRange(start, end)` and `formatRangeToParts(start, end)`.
 fn format_range<const PARTS: bool>(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let (_, IntlData::Number(nf)) = this_data(cx, this, NUMBER)? else { unreachable!() };
     let (start, end) = (arg(args, 0), arg(args, 1));
     if start.is_undefined() || end.is_undefined() {
         return Err(cx.vm.type_error("A range needs a start and an end"));
     }
-    let (x, x_negative) = value_digits(cx, start)?;
-    let (y, y_negative) = value_digits(cx, end)?;
-    if x == "NaN" || y == "NaN" {
+    let x = to_intl_math_value(cx, start)?;
+    let y = to_intl_math_value(cx, end)?;
+    if matches!(x, MathVal::NaN) || matches!(y, MathVal::NaN) {
         return Err(cx.vm.range_error("A range cannot start or end at NaN"));
     }
-    let parts = range_parts(&nf, (&x, x_negative), (&y, y_negative));
+    let parts = range_parts(&nf, &x, &y);
     if !PARTS {
         let text: String = parts.iter().map(|part| part.1.as_str()).collect();
         return Ok(cx.vm.new_string(&text));
@@ -174,7 +179,11 @@ fn format_range<const PARTS: bool>(cx: &mut JsContext<'_>, this: JsValue, args: 
     let list = cx.vm.new_array(Vec::new());
     cx.root(JsValue::from_obj(list));
     for (kind, text, source) in parts {
-        let props = [("type", cx.vm.new_string(kind)), ("value", cx.vm.new_string(&text)), ("source", cx.vm.new_string(source))];
+        let props = [
+            ("type", cx.vm.new_string(kind)),
+            ("value", cx.vm.new_string(&text)),
+            ("source", cx.vm.new_string(source)),
+        ];
         let part = record(cx.vm, &props);
         cx.push_literal_item(list, part)?;
     }
@@ -183,5 +192,9 @@ fn format_range<const PARTS: bool>(cx: &mut JsContext<'_>, this: JsValue, args: 
 
 pub(super) fn install(vm: &mut Vm) {
     let proto = vm.realm.intl_protos[NUMBER];
-    methods(vm, proto, &[("formatRange", 2, format_range::<false>), ("formatRangeToParts", 2, format_range::<true>)]);
+    methods(
+        vm,
+        proto,
+        &[("formatRange", 2, format_range::<false>), ("formatRangeToParts", 2, format_range::<true>)],
+    );
 }

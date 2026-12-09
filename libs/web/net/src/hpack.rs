@@ -3,14 +3,15 @@
 use crate::NetError;
 use std::collections::VecDeque;
 
-mod huffman;
+pub(crate) mod huffman;
 #[cfg(test)]
 mod tests;
 
 pub(crate) type Field = (Vec<u8>, Vec<u8>);
 type FieldRef<'a> = (&'a [u8], &'a [u8]);
 
-const INITIAL_TABLE_SIZE: usize = 4096;
+pub(crate) const MAX_TABLE_SIZE: usize = 65_536;
+pub(crate) const INITIAL_TABLE_SIZE: usize = 4096;
 const FIELD_OVERHEAD: usize = 32;
 
 // RFC 7541 Appendix A. Wire indices start at one.
@@ -157,7 +158,7 @@ fn mask(prefix_bits: u8) -> u8 {
     u8::MAX >> (8 - prefix_bits)
 }
 
-fn write_int(out: &mut Vec<u8>, tag: u8, prefix_bits: u8, mut n: usize) {
+pub(crate) fn write_int(out: &mut Vec<u8>, tag: u8, prefix_bits: u8, mut n: usize) {
     let prefix = mask(prefix_bits) as usize;
     if n < prefix {
         out.push(tag | n as u8);
@@ -180,7 +181,7 @@ fn take_byte(input: &mut &[u8]) -> Result<u8, NetError> {
     Ok(byte)
 }
 
-fn read_int(input: &mut &[u8], prefix_bits: u8) -> Result<usize, NetError> {
+pub(crate) fn read_int(input: &mut &[u8], prefix_bits: u8) -> Result<usize, NetError> {
     let prefix = mask(prefix_bits);
     let mut n = usize::from(take_byte(input)? & prefix);
     if n < usize::from(prefix) {
@@ -201,7 +202,7 @@ fn read_int(input: &mut &[u8], prefix_bits: u8) -> Result<usize, NetError> {
     }
 }
 
-fn write_string(out: &mut Vec<u8>, bytes: &[u8]) {
+pub(crate) fn write_string(out: &mut Vec<u8>, bytes: &[u8]) {
     let compressed = huffman::encoded_len(bytes);
     if compressed < bytes.len() {
         write_int(out, 0x80, 7, compressed);
@@ -212,7 +213,7 @@ fn write_string(out: &mut Vec<u8>, bytes: &[u8]) {
     }
 }
 
-fn read_string(input: &mut &[u8], limit: usize) -> Result<Option<Vec<u8>>, NetError> {
+pub(crate) fn read_string(input: &mut &[u8], limit: usize) -> Result<Option<Vec<u8>>, NetError> {
     let huffman = input.first().is_some_and(|b| b & 0x80 != 0);
     let len = read_int(input, 7)?;
     let (bytes, rest) = input
@@ -233,9 +234,9 @@ pub(crate) struct Encoder {
 }
 impl Encoder {
     /// Apply SETTINGS_HEADER_TABLE_SIZE. The encoder can choose any capacity
-    /// up to the peer's limit; retain at most the initial 4 KiB per origin.
+    /// up to the peer's limit; bounded by the largest supported browser table.
     pub(crate) fn set_max_size(&mut self, peer_limit: usize) {
-        let capacity = peer_limit.min(INITIAL_TABLE_SIZE);
+        let capacity = peer_limit.min(MAX_TABLE_SIZE);
         if capacity != self.table.capacity {
             self.table.resize(capacity);
             self.pending_min = Some(self.pending_min.unwrap_or(capacity).min(capacity));
@@ -281,12 +282,22 @@ impl Encoder {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct Decoder {
     table: Table,
+    max_capacity: usize,
+}
+
+impl Default for Decoder {
+    fn default() -> Self {
+        Self::with_max_capacity(INITIAL_TABLE_SIZE)
+    }
 }
 
 impl Decoder {
+    pub(crate) fn with_max_capacity(max_capacity: usize) -> Self {
+        Self { table: Table::default(), max_capacity }
+    }
+
     /// Decode one complete block. A list-limit error leaves the table ready
     /// for the next stream; malformed compression invalidates the connection.
     pub(crate) fn decode(
@@ -305,7 +316,7 @@ impl Decoder {
                 break;
             }
             let capacity = read_int(&mut input, 5)?;
-            if capacity > INITIAL_TABLE_SIZE || (update == 1 && capacity < self.table.capacity) {
+            if capacity > self.max_capacity || (update == 1 && capacity < self.table.capacity) {
                 return Err(NetError::InvalidHttp("invalid HPACK table size update"));
             }
             self.table.resize(capacity);

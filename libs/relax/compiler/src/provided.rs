@@ -105,6 +105,62 @@ impl Clone for ProvidedCrate {
 
 static REGISTRY: Mutex<Vec<ProvidedCrate>> = Mutex::new(Vec::new());
 
+/// Resolves a provided symbol from the host registry before the program is loaded.
+pub fn lookup_global_symbol(name: &str) -> Option<u64> {
+    let (kind, key) = name.split_once(':')?;
+    let registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    match kind {
+        "static" => registry.iter().find_map(|pc| pc.shared.get(key).map(|s| s.0 as u64)),
+        "shim" => registry.iter().find_map(|pc| pc.shims.get(key).map(|s| s.f as usize as u64)),
+        "last_panic" => registry.iter().find(|pc| pc.name == key).map(|pc| pc.last_panic as usize as u64),
+        "drop" => {
+            let normalized = norm(key);
+            registry.iter().find_map(|pc| pc.types.get(key).or_else(|| pc.types.get(&normalized))
+                .and_then(|ty| ty.2).map(|drop| drop as usize as u64))
+        }
+        _ => None,
+    }
+}
+
+pub fn any_runs_in_program() -> bool {
+    REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).iter().any(ProvidedCrate::runs_in_program)
+}
+
+/// Whether any of the provided crates bound to a snapshot uses the program's allocator.
+pub fn crates_run_in_program(names: &[&str]) -> Result<bool, String> {
+    let registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut routes = false;
+    for name in names {
+        let pc = registry.iter().find(|pc| pc.name == *name).ok_or_else(|| format!("missing provided crate {name}"))?;
+        routes |= pc.runs_in_program();
+    }
+    Ok(routes)
+}
+
+#[cfg(test)]
+#[test]
+fn provided_lookup_global_symbol_resolves_shim_static_drop_and_last_panic() {
+    isolated_test!(provided_lookup_global_symbol_resolves_shim_static_drop_and_last_panic);
+    unsafe extern "C" fn shim(_: *const *mut u8, _: *mut u8) -> u32 { 0 }
+    unsafe extern "C" fn drop_handle(_: *mut u8) {}
+    unsafe extern "C" fn last_panic(_: *mut *const u8, _: *mut usize) {}
+    static VALUE: u64 = 17;
+    let addr = &VALUE as *const u64 as usize;
+    register("hud_test", HashMap::from([("hud_test::op".into(), Shim { sig: "", slots: &[], f: shim })]),
+        HashMap::from([("hud_test::Handle".into(), (8, 8, Some(drop_handle as DropFn), &[][..], &[][..]))]),
+        HashMap::new(), Default::default(), HashMap::from([("hud_test::VALUE".into(), (addr, 8, 8))]),
+        last_panic, 0, &[], vec![]);
+    for (symbol, addr) in [
+        ("shim:hud_test::op", shim as *const () as usize), ("static:hud_test::VALUE", addr),
+        ("drop:hud_test::Handle", drop_handle as *const () as usize),
+        ("drop:hud_test::Handle<'_>", drop_handle as *const () as usize),
+        ("last_panic:hud_test", last_panic as *const () as usize),
+    ] {
+        assert_eq!(lookup_global_symbol(symbol), Some(addr as u64), "{symbol}");
+    }
+    assert_eq!(lookup_global_symbol("drop:hud_test::Missing"), None);
+}
+
 /// The binary's const-verified Option layouts, keyed by normalised type name.
 /// Collected once before crate registration; tagged Options must match before sharing bytes.
 static OPTION_LAYOUTS: std::sync::OnceLock<HashMap<String, [u64; 6]>> = std::sync::OnceLock::new();
@@ -434,6 +490,191 @@ mod source_tests {
     use super::*;
     use crate::srchash::{encode_manifest, manifest_hash, Manifest, SrcPkg};
 
+    struct SharedDependency {
+        root: std::path::PathBuf,
+        pkgs: Vec<SrcPkg>,
+    }
+
+    impl SharedDependency {
+        fn new(case: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("relax-provided-{case}-{}", std::process::id()));
+            let mut pkgs = Vec::new();
+            for name in ["fixture_left", "fixture_right", "fixture_dep"] {
+                let dir = root.join(name);
+                std::fs::create_dir_all(dir.join("src")).unwrap();
+                std::fs::write(dir.join("Cargo.toml"), format!("[package]\nname='{name}'\n")).unwrap();
+                std::fs::write(dir.join("src/lib.rs"), "pub fn f() {}").unwrap();
+                pkgs.push(SrcPkg { name: name.into(), version: "1".into(), dir: dir.to_str().unwrap().into(),
+                    features: Vec::new(), deps: if name == "fixture_dep" { vec![] } else { vec![2] }, proc_macro: false });
+            }
+            Self { root, pkgs }
+        }
+    }
+    impl Drop for SharedDependency {
+        fn drop(&mut self) { std::fs::remove_dir_all(&self.root).unwrap(); }
+    }
+
+    #[test]
+    fn check_sources_each_hashes_each_dir_once() {
+        isolated_test!(check_sources_each_hashes_each_dir_once);
+        let fixture = SharedDependency::new("once");
+        let names = ["fixture_left", "fixture_right"];
+        for (root, name) in names.iter().enumerate() { register_fixture(&fixture.pkgs, root, name); }
+        let seen = Mutex::new(std::collections::HashSet::new());
+        let verdicts = check_sources_each_with(&fixture.pkgs, &names, |dir| {
+            assert!(seen.lock().unwrap().insert(dir.to_owned()), "hashed {} twice", dir.display());
+            crate::srchash::identity_files_checked(dir, |_| {})
+        });
+        assert!(verdicts.iter().all(|(_, v)| v.is_ok()));
+        let seen = seen.into_inner().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(seen.contains(std::path::Path::new(&fixture.pkgs[2].dir)));
+    }
+
+    fn register_fixture(pkgs: &[SrcPkg], root: usize, name: &str) {
+        unsafe extern "C" fn no_panic(_: *mut *const u8, _: *mut usize) {}
+        let built = crate::srchash::closure_manifest(pkgs, root);
+        register(name, Default::default(), Default::default(), Default::default(), Default::default(), Default::default(),
+            no_panic, manifest_hash(&built), encode_manifest(&built).leak(), vec![]);
+    }
+
+    #[test]
+    fn each_verdict_equals_per_crate_check() {
+        isolated_test!(each_verdict_equals_per_crate_check);
+        let mut fixture = SharedDependency::new("verdict");
+        let pkgs = &mut fixture.pkgs;
+        let names = ["fixture_right", "fixture_absent", "fixture_left"];
+        for (root, name) in [(0, names[2]), (1, names[0]), (1, names[1])] {
+            register_fixture(pkgs, root, name);
+        }
+        std::fs::write(fixture.root.join("fixture_left/src/lib.rs"), "pub fn edited() {}").unwrap();
+        let individual: Vec<_> = names.iter().map(|n| (n.to_string(), check_sources(pkgs, Some(n)))).collect();
+        let expected = std::mem::take(&mut *MATCHED.lock().unwrap());
+        assert_eq!(expected, ["fixture_right"]);
+        assert!(matches!(individual[2].1, Err(SourceCheckError::Changed(_))));
+        assert_eq!(check_sources_each(pkgs, &names), individual);
+        assert_eq!(*MATCHED.lock().unwrap(), expected);
+        MATCHED.lock().unwrap().clear();
+        adopt_verdicts(&["fixture_right".into(), "fixture_right".into(), "unregistered".into()]);
+        assert_eq!(*MATCHED.lock().unwrap(), expected);
+        let roots = [fixture.root.clone()];
+        assert!(check_sources_each_in_tree(pkgs, &names, &roots).1);
+        std::fs::write(fixture.root.join("fixture_left/src/lib.rs"), r#"const X: &str = include_str!("../../../outside-missing");"#).unwrap();
+        assert!(!check_sources_each_in_tree(pkgs, &names, &roots).1, "an absent external literal can appear between boots");
+
+        let coverage = |graph: &[SrcPkg]| check_sources_each_in_tree_per_crate(graph, &names, &roots)
+            .into_iter().map(|(_, _, covered)| covered).collect::<Vec<_>>();
+        assert_eq!(coverage(pkgs), [true, true, false]);
+        pkgs.push(SrcPkg { name: names[0].into(), version: "2".into(), dir: pkgs[0].dir.clone(),
+            features: vec![], deps: vec![], proc_macro: false });
+        assert_eq!(coverage(pkgs), [false, true, false], "every root with the same crate name must be covered");
+        pkgs.pop();
+        std::fs::write(fixture.root.join("fixture_dep/src/lib.rs"), r#"include!(env!("GENERATED"));"#).unwrap();
+        assert_eq!(coverage(pkgs), [false, true, false], "both dependents reach the unresolved source, the absent crate remains covered");
+    }
+
+    #[test]
+    fn non_rs_include_transitively_scanned_and_blocks_external_memo() {
+        isolated_test!(non_rs_include_transitively_scanned_and_blocks_external_memo);
+        let fixture = SharedDependency::new("include-coverage");
+        let src = fixture.root.join("fixture_left/src");
+        let sub = src.join("sub.inc");
+        let external = fixture.root.join("uncovered");
+        let roots: Vec<_> = fixture.pkgs.iter().map(|pkg| std::path::PathBuf::from(&pkg.dir)).collect();
+        let check = || check_sources_each_in_tree(&fixture.pkgs, &["fixture_left"], &roots).1;
+        std::fs::write(&sub, format!("include_str!({:?});", external)).unwrap();
+        std::fs::write(src.join("lib.rs"), r#"include_str!("sub.inc"); include_bytes!("sub.inc");"#).unwrap();
+        register_fixture(&fixture.pkgs, 0, "fixture_left");
+        assert!(check(), "literal text in a data leaf is never scanned as Rust");
+        std::fs::write(src.join("lib.rs"), r#"include!("sub.inc"); include_str!("sub.inc");"#).unwrap();
+        assert!(!check(), "a missing external input blocks reuse, even if sub.inc was visited as data first");
+        std::fs::write(&external, "data").unwrap();
+        assert!(!check(), "an existing external input also blocks reuse");
+    }
+
+    #[test]
+    fn computed_include_tracks_external_concat_and_declines_unresolved() {
+        isolated_test!(computed_include_tracks_external_concat_and_declines_unresolved);
+        let fixture = SharedDependency::new("computed-include");
+        let src = fixture.root.join("fixture_left/src");
+        let external = fixture.root.join("outside.txt");
+        let roots: Vec<_> = fixture.pkgs.iter().map(|pkg| std::path::PathBuf::from(&pkg.dir)).collect();
+        std::fs::write(&external, "v1").unwrap();
+        std::fs::write(src.join("lib.rs"), "const X: &str = include_str!(concat!(\"../../\", \"outside.txt\"));").unwrap();
+        register_fixture(&fixture.pkgs, 0, "fixture_left");
+        register_fixture(&fixture.pkgs, 1, "fixture_right");
+        let check_pair = || {
+            let verdicts = check_sources_each_in_tree_per_crate(&fixture.pkgs, &["fixture_left", "fixture_right"], &roots);
+            assert_eq!(verdicts[1], ("fixture_right".into(), Ok(()), true), "the clean sibling remains reusable");
+            verdicts.into_iter().next().unwrap()
+        };
+        let (_, verdict, covered) = check_pair();
+        assert!(verdict.is_ok(), "matching concat! target passes verification");
+        assert!(!covered, "external concat! target must block tree memoization");
+        std::fs::write(&external, "v2").unwrap();
+        let (verdicts, _) = check_sources_each_in_tree(&fixture.pkgs, &["fixture_left"], &roots);
+        assert!(verdicts[0].1.is_err(), "changing external concat! target must invalidate match");
+
+        // Literal CARGO_MANIFEST_DIR suffix concatenation (`fixture_left-assets/data`) reaches a sibling directory.
+        let sibling_dir = fixture.root.join("fixture_left-assets");
+        std::fs::create_dir_all(&sibling_dir).unwrap();
+        let sibling = sibling_dir.join("data");
+        std::fs::write(&sibling, "s1").unwrap();
+        std::fs::write(src.join("lib.rs"), "const S: &str = include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"-assets/data\"));").unwrap();
+        REGISTRY.lock().unwrap().clear();
+        register_fixture(&fixture.pkgs, 0, "fixture_left");
+        let (verdicts, covered) = check_sources_each_in_tree(&fixture.pkgs, &["fixture_left"], &roots);
+        assert!(verdicts[0].1.is_ok(), "sibling manifest concat! target passes verification");
+        assert!(!covered, "sibling manifest concat! outside roots must block memoization");
+        std::fs::write(&sibling, "s2").unwrap();
+        let (verdicts, _) = check_sources_each_in_tree(&fixture.pkgs, &["fixture_left"], &roots);
+        assert!(verdicts[0].1.is_err(), "editing sibling manifest concat! target must invalidate match");
+
+        // Conditional #[cfg_attr(..., path = "...")] reaching outside roots is tracked and blocks memoization.
+        let cond_alt = fixture.root.join("cond_alt.rs");
+        std::fs::write(&cond_alt, "pub const C: u32 = 1;").unwrap();
+        std::fs::write(src.join("lib.rs"), "#[cfg_attr(target_os = \"linux\", path = \"../../cond_alt.rs\")] mod alt;").unwrap();
+        REGISTRY.lock().unwrap().clear();
+        register_fixture(&fixture.pkgs, 0, "fixture_left");
+        let (verdicts, covered) = check_sources_each_in_tree(&fixture.pkgs, &["fixture_left"], &roots);
+        assert!(verdicts[0].1.is_ok(), "matching cfg_attr path target passes verification");
+        assert!(!covered, "external cfg_attr path target must block memoization");
+        std::fs::write(&cond_alt, "pub const C: u32 = 2;").unwrap();
+        let (verdicts, _) = check_sources_each_in_tree(&fixture.pkgs, &["fixture_left"], &roots);
+        assert!(verdicts[0].1.is_err(), "editing cfg_attr path target must invalidate match");
+
+        for bad in [
+            "include!(concat!(env!(\"OUT_DIR\"), \"/src_stamp.rs\"));",
+            "mod inner { #[cfg_attr(target_os = \"linux\", path = \"../../cond_alt.rs\")] mod alt; }",
+            "const Y: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/../escape.txt\"));",
+            "const Y: &str = include_str!(env!(\"OTHER_ENV\"));",
+            "#[cfg_attr(foo, path = bad!())] mod m;",
+        ] {
+            std::fs::write(src.join("lib.rs"), bad).unwrap();
+            REGISTRY.lock().unwrap().clear();
+            register_fixture(&fixture.pkgs, 0, "fixture_left");
+            register_fixture(&fixture.pkgs, 1, "fixture_right");
+            let (_, verdict, covered) = check_pair();
+            assert!(matches!(verdict, Err(SourceCheckError::Invalid(_))), "unresolved computed include must decline native matching: {bad}");
+            assert!(!covered, "unresolved computed include must decline memoization: {bad}");
+        }
+    }
+
+    #[test]
+    fn adopt_verdicts_replaces_previously_matched_crates() {
+        isolated_test!(adopt_verdicts_replaces_previously_matched_crates);
+        let fixture = SharedDependency::new("adopt");
+        for i in 0..2 { register_fixture(&fixture.pkgs, i, &fixture.pkgs[i].name); }
+        let a = fixture.pkgs[0].name.clone();
+        let b = fixture.pkgs[1].name.clone();
+        adopt_verdicts(&[a.clone(), b.clone()]);
+        assert_eq!(*MATCHED.lock().unwrap(), [a.clone(), b]);
+        adopt_verdicts(&[a.clone(), "unregistered".into(), a.clone()]);
+        assert_eq!(*MATCHED.lock().unwrap(), [a]);
+        adopt_verdicts(&[]);
+        assert!(MATCHED.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn provided_source_outcome_preserves_changed_inputs() {
         let pkgs = [SrcPkg { name: "fixture-dep".into(), version: "1".into(), dir: "fixture".into(), features: Vec::new(), deps: Vec::new(), proc_macro: false }];
@@ -573,24 +814,28 @@ pub fn unify_groups(only: Option<&str>) -> Vec<crate::resolve::Unify> {
 
 const IDENTITY_THREADS: usize = 4;
 
-/// Compares registered crates (`only`: that one) against the embedded library closure; absent
-/// crates skip.
-pub fn check_sources(pkgs: &[crate::srchash::SrcPkg], only: Option<&str>) -> Result<(), SourceCheckError> {
-    let reg: Vec<_> = REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).iter()
-        .filter(|p| only.is_none_or(|o| p.name == o))
-        .map(|p| (p.name.clone(), p.source, p.manifest)).collect();
-    let mut verified = Vec::new();
+type SourceIdentity = (String, u64, &'static [u8]);
+type IdentityFiles = std::collections::HashMap<String, Vec<(String, u64)>>;
+type UnresolvedDirs = std::collections::HashSet<String>;
+
+fn registered_sources(include: impl Fn(&str) -> bool) -> Vec<SourceIdentity> {
+    REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|p| include(&p.name))
+        .map(|p| (p.name.clone(), p.source, p.manifest)).collect()
+}
+
+fn shared_identity_files(pkgs: &[crate::srchash::SrcPkg], include: impl Fn(&str) -> bool,
+                         hash: impl Fn(&std::path::Path) -> (Vec<(String, u64)>, bool) + Sync) -> (IdentityFiles, UnresolvedDirs) {
     let mut files = std::collections::HashMap::new();
+    let mut unresolved = std::collections::HashSet::new();
     // the identity files of every package folder the registered crates reach, read and hashed
     // by a few threads (a folder is hashed once whatever number of closures reach it)
-    let mut dirs: Vec<String> = Vec::new();
-    for (name, _, _) in &reg {
-        for (root, _) in pkgs.iter().enumerate().filter(|(_, k)| k.name.replace('-', "_") == *name) {
-            for d in crate::srchash::closure_dirs(pkgs, root) { if !dirs.contains(&d) { dirs.push(d); } }
-        }
+    let mut dirs = std::collections::BTreeSet::new();
+    for (root, _) in pkgs.iter().enumerate().filter(|(_, p)| include(&p.name.replace('-', "_"))) {
+        dirs.extend(crate::srchash::closure_dirs(pkgs, root));
     }
+    let dirs: Vec<_> = dirs.into_iter().collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let done: Vec<Mutex<Option<Vec<(String, u64)>>>> = dirs.iter().map(|_| Mutex::new(None)).collect();
+    let done: Vec<Mutex<Option<(Vec<(String, u64)>, bool)>>> = dirs.iter().map(|_| Mutex::new(None)).collect();
     std::thread::scope(|scope| {
         for _ in 0..dirs.len().min(IDENTITY_THREADS) {
             scope.spawn(|| {
@@ -598,28 +843,128 @@ pub fn check_sources(pkgs: &[crate::srchash::SrcPkg], only: Option<&str>) -> Res
                 loop {
                     let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(dir) = dirs.get(k) else { break };
-                    *done[k].lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::srchash::identity_files(std::path::Path::new(dir)));
+                    *done[k].lock().unwrap_or_else(|e| e.into_inner()) = Some(hash(std::path::Path::new(dir)));
                 }
             });
         }
     });
     for (dir, list) in dirs.iter().zip(done) {
-        if let Some(list) = list.into_inner().unwrap_or_else(|e| e.into_inner()) { files.insert(dir.clone(), list); }
-    }
-    for (name, source, manifest) in &reg {
-        for (root, _) in pkgs.iter().enumerate().filter(|(_, k)| k.name.replace('-', "_") == *name) {
-            let current = crate::srchash::closure_manifest_with(pkgs, root, &mut files);
-            check_manifest(name, *source, manifest, &current, pkgs)?;
-            if !verified.contains(name) { verified.push(name.clone()); }
+        if let Some((list, complete)) = list.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            if !complete { unresolved.insert(dir.clone()); }
+            files.insert(dir.clone(), list);
         }
     }
-    let mut matched = MATCHED.lock().unwrap_or_else(|e| e.into_inner());
-    for name in verified {
-        if !matched.contains(&name) {
+    (files, unresolved)
+}
+
+/// True when at least one root was present and every root matched with fully resolved includes.
+fn verify_source(pkgs: &[crate::srchash::SrcPkg], (name, source, manifest): &SourceIdentity,
+                 files: &mut IdentityFiles, unresolved: &UnresolvedDirs) -> Result<bool, SourceCheckError> {
+    let mut present = false;
+    for (root, _) in pkgs.iter().enumerate().filter(|(_, k)| k.name.replace('-', "_") == *name) {
+        for d in crate::srchash::closure_dirs(pkgs, root) {
+            if unresolved.contains(&d) {
+                return Err(SourceCheckError::Invalid(format!("{name}: unresolved computed include target in {d}")));
+            }
+        }
+        let current = crate::srchash::closure_manifest_with(pkgs, root, files);
+        check_manifest(name, *source, manifest, &current, pkgs)?;
+        present = true;
+    }
+    Ok(present)
+}
+
+fn add_matches(matched: &mut Vec<String>, names: &[String]) {
+    for name in names {
+        if !matched.contains(name) {
             crate::zone_alloc::kept_with(|| matched.push(name.clone()));
         }
     }
+}
+
+/// Compares registered crates as a group. Publish matches only after the whole group passes.
+pub fn check_sources(pkgs: &[crate::srchash::SrcPkg], only: Option<&str>) -> Result<(), SourceCheckError> {
+    let reg = registered_sources(|name| only.is_none_or(|o| o == name));
+    let (mut files, unresolved) = shared_identity_files(pkgs, |name| reg.iter().any(|p| p.0 == name),
+        |d| crate::srchash::identity_files_checked(d, |_| {}));
+    let mut verified = Vec::new();
+    for p in &reg {
+        if verify_source(pkgs, p, &mut files, &unresolved)? { verified.push(p.0.clone()); }
+    }
+    add_matches(&mut MATCHED.lock().unwrap_or_else(|e| e.into_inner()), &verified);
     Ok(())
+}
+
+/// Independent verdicts in request order, sharing one identity-file scan across all closures.
+/// Absent roots succeed without authorizing a native binding.
+pub fn check_sources_each(pkgs: &[crate::srchash::SrcPkg], names: &[&str]) -> Vec<(String, Result<(), SourceCheckError>)> {
+    check_sources_each_with(pkgs, names, |d| crate::srchash::identity_files_checked(d, |_| {}))
+}
+
+/// Also establish whether the verdicts can be memoized by this tree. Literal and computed include
+/// targets can escape a package, including targets that were absent at check time. Unresolved
+/// computed targets decline both native matching and memoization.
+pub fn check_sources_each_in_tree(pkgs: &[crate::srchash::SrcPkg], names: &[&str], roots: &[std::path::PathBuf])
+    -> (Vec<(String, Result<(), SourceCheckError>)>, bool) {
+    let per_crate = check_sources_each_in_tree_per_crate(pkgs, names, roots);
+    let covered = per_crate.iter().all(|(_, _, covered)| *covered);
+    (per_crate.into_iter().map(|(name, verdict, _)| (name, verdict)).collect(), covered)
+}
+
+/// A verdict is reusable when every matching package's dependency closure is covered.
+/// The graph in the memo key also certifies the absence of a requested package.
+pub fn check_sources_each_in_tree_per_crate(pkgs: &[crate::srchash::SrcPkg], names: &[&str], roots: &[std::path::PathBuf])
+    -> Vec<(String, Result<(), SourceCheckError>, bool)> {
+    let outside = Mutex::new(std::collections::HashSet::new());
+    let (mut files, unresolved) = shared_identity_files(pkgs, |name| names.contains(&name), |dir| {
+        let _snapshot = crate::vfs::ReadSnapshot::new(false).bind();
+        let in_tree = |path: &std::path::Path| crate::unit_cache::under_trusted_roots(path, roots);
+        let mut inside = in_tree(dir);
+        let (files, complete) = crate::srchash::identity_files_checked(dir, |path| {
+            inside = inside && in_tree(path);
+        });
+        if !inside { outside.lock().unwrap_or_else(|e| e.into_inner()).insert(dir.to_owned()); }
+        (files, complete)
+    });
+    let outside = outside.into_inner().unwrap_or_else(|e| e.into_inner());
+    let reg = registered_sources(|name| names.contains(&name));
+    verify_sources_each(pkgs, names, &reg, &mut files, &unresolved).into_iter().map(|(name, verdict)| {
+        let covered = pkgs.iter().enumerate().filter(|(_, p)| p.name.replace('-', "_") == name).all(|(root, _)| {
+            crate::srchash::closure_dirs(pkgs, root).iter().all(|d| !outside.contains(std::path::Path::new(d)) && !unresolved.contains(d))
+        });
+        (name, verdict, covered)
+    }).collect()
+}
+
+fn check_sources_each_with(pkgs: &[crate::srchash::SrcPkg], names: &[&str],
+                           hash: impl Fn(&std::path::Path) -> (Vec<(String, u64)>, bool) + Sync) -> Vec<(String, Result<(), SourceCheckError>)> {
+    let reg = registered_sources(|name| names.contains(&name));
+    let (mut files, unresolved) = shared_identity_files(pkgs, |name| reg.iter().any(|p| p.0 == name), hash);
+    verify_sources_each(pkgs, names, &reg, &mut files, &unresolved)
+}
+
+fn verify_sources_each(pkgs: &[crate::srchash::SrcPkg], names: &[&str], reg: &[SourceIdentity], files: &mut IdentityFiles,
+                       unresolved: &UnresolvedDirs) -> Vec<(String, Result<(), SourceCheckError>)> {
+    let mut verified = Vec::new();
+    let verdicts = names.iter().map(|&name| {
+        let result = reg.iter().filter(|p| p.0 == name).try_fold(false, |present, p|
+            verify_source(pkgs, p, files, unresolved).map(|found| present || found));
+        if matches!(result, Ok(true)) { verified.push(name.to_owned()); }
+        (name.to_owned(), result.map(|_| ()))
+    }).collect();
+    let mut matched = MATCHED.lock().unwrap_or_else(|e| e.into_inner());
+    matched.retain(|name| !names.contains(&name.as_str()));
+    add_matches(&mut matched, &verified);
+    verdicts
+}
+
+/// Restore previously checked bindings from a boot memo. Asynchronous checks own VERDICT.
+pub fn adopt_verdicts(matched: &[String]) {
+    let reg = registered_names();
+    let verified: Vec<_> = matched.iter().filter(|n| reg.contains(n)).cloned().collect();
+    let mut current = MATCHED.lock().unwrap_or_else(|e| e.into_inner());
+    current.clear();
+    add_matches(&mut current, &verified);
 }
 
 /// The boot's source check, running beside the load (`check_sources_later`).
@@ -670,6 +1015,15 @@ pub fn read_identity_files(pkgs: &[crate::srchash::SrcPkg]) {
             let _ = crate::srchash::closure_manifest_with(pkgs, root, &mut files);
         }
     }
+}
+
+/// Every registered crate's `(name, binding)` (`ProvidedCrate::binding`), sorted by name: what
+/// JIT code sees of the loader's provided crates, readable before any program is loaded (a boot
+/// cache probe keys its host ABI on it; `take_for` needs a loaded program).
+pub fn binding_identities() -> Vec<(String, u64)> {
+    let mut out: Vec<(String, u64)> = REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|p| (p.name.clone(), p.binding)).collect();
+    out.sort();
+    out
 }
 
 /// The names of every crate the loader registered (`makepad_script`).
@@ -1252,7 +1606,7 @@ fn option_entry_path(path: &str) -> String {
 /// The actual payload text of a resolved Option path. Aliases fall back to Relax's name.
 fn option_payload_spelling(file: &crate::parser::ParsedFile, path: &crate::ast::Path) -> Option<String> {
     let name = file.ast.seg_name(*file.ast.segs(path.segs).last()?);
-    let (toks, base) = file.part_at(name.lo).map_or((&file.toks, 0), |p| (&p.toks, p.tok_base));
+    let (toks, base) = file.part_at(name.lo).map_or((&*file.toks, 0), |p| (&p.toks, p.tok_base));
     let start = toks.iter().position(|t| t.lo == name.lo)?;
     let open = base + start as u32 + 1;
     if file.tok_text(open) != "<" { return None; }

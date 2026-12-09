@@ -79,7 +79,7 @@ impl JsContext<'_> {
             return self.vm.new_bigint(JsBigInt::from_u64(b as u64));
         }
         if let Some(s) = p.as_str_id() {
-            let text = self.vm.heap.str(s).clone();
+            let text = self.vm.heap.str_buf(s);
             return match self.vm.parse_bigint(&text)? {
                 Some(b) => self.vm.new_bigint(b),
                 None => {
@@ -149,7 +149,7 @@ impl JsContext<'_> {
     /// they do not compare (a NaN, or a string that is no integer).
     fn bigint_cmp(&mut self, big: JsValue, other: JsValue) -> JsResult<Option<Ordering>> {
         if let Some(s) = other.as_str_id() {
-            let text = self.vm.heap.str(s).clone();
+            let text = self.vm.heap.str_buf(s);
             let parsed = self.vm.parse_bigint(&text)?;
             return Ok(parsed.map(|p| self.vm.bigint_of(big).expect("bigint").cmp(&p)));
         }

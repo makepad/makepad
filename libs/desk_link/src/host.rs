@@ -526,6 +526,7 @@ fn wire_codec(codec: StreamVideoCodec) -> u8 {
     match codec {
         StreamVideoCodec::H264 => proto::pref::H264,
         StreamVideoCodec::Hevc => proto::pref::HEVC,
+        StreamVideoCodec::Vp9 | StreamVideoCodec::Av1 => proto::pref::H264,
     }
 }
 

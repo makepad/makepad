@@ -438,7 +438,8 @@ struct CompactTokProvider {
     attr_toks: &'static [u32],
     attr_ids: &'static [u8],
     attr_str_offs: &'static [u8],
-    attr_str_pool: &'static str,
+    attr_str_pool: &'static [u8],
+    attr_text: std::sync::OnceLock<Option<&'static str>>,
     src: Option<FileSrc>,
 }
 
@@ -526,7 +527,79 @@ impl TokProvider for CompactTokProvider {
         let o = id * 2;
         let lo = u16::from_le_bytes([*self.attr_str_offs.get(o)?, *self.attr_str_offs.get(o + 1)?]) as usize;
         let hi = u16::from_le_bytes([*self.attr_str_offs.get(o + 2)?, *self.attr_str_offs.get(o + 3)?]) as usize;
-        self.attr_str_pool.get(lo..hi)
+        self.attr_text.get_or_init(|| std::str::from_utf8(self.attr_str_pool).ok()).as_ref()?.get(lo..hi)
+    }
+}
+
+/// A parsed file's tokens. Directory restoration only needs their count. The
+/// first token query opens the packed view (including the compact run index)
+/// once, using the same checked constructors as a certified restore.
+pub enum FileToks {
+    Ready(PackedToks),
+    Mapped(Box<DeferredToks>),
+}
+
+pub struct DeferredToks {
+    words: &'static [u32],
+    compact: bool,
+    len: usize,
+    src: FileSrc,
+    src_len: u32,
+    opened: std::sync::OnceLock<PackedToks>,
+}
+
+impl From<PackedToks> for FileToks {
+    fn from(toks: PackedToks) -> Self { Self::Ready(toks) }
+}
+
+impl Default for FileToks {
+    fn default() -> Self { Self::Ready(PackedToks::default()) }
+}
+
+impl FileToks {
+    pub fn mapped_from_dir(words: &'static [u32], compact: bool, len: u32, src: FileSrc, src_len: u32) -> Self {
+        Self::Mapped(Box::new(DeferredToks { words, compact, len: len as usize, src, src_len, opened: Default::default() }))
+    }
+    pub fn len(&self) -> usize {
+        match self { Self::Ready(t) => t.len(), Self::Mapped(_) => (**self).len() }
+    }
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+    pub fn is_mapped(&self) -> bool {
+        match self { Self::Ready(t) => t.is_mapped(), Self::Mapped(_) => true }
+    }
+    pub fn heap_bytes(&self) -> usize {
+        match self { Self::Ready(t) => t.heap_bytes(), Self::Mapped(_) => 0 }
+    }
+    pub fn is_sparse(&self) -> bool {
+        match self { Self::Ready(t) => t.is_sparse(), Self::Mapped(t) => t.compact }
+    }
+    pub fn words(&self) -> &[u32] {
+        match self { Self::Ready(t) => t.words(), Self::Mapped(t) => t.words }
+    }
+}
+
+impl crate::parser::lazy_bodies::TokSeq for FileToks {
+    fn len(&self) -> usize { self.len() }
+    fn at(&self, i: usize) -> Tok { (**self).at(i) }
+    fn get(&self, i: usize) -> Option<Tok> { (**self).get(i) }
+    fn slice(&self, lo: usize, hi: usize) -> Option<std::borrow::Cow<'_, [Tok]>> {
+        (**self).slice(lo, hi)
+    }
+}
+
+impl std::ops::Deref for FileToks {
+    type Target = PackedToks;
+    fn deref(&self) -> &PackedToks {
+        match self {
+            Self::Ready(t) => t,
+            Self::Mapped(t) => t.opened.get_or_init(|| {
+                if t.compact {
+                    map_words(t.words, Some(t.src.clone()), Some(t.src_len), false, false)
+                } else {
+                    PackedToks::mapped(t.words)
+                }.filter(|tokens| tokens.len() == t.len).unwrap_or_default()
+            }),
+        }
     }
 }
 
@@ -542,6 +615,16 @@ pub fn mapped_compact(
     src: Option<FileSrc>,
     expected_src_len: Option<u32>,
     certified: bool,
+) -> Option<PackedToks> {
+    map_words(words, src, expected_src_len, certified, false)
+}
+
+fn map_words(
+    words: &'static [u32],
+    src: Option<FileSrc>,
+    expected_src_len: Option<u32>,
+    certified: bool,
+    dir_validated: bool,
 ) -> Option<PackedToks> {
     if words.len() < HEADER_WORDS {
         return None;
@@ -604,11 +687,12 @@ pub fn mapped_compact(
     at += n_attr_heads;
     let attr_strs = &tail_slice[at..at + attr_str_blen];
 
-    let (attr_str_offs, attr_str_pool): (&'static [u8], &'static str) = if n_attr_heads == 0 {
+    let attr_text = std::sync::OnceLock::new();
+    let (attr_str_offs, attr_str_pool): (&'static [u8], &'static [u8]) = if n_attr_heads == 0 {
         if attr_str_blen != 0 {
             return None;
         }
-        (&[], "")
+        (&[], &[])
     } else {
         let n_strs = *attr_strs.first()? as usize;
         if n_strs == 0 {
@@ -620,8 +704,11 @@ pub fn mapped_compact(
         }
         let offs = &attr_strs[1..1 + offs_len];
         let pool_bytes = &attr_strs[1 + offs_len..];
-        let pool = std::str::from_utf8(pool_bytes).ok()?;
+        if !dir_validated {
+            attr_text.set(Some(std::str::from_utf8(pool_bytes).ok()?)).ok()?;
+        }
         if !certified {
+            let pool = attr_text.get()?.as_ref()?;
             if !attr_toks.windows(2).all(|w| w[0] < w[1]) {
                 return None;
             }
@@ -640,7 +727,7 @@ pub fn mapped_compact(
                 return None;
             }
         }
-        (offs, pool)
+        (offs, pool_bytes)
     };
 
     // Validate patches structure (tiny, typically 0..20 entries) when !certified.
@@ -658,7 +745,31 @@ pub fn mapped_compact(
     }
     // Validate expansion stream header/frame bounds.
     let exp_lz4 = flags & FLAG_EXP_LZ4 != 0;
-    let n_exp = total_len - authored_n;
+    if !dir_validated {
+        check_expansion(exp, total_len - authored_n, exp_lz4, certified)?;
+    }
+
+    let provider = Arc::new(CompactTokProvider {
+        raw_words: words,
+        total_len,
+        authored_n,
+        edition,
+        src_len,
+        exp_lz4,
+        skeleton: flags & FLAG_SKELETON_LEX != 0,
+        patches,
+        exp,
+        attr_toks,
+        attr_ids,
+        attr_str_offs,
+        attr_str_pool,
+        attr_text,
+        src,
+    });
+    PackedToks::sparse(total_len, run_starts, run_meta, retained, provider)
+}
+
+fn check_expansion(exp: &[u8], n_exp: usize, exp_lz4: bool, certified: bool) -> Option<()> {
     if n_exp == 0 {
         if !exp.is_empty() {
             return None;
@@ -680,29 +791,22 @@ pub fn mapped_compact(
             return None;
         }
     }
-
-    let provider = Arc::new(CompactTokProvider {
-        raw_words: words,
-        total_len,
-        authored_n,
-        edition,
-        src_len,
-        exp_lz4,
-        skeleton: flags & FLAG_SKELETON_LEX != 0,
-        patches,
-        exp,
-        attr_toks,
-        attr_ids,
-        attr_str_offs,
-        attr_str_pool,
-        src,
-    });
-    PackedToks::sparse(total_len, run_starts, run_meta, retained, provider)
+    Some(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_deferred_token_sections_are_empty() {
+        for (compact, words) in [(true, &[0][..]), (false, &[1][..]), (false, &[0, 0][..])] {
+            let file = FileToks::mapped_from_dir(words, compact, 1, FileSrc::mapped(b""), 0);
+            assert_eq!(file.len(), 0, "len() must agree with opened view before first access");
+            assert!(file.get(0).is_none());
+            assert!(file.is_empty(), "a rejected token header must leave an empty view");
+        }
+    }
 
     #[test]
     fn compact_tok_provider_streaming_materialize_matches_legacy() {
@@ -734,8 +838,9 @@ mod tests {
                 raw_words: &[], total_len: toks.len(), authored_n: authored.len(),
                 edition: 2021, src_len: src.len(), src: Some(FileSrc::mapped(src)),
                 patches: patches.leak(), exp: exp.leak(), exp_lz4, skeleton: false,
-                attr_toks: &[], attr_ids: &[], attr_str_offs: &[], attr_str_pool: "",
+                attr_toks: &[0], attr_ids: &[0], attr_str_offs: &[0, 0, 1, 0], attr_str_pool: &[0xff], attr_text: Default::default(),
             };
+            assert_eq!(provider.attr_head_text(0), None, "invalid mapped UTF-8 has no attribute text");
             assert_eq!(provider.materialize().words(), expected.words(), "patch indices {indices:?}");
         }
     }

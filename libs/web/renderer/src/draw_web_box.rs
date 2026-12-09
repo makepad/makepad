@@ -60,7 +60,19 @@ script_mod! {
 
         // Signed distance to a rounded rectangle centred on the origin, `half` its half size and
         // `r` its corner radii (top-left, top-right, bottom-right, bottom-left). Negative inside.
+        // Handles asymmetric corners larger than half the box (matching software `rounded_rect_sdf`).
         rrect: fn(p: vec2, half: vec2, r: vec4) -> float {
+            if max(max(r.x, r.y), max(r.z, r.w)) > min(half.x, half.y) {
+                let q0 = abs(p) - half
+                var d = min(max(q0.x, q0.y), 0.0) + length(max(q0, vec2(0.0, 0.0)))
+                let pos = p + half
+                let far = half - p
+                if pos.x < r.x && pos.y < r.x { d = max(d, length(pos - vec2(r.x, r.x)) - r.x) }
+                if far.x < r.y && pos.y < r.y { d = max(d, length(vec2(far.x, pos.y) - vec2(r.y, r.y)) - r.y) }
+                if far.x < r.z && far.y < r.z { d = max(d, length(far - vec2(r.z, r.z)) - r.z) }
+                if pos.x < r.w && far.y < r.w { d = max(d, length(vec2(pos.x, far.y) - vec2(r.w, r.w)) - r.w) }
+                return d
+            }
             let right = step(0.0, p.x)
             let bottom = step(0.0, p.y)
             let rr = mix(mix(r.x, r.w, bottom), mix(r.y, r.z, bottom), right)
@@ -85,15 +97,7 @@ script_mod! {
                 return overlap.x * overlap.y
             }
             let half = size * 0.5
-            var d = self.rrect(p - half, half, r)
-            if max(max(r.x, r.y), max(r.z, r.w)) > min(half.x, half.y) {
-                d = self.rrect(p - half, half, vec4(0.0))
-                let far = size - p
-                if p.x < r.x && p.y < r.x { d = max(d, length(p - vec2(r.x)) - r.x) }
-                if far.x < r.y && p.y < r.y { d = max(d, length(vec2(far.x, p.y) - vec2(r.y)) - r.y) }
-                if far.x < r.z && far.y < r.z { d = max(d, length(far - vec2(r.z)) - r.z) }
-                if p.x < r.w && far.y < r.w { d = max(d, length(vec2(p.x, far.y) - vec2(r.w)) - r.w) }
-            }
+            let d = self.rrect(p - half, half, r)
             return clamp(0.5 - d * sqrt(abs(m.x * m.w - m.y * m.z)) * dpi, 0.0, 1.0)
         }
 
@@ -106,7 +110,7 @@ script_mod! {
             if window.w >= 0.0 && abs(t) <= #(f32::MAX) {
                 t = if window.w > 0.0 { window.z + mod(t - window.z, window.w) } else { window.z }
             }
-            if t <= window.x || t > window.y { return vec4(0.0) }
+            if (window.x > -1e37 && t <= window.x) || (window.y < 1e37 && t > window.y) { return vec4(0.0) }
             let s = self.vec_a
             if t <= s.x { return self.color0 }
             if t <= s.y { return mix(self.color0, self.color1, (t - s.x) / (s.y - s.x)) }
@@ -143,9 +147,35 @@ script_mod! {
             return self.gradient_stops(t) * mask
         }
 
+        // Pattern coverage for a single border side using analytical device-pixel scale (no
+        // `dFdx`/`dFdy` discontinuities across dash/dot wrap boundaries or corner mitres).
+        // 1 solid, 2 dashed (3 on / 2 off), 3 dotted (round dots 1 on / 1 off), 4 double.
+        border_ink: fn(style: float, bw: float, along: float, across: float, along_px: float, across_px: float) -> float {
+            if style > 3.5 {
+                if bw >= 3.0 {
+                    let d = abs(across - bw * 0.5) - bw / 6.0
+                    return 1.0 - clamp(0.5 - d * across_px, 0.0, 1.0)
+                }
+                return 1.0
+            }
+            if style > 2.5 {
+                let period = bw * 2.0
+                let du = (fract((along - bw * 0.5) / period + 0.5) - 0.5) * period
+                let d = length(vec2(du, across - bw * 0.5)) - bw * 0.5
+                return clamp(0.5 - d * sqrt(along_px * across_px), 0.0, 1.0)
+            }
+            if style > 1.5 {
+                let on = bw * 3.0
+                let period = bw * 5.0
+                let du = (fract((along - on * 0.5) / period + 0.5) - 0.5) * period
+                let d = abs(du) - on * 0.5
+                return clamp(0.5 - d * along_px, 0.0, 1.0)
+            }
+            return 1.0
+        }
+
         // A border: the ring between the box and the box inset by the side widths (`vec_a`: top,
-        // right, bottom, left). A pixel takes the colour and style of the side it is nearest to,
-        // measured in that side's own width, which puts the joins on the corner mitres.
+        // right, bottom, left). The two nearest sides compete across corner mitres with 1px AA.
         border: fn(q: vec2, d: float) -> vec4 {
             let w = self.vec_a
             let size = self.box_rect.zw
@@ -155,72 +185,134 @@ script_mod! {
                 vec4(0.0, 0.0, 0.0, 0.0)
             )
             let d_in = self.rrect(q - vec2(w.w, w.x) - inner_size * 0.5, inner_size * 0.5, inner_radii)
-            let mut ring = max(self.cover(d) - self.cover(d_in), 0.0)
+            var ring = max(self.cover(d) - self.cover(d_in), 0.0)
             if inner_size.x <= 0.0 || inner_size.y <= 0.0 {
                 ring = self.cover(d)
             }
+            if ring <= 0.0 { return vec4(0.0, 0.0, 0.0, 0.0) }
 
-            // Only a side that has a width competes for a pixel.
-            let mut best = 1e30
-            let mut col = vec4(0.0, 0.0, 0.0, 0.0)
-            let mut style = 0.0
-            let mut bw = 1.0
-            let mut along = q.x
-            let mut across = q.y
+            let dpi = max(self.draw_pass.dpi_factor, 0.0001)
+            let sx = max(length(self.xf_abcd.xy) * dpi, 0.0001)
+            let sy = max(length(self.xf_abcd.zw) * dpi, 0.0001)
+            // Track the two nearest active sides for antialiased corner mitres.
+            var b1 = 1e30
+            var col1 = vec4(0.0, 0.0, 0.0, 0.0)
+            var sty1 = 0.0
+            var bw1 = 1.0
+            var dep1 = 0.0
+            var along1 = q.x
+            var horiz1 = 1.0
+            var b2 = 1e30
+            var col2 = vec4(0.0, 0.0, 0.0, 0.0)
+            var sty2 = 0.0
+            var bw2 = 1.0
+            var dep2 = 0.0
+            var along2 = q.x
+            var horiz2 = 1.0
+
             if w.x > 0.0 {
-                best = q.y / w.x
-                col = self.color0
-                style = self.vec_b.x
-                bw = w.x
+                b1 = q.y / w.x
+                col1 = self.color0
+                sty1 = self.vec_b.x
+                bw1 = w.x
+                dep1 = q.y
+                along1 = q.x
+                horiz1 = 1.0
             }
             if w.y > 0.0 {
-                let right = (size.x - q.x) / w.y
-                if right < best {
-                    best = right
-                    col = self.color1
-                    style = self.vec_b.y
-                    bw = w.y
-                    along = q.y
-                    across = size.x - q.x
+                let dep = size.x - q.x
+                let v = dep / w.y
+                if v < b1 {
+                    b2 = b1; col2 = col1; sty2 = sty1; bw2 = bw1; dep2 = dep1; along2 = along1; horiz2 = horiz1
+                    b1 = v; col1 = self.color1; sty1 = self.vec_b.y; bw1 = w.y; dep1 = dep; along1 = q.y; horiz1 = 0.0
+                } else if v < b2 {
+                    b2 = v; col2 = self.color1; sty2 = self.vec_b.y; bw2 = w.y; dep2 = dep; along2 = q.y; horiz2 = 0.0
                 }
             }
             if w.z > 0.0 {
-                let bottom = (size.y - q.y) / w.z
-                if bottom < best {
-                    best = bottom
-                    col = self.color2
-                    style = self.vec_b.z
-                    bw = w.z
-                    along = q.x
-                    across = size.y - q.y
+                let dep = size.y - q.y
+                let v = dep / w.z
+                if v < b1 {
+                    b2 = b1; col2 = col1; sty2 = sty1; bw2 = bw1; dep2 = dep1; along2 = along1; horiz2 = horiz1
+                    b1 = v; col1 = self.color2; sty1 = self.vec_b.z; bw1 = w.z; dep1 = dep; along1 = q.x; horiz1 = 1.0
+                } else if v < b2 {
+                    b2 = v; col2 = self.color2; sty2 = self.vec_b.z; bw2 = w.z; dep2 = dep; along2 = q.x; horiz2 = 1.0
                 }
             }
             if w.w > 0.0 {
-                let left = q.x / w.w
-                if left < best {
-                    best = left
-                    col = self.color3
-                    style = self.vec_b.w
-                    bw = w.w
-                    along = q.y
-                    across = q.x
+                let dep = q.x
+                let v = dep / w.w
+                if v < b1 {
+                    b2 = b1; col2 = col1; sty2 = sty1; bw2 = bw1; dep2 = dep1; along2 = along1; horiz2 = horiz1
+                    b1 = v; col1 = self.color3; sty1 = self.vec_b.w; bw1 = w.w; dep1 = dep; along1 = q.y; horiz1 = 0.0
+                } else if v < b2 {
+                    b2 = v; col2 = self.color3; sty2 = self.vec_b.w; bw2 = w.w; dep2 = dep; along2 = q.y; horiz2 = 0.0
                 }
             }
 
-            // 1 solid, 2 dashed (two widths on, one off), 3 dotted (round dots a width apart),
-            // 4 double (the outer and inner thirds).
-            let mut ink = 1.0
-            if style > 3.5 {
-                ink = 1.0 - self.cover(abs(across - bw * 0.5) - bw / 6.0)
-            } else if style > 2.5 {
-                let period = bw * 2.0
-                let du = (fract(along / period) - 0.5) * period
-                ink = self.cover(length(vec2(du, across - bw * 0.5)) - bw * 0.5)
-            } else if style > 1.5 {
-                let period = bw * 3.0
-                ink = self.cover(abs(fract(along / period) * period - bw) - bw)
+            let c1 = col1 * self.border_ink(sty1, bw1, along1, dep1, if horiz1 > 0.5 { sx } else { sy }, if horiz1 > 0.5 { sy } else { sx })
+            if b1 < 1.0 && b2 < 1.0 && abs(horiz1 - horiz2) > 0.5 {
+                let dist = (dep2 * bw1 - dep1 * bw2) / max(length(vec2(bw1, bw2)), 0.0001) * sqrt(sx * sy)
+                if dist < 0.5 {
+                    let c2 = col2 * self.border_ink(sty2, bw2, along2, dep2, if horiz2 > 0.5 { sx } else { sy }, if horiz2 > 0.5 { sy } else { sx })
+                    return mix(c2, c1, clamp(0.5 + dist, 0.0, 1.0)) * ring
+                }
             }
-            return col * ring * ink
+            return c1 * ring
+        }
+
+        // Exact 4-corner analytical Gaussian box shadow (independent tl/tr/br/bl radii in `r`).
+        shadow_erf2: fn(x0: vec2) -> vec2 {
+            let s = sign(x0)
+            let a = abs(x0)
+            var x1 = 1.0 + (0.278393 + (0.230389 + 0.078108 * (a * a)) * a) * a
+            x1 = x1 * x1
+            return s - s / (x1 * x1)
+        }
+
+        shadow_x4: fn(x: float, y: float, sigma: float, r: vec4, half_size: vec2) -> float {
+            let yt = y + half_size.y
+            let yb = half_size.y - y
+            var left_in = 0.0
+            if yt < r.x {
+                let dd = r.x - yt
+                left_in = r.x - sqrt(max(0.0, r.x * r.x - dd * dd))
+            } else if yb < r.w {
+                let dd = r.w - yb
+                left_in = r.w - sqrt(max(0.0, r.w * r.w - dd * dd))
+            }
+            var right_in = 0.0
+            if yt < r.y {
+                let dd = r.y - yt
+                right_in = r.y - sqrt(max(0.0, r.y * r.y - dd * dd))
+            } else if yb < r.z {
+                let dd = r.z - yb
+                right_in = r.z - sqrt(max(0.0, r.z * r.z - dd * dd))
+            }
+            let left_x = -half_size.x + left_in
+            let right_x = half_size.x - right_in
+            let integral = 0.5 + 0.5 * self.shadow_erf2(vec2(x - right_x, x - left_x) * (0.70710678 / sigma))
+            return integral.y - integral.x
+        }
+
+        shadow_4: fn(lower: vec2, upper: vec2, point: vec2, sigma: float, r: vec4) -> float {
+            let center = (lower + upper) * 0.5
+            let half_size = (upper - lower) * 0.5
+            let p = point - center
+            let low = p.y - half_size.y
+            let high = p.y + half_size.y
+            let start = clamp(-3.0 * sigma, low, high)
+            let end = clamp(3.0 * sigma, low, high)
+            let step = (end - start) * 0.25
+            var y = start + step * 0.5
+            var value = 0.0
+            let inv_norm = 0.39894228 / sigma
+            let inv_2s2 = 0.5 / (sigma * sigma)
+            for _i in 0..4 {
+                value = value + self.shadow_x4(p.x, p.y - y, sigma, r, half_size) * (exp(-(y * y) * inv_2s2) * inv_norm) * step
+                y = y + step
+            }
+            return value
         }
 
         rounded_cover: fn(world_px: vec2) -> float {
@@ -265,13 +357,13 @@ script_mod! {
                 // Outer shadow: the blurred `aux_rect`, cut away under the box itself.
                 let lower = self.aux_rect.xy
                 let upper = self.aux_rect.xy + self.aux_rect.zw
-                let v = GaussShadow.rounded_box_shadow(lower, upper, p, self.params.y, self.params.z)
+                let v = self.shadow_4(lower, upper, p, self.params.y, self.vec_a)
                 out = self.color0 * v * (1.0 - self.cover(d))
             } else if mode < 4.5 {
                 // Inset shadow: everything outside the blurred `aux_rect`, kept inside the box.
                 let lower = self.aux_rect.xy
                 let upper = self.aux_rect.xy + self.aux_rect.zw
-                let v = GaussShadow.rounded_box_shadow(lower, upper, p, self.params.y, self.params.z)
+                let v = self.shadow_4(lower, upper, p, self.params.y, self.vec_a)
                 out = self.color0 * (1.0 - v) * self.cover(d)
             } else {
                 out = self.color0 * self.wavy_coverage(q)
@@ -300,7 +392,10 @@ script_mod! {
             self.vertex_pos = self.place_quad(self.xf_txty_op.xy)
         }
         tile_texel: fn(i: vec2) -> vec4 {
-            return self.image.sample_lod((i + vec2(0.5)) / self.src_size, 0.0)
+            var t = i
+            // A WebGL/WebGPU canvas frame has its rows from the bottom.
+            if self.flip_y > 0.5 { t.y = self.src_size.y - 1.0 - t.y }
+            return self.image.sample_lod((t + vec2(0.5)) / self.src_size, 0.0)
         }
         sample_tile: fn(q: vec2) -> vec4 {
             var u = q - self.tile.xy
@@ -332,7 +427,9 @@ script_mod! {
             }
             let half = self.box_rect.zw * 0.5
             let distance = self.rrect(q - half, half, vec4(0.0, 0.0, 0.0, 0.0))
-            let texel = self.image.sample(clamp(q / self.box_rect.zw, vec2(0.0, 0.0), vec2(1.0, 1.0)))
+            var uv = clamp(q / self.box_rect.zw, vec2(0.0, 0.0), vec2(1.0, 1.0))
+            if self.flip_y > 0.5 { uv.y = 1.0 - uv.y }
+            let texel = self.image.sample(uv)
             return Pal.premul(self.filter_color(texel)) * self.xf_txty_op.z * self.cover(distance) * self.rounded_cover(self.world_px)
         }
     }
@@ -407,10 +504,14 @@ script_mod! {
             self.vertex_pos = self.draw_pass.camera_projection * (self.draw_pass.camera_view * self.world)
         }
 
-        // Slug coverage, supersampled: 4x4 taps for glyphs under about 40 device pixels, 2x2 for
-        // larger ones (never one tap). Each tap integrates its 1/grid of the pixel along the
-        // screen axes. The coverage is then shaped by the ink's luminance, because the target
-        // blends in sRGB: dark ink would come out heavy and light ink thin with plain coverage.
+        // Slug coverage. Analytic Slug alpha_at already box-integrates each sample cell, so
+        // 4x4 (16 taps) only for tiny sub-16 dpx text (<= 8px @ 2x),
+        // 2x2 (4 taps) for normal 16..40 dpx body text (8..20px @ 2x),
+        // 1x1 (1 tap) for large >40 dpx headings (>20px @ 2x).
+        // Each tap integrates its 1/grid of the pixel along the screen axes. One loop serves all
+        // three grids, so alpha_at is inlined once (see DrawText's own sampler); one tap is
+        // alpha_at over the whole pixel. The coverage is then shaped by the ink's luminance,
+        // because the target blends in sRGB: dark ink would come out heavy and light ink thin.
         sample_web_slug_pixel: fn(dsdx: vec2, dsdy: vec2) -> vec4 {
             if self.slug_curve_count() < 0.5 {
                 return vec4(0.0, 0.0, 0.0, 0.0)
@@ -420,9 +521,10 @@ script_mod! {
             let px_y = max(length(vec2(dsdx.y, dsdy.y)), 0.00001)
             let px_max = max(px_x, px_y)
 
-            let use_4x4 = self.aa_4x4 > 0.5 || (self.aa_2x2 <= 0.5 && px_max > 0.025)
-            let grid = if use_4x4 { 4.0 } else { 2.0 }
-            let inv_grid = if use_4x4 { 0.25 } else { 0.5 }
+            let use_4x4 = self.aa_4x4 > 0.5 || (self.aa_2x2 <= 0.5 && px_max > 0.0625)
+            let use_2x2 = self.aa_2x2 > 0.5 || px_max > 0.025
+            let grid = if use_4x4 { 4.0 } else if use_2x2 { 2.0 } else { 1.0 }
+            let inv_grid = if use_4x4 { 0.25 } else if use_2x2 { 0.5 } else { 1.0 }
             let sub_px_x = max(px_x * inv_grid, 0.00001)
             let sub_px_y = max(px_y * inv_grid, 0.00001)
 
@@ -590,19 +692,15 @@ script_mod! {
             self.v_world_clip = world
             self.vertex_pos = self.draw_pass.camera_projection * (self.draw_pass.camera_view * world)
         }
-        eval_gradient: fn() {
-            if self.v_param0 < 0.5 { return self.v_color }
-            let p0 = vec2(self.v_param1, self.v_param2)
-            let p1 = vec2(self.v_param3, self.v_param4)
-            let delta = self.svg_sample_px - p0
-            var t = 0.0
-            if self.v_param0 < 1.5 {
-                let axis = p1 - p0
-                t = dot(delta, axis) / max(dot(axis, axis), 0.000001)
-            } else if p1.x > 0.000001 && p1.y > 0.000001 {
-                t = length(delta / p1)
-            }
-            return self.sample_gradient(clamp(t, 0.0, 1.0))
+        // Recover SVG content-space coordinates from `svg_sample_px` so DrawWebSvg inherits
+        // DrawVector's 260-texel f32 metadata `eval_gradient` (SpreadMethod, radial focal points,
+        // M_bbox * M_gradTransform, gradient alpha, >65k coords) under arbitrary CSS transforms.
+        grad_eval_pos: fn() -> vec2 {
+            var sx = 1.0
+            if abs(self.svg_scale.x) > 0.000001 { sx = self.svg_scale.x }
+            var sy = 1.0
+            if abs(self.svg_scale.y) > 0.000001 { sy = self.svg_scale.y }
+            return (self.svg_sample_px - self.svg_offset) / vec2(sx, sy)
         }
     }
 
@@ -666,6 +764,8 @@ pub struct DrawWebTexture {
     #[live] pub pitch: Vec2f,
     #[live] pub src_size: Vec2f,
     #[live] pub src_premul: f32,
+    /// 1 when the texture's rows run from the bottom (a presented WebGL/WebGPU canvas frame).
+    #[live] pub flip_y: f32,
     #[live] pub radii: Vec4f,
     #[live] pub box_rect: Vec4f,
     #[live] pub clip_rect: Vec4f,
@@ -795,6 +895,29 @@ mod tests {
                     }
                 });
             }
+        });
+    }
+
+    #[test]
+    fn compile_draw_web_text_shader_all_gfxlean_backends() {
+        on_test_cx(|| {
+            let mut cx = checkout_test_cx(|vm| {
+                makepad_widgets::script_mod(vm);
+                crate::script_mod(vm);
+            });
+            let text = cx.with_vm(DrawWebText::script_new_with_default);
+            let id = text.draw_vars.draw_shader_id.expect("web text shader");
+            cx.with_vm(|vm| {
+                let program = vm.cx().draw_shaders[id.index].mapping.source.as_object();
+                for backend in ["metal", "hlsl", "glsl", "wgsl"] {
+                    let source = script_eval!(vm, {mod.shader.test_compile_draw_source(#(program), #(backend), false)});
+                    let source = vm.heap().string_with(source, |_, s| s.to_string()).expect("shader source");
+                    assert!(!source.starts_with("ERRORS:"), "{backend}: {source}");
+                    for path in ["sample_web_slug_pixel", "sample_web_atlas_pixel", "alpha_at"] {
+                        assert!(source.contains(path), "{backend} is missing {path}");
+                    }
+                }
+            });
         });
     }
 }

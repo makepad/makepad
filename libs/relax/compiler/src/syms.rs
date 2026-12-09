@@ -247,7 +247,15 @@ pub fn vtable_name_keys(name: &str) -> impl Iterator<Item = &str> {
 impl Syms {
     /// `made`: SYM_CAP zeroed bytes, the made cells (made_cell)
     pub fn new(vals: u64, dom0: u64, made: u64) -> Syms {
-        Syms { dom0, vals, classes: crate::jit::alloc_rw(SYM_CAP), made, kinds: crate::conc::AppendVec::new_kept(SYM_CAP), inner: Mutex::new(SymsInner::default()), data: Mutex::new(DataIndex::default()), vtable_count: AtomicUsize::new(0), thunk_count: AtomicUsize::new(0), rw_blocks: Mutex::new(Vec::new()), rw_starts: Mutex::new(BTreeMap::new()), rw_syms: Mutex::new(BTreeMap::new()), static_spans: Mutex::new(BTreeMap::new()), const_copies: Mutex::new(HashMap::default()), initial_data: Mutex::new(HashMap::default()), initial_meta: Mutex::new(HashMap::default()), foreign_defs: Mutex::new(HashMap::default()), rt_by_addr: OnceLock::new(), foreign_by_addr: Mutex::new(ForeignIndex::default()) }
+        Self::with_tables(vals, dom0, made, crate::jit::alloc_rw(SYM_CAP), SYM_CAP)
+    }
+
+    pub(crate) fn empty_staging() -> Syms {
+        Self::with_tables(0, 0, 0, 0, 0)
+    }
+
+    fn with_tables(vals: u64, dom0: u64, made: u64, classes: u64, capacity: usize) -> Syms {
+        Syms { dom0, vals, classes, made, kinds: crate::conc::AppendVec::new_kept(capacity), inner: Mutex::new(SymsInner::default()), data: Mutex::new(DataIndex::default()), vtable_count: AtomicUsize::new(0), thunk_count: AtomicUsize::new(0), rw_blocks: Mutex::new(Vec::new()), rw_starts: Mutex::new(BTreeMap::new()), rw_syms: Mutex::new(BTreeMap::new()), static_spans: Mutex::new(BTreeMap::new()), const_copies: Mutex::new(HashMap::default()), initial_data: Mutex::new(HashMap::default()), initial_meta: Mutex::new(HashMap::default()), foreign_defs: Mutex::new(HashMap::default()), rt_by_addr: OnceLock::new(), foreign_by_addr: Mutex::new(ForeignIndex::default()) }
     }
 
     pub(crate) fn insert_static_span(&self, start: u64, def: DefId, size: u64) {
@@ -400,6 +408,45 @@ impl Syms {
         let s = self.push(SymKind::Note(name.clone()), 0);
         g.note_map.insert(name, s.id);
         s
+    }
+
+    /// Transfer the captured initializer to its decoded identity. The running
+    /// program may already have modified the static, so do not recapture it.
+    pub(crate) fn bind_snapshot_static(&self, old: u32, new: u32) {
+        let mut images = self.initial_data.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(init) = images.remove(&old) { images.insert(new, init); }
+        drop(images);
+        let mut meta = self.initial_meta.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(flags) = meta.remove(&old) { meta.insert(new, flags); }
+    }
+
+    /// The same domain-relative representation as a placed static. Its final
+    /// definition arrives at hydration. Keep it out of the anonymous-block
+    /// address map so rehoming a pointer to it cannot capture an unfinished image.
+    pub(crate) fn snapshot_static(&self, addr: u64, size: u64, align: u64) -> Sym {
+        let mut blocks = self.rw_blocks.lock().unwrap_or_else(|e| e.into_inner());
+        let id = blocks.len() as u32;
+        blocks.push((size, align));
+        self.push(SymKind::Rw(id), addr)
+    }
+
+    pub(crate) fn bind_snapshot_data_refs(&self, objects: &[u64], rebound: &crate::fxhash::HashMap<u32, u32>) {
+        let mut d = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        for &addr in objects {
+            if let Some(i) = d.get_start(addr) {
+                if let DataKind::Relocs(ref mut refs) = d.objs[i as usize].kind {
+                    for (_, s) in refs {
+                        if let Some(&id) = rebound.get(&s.id) { s.id = id; }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A snapshot TLS offset before its definition has been decoded. Keep the
+    /// immediate relocation class, without entering a synthetic definition in the map.
+    pub(crate) fn snapshot_tls(&self, value: u64) -> Sym {
+        self.push(SymKind::ThreadLocal(crate::program::NO_DEF), value)
     }
 
     fn push(&self, kind: SymKind, value: u64) -> Sym {

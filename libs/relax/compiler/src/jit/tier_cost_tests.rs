@@ -952,7 +952,7 @@ fn loop_unfinal_queued_cold_pick_never_publishes_null() {
         assert_ne!(stub, 0);
         assert_eq!(((*rec.add(3)).load(Ordering::Acquire), slot_word(&u, id)), (T_COUNTING, stub));
         assert!(queue_counting(&u, id, rec, Q_LOOP, 1));
-        assert_eq!(tier_why(rec).load(Ordering::Acquire), Q_LOOP as u32);
+        assert_eq!(tier_why(rec).load(Ordering::Acquire) & INBOX_WHY_MASK, Q_LOOP as u32);
         assert_eq!(slot_word(&u, id), code);
         assert!(o3_pick_cold((id, Q_LOOP, 0, 0)));
         assert_eq!(slot_word(&u, id), stub);

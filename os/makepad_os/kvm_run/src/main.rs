@@ -12,7 +12,7 @@
 //!           [--input-udp <port>] [--mock-nv] [--mock-r8125] [--mock-r8125-link-ms <ms>]
 //!           [--mock-nvme <image>] [--mock-xhci] [--baremetal-sim] [--no-serial]
 //!           [--ram-store <image>] [--smt-off]
-//! makepad-kvm disk create|format|show|get|put|pack-std|boot-slot ...
+//! makepad-kvm disk create|format|show|get|put|pack-std|boot-slot|esp|lz4-pack|lz4-verify ...
 //!                                                         prepare and inspect a disk image
 //! makepad-kvm ota --to <host:port> <request>              talk to a running kernel over UDP
 //! ```
@@ -75,7 +75,7 @@ mod vm;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn parse_args() -> Result<vm::Config, String> {
-    let mut config = vm::Config { kernel: String::new(), initrd: None, kexec_elf: None, cpus: 4, mem_mb: 256, timeout_secs: 15, dump_fb: None, disk: None, udp_fwd: Vec::new(), tcp_fwd: Vec::new(), tcp_out: Vec::new(), input_udp: None, mock_nv: false, display_case: mock_nv::DisplayCase::Normal, mock_r8125: false, mock_r8125_link_ms: 0, mock_nvme: None, mock_xhci: false, baremetal_sim: false, no_serial: false, ram_store: None, smt_off: false };
+    let mut config = vm::Config { kernel: String::new(), initrd: None, kexec_elf: None, cpus: 4, mem_mb: 256, timeout_secs: 15, dump_fb: None, disk: None, udp_fwd: Vec::new(), tcp_fwd: Vec::new(), tcp_out: Vec::new(), input_udp: None, mock_nv: false, display_case: mock_nv::DisplayCase::Normal, mock_r8125: false, mock_r8125_link_ms: 0, mock_nvme: None, mock_xhci: false, baremetal_sim: false, no_serial: false, ram_store: None, smt_off: false, net_cfg: None, watchdog_secs: 0, expect_reboot: false };
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -129,6 +129,15 @@ fn parse_args() -> Result<vm::Config, String> {
             "--no-serial" => config.no_serial = true,
             "--smt-off" => config.smt_off = true,
             "--ram-store" => config.ram_store = Some(value()?),
+            "--net" => config.net_cfg = Some(value()?),
+            "--watchdog-secs" => {
+                let s = number(value()?)?;
+                if s > u64::from(makepad_os_core::abi::NetBootCfg::MAX_WATCHDOG_SECS) {
+                    return Err(format!("--watchdog-secs {s}: exceeds {}", makepad_os_core::abi::NetBootCfg::MAX_WATCHDOG_SECS));
+                }
+                config.watchdog_secs = s as u16;
+            }
+            "--expect-reboot" => config.expect_reboot = true,
             "--input-udp" => {
                 let text = value()?;
                 config.input_udp = Some(text.parse::<u16>().ok().filter(|&port| port != 0).ok_or_else(|| format!("--input-udp: `{text}` is not a port"))?);
@@ -170,7 +179,11 @@ fn run_vm() -> Result<i32, String> {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
-        Some("disk") => disk::command(&args[1..]),
+        Some("disk") => match args.get(1).map(String::as_str) {
+            Some("lz4-pack") => esp_image::lz4_pack_command(&args[2..]),
+            Some("lz4-verify") => esp_image::lz4_verify_command(&args[2..]),
+            _ => disk::command(&args[1..]),
+        },
         Some("ota") => ota_client::command(&args[1..]),
         _ => run_vm(),
     };

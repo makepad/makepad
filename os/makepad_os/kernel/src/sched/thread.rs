@@ -112,6 +112,7 @@ pub struct Thread {
     /// True from the moment a scheduler selects the thread until the core it ran on has left
     /// its stack. Nobody may run a thread, or free its stack, while this is set.
     pub on_cpu: AtomicBool,
+    pub held_mutex_mask: AtomicU64,
     pub state: AtomicU8,
     pub affinity: u32,
     pub is_idle: bool,
@@ -143,6 +144,7 @@ impl Thread {
             tid,
             sp: UnsafeCell::new(0),
             on_cpu: AtomicBool::new(false),
+            held_mutex_mask: AtomicU64::new(0),
             state: AtomicU8::new(STATE_READY),
             affinity,
             is_idle: false,

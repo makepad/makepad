@@ -135,6 +135,7 @@ pub fn dxgi(format: u32) -> Option<Fmt> {
     let plain = |f| Some(Fmt { resource: f, srv: f, rtv: f, dsv: DXGI_FORMAT_UNKNOWN });
     match format {
         format::RGBA8 => plain(DXGI_FORMAT_R8G8B8A8_UNORM),
+        format::RGBA8_SRGB => plain(DXGI_FORMAT(29)), // DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
         format::BGRA8 => plain(DXGI_FORMAT_B8G8R8A8_UNORM),
         format::R8 => plain(DXGI_FORMAT_R8_UNORM),
         format::RG8 => plain(DXGI_FORMAT_R8G8_UNORM),
@@ -146,6 +147,13 @@ pub fn dxgi(format: u32) -> Option<Fmt> {
         format::R32UINT => plain(DXGI_FORMAT_R32_UINT),
         format::BC7 => plain(DXGI_FORMAT_BC7_UNORM),
         format::BC5 => plain(DXGI_FORMAT_BC5_UNORM),
+        format::RG32F => plain(DXGI_FORMAT_R32G32_FLOAT),
+        format::RGBA8_SNORM => plain(DXGI_FORMAT_R8G8B8A8_SNORM),
+        format::RGB10A2UNORM => plain(DXGI_FORMAT(24)), // DXGI_FORMAT_R10G10B10A2_UNORM
+        format::RG11B10F => plain(DXGI_FORMAT(26)),     // DXGI_FORMAT_R11G11B10_FLOAT
+        format::R32SINT => plain(DXGI_FORMAT_R32_SINT),
+        format::RGBA32UINT => plain(DXGI_FORMAT_R32G32B32A32_UINT),
+        format::RGBA32SINT => plain(DXGI_FORMAT_R32G32B32A32_SINT),
         // sampled and rendered by plane: R8 views are its luma, RG8 views its chroma
         format::NV12 => Some(Fmt { resource: DXGI_FORMAT_NV12, srv: DXGI_FORMAT_R8_UNORM, rtv: DXGI_FORMAT_R8_UNORM, dsv: DXGI_FORMAT_UNKNOWN }),
         format::DEPTH32F => Some(Fmt { resource: DXGI_FORMAT_R32_TYPELESS, srv: DXGI_FORMAT_R32_FLOAT, rtv: DXGI_FORMAT_UNKNOWN, dsv: DXGI_FORMAT_D32_FLOAT }),
@@ -154,6 +162,12 @@ pub fn dxgi(format: u32) -> Option<Fmt> {
             srv: DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
             rtv: DXGI_FORMAT_UNKNOWN,
             dsv: DXGI_FORMAT_D24_UNORM_S8_UINT,
+        }),
+        format::DEPTH16 => Some(Fmt {
+            resource: DXGI_FORMAT(53), // DXGI_FORMAT_R16_TYPELESS
+            srv: DXGI_FORMAT(56),      // DXGI_FORMAT_R16_UNORM
+            rtv: DXGI_FORMAT_UNKNOWN,
+            dsv: DXGI_FORMAT(55),      // DXGI_FORMAT_D16_UNORM
         }),
         // ASTC has no D3D11 format
         _ => None,
@@ -167,6 +181,9 @@ pub struct States {
     pub depth: [ID3D11DepthStencilState; 5],
     /// blend states by (per-attachment mode bits, operation): made on first use
     pub blend: Mutex<HashMap<u32, ID3D11BlendState>>,
+    pub raster_ext: Mutex<HashMap<(u8, u8, i32, u32, u32, bool), ID3D11RasterizerState>>,
+    pub depth_ext: Mutex<HashMap<(bool, bool, u8, bool, u8, u8, [u8; 4], [u8; 4]), ID3D11DepthStencilState>>,
+    pub blend_ext: Mutex<HashMap<[u8; 36], ID3D11BlendState>>,
 }
 
 pub struct Device {
@@ -289,10 +306,13 @@ impl Device {
                     depth(true, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_COMPARISON_GREATER)?,
                 ],
                 blend: Mutex::new(HashMap::new()),
+                raster_ext: Mutex::new(HashMap::new()),
+                depth_ext: Mutex::new(HashMap::new()),
+                blend_ext: Mutex::new(HashMap::new()),
             };
 
             let (mut formats, mut renderable, mut blendable) = (0u64, 0u64, 0u64);
-            for f in 0..format::COUNT {
+            for f in (0..format::COUNT).chain(std::iter::once(format::RGBA8_SRGB)) {
                 let Some(fmt) = dxgi(f) else { continue };
                 let support = device.CheckFormatSupport(fmt.resource).unwrap_or(0);
                 let srv = if fmt.srv == fmt.resource { support } else { device.CheckFormatSupport(fmt.srv).unwrap_or(0) };
@@ -386,6 +406,101 @@ impl Device {
             eprintln!("[hal-d3d11] CreateBlendState: {e}");
             return None;
         }
+        let out = out?;
+        cache.insert(key, out.clone());
+        Some(out)
+    }
+
+    pub fn raster_state_ext(&self, rs: &RenderStateDesc, wireframe: bool) -> Option<ID3D11RasterizerState> {
+        let key = (rs.cull, rs.front_face, rs.depth_bias, rs.depth_bias_slope_bits, rs.depth_bias_clamp_bits, wireframe);
+        let mut cache = lock(&self.states.raster_ext);
+        if let Some(r) = cache.get(&key) { return Some(r.clone()); }
+        let cull = match rs.cull { 1 => D3D11_CULL_FRONT, 2 => D3D11_CULL_BACK, _ => D3D11_CULL_NONE };
+        let desc = D3D11_RASTERIZER_DESC {
+            FillMode: if wireframe { D3D11_FILL_MODE(2) } else { D3D11_FILL_SOLID },
+            CullMode: cull,
+            FrontCounterClockwise: b(rs.front_face != 1),
+            DepthBias: rs.depth_bias,
+            DepthBiasClamp: f32::from_bits(rs.depth_bias_clamp_bits),
+            SlopeScaledDepthBias: f32::from_bits(rs.depth_bias_slope_bits),
+            DepthClipEnable: b(rs.state_flags & render_state_flags::UNCLIPPED_DEPTH == 0),
+            ScissorEnable: b(true),
+            ..Default::default()
+        };
+        let mut out = None;
+        if unsafe { self.device.CreateRasterizerState(&desc, Some(&mut out)) }.is_err() { return None; }
+        let out = out?;
+        cache.insert(key, out.clone());
+        Some(out)
+    }
+
+    pub fn depth_state_ext(&self, rs: &RenderStateDesc, has_depth: bool) -> Option<ID3D11DepthStencilState> {
+        let d_test = has_depth && rs.state_flags & render_state_flags::DEPTH_TEST != 0;
+        let d_write = has_depth && rs.state_flags & render_state_flags::DEPTH_WRITE != 0;
+        let s_test = has_depth && rs.state_flags & render_state_flags::STENCIL_TEST != 0;
+        let key = (d_test, d_write, rs.depth_compare, s_test, rs.stencil_read_mask, rs.stencil_write_mask, rs.stencil_front, rs.stencil_back);
+        let mut cache = lock(&self.states.depth_ext);
+        if let Some(d) = cache.get(&key) { return Some(d.clone()); }
+        let cmp = |c: u8| D3D11_COMPARISON_FUNC((c.min(7) + 1) as i32);
+        let sop = |o: u8| D3D11_STENCIL_OP(match o { 0 => 1, 1 => 2, 2 => 3, 3 => 6, 4 => 4, 5 => 5, 6 => 7, 7 => 8, _ => 1 });
+        let face = |s: [u8; 4]| D3D11_DEPTH_STENCILOP_DESC {
+            StencilFailOp: sop(s[1]),
+            StencilDepthFailOp: sop(s[2]),
+            StencilPassOp: sop(s[3]),
+            StencilFunc: cmp(s[0]),
+        };
+        let desc = D3D11_DEPTH_STENCIL_DESC {
+            DepthEnable: b(d_test),
+            DepthWriteMask: if d_write { D3D11_DEPTH_WRITE_MASK_ALL } else { D3D11_DEPTH_WRITE_MASK_ZERO },
+            DepthFunc: cmp(rs.depth_compare),
+            StencilEnable: b(s_test),
+            StencilReadMask: rs.stencil_read_mask,
+            StencilWriteMask: rs.stencil_write_mask,
+            FrontFace: face(rs.stencil_front),
+            BackFace: face(rs.stencil_back),
+        };
+        let mut out = None;
+        if unsafe { self.device.CreateDepthStencilState(&desc, Some(&mut out)) }.is_err() { return None; }
+        let out = out?;
+        cache.insert(key, out.clone());
+        Some(out)
+    }
+
+    pub fn blend_state_ext(&self, rs: &RenderStateDesc) -> Option<ID3D11BlendState> {
+        let mut key = [0u8; 36];
+        key[0..4].copy_from_slice(&rs.color_write_mask);
+        key[4..8].copy_from_slice(&rs.blend_enable);
+        for i in 0..4 {
+            key[8 + i * 6..8 + (i + 1) * 6].copy_from_slice(&rs.blend_params[i]);
+        }
+        key[32] = (rs.state_flags & render_state_flags::ALPHA_TO_COVERAGE != 0) as u8;
+        let mut cache = lock(&self.states.blend_ext);
+        if let Some(b) = cache.get(&key) { return Some(b.clone()); }
+        let factor = |f: u8| D3D11_BLEND(match f {
+            0 => 1, 1 => 2, 2 => 3, 3 => 4, 4 => 5, 5 => 6,
+            6 => 9, 7 => 10, 8 => 7, 9 => 8, 10 => 11, 11 => 14, 12 => 15, _ => 2,
+        });
+        let bop = |o: u8| D3D11_BLEND_OP((o.min(4) + 1) as i32);
+        let mut desc = D3D11_BLEND_DESC {
+            AlphaToCoverageEnable: b(rs.state_flags & render_state_flags::ALPHA_TO_COVERAGE != 0),
+            IndependentBlendEnable: b(true),
+            ..Default::default()
+        };
+        for i in 0..4 {
+            let [sc, dc, oc, sa, da, oa] = rs.blend_params[i];
+            desc.RenderTarget[i] = D3D11_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: b(rs.blend_enable[i] != 0),
+                SrcBlend: factor(sc),
+                DestBlend: factor(dc),
+                BlendOp: bop(oc),
+                SrcBlendAlpha: factor(sa),
+                DestBlendAlpha: factor(da),
+                BlendOpAlpha: bop(oa),
+                RenderTargetWriteMask: rs.color_write_mask[i] & 0x0f,
+            };
+        }
+        let mut out = None;
+        if unsafe { self.device.CreateBlendState(&desc, Some(&mut out)) }.is_err() { return None; }
         let out = out?;
         cache.insert(key, out.clone());
         Some(out)

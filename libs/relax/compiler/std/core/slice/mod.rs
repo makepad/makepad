@@ -38,9 +38,59 @@ pub const fn from_mut<T>(s: &mut T) -> &mut [T] {
     unsafe { im::slice_from_raw_mut(s as *mut T, 1) }
 }
 
+#[inline]
+unsafe fn byte_slice_eq(x: *const u8, y: *const u8, n: usize) -> bool {
+    if n == 0 {
+        return true;
+    }
+    if n == 1 {
+        return *x == *y;
+    }
+    if n < 4 {
+        let a0 = im::ptr_read(x as *const u16);
+        let b0 = im::ptr_read(y as *const u16);
+        let a1 = im::ptr_read(x.add(n - 2) as *const u16);
+        let b1 = im::ptr_read(y.add(n - 2) as *const u16);
+        return a0 == b0 && a1 == b1;
+    }
+    if n < 8 {
+        let a0 = im::ptr_read(x as *const u32);
+        let b0 = im::ptr_read(y as *const u32);
+        let a1 = im::ptr_read(x.add(n - 4) as *const u32);
+        let b1 = im::ptr_read(y.add(n - 4) as *const u32);
+        return a0 == b0 && a1 == b1;
+    }
+    if n <= 16 {
+        let a0 = im::ptr_read(x as *const u64);
+        let b0 = im::ptr_read(y as *const u64);
+        let a1 = im::ptr_read(x.add(n - 8) as *const u64);
+        let b1 = im::ptr_read(y.add(n - 8) as *const u64);
+        return a0 == b0 && a1 == b1;
+    }
+    let mut i = 0;
+    while i + 8 <= n {
+        if im::ptr_read(x.add(i) as *const u64) != im::ptr_read(y.add(i) as *const u64) {
+            return false;
+        }
+        i += 8;
+    }
+    im::ptr_read(x.add(n - 8) as *const u64) == im::ptr_read(y.add(n - 8) as *const u64)
+}
+
 pub(crate) fn slice_eq<A: PartialEq<B>, B>(a: &[A], b: &[B]) -> bool {
     if a.len() != b.len() {
         return false;
+    }
+    unsafe {
+        let ida = (im::type_id::<A>(), im::type_id_hi::<A>());
+        let idb = (im::type_id::<B>(), im::type_id_hi::<B>());
+        if ida == idb
+            && (ida == (im::type_id::<u8>(), im::type_id_hi::<u8>())
+                || ida == (im::type_id::<i8>(), im::type_id_hi::<i8>())
+                || ida == (im::type_id::<bool>(), im::type_id_hi::<bool>()))
+        {
+            return byte_slice_eq(im::slice_ptr(a) as *const u8, im::slice_ptr(b) as *const u8, a.len());
+        }
     }
     let mut i = 0;
     while i < a.len() {

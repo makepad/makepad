@@ -3362,6 +3362,42 @@
    ]
   },
   {
+   "id": "mrt3-base",
+   "domain": "music",
+   "backend": "mrt3",
+   "host_load": "reads",
+   "available": true,
+   "gated": false,
+   "license": {
+    "name": "Creative Commons Attribution 4.0 International (CC-BY-4.0)",
+    "url": "https://huggingface.co/google/magenta-realtime-3",
+    "summary": "Magenta RealTime 3 weights (Google DeepMind) are licensed under CC-BY-4.0. Permissive use including commercial use, subject to attribution.",
+    "restriction": "none"
+   },
+   "vram_gb": 6.0,
+   "note": "Magenta RealTime 3 (mrt3_base, 2.3B, CC-BY-4.0) full-duplex live Audio-to-Audio accompaniment at 48 kHz stereo / 25 Hz codec rate (40 ms/frame, 320 ms causal offset). Explicit-only model (never selected for unnamed music requests). Supports POST /realtime full-duplex PCM16/F32 WebSocket streaming with live role/style/CFG/Mirror/DAD/offset controls, and offline POST /generate WAV-in -> WAV-out accompaniment. Pure-Rust engine (makepad-ai-music::mrt3); no TFLite dependency.",
+   "files": [
+    {
+     "role": "mrt3-checkpoint",
+     "repo": "google/magenta-realtime-3",
+     "path": "checkpoints/mrt3_base.safetensors",
+     "revision": "d432ee581d834114ee99e1b11cca1b1d91f5b61b",
+     "cache_as": "music/mrt3-base/checkpoints/mrt3_base.safetensors",
+     "size": 9473004112,
+     "sha256": "7cf961f6b16a21e51ed10832051a9a7f7147e0d869d54d16d040edb411ab1b96"
+    },
+    {
+     "role": "spectrostream-encoder",
+     "repo": "google/magenta-realtime-3",
+     "path": "resources/spectrostream/encoder.safetensors",
+     "revision": "d432ee581d834114ee99e1b11cca1b1d91f5b61b",
+     "cache_as": "music/mrt3-base/resources/spectrostream/encoder.safetensors",
+     "size": 37013392,
+     "sha256": "f20c197ddcbb9cd43e1a97f9bee0d07d211f79966cd3862d9830a32885090f72"
+    }
+   ]
+  },
+  {
    "id": "minimax-music3-q4",
    "domain": "music",
    "backend": "music3",

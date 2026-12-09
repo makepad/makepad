@@ -254,15 +254,19 @@ impl<'a, A: Allocator> Drop for DeallocGuard<'a, A> {
 /// `#[global_allocator]` static, here generic over the static's type; the allocator shim
 /// (intrinsics_rt::rust_alloc & co) calls them with the static, and the loader's own calls
 /// (intrinsics_rt::rust_loader_*: its probe, an op's routed alloc and free) do so in every program.
+#[inline(never)]
 pub(crate) unsafe fn __rg_alloc<A: GlobalAlloc>(a: &A, size: usize, align: usize) -> *mut u8 {
     a.alloc(Layout::from_size_align_unchecked(size, align))
 }
+#[inline(never)]
 pub(crate) unsafe fn __rg_alloc_zeroed<A: GlobalAlloc>(a: &A, size: usize, align: usize) -> *mut u8 {
     a.alloc_zeroed(Layout::from_size_align_unchecked(size, align))
 }
+#[inline(never)]
 pub(crate) unsafe fn __rg_dealloc<A: GlobalAlloc>(a: &A, ptr: *mut u8, size: usize, align: usize) {
     a.dealloc(ptr, Layout::from_size_align_unchecked(size, align))
 }
+#[inline(never)]
 pub(crate) unsafe fn __rg_realloc<A: GlobalAlloc>(a: &A, ptr: *mut u8, old_size: usize, align: usize, new_size: usize) -> *mut u8 {
     a.realloc(ptr, Layout::from_size_align_unchecked(old_size, align), new_size)
 }
@@ -273,17 +277,21 @@ pub(crate) unsafe fn __rg_realloc<A: GlobalAlloc>(a: &A, ptr: *mut u8, old_size:
 /// The allocator's results are checked too: a block outside the memory its domain owns ends the
 /// process (`relax_program_outside`). A domain whose heap does not route through the allocator
 /// owns every block here (`relax_program_owns`).
+#[inline(never)]
 pub(crate) unsafe fn __rg_checked_alloc<A: GlobalAlloc>(a: &A, size: usize, align: usize) -> *mut u8 {
     checked_result(a.alloc(Layout::from_size_align_unchecked(size, align)), size, align)
 }
+#[inline(never)]
 pub(crate) unsafe fn __rg_checked_alloc_zeroed<A: GlobalAlloc>(a: &A, size: usize, align: usize) -> *mut u8 {
     checked_result(a.alloc_zeroed(Layout::from_size_align_unchecked(size, align)), size, align)
 }
+#[inline(never)]
 pub(crate) unsafe fn __rg_checked_dealloc<A: GlobalAlloc>(a: &A, ptr: *mut u8, size: usize, align: usize) {
     #[cfg(not(relax_web))]
     if !sys::relax_program_owns(ptr) { return sys::relax_loader_dealloc(ptr, size, align); }
     a.dealloc(ptr, Layout::from_size_align_unchecked(size, align))
 }
+#[inline(never)]
 pub(crate) unsafe fn __rg_checked_realloc<A: GlobalAlloc>(a: &A, ptr: *mut u8, old_size: usize, align: usize, new_size: usize) -> *mut u8 {
     #[cfg(not(relax_web))]
     if !sys::relax_program_owns(ptr) { return sys::relax_loader_realloc(ptr, old_size, align, new_size); }

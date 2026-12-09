@@ -2,15 +2,82 @@
 //! and `counter-set` properties, `content` with `counter()` and
 //! `counters()`, counter scoping over a document-order walk, and the text of
 //! counters and list markers.
+#![forbid(unsafe_code)]
 
 use crate::effects::custom_ident;
-use crate::shorthand::{ident_in, list_style_type, set_inh, Builder};
+use crate::shorthand::{ident_in, ident_tok, set_inh, Builder, Longhand};
 use crate::style::{ComputedStyle, Content, ListStyleType, PropId};
 use crate::tokenizer::Token;
 use crate::values::{comp_function, comp_ident, split_commas, split_components};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+pub(crate) fn list_style_type(word: &str) -> Option<ListStyleType> {
+    Some(match word.to_ascii_lowercase().as_str() {
+        "disc" => ListStyleType::Disc,
+        "circle" => ListStyleType::Circle,
+        "square" => ListStyleType::Square,
+        "decimal" => ListStyleType::Decimal,
+        "decimal-leading-zero" => ListStyleType::DecimalLeadingZero,
+        "lower-alpha" | "lower-latin" => ListStyleType::LowerAlpha,
+        "upper-alpha" | "upper-latin" => ListStyleType::UpperAlpha,
+        "lower-roman" => ListStyleType::LowerRoman,
+        "upper-roman" => ListStyleType::UpperRoman,
+        "lower-greek" => ListStyleType::LowerGreek,
+        "armenian" | "upper-armenian" => ListStyleType::Armenian,
+        "georgian" => ListStyleType::Georgian,
+        "none" => ListStyleType::None,
+        _ => return None,
+    })
+}
+
+pub(crate) fn expand_list_style(comps: &[&[Token]], out: &mut Vec<Longhand>) -> bool {
+    // `<'list-style-position'> || <'list-style-image'> || <'list-style-type'>`
+    // (Lists 3 §3.4); `none` goes to whichever of image and type is otherwise unset.
+    let (mut kind, mut position, mut image, mut nones): (Option<&[Token]>, Option<&[Token]>, Option<&[Token]>, usize) =
+        (None, None, None, 0);
+    for c in comps {
+        if ident_in(c, &["none"]) {
+            nones += 1;
+        } else if ident_in(c, &["inside", "outside"]) && position.is_none() {
+            position = Some(c);
+        } else if crate::bg_parse::is_image(c) && image.is_none() {
+            image = Some(c);
+        } else if comp_ident(c).and_then(list_style_type).is_some() && kind.is_none() {
+            kind = Some(c);
+        } else {
+            return false;
+        }
+    }
+    if usize::from(kind.is_some()) + usize::from(image.is_some()) + nones > 2 {
+        return false;
+    }
+    let tok = |c: Option<&[Token]>, none: bool, initial: &str| match c {
+        Some(c) => c.to_vec(),
+        None => ident_tok(if none { "none" } else { initial }),
+    };
+    out.push((PropId::ListStyleType, tok(kind, nones > 0, "disc")));
+    out.push((PropId::ListStylePosition, tok(position, false, "outside")));
+    out.push((PropId::ListStyleImage, tok(image, nones > 0 && (kind.is_some() || nones == 2 || image.is_none()), "none")));
+    true
+}
+
+/// `list-style` from its longhands, in `shorthand_longhands` order (type,
+/// position, image), initial values left out.
+pub(crate) fn format_list_style(kind: &str, position: &str, image: &str) -> String {
+    let mut parts = Vec::new();
+    if position != "outside" {
+        parts.push(position);
+    }
+    if image != "none" {
+        parts.push(image);
+    }
+    if kind != "disc" || (image == "none" && parts.is_empty()) {
+        parts.push(kind);
+    }
+    parts.join(" ")
+}
 
 /// One piece of a `content` value that uses a counter function.
 #[derive(Clone, Debug, PartialEq)]
@@ -152,16 +219,15 @@ fn parse_counter_list(v: &[Token], default: i32) -> Option<Vec<(String, i32)>> {
     let mut out: Vec<(String, i32)> = Vec::new();
     let mut named = false;
     for c in split_components(v) {
-        match c {
-            [Token::Number { value, is_integer: true, .. }] if named => {
-                out.last_mut()?.1 = *value as i32;
+        if named {
+            if let Some(n) = crate::calc::parse_integer(c, &crate::LengthCtx::default()) {
+                out.last_mut()?.1 = n;
                 named = false;
-            }
-            _ => {
-                out.push((custom_ident(c, &["none"])?.to_string(), default));
-                named = true;
+                continue;
             }
         }
+        out.push((custom_ident(c, &["none"])?.to_string(), default));
+        named = true;
     }
     (!out.is_empty()).then_some(out)
 }

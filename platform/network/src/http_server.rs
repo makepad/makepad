@@ -341,9 +341,50 @@ impl HttpServerPendingBody {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WebSocketOut {
     Binary(Vec<u8>),
+    /// A binary message whose guard counts it until the connection's write thread has written
+    /// it or dropped it (connection closed): a sender reads the count to bound what it queues
+    /// for a slow reader.
+    TrackedBinary(Vec<u8>, WsInFlight),
     Text(String),
     Close,
 }
+
+/// Counts one queued [`WebSocketOut::TrackedBinary`] on a shared counter: made by the sender
+/// (+1), dropped by the write thread once the message is written or discarded (-1). A clone
+/// counts once more. Two guards are equal when they count on the same counter.
+#[derive(Debug)]
+pub struct WsInFlight(Arc<AtomicUsize>);
+
+impl WsInFlight {
+    pub fn new(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter.clone())
+    }
+}
+
+impl Clone for WsInFlight {
+    fn clone(&self) -> Self {
+        Self::new(&self.0)
+    }
+}
+
+impl Drop for WsInFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+impl PartialEq for WsInFlight {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for WsInFlight {}
+
+/// A websocket write that makes no progress for this long ends the connection: a reader that
+/// stopped reading must not hold its writer (and everything queued for it) forever.
+const WEB_SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub enum HttpServerRequest {
     ConnectWebSocket {
@@ -863,32 +904,44 @@ fn handle_web_socket(
 
     let mut write_tcp_stream = crate::clone_tcp(&tcp_stream).unwrap();
     let _ = write_tcp_stream.set_nodelay(true);
+    // Without it a stalled peer could hold the writer for ever; the session still works, so
+    // say so and go on.
+    if let Err(err) = write_tcp_stream.set_write_timeout(Some(WEB_SOCKET_WRITE_TIMEOUT)) {
+        eprintln!("websocket: cannot set the {WEB_SOCKET_WRITE_TIMEOUT:?} write timeout: {err}");
+    }
     let (tx_socket, rx_socket) = mpsc::channel::<WebSocketOut>();
 
+    // Writes until Close, a failed or stalled write, or every sender gone. Leaving drops
+    // `rx_socket`, which discards whatever is still queued (and its `WsInFlight` counts).
     let _write_thread = std::thread::spawn(move || {
-        // xx
         loop {
             match rx_socket.recv_timeout(Duration::from_millis(2000)) {
                 Ok(message) => {
                     let (format, data) = match &message {
-                        WebSocketOut::Binary(bytes) => (WebSocketMessageFormat::Binary, bytes.as_slice()),
+                        WebSocketOut::Binary(bytes) | WebSocketOut::TrackedBinary(bytes, _) => {
+                            (WebSocketMessageFormat::Binary, bytes.as_slice())
+                        }
                         WebSocketOut::Text(text) => (WebSocketMessageFormat::Text, text.as_bytes()),
                         WebSocketOut::Close => break,
                     };
                     let header = WebSocketMessageHeader::from_len(data.len(), format, false);
-                    write_bytes_to_tcp_stream_no_error(&mut write_tcp_stream, header.as_slice());
-                    write_bytes_to_tcp_stream_no_error(&mut write_tcp_stream, data);
+                    // `..._no_error` returns true when the write failed.
+                    if write_bytes_to_tcp_stream_no_error(&mut write_tcp_stream, header.as_slice())
+                        || write_bytes_to_tcp_stream_no_error(&mut write_tcp_stream, data)
+                    {
+                        break;
+                    }
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    write_bytes_to_tcp_stream_no_error(
-                        &mut write_tcp_stream,
-                        &SERVER_WEB_SOCKET_PING_MESSAGE,
-                    );
+                    if write_bytes_to_tcp_stream_no_error(&mut write_tcp_stream, &SERVER_WEB_SOCKET_PING_MESSAGE) {
+                        break;
+                    }
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         }
         let _ = write_tcp_stream.shutdown(Shutdown::Both);
+        drop(rx_socket);
     });
 
     if http_server
@@ -1093,6 +1146,32 @@ fn write_bytes_until<S: HttpStream>(tcp_stream: &mut S, bytes: &[u8], deadline: 
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn ws_in_flight_counts_queued_tracked_messages_until_written_or_discarded() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel::<WebSocketOut>();
+        for i in 0..5u8 {
+            tx.send(WebSocketOut::TrackedBinary(vec![i], WsInFlight::new(&counter))).unwrap();
+        }
+        assert_eq!(counter.load(Ordering::Acquire), 5, "each queued message counts once");
+        // Written: the writer drops the message after the write.
+        let first = rx.recv().unwrap();
+        let copy = first.clone();
+        assert_eq!(counter.load(Ordering::Acquire), 6, "a clone counts too");
+        assert_eq!(copy, first, "same counter, same bytes");
+        let other = Arc::new(AtomicUsize::new(0));
+        assert_ne!(first, WebSocketOut::TrackedBinary(vec![0], WsInFlight::new(&other)), "equality is by counter");
+        assert_eq!(other.load(Ordering::Acquire), 0, "a dropped guard gives its count back");
+        drop((first, copy));
+        assert_eq!(counter.load(Ordering::Acquire), 4);
+        // The write thread leaving drops its receiver: everything still queued is discarded.
+        drop(rx);
+        assert_eq!(counter.load(Ordering::Acquire), 0, "a closed connection releases its backlog at once");
+        // A send after that fails and hands the message (and its count) straight back.
+        assert!(tx.send(WebSocketOut::TrackedBinary(vec![9], WsInFlight::new(&counter))).is_err());
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+    }
 
     fn test_listener(bind: &str, options: HttpListenerOptions) -> (HttpServerThread, mpsc::Receiver<HttpServerRequest>) {
         let (request, requests) = mpsc::channel();

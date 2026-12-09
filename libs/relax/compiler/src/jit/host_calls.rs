@@ -753,6 +753,46 @@ pub(crate) fn leave_thread(kind: &str, message: String) -> ! {
 
 rt_fn! {
 #[allow(clippy::too_many_arguments)]
+pub(super) leaf fn rt_hydrate_failed(_a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, regs: *const u64, _a7: u64) -> ! {
+    let ctx = unsafe { *ctx_ptr() };
+    let end = has_end_ctx();
+    let shutdown = owner::exit_active() || crate::run_threads::ending() || crate::domain::current_is_ending();
+    let msg = unsafe { &*cur_unit() }.hydrate.failure_message().unwrap_or_else(|| {
+        if !shutdown && owner::is_owner() { "hydration unavailable on compiler owner thread".into() }
+        else { "hydration unavailable during shutdown".into() }
+    });
+    if ctx != 0 && is_cleaning(ctx) {
+        eprintln!("relax: {msg}");
+        std::process::abort();
+    }
+    if shutdown {
+        if ctx != 0 || end {
+            drop(msg);
+            CLEANING.with(|c| c.set(0));
+            UNWINDING.with(|c| c.set(false));
+            unsafe { leave_ended_run() }
+        }
+        eprintln!("relax: {msg}");
+        std::process::abort();
+    }
+    if ctx == 0 {
+        if end { leave_thread("panic", msg); }
+        eprintln!("relax: {msg}");
+        std::process::abort();
+    }
+    let frames = if regs.is_null() { Vec::new() } else { unsafe { collect_frames(*regs, *regs.add(1), true) } };
+    let location = PANIC_LOC.with(|l| std::mem::take(&mut *l.borrow_mut()));
+    let info = PanicInfo { kind: "panic".into(), message: msg, site: u64::MAX, frames, fault_addr: 0, location };
+    UNWINDING.with(|c| c.set(true));
+    PANIC.with(|p| *p.borrow_mut() = Some(info));
+    FMT.with(|f| { let mut v = f.borrow_mut(); v.clear(); v.push(String::new()); });
+    if !regs.is_null() { unsafe { unwind_walk(regs) } }
+    leave_pending_panic()
+}
+}
+
+rt_fn! {
+#[allow(clippy::too_many_arguments)]
 pub(super) fn rt_panic_site(site: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, regs: *const u64, _a7: u64) {
     raise_runtime_panic(fmt_take_top(), site, true, regs)
 }

@@ -1589,7 +1589,7 @@ mod pause_imp {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(target_os = "linux")]
 mod pause_imp {
     use std::sync::atomic::Ordering::{Relaxed, SeqCst};
     static HELD: relax_session::sync::Mutex<Vec<(u64, &'static crate::inspect::threads::HoldSlot)>> = relax_session::sync::Mutex::new(Vec::new());
@@ -1639,8 +1639,14 @@ mod pause_imp {
     /// mostly sleeps between short bursts (a 5 ms sweep rarely sees it running): SAFE2's
     /// "0 threads held" under `makepad run`, the program ran on.
     fn holdable(t: &crate::inspect::threads::Thread) -> bool {
-        // x86_64: nanosleep 35, futex 202, clock_nanosleep 230
-        t.state == "running" || (t.state == "waiting" && t.syscall.is_some_and(|s| matches!(s.0, 35 | 202 | 230)))
+        // nanosleep, futex, clock_nanosleep (x86_64: 35/202/230; aarch64 asm-generic: 101/98/115)
+        #[cfg(target_arch = "x86_64")]
+        const RETRYABLE_WAITS: [i64; 3] = [35, 202, 230];
+        #[cfg(target_arch = "aarch64")]
+        const RETRYABLE_WAITS: [i64; 3] = [101, 98, 115];
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        const RETRYABLE_WAITS: [i64; 0] = [];
+        t.state == "running" || (t.state == "waiting" && t.syscall.is_some_and(|s| RETRYABLE_WAITS.contains(&s.0)))
     }
     pub fn resume() -> usize {
         let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
@@ -1655,7 +1661,7 @@ mod pause_imp {
     }
 }
 
-#[cfg(any(all(windows, not(target_arch = "x86_64")), all(target_os = "linux", not(target_arch = "x86_64")), target_os = "android"))]
+#[cfg(any(all(windows, not(target_arch = "x86_64")), target_os = "android"))]
 mod pause_imp {
     pub fn pause(_want: &'static (dyn Fn(&crate::inspect::threads::Thread) -> bool + Sync)) -> usize {
         0

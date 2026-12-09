@@ -17,6 +17,7 @@ use makepad_os_core::abi::{
 };
 use makepad_os_core::hal::{Arch, CodeProt, CoreRole, HalError, PageFlags, PhysAddr, VirtAddr};
 use makepad_os_core::paging::{PageTableMem, X64PageTable};
+use makepad_os_core::slab::MAX_CPUS;
 
 pub const HUGE_SIZE: u64 = 2 << 20;
 pub const HUGE_ORDER: usize = 9;
@@ -30,6 +31,9 @@ const VA_LOW_END: u64 = 0x0000_8000_0000_0000;
 pub const VA_SAFE_STREAM_BASE: u64 = VA_HEAP_BASE + (40 << 40);
 pub const VA_PATCH_RING_BASE: u64 = VA_HEAP_BASE + (41 << 40);
 pub const VA_NET_RX_RING_BASE: u64 = VA_HEAP_BASE + (42 << 40);
+/// Dedicated 4 TiB window below `VA_MMAP_BASE` for hypervisor guest RAM host views.
+pub const VA_GUEST_RAM_BASE: u64 = VA_HEAP_BASE + (44 << 40);
+const VA_GUEST_RAM_END: u64 = VA_HEAP_BASE + (48 << 40);
 
 pub const MAX_VMAS: usize = 4096;
 
@@ -46,6 +50,9 @@ pub enum VmaKind {
     Guard,
     /// Was in use, is unmapped, and its addresses are never handed out again.
     Retired,
+    /// Host RW-NX view of guest VM physical RAM; owned solely by the hypervisor (`vm_destroy`),
+    /// refused by `vma_unmap`, `vma_protect`, and `vma_decommit_range` to prevent UAF.
+    GuestRam { vm_id: u32 },
 }
 
 /// One reservation of virtual address space.
@@ -66,7 +73,8 @@ struct VmaTable {
 
 impl VmaTable {
     const fn new() -> Self {
-        Self { vmas: [Vma { base: 0, len: 0, kind: VmaKind::Retired, prot: PageFlags(0) }; MAX_VMAS], count: 0 }
+        // Unused entries beyond `count` are never read; keeping them all-zero places `VMM` in `.bss`.
+        Self { vmas: [Vma { base: 0, len: 0, kind: VmaKind::AnonRw, prot: PageFlags(0) }; MAX_VMAS], count: 0 }
     }
 
     /// Index of the first reservation that ends after `va`.
@@ -150,9 +158,35 @@ impl VmaTable {
             }
         }
     }
+
+    fn find_gap_aligned(&self, from: u64, hi: u64, len: u64, align: u64) -> Option<u64> {
+        let mut at = from.checked_next_multiple_of(align)?;
+        let mut i = self.lower_bound(at);
+        loop {
+            let end = at.checked_add(len).filter(|&end| end <= hi)?;
+            if i < self.count && self.vmas[i].base < end {
+                at = (self.vmas[i].base + self.vmas[i].len).checked_next_multiple_of(align)?;
+                i = self.lower_bound(at);
+            } else {
+                return Some(at);
+            }
+        }
+    }
+
+    fn overlaps_guest_ram(&self, va: u64, end: u64) -> bool {
+        let mut i = self.lower_bound(va);
+        while i < self.count && self.vmas[i].base < end {
+            if matches!(self.vmas[i].kind, VmaKind::GuestRam { .. }) {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
 }
 
 struct Vmm {
+    initialized: bool,
     pt: X64PageTable,
     jit_cursor: u64,   // never reused after a unit retires
     stack_cursor: u64, // never reused: a stale stack pointer faults instead of aliasing
@@ -162,11 +196,32 @@ struct Vmm {
     /// Coherent DMA slots (`mm::dma`): every slot is reused by its pool, never unmapped whole.
     dma_cursor: u64,
     mmap_cursor: u64, // only moves up, and starts over at the window's base when it reaches the end
+    guest_ram_cursor: u64,
     sfi_cursor: u64,
     vmas: VmaTable,
 }
 
-static VMM: KLock<Option<Vmm>> = KLock::new(None);
+impl Vmm {
+    const fn uninit() -> Self {
+        Self {
+            initialized: false,
+            pt: X64PageTable::from_pml4(PhysAddr(0)),
+            jit_cursor: 0,
+            stack_cursor: 0,
+            mmio_cursor: 0,
+            wc_cursor: 0,
+            dma_cursor: 0,
+            mmap_cursor: 0,
+            guest_ram_cursor: 0,
+            sfi_cursor: 0,
+            vmas: VmaTable::new(),
+        }
+    }
+}
+
+/// Initialized in place by `vmm::init()` so the 128 KiB `VmaTable` is never materialized on the
+/// 128 KiB BSP boot stack (even if `VMM.lock()` is not copy-elided).
+static VMM: KLock<Vmm> = KLock::new(Vmm::uninit());
 /// The core that holds `VMM` (its id + 1), so a page fault taken inside the VMM itself is
 /// reported instead of waiting for a lock its own core holds.
 static VMM_OWNER: AtomicU32 = AtomicU32::new(0);
@@ -193,8 +248,9 @@ impl PageTableMem for KernelPtMem {
 
 fn with_vmm<R>(f: impl FnOnce(&mut Vmm) -> R) -> R {
     let mut guard = VMM.lock();
+    assert!(guard.initialized, "vmm used before vmm::init");
     VMM_OWNER.store(percpu::core_id() + 1, Ordering::Release);
-    let result = f(guard.as_mut().expect("vmm used before vmm::init"));
+    let result = f(&mut guard);
     VMM_OWNER.store(0, Ordering::Release);
     result
 }
@@ -206,17 +262,20 @@ pub fn init(bi: &BootInfo) {
     // The loader maps the framebuffer at `VA_WC_BASE`; device windows start past it (and never
     // below 64 MiB in), with a 2 MiB guard, however large the firmware's framebuffer is.
     let fb_reserve = if bi.fb.present != 0 { bi.fb.size.next_multiple_of(HUGE_SIZE).saturating_add(HUGE_SIZE) } else { 0 };
-    *VMM.lock() = Some(Vmm {
-        pt: X64PageTable::from_pml4(PhysAddr(bi.pml4_phys)),
-        jit_cursor: VA_JIT_RX_BASE,
-        stack_cursor: VA_STACK_BASE,
-        mmio_cursor: VA_MMIO_BASE,
-        wc_cursor: VA_WC_BASE + fb_reserve.max(64 << 20),
-        dma_cursor: VA_DMA_BASE,
-        mmap_cursor: VA_MMAP_BASE,
-        sfi_cursor: VA_SFI_BASE,
-        vmas: VmaTable::new(),
-    });
+    {
+        let mut v = VMM.lock();
+        v.pt = X64PageTable::from_pml4(PhysAddr(bi.pml4_phys));
+        v.jit_cursor = VA_JIT_RX_BASE;
+        v.stack_cursor = VA_STACK_BASE;
+        v.mmio_cursor = VA_MMIO_BASE;
+        v.wc_cursor = VA_WC_BASE + fb_reserve.max(64 << 20);
+        v.dma_cursor = VA_DMA_BASE;
+        v.mmap_cursor = VA_MMAP_BASE;
+        v.guest_ram_cursor = VA_GUEST_RAM_BASE;
+        v.sfi_cursor = VA_SFI_BASE;
+        v.vmas.count = 0;
+        v.initialized = true;
+    }
     // The first megabyte is never anybody's: a null pointer plus a small offset lands here.
     with_vmm(|v| v.vmas.insert(Vma { base: 0, len: VA_NULL_GUARD_END, kind: VmaKind::Guard, prot: PageFlags(0) })).expect("empty reservation table");
     let frame = alloc_zeroed_order(HUGE_ORDER).expect("no 2 MiB frame for the RT code slab");
@@ -559,6 +618,9 @@ pub fn vma_reserve(base: u64, len: u64, kind: VmaKind, prot: PageFlags) -> Resul
     if len == 0 || !page_aligned(base) || !page_aligned(len) || base < VA_NULL_GUARD_END || end > VA_LOW_END {
         return Err(HalError::InvalidArg);
     }
+    if matches!(kind, VmaKind::GuestRam { .. }) {
+        return Err(HalError::InvalidArg);
+    }
     if matches!(kind, VmaKind::JitCode { .. }) && !(base >= VA_JIT_RX_BASE && end <= VA_RT_CODE_RX_BASE) {
         return Err(HalError::InvalidArg);
     }
@@ -601,6 +663,9 @@ pub fn vma_set_len(base: u64, len: u64) -> Result<(), HalError> {
     }
     with_vmm(|v| {
         let i = v.vmas.find(base).filter(|&i| v.vmas.vmas[i].base == base).ok_or(HalError::NotMapped)?;
+        if matches!(v.vmas.vmas[i].kind, VmaKind::GuestRam { .. }) {
+            return Err(HalError::InvalidArg);
+        }
         if i + 1 < v.vmas.count && v.vmas.vmas[i + 1].base < base + len {
             return Err(HalError::AlreadyMapped);
         }
@@ -623,6 +688,9 @@ pub fn vma_decommit(va: u64, len: u64) -> Result<u64, HalError> {
         return Err(HalError::InvalidArg);
     }
     let vma = vma_lookup(va).filter(|vma| end <= vma.base + vma.len).ok_or(HalError::NotMapped)?;
+    if matches!(vma.kind, VmaKind::GuestRam { .. }) {
+        return Err(HalError::InvalidArg);
+    }
     Ok(decommit(matches!(vma.kind, VmaKind::JitCode { .. }), va, end))
 }
 
@@ -685,6 +753,9 @@ fn take_vma(base: u64, retire: bool) -> Result<(), HalError> {
     let vma = with_vmm(|v| {
         let i = v.vmas.find(base).filter(|&i| v.vmas.vmas[i].base == base).ok_or(HalError::NotMapped)?;
         let vma = v.vmas.vmas[i];
+        if matches!(vma.kind, VmaKind::GuestRam { .. }) {
+            return Err(HalError::InvalidArg);
+        }
         v.vmas.vmas[i].kind = VmaKind::Retired;
         Ok(vma)
     })?;
@@ -782,6 +853,92 @@ pub fn vma_reserve_anon(hint: u64, len: u64, prot: PageFlags, fixed: bool, norep
     result
 }
 
+impl makepad_os_core::paging::copy_tables::Tables for KernelPtMem {
+    unsafe fn child(&self, parent: u64, slot: usize) -> Result<Option<u64>, HalError> {
+        use makepad_os_core::paging::{PTE_ADDR_MASK, PTE_HUGE, PTE_PRESENT};
+        let entry = unsafe { self.table_ref(PhysAddr(parent))[slot] };
+        if entry == 0 { Ok(None) } else if entry & (PTE_PRESENT | PTE_HUGE) == PTE_PRESENT {
+            Ok(Some(entry & PTE_ADDR_MASK))
+        } else { Err(HalError::AlreadyMapped) }
+    }
+    fn alloc_zeroed(&mut self) -> Option<u64> { self.alloc_zeroed_pt_frame().map(|p| p.0) }
+    fn free(&mut self, pa: u64) { self.free_pt_frame(PhysAddr(pa)); }
+    unsafe fn link(&mut self, parent: u64, slot: usize, child: u64) {
+        use makepad_os_core::paging::{PTE_PRESENT, PTE_WRITABLE};
+        unsafe { self.table_mut(PhysAddr(parent))[slot] = child | PTE_PRESENT | PTE_WRITABLE; }
+    }
+}
+
+/// Publish privately populated frames into the anonymous mapping window or at a fixed
+/// address. All validation and table allocation precede the first displaced leaf.
+pub fn vma_map_copy(hint: u64, len: u64, prot: PageFlags, fixed: bool, noreplace: bool,
+    frames: &mut makepad_os_core::paging::copy_tables::Frames) -> Result<u64, HalError> {
+    use makepad_os_core::paging::copy_tables::Plan;
+    let mut plan = Plan::new(len, PAGE_SIZE)?;
+    if prot.contains(PageFlags::READ) { X64PageTable::encode_flags(prot)?; }
+    let (base, retired, alias) = with_vmm(|v| {
+        let base = if fixed {
+            hint
+        } else if hint >= VA_MMAP_BASE && v.vmas.find_gap(hint, VA_MMAP_END, len) == Some(hint) {
+            hint
+        } else {
+            v.vmas.find_gap(v.mmap_cursor, VA_MMAP_END, len).or_else(|| v.vmas.find_gap(VA_MMAP_BASE, VA_MMAP_END, len)).ok_or(HalError::OutOfMemory)?
+        };
+        let end = base.checked_add(len).filter(|&end| end <= VA_LOW_END).ok_or(HalError::InvalidArg)?;
+        if !page_aligned(base) || base < VA_NULL_GUARD_END { return Err(HalError::InvalidArg); }
+        // Stacks and the kernel's demand-paged heap live in the lower half too.
+        // In particular they can contain the frames list and page-table journal in use here.
+        if base < VA_MMAP_BASE && end > VA_STACK_BASE { return Err(HalError::InvalidArg); }
+        let first = v.vmas.lower_bound(base);
+        let last = v.vmas.vmas[..v.vmas.count].partition_point(|r| r.base < end);
+        let overlap = &v.vmas.vmas[first..last];
+        if (!fixed || noreplace) && !overlap.is_empty() { return Err(HalError::AlreadyMapped); }
+        if overlap.iter().any(|r| !matches!(r.kind, VmaKind::AnonRw | VmaKind::JitCode { .. })) { return Err(HalError::InvalidArg); }
+        let left = overlap.first().copied().filter(|r| r.base < base);
+        let right = overlap.last().copied().filter(|r| r.base + r.len > end);
+        if v.vmas.count - overlap.len() + 1 + usize::from(left.is_some()) + usize::from(right.is_some()) > MAX_VMAS {
+            return Err(HalError::OutOfMemory);
+        }
+        let mut at = base;
+        while let Some((leaf, size)) = unsafe { v.pt.next_mapped(&KernelPtMem, VirtAddr(at), VirtAddr(end)) } {
+            // A present leaf outside these reservations belongs to another mapping.
+            if size != PAGE_SIZE || v.vmas.find(leaf.0).is_none() { return Err(HalError::AlreadyMapped); }
+            at = leaf.0 + size;
+        }
+        unsafe { plan.prepare(&mut KernelPtMem, v.pt.pml4_phys().0, base, end)?; }
+        let mut alias = false;
+        let retired = frames.exchange(|i, pa| unsafe {
+            let va = VirtAddr(base + i as u64 * PAGE_SIZE);
+            let old = if v.vmas.find(va.0).is_some_and(|j| matches!(v.vmas.vmas[j].kind, VmaKind::JitCode { .. })) {
+                alias = true;
+                v.pt.unmap_wx_page(&mut KernelPtMem, va)
+            } else {
+                v.pt.unmap_page(&mut KernelPtMem, va)
+            };
+            if prot.contains(PageFlags::READ) {
+                v.pt.map_page(&mut KernelPtMem, va, PhysAddr(pa), prot)
+            } else {
+                v.pt.map_held_page(&mut KernelPtMem, va, PhysAddr(pa))
+            }.expect("prepared 4K leaf");
+            old.ok().map(|(old, _)| old.0)
+        });
+        v.vmas.vmas.copy_within(last..v.vmas.count, first);
+        v.vmas.count -= last - first;
+        if let Some(r) = left { v.vmas.insert(Vma { len: base - r.base, ..r }).unwrap(); }
+        if let Some(r) = right { v.vmas.insert(Vma { base: end, len: r.base + r.len - end, ..r }).unwrap(); }
+        v.vmas.insert(Vma { base, len, prot, kind: VmaKind::AnonRw }).unwrap();
+        if !fixed { v.mmap_cursor = end; }
+        DEMAND_FRAMES.fetch_add(len / PAGE_SIZE - retired as u64, Ordering::Relaxed);
+        Ok((base, retired, alias))
+    })?;
+    // The displaced frames still belong to the caller until both shootdowns complete.
+    if retired != 0 {
+        flush_tlb_range_non_rt(base, len);
+        if alias { flush_tlb_range_non_rt(base + WX_ALIAS_DELTA, len); }
+    }
+    Ok(base)
+}
+
 /// Takes the anonymous and code reservations in `[va, va + len)` out of use, whole or in part
 /// (a reservation that sticks out is cut at the boundary), with their frames. Addresses in
 /// the range that nothing reserves are skipped. With `retire` the range stays reserved for
@@ -794,7 +951,17 @@ fn take_range(va: u64, len: u64, retire: bool) -> Result<(), HalError> {
     if len == 0 || !page_aligned(va) || !page_aligned(len) {
         return Err(HalError::InvalidArg);
     }
-    with_vmm(|v| v.vmas.split_at(va).and_then(|()| v.vmas.split_at(end))).inspect_err(|_| table_full(va, len))?;
+    with_vmm(|v| {
+        if v.vmas.overlaps_guest_ram(va, end) {
+            return Err(HalError::InvalidArg);
+        }
+        v.vmas.split_at(va).and_then(|()| v.vmas.split_at(end))
+    })
+    .inspect_err(|&e| {
+        if e == HalError::OutOfMemory {
+            table_full(va, len);
+        }
+    })?;
     let mut from = va;
     loop {
         // The next piece that is still in use.
@@ -854,6 +1021,9 @@ pub fn vma_decommit_range(va: u64, len: u64) -> Result<u64, HalError> {
     if !page_aligned(va) || !page_aligned(len) {
         return Err(HalError::InvalidArg);
     }
+    if with_vmm(|v| v.vmas.overlaps_guest_ram(va, end)) {
+        return Err(HalError::InvalidArg);
+    }
     let (mut freed, mut from) = (0, va);
     while from < end {
         let piece = with_vmm(|v| {
@@ -872,9 +1042,8 @@ pub fn vma_decommit_range(va: u64, len: u64) -> Result<u64, HalError> {
 
 /// Changes the protection of the anonymous memory in `[va, va + len)`, which must be reserved
 /// from end to end. Pages that are there change now; pages that come later get the new
-/// protection. Without `READ` the range holds nothing any more: its frames are taken back, a
-/// touch is a fault for its owner, and a later protection that allows reading starts from
-/// zeroed pages.
+/// protection. Without `READ` a resident frame stays in a non-present leaf until unmap,
+/// decommit, or a protection change that makes its original contents accessible again.
 ///
 /// Cost: O(pages present in the range) and one TLB shootdown round.
 pub fn vma_protect(va: u64, len: u64, prot: PageFlags) -> Result<(), HalError> {
@@ -884,6 +1053,9 @@ pub fn vma_protect(va: u64, len: u64, prot: PageFlags) -> Result<(), HalError> {
         return Err(HalError::InvalidArg);
     }
     let changed = with_vmm(|v| {
+        if v.vmas.overlaps_guest_ram(va, end) {
+            return Err(HalError::InvalidArg);
+        }
         // Reserved from end to end, anonymous throughout?
         let mut at = va;
         let mut i = v.vmas.lower_bound(va);
@@ -908,15 +1080,16 @@ pub fn vma_protect(va: u64, len: u64, prot: PageFlags) -> Result<(), HalError> {
             v.vmas.merge_around(i, joins);
             i = if v.vmas.count == before { i + 1 } else { i.saturating_sub(1) };
         }
-        if !prot.contains(PageFlags::READ) {
-            return Ok(false);
-        }
         let mut changed = false;
         let mut cursor = va;
         while let Some((at, size)) = unsafe { v.pt.next_mapped(&KernelPtMem, VirtAddr(cursor), VirtAddr(end)) } {
             let leaf = at.0 & !(size - 1);
-            let _ = unsafe { v.pt.protect_page(&mut KernelPtMem, VirtAddr(leaf), prot) };
-            changed = true;
+            if prot.contains(PageFlags::READ) {
+                unsafe { v.pt.protect_page(&mut KernelPtMem, VirtAddr(leaf), prot)?; }
+                changed = true;
+            } else {
+                changed |= unsafe { v.pt.hold_page(&mut KernelPtMem, VirtAddr(leaf))? };
+            }
             cursor = leaf + size;
         }
         Ok(changed)
@@ -926,9 +1099,7 @@ pub fn vma_protect(va: u64, len: u64, prot: PageFlags) -> Result<(), HalError> {
             table_full(va, len);
         }
     })?;
-    if !prot.contains(PageFlags::READ) {
-        decommit(false, va, end);
-    } else if changed {
+    if changed {
         flush_tlb_range_non_rt(va, len);
     }
     Ok(())
@@ -1126,6 +1297,114 @@ pub fn free_demand_stack(top: u64, size: usize) {
     let _ = take_vma(top - size - STACK_GUARD, false);
 }
 
+/// Maps `frames` (`(phys_addr, is_huge_2m)`) of guest VM `vm_id` read-write, non-executable into
+/// the dedicated `[VA_GUEST_RAM_BASE, VA_GUEST_RAM_END)` window with 2 MiB phase alignment
+/// matching `gpa`. Returns the host virtual base address.
+///
+/// The resulting `VmaKind::GuestRam { vm_id }` VMA is refused by `vma_unmap`, `vma_protect`, and
+/// `vma_decommit_range`; only `vma_unmap_guest_ram` tears it down.
+pub fn vma_map_guest_ram(vm_id: u32, gpa: u64, frames: &[(PhysAddr, bool)]) -> Result<u64, HalError> {
+    if vm_id == 0 || frames.is_empty() || !page_aligned(gpa) {
+        return Err(HalError::InvalidArg);
+    }
+    let mut len = 0u64;
+    for &(pa, is_huge) in frames {
+        let step = if is_huge { HUGE_SIZE } else { PAGE_SIZE };
+        if pa.0 % step != 0 || (is_huge && (gpa + len) % HUGE_SIZE != 0) {
+            return Err(HalError::UnalignedAddress);
+        }
+        len = len.checked_add(step).ok_or(HalError::InvalidArg)?;
+    }
+    let phase = gpa & (HUGE_SIZE - 1);
+    let span = phase.checked_add(len).and_then(|n| n.checked_next_multiple_of(HUGE_SIZE)).ok_or(HalError::InvalidArg)?;
+    let rw = PageFlags::READ.union(PageFlags::WRITE);
+    let result = with_vmm(|v| {
+        let slot = v
+            .vmas
+            .find_gap_aligned(v.guest_ram_cursor, VA_GUEST_RAM_END, span, HUGE_SIZE)
+            .or_else(|| v.vmas.find_gap_aligned(VA_GUEST_RAM_BASE, VA_GUEST_RAM_END, span, HUGE_SIZE))
+            .ok_or(HalError::OutOfMemory)?;
+        let base = slot + phase;
+        let next_cursor = slot.saturating_add(span);
+        v.guest_ram_cursor = if next_cursor >= VA_GUEST_RAM_END { VA_GUEST_RAM_BASE } else { next_cursor };
+        v.vmas.insert(Vma { base, len, kind: VmaKind::GuestRam { vm_id }, prot: rw })?;
+
+        let mut off = 0u64;
+        for &(pa, is_huge) in frames {
+            let (flags, step) = if is_huge { (rw.union(PageFlags::HUGE_2M), HUGE_SIZE) } else { (rw, PAGE_SIZE) };
+            if let Err(e) = unsafe { v.pt.map_page(&mut KernelPtMem, VirtAddr(base + off), pa, flags) } {
+                let mut back = 0u64;
+                while back < off {
+                    let was_huge = matches!(unsafe { v.pt.unmap_page(&mut KernelPtMem, VirtAddr(base + back)) }, Ok((_, true)));
+                    back += if was_huge { HUGE_SIZE } else { PAGE_SIZE };
+                }
+                unsafe {
+                    v.pt.prune_empty_tables(&mut KernelPtMem, VirtAddr(base), VirtAddr(base + len), |pt_pa| {
+                        let _ = free_order(pt_pa, 0);
+                    });
+                }
+                if let Some(i) = v.vmas.find(base).filter(|&i| v.vmas.vmas[i].base == base) {
+                    v.vmas.remove(i);
+                }
+                return Err(e);
+            }
+            off += step;
+        }
+        Ok(base)
+    });
+    if result == Err(HalError::OutOfMemory) {
+        table_full(VA_GUEST_RAM_BASE, len);
+    }
+    result
+}
+
+/// Tears down a `VmaKind::GuestRam { vm_id }` host mapping created by `vma_map_guest_ram`,
+/// flushes TLBs on OsJit cores only (never Hard-RT), and reclaims every empty host page-table
+/// frame. Does NOT free the backing physical RAM frames (owned and freed by the VM's NPT/EPT).
+pub fn vma_unmap_guest_ram(vm_id: u32, base: u64, len: u64) -> Result<(), HalError> {
+    let end = base.checked_add(len).ok_or(HalError::InvalidArg)?;
+    if len == 0 || !page_aligned(base) || !page_aligned(len) {
+        return Err(HalError::InvalidArg);
+    }
+    with_vmm(|v| {
+        let i = v
+            .vmas
+            .find(base)
+            .filter(|&i| v.vmas.vmas[i].base == base && v.vmas.vmas[i].len == len && v.vmas.vmas[i].kind == VmaKind::GuestRam { vm_id })
+            .ok_or(HalError::NotMapped)?;
+        v.vmas.vmas[i].kind = VmaKind::Retired;
+        Ok::<(), HalError>(())
+    })?;
+    let mut cursor = base;
+    while cursor < end {
+        with_vmm(|v| {
+            let mut count = 0usize;
+            while count < 256 && cursor < end {
+                let Some((at, size)) = (unsafe { v.pt.next_mapped(&KernelPtMem, VirtAddr(cursor), VirtAddr(end)) }) else {
+                    cursor = end;
+                    break;
+                };
+                let leaf = at.0 & !(size - 1);
+                cursor = leaf + size;
+                let _ = unsafe { v.pt.unmap_page(&mut KernelPtMem, VirtAddr(leaf)) };
+                count += 1;
+            }
+        });
+    }
+    flush_tlb_range_non_rt(base, len);
+    prune_and_free_tables(base, end, false);
+    with_vmm(|v| {
+        if let Some(i) = v
+            .vmas
+            .find(base)
+            .filter(|&i| v.vmas.vmas[i].base == base && v.vmas.vmas[i].len == len && v.vmas.vmas[i].kind == VmaKind::Retired)
+        {
+            v.vmas.remove(i);
+        }
+    });
+    Ok(())
+}
+
 /// What the page-fault handler learns about a not-present fault.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DemandFault {
@@ -1174,8 +1453,8 @@ pub fn demand_fault(cr2: u64, error_code: u64) -> DemandFault {
         if matches!(vma.kind, VmaKind::Guard) {
             return DemandFault::Guard;
         }
-        // Retired, or an anonymous range nobody may read: the fault is its owner's matter.
-        if matches!(vma.kind, VmaKind::Retired) || (vma.kind == VmaKind::AnonRw && !vma.prot.contains(PageFlags::READ)) {
+        // Retired, GuestRam, or an anonymous range nobody may read: the fault is its owner's matter.
+        if matches!(vma.kind, VmaKind::Retired | VmaKind::GuestRam { .. }) || (vma.kind == VmaKind::AnonRw && !vma.prot.contains(PageFlags::READ)) {
             return DemandFault::NotDemand;
         }
         // Something is at this address already: present means another core won the race for
@@ -1234,8 +1513,15 @@ pub fn demand_fault(cr2: u64, error_code: u64) -> DemandFault {
 static SHOOTDOWN_BUSY: AtomicBool = AtomicBool::new(false);
 static SHOOTDOWN_VA: AtomicU64 = AtomicU64::new(0);
 static SHOOTDOWN_LEN: AtomicU64 = AtomicU64::new(0);
-/// Bit per core that still has to invalidate the current request.
-static SHOOTDOWN_PENDING: AtomicU64 = AtomicU64::new(0);
+#[repr(align(64))]
+struct CpuShootdownSlot(AtomicBool);
+static SHOOTDOWN_CPU_PENDING: [CpuShootdownSlot; MAX_CPUS] = [const { CpuShootdownSlot(AtomicBool::new(false)) }; MAX_CPUS];
+static SHOOTDOWN_REMAINING: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(feature = "selftest")]
+pub fn shootdown_remaining() -> u32 {
+    SHOOTDOWN_REMAINING.load(Ordering::Acquire)
+}
 
 fn invalidate_local(va: u64, len: u64) {
     let pages = len.div_ceil(PAGE_SIZE);
@@ -1252,49 +1538,81 @@ fn invalidate_local(va: u64, len: u64) {
     }
 }
 
-/// Invalidates the pending request on the calling core, if it is asked to. Called by the IPI
-/// handler, and polled by cores that spin with interrupts off so they cannot stall a request.
-pub fn service_shootdown() {
-    let bit = 1u64 << percpu::core_id();
-    if SHOOTDOWN_PENDING.load(Ordering::Acquire) & bit != 0 {
+#[cold]
+#[inline(never)]
+fn service_shootdown_for_cpu(c: usize) {
+    if SHOOTDOWN_CPU_PENDING[c].0.swap(false, Ordering::AcqRel) {
         invalidate_local(SHOOTDOWN_VA.load(Ordering::Acquire), SHOOTDOWN_LEN.load(Ordering::Acquire));
         cpu_local().tlb_shootdown_count.fetch_add(1, Ordering::Relaxed);
-        SHOOTDOWN_PENDING.fetch_and(!bit, Ordering::AcqRel);
+        let prev = SHOOTDOWN_REMAINING.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev > 0, "TLB shootdown double-ack underflow");
     }
+}
+
+/// Poll only the local slot. Call with interrupts disabled so the CPU cannot change between
+/// claiming the request and invalidating its translations.
+#[inline(always)]
+pub fn service_shootdown_if_pending() {
+    if let Some(c) = percpu::try_cpu_id() {
+        if SHOOTDOWN_CPU_PENDING[c].0.load(Ordering::Acquire) {
+            service_shootdown_for_cpu(c);
+        }
+    }
+}
+
+/// Service an IPI or poll from a caller with either interrupt state.
+pub fn service_shootdown() {
+    let saved = CurrentArch::disable_irqs();
+    service_shootdown_if_pending();
+    CurrentArch::restore_irqs(saved);
 }
 
 /// Invalidates `va..va+len` on the calling core and on every other online OsJit core, and
 /// returns when all of them are done. A Hard-RT core is never in the target set and never gets
 /// the IPI: what it may touch (the RT code slab, its pool) is never unmapped under it.
 ///
-/// Call without holding a lock another core might spin on with interrupts off.
+/// A core contending for an IrqSpinLock with interrupts off services its slot in spin_wait_hook.
 pub fn flush_tlb_range_non_rt(va: u64, len: u64) {
+    // Keep the initiating thread on the CPU whose translation we invalidate locally.
+    let saved = CurrentArch::disable_irqs();
     invalidate_local(va, len);
     if !smp::smp_done() {
+        CurrentArch::restore_irqs(saved);
         return; // the other cores reload CR3 on their way out of the boot barrier
     }
-    let saved = CurrentArch::disable_irqs();
     while SHOOTDOWN_BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_err() {
-        service_shootdown();
+        service_shootdown_if_pending();
         core::hint::spin_loop();
     }
     let me = percpu::core_id();
     let mut mask = 0u64;
-    for core in 0..percpu::cpu_count() {
+    let n = percpu::cpu_count().min(MAX_CPUS as u32);
+    for core in 0..n {
         let c = cpu(core);
         if core != me && c.online.load(Ordering::Acquire) && c.role() == CoreRole::OsJit {
             mask |= 1 << core;
         }
     }
+    let count = mask.count_ones();
+    if count == 0 {
+        SHOOTDOWN_BUSY.store(false, Ordering::Release);
+        CurrentArch::restore_irqs(saved);
+        return;
+    }
     SHOOTDOWN_VA.store(va, Ordering::Release);
     SHOOTDOWN_LEN.store(len, Ordering::Release);
-    SHOOTDOWN_PENDING.store(mask, Ordering::Release);
-    for core in 0..percpu::cpu_count() {
+    SHOOTDOWN_REMAINING.store(count, Ordering::Release);
+    for core in 0..n {
+        if mask & (1 << core) != 0 {
+            SHOOTDOWN_CPU_PENDING[core as usize].0.store(true, Ordering::Release);
+        }
+    }
+    for core in 0..n {
         if mask & (1 << core) != 0 {
             apic::send_ipi(core, VEC_TLB_SHOOTDOWN);
         }
     }
-    while SHOOTDOWN_PENDING.load(Ordering::Acquire) != 0 {
+    while SHOOTDOWN_REMAINING.load(Ordering::Acquire) != 0 {
         core::hint::spin_loop();
     }
     SHOOTDOWN_BUSY.store(false, Ordering::Release);

@@ -4,24 +4,43 @@
 //!
 //! - `SpawnAgent` starts a program in a PTY ([`pty`]); `PtyIn`, `Resize` and
 //!   `Signal` drive it; `PtyOut` and `ExitStatus` come back on its stream.
-//! - A proxy shim on loopback ([`proxy_shim`]) is the guest's only way out:
+//! - A proxy shim on loopback ([`proxy_shim`]) handles guest network connections:
 //!   every connection becomes a `ProxyConnect` stream the host decides on.
+//! - Unix sockets ([`remote_proxy`]) bridge the host's browser and clipboard ports.
 //! - A surface socket ([`surface`]) relays pictures to the host.
+//! - An accel socket ([`accel_broker`]) carries `softvm-accel-shim` runs of
+//!   `rg`, `grep -r` and `find` to the host's `softvm.accel` ([`accel_shim`]).
 //!
-//! In the VM this runs under PID 1 over virtio-vsock (see `main.rs` and
-//! [`boot`]). On the host the same loop runs over a loopback stream, which is
-//! how the tests and the no-kernel preview drive it.
+//! In the arm64 soft VM the session is a clone of a template snapshot, and
+//! the init gates it ([`GuestConfig::resume_gate`]): it announces
+//! `TemplateReady`, applies the host's `ResumeSeed` (kernel CSPRNG, then wall
+//! clock) before it reads another frame and answers `ResumeAck`, and starts
+//! no agent, passes no input, resize or signal to one and mounts no
+//! workspace before a seed was applied (a reseed that failed closes it
+//! again).
+//!
+//! In the VM this runs under PID 1 over virtio-vsock or the soft VM's
+//! virtio-console port (see `main.rs` and [`boot`]). On the host the same
+//! loop runs over a loopback stream, which is how the tests and the
+//! no-kernel preview drive it.
 //!
 //! Unsafe code lives only in [`sys`].
 
 #![deny(unsafe_code)]
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod accel_broker;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod accel_shim;
 #[cfg(target_os = "linux")]
 pub mod boot;
+pub mod boot_probe;
 pub mod mux;
 pub mod proxy_shim;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod pty;
+#[cfg(unix)]
+pub mod remote_proxy;
 #[cfg(unix)]
 pub mod surface;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -36,13 +55,61 @@ pub use transport::GuestTransport;
 use makepad_agent_vm_proto::io::read_frame;
 use makepad_agent_vm_proto::{FrameDecoder, Message, STREAM_CONTROL};
 use mux::{FrameSink, ProxyEvent, StreamTable};
-use std::io;
+use std::io::{self, Read};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Instant;
 
 /// The port the proxy shim listens on in the guest.
 pub const PROXY_PORT: u16 = 8080;
+
+/// Why the init refuses agents and mounts before the resume handshake.
+pub const NOT_RESUMED: &str = "session not resumed";
+
+/// The guest-kernel operations behind the resume handshake and the mount
+/// gate. PID 1 in a Linux VM uses the real ones; an init on the host owns no
+/// clock, kernel RNG or mount table, so there they refuse.
+#[derive(Clone, Copy, Debug)]
+pub struct GuestSystem {
+    /// Seeds the kernel CSPRNG, then sets the wall clock to `epoch_ns`:
+    /// `(clock_ok, rng_ok)`.
+    pub apply_resume_seed: fn(&[u8; 64], u64) -> (bool, bool),
+    /// Moves the wall clock forward to `epoch_ns`, never back; whether it moved.
+    pub clock_sync: fn(u64) -> bool,
+    /// Mounts the virtio-fs `tag` at `target`, read-only when asked.
+    pub mount_workspace: fn(&str, &str, bool) -> io::Result<()>,
+}
+
+impl GuestSystem {
+    /// The stand-ins of an init on the host: nothing is seeded, set or mounted.
+    pub fn host() -> Self {
+        Self {
+            apply_resume_seed: |_, _| (false, false),
+            clock_sync: |_| false,
+            mount_workspace: |_, _, _| {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "no mounts outside the VM"))
+            },
+        }
+    }
+
+    /// PID 1's real operations in a Linux guest.
+    #[cfg(target_os = "linux")]
+    pub fn linux_pid1() -> Self {
+        Self {
+            apply_resume_seed: sys::apply_resume_seed,
+            clock_sync: |epoch_ns| sys::set_realtime_forward(epoch_ns).unwrap_or(false),
+            mount_workspace: boot::mount_workspace,
+        }
+    }
+
+    /// [`linux_pid1`](Self::linux_pid1) in a Linux guest, [`host`](Self::host) elsewhere.
+    pub fn pid1() -> Self {
+        #[cfg(target_os = "linux")]
+        return Self::linux_pid1();
+        #[cfg(not(target_os = "linux"))]
+        return Self::host();
+    }
+}
 
 /// How one guest init is set up.
 #[derive(Clone, Debug)]
@@ -58,26 +125,56 @@ pub struct GuestConfig {
     pub base_env: Vec<(String, String)>,
     /// The Unix socket guest programs send surfaces to; `None` for no relay.
     pub surface_socket: Option<PathBuf>,
+    /// Starts the remote_proxy Unix sockets for the host's browser and clipboard ports.
+    pub enable_remote_bridge: bool,
+    /// The soft VM's clone-resume gate: announce `TemplateReady`, refuse
+    /// `SpawnAgent` and `MountWorkspace` and drop `PtyIn`, `Resize` and
+    /// `Signal` until a `ResumeSeed` seeded the kernel RNG. Off for vsock
+    /// hosts, which never send a seed.
+    pub resume_gate: bool,
+    /// The Unix socket `softvm-accel-shim` connects to; `None` for no broker.
+    pub accel_socket: Option<PathBuf>,
+    /// What applies seeds, clock syncs and mounts.
+    pub system: GuestSystem,
 }
 
 impl GuestConfig {
-    /// The init in the VM: the proxy on 127.0.0.1:8080, agents in `/workspace`.
+    /// The init in the VM: the proxy on 127.0.0.1:8080, agents in
+    /// `/workspace`, the accel broker on `/run/agent-vm/accel.sock`, and the
+    /// agent environment of Plan §5.1: `/usr/local/bin` (the accel shim's
+    /// `rg`/`grep`/`find`) first on `PATH`, build output on tmpfs, git that
+    /// never prompts and commits as `Agent`.
     pub fn pid1() -> Self {
+        let env = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         Self {
             proxy_bind: SocketAddr::from((Ipv4Addr::LOCALHOST, PROXY_PORT)),
             default_cwd: PathBuf::from("/workspace"),
-            base_env: vec![
-                (
-                    "PATH".to_string(),
-                    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
-                ),
-                ("HOME".to_string(), "/root".to_string()),
-                ("USER".to_string(), "root".to_string()),
-                ("TERM".to_string(), "xterm-256color".to_string()),
-                ("LANG".to_string(), "C.UTF-8".to_string()),
-            ],
+            base_env: env(&[
+                ("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"),
+                ("HOME", "/root"),
+                ("USER", "root"),
+                ("TERM", "xterm-256color"),
+                ("CARGO_TARGET_DIR", "/tmp/cargo-target"),
+                ("GIT_TERMINAL_PROMPT", "0"),
+                ("GIT_AUTHOR_NAME", "Agent"),
+                ("GIT_AUTHOR_EMAIL", "agent@sandbox.local"),
+                ("GIT_COMMITTER_NAME", "Agent"),
+                ("GIT_COMMITTER_EMAIL", "agent@sandbox.local"),
+                ("LANG", "C.UTF-8"),
+                ("LC_ALL", "C.UTF-8"),
+                ("USE_BUILTIN_RIPGREP", "0"),
+            ]),
             surface_socket: Some(PathBuf::from("/run/agent-vm/surface.sock")),
+            enable_remote_bridge: true,
+            resume_gate: false,
+            accel_socket: Some(PathBuf::from("/run/agent-vm/accel.sock")),
+            system: GuestSystem::pid1(),
         }
+    }
+
+    /// PID 1 in the arm64 soft VM: [`pid1`](Self::pid1) with the resume gate.
+    pub fn soft_vm() -> Self {
+        Self { resume_gate: true, ..Self::pid1() }
     }
 
     /// The init on the host (tests, the no-kernel preview): a free proxy
@@ -91,6 +188,10 @@ impl GuestConfig {
                 ("TERM".to_string(), "xterm-256color".to_string()),
             ],
             surface_socket: None,
+            enable_remote_bridge: false,
+            resume_gate: false,
+            accel_socket: None,
+            system: GuestSystem::host(),
         }
     }
 }
@@ -123,7 +224,9 @@ mod agents {
     }
 
     impl Agents {
-        pub fn spawn(&self, stream_id: u32, spec: SpawnSpec, sink: &FrameSink) {
+        /// Starts the agent, or tells the host it could not; an error is
+        /// the sink's (the transport is gone).
+        pub fn spawn(&self, stream_id: u32, spec: SpawnSpec, sink: &FrameSink) -> io::Result<()> {
             let mut sessions = lock(&self.sessions);
             let result = if sessions.contains_key(&stream_id) {
                 Err(io::Error::new(io::ErrorKind::AlreadyExists, "an agent already runs on this stream"))
@@ -139,12 +242,13 @@ mod agents {
             match result {
                 Ok(session) => {
                     sessions.insert(stream_id, session);
+                    Ok(())
                 }
                 Err(err) => {
                     drop(sessions);
                     let text = format!("agent-init: cannot start {:?}: {err}\r\n", spec.bin);
-                    let _ = sink.send(stream_id, &Message::PtyOut { data: text.into_bytes() });
-                    let _ = sink.send(stream_id, &Message::ExitStatus { code: 127, signal: 0 });
+                    sink.send_urgent(stream_id, &Message::PtyOut { data: text.into_bytes() })?;
+                    sink.send_urgent(stream_id, &Message::ExitStatus { code: 127, signal: 0 })
                 }
             }
         }
@@ -194,10 +298,10 @@ mod agents {
     }
 
     impl Agents {
-        pub fn spawn(&self, stream_id: u32, spec: SpawnSpec, sink: &FrameSink) {
+        pub fn spawn(&self, stream_id: u32, spec: SpawnSpec, sink: &FrameSink) -> io::Result<()> {
             let text = format!("agent-init: cannot start {:?}: no PTY on this platform\r\n", spec.bin);
-            let _ = sink.send(stream_id, &Message::PtyOut { data: text.into_bytes() });
-            let _ = sink.send(stream_id, &Message::ExitStatus { code: 127, signal: 0 });
+            sink.send_urgent(stream_id, &Message::PtyOut { data: text.into_bytes() })?;
+            sink.send_urgent(stream_id, &Message::ExitStatus { code: 127, signal: 0 })
         }
         pub fn write(&self, _stream_id: u32, _data: Vec<u8>) {}
         pub fn resize(&self, _stream_id: u32, _cols: u16, _rows: u16) {}
@@ -216,8 +320,8 @@ use agents::SpawnSpec;
 /// either way every agent is killed and every proxied stream closed first.
 pub fn run_guest(transport: GuestTransport, config: GuestConfig) -> io::Result<()> {
     let started = Instant::now();
-    let (mut reader, writer) = transport.split()?;
-    let sink = FrameSink::new(writer);
+    let (mut reader, writer, closer) = transport.split()?;
+    let sink = FrameSink::new(writer, closer);
     let streams = StreamTable::default();
     let agents = agents::Agents::default();
 
@@ -235,6 +339,15 @@ pub fn run_guest(transport: GuestTransport, config: GuestConfig) -> io::Result<(
         agent_env.extend(proxy_env(&shim.url()));
     }
 
+    #[cfg(target_os = "linux")]
+    let remote_bridge = if config.enable_remote_bridge {
+        remote_proxy::RemoteProxy::start(remote_proxy::default_routes())
+            .map_err(|err| eprintln!("agent-init: remote bridge failed: {err}"))
+            .ok()
+    } else {
+        None
+    };
+
     #[cfg(unix)]
     let surface_relay = config.surface_socket.as_ref().and_then(|path| {
         match surface::SurfaceRelay::start(path, sink.clone()) {
@@ -249,27 +362,126 @@ pub fn run_guest(transport: GuestTransport, config: GuestConfig) -> io::Result<(
         }
     });
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let accel = config.accel_socket.as_ref().and_then(|path| {
+        match accel_broker::AccelBroker::start(path, sink.clone(), streams.clone()) {
+            Ok(broker) => {
+                agent_env.push((accel_broker::ACCEL_ENV.to_string(), path.display().to_string()));
+                Some(broker)
+            }
+            Err(err) => {
+                eprintln!("agent-init: accel socket {} failed: {err}", path.display());
+                None
+            }
+        }
+    });
+
+    // Everything is up and nothing has run: a template may be taken now.
+    let ready = if config.resume_gate { sink.send(STREAM_CONTROL, &Message::TemplateReady) } else { Ok(()) };
+
     let mut decoder = FrameDecoder::new();
-    let result = loop {
-        let frame = match read_frame(&mut reader, &mut decoder) {
+    let result = if let Err(err) = ready {
+        Err(err)
+    } else {
+        serve_frames(&mut reader, &mut decoder, &sink, &streams, &agents, &config, &agent_env, started)
+    };
+
+    agents.kill_all();
+    streams.close_all();
+    if let Some(shim) = &shim {
+        shim.stop();
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(bridge) = &remote_bridge {
+        bridge.stop();
+    }
+    #[cfg(unix)]
+    if let Some(relay) = &surface_relay {
+        relay.stop();
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(broker) = &accel {
+        broker.stop();
+    }
+    // Whoever still waits to send is told the transport is gone.
+    sink.close();
+    result
+}
+
+/// Serves the host's frames until the transport ends: `Ok` on a clean
+/// close. Behind the resume gate, agents, their input and mounts wait for a
+/// seeded RNG. Every answer goes out on the sink's urgent lane, so this
+/// reader never waits on the transport's writer; a host that stops reading
+/// for [`mux::SINK_MAX_FRAMES`] frames ends the session.
+#[allow(clippy::too_many_arguments)]
+fn serve_frames(
+    reader: &mut Box<dyn Read + Send>,
+    decoder: &mut FrameDecoder,
+    sink: &FrameSink,
+    streams: &StreamTable,
+    agents: &agents::Agents,
+    config: &GuestConfig,
+    agent_env: &[(String, String)],
+    started: Instant,
+) -> io::Result<()> {
+    let mut resumed = !config.resume_gate;
+    loop {
+        let frame = match read_frame(reader, decoder) {
             Ok(Some(frame)) => frame,
-            Ok(None) => break Ok(()),
-            Err(err) => break Err(err),
+            Ok(None) => return Ok(()),
+            Err(err) => return Err(err),
         };
         let stream_id = frame.stream_id;
         match frame.message {
             Message::ControlPing { seq } => {
                 let uptime_ms = started.elapsed().as_millis() as u64;
-                if let Err(err) = sink.send(STREAM_CONTROL, &Message::ControlPong { seq, uptime_ms }) {
-                    break Err(err);
+                if let Err(err) = sink.send_urgent(STREAM_CONTROL, &Message::ControlPong { seq, uptime_ms }) {
+                    return Err(err);
                 }
             }
+            // Applied before the next frame is read: nothing the host sends
+            // after its seed runs on the template's RNG or clock. Each seed
+            // decides the gate anew: a reseed that failed closes it again.
+            Message::ResumeSeed { entropy, epoch_ns, generation } if stream_id == STREAM_CONTROL => {
+                let (clock_ok, rng_ok) = (config.system.apply_resume_seed)(&entropy, epoch_ns);
+                if config.resume_gate {
+                    resumed = rng_ok;
+                }
+                let ack = Message::ResumeAck { generation, clock_ok, rng_ok };
+                if let Err(err) = sink.send_urgent(STREAM_CONTROL, &ack) {
+                    return Err(err);
+                }
+            }
+            Message::ClockSync { epoch_ns } => {
+                (config.system.clock_sync)(epoch_ns);
+            }
+            Message::MountWorkspace { tag, target, read_only } => {
+                let result = if resumed {
+                    (config.system.mount_workspace)(&tag, &target, read_only)
+                } else {
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, NOT_RESUMED))
+                };
+                let ack = match result {
+                    Ok(()) => Message::MountAck { ok: true, reason: String::new() },
+                    Err(err) => Message::MountAck { ok: false, reason: err.to_string() },
+                };
+                if let Err(err) = sink.send_urgent(stream_id, &ack) {
+                    return Err(err);
+                }
+            }
+            Message::SpawnAgent { bin, .. } if !resumed => {
+                let text = format!("agent-init: cannot start {bin:?}: {NOT_RESUMED}\r\n");
+                sink.send_urgent(stream_id, &Message::PtyOut { data: text.into_bytes() })?;
+                sink.send_urgent(stream_id, &Message::ExitStatus { code: 126, signal: 0 })?;
+            }
             Message::SpawnAgent { bin, args, env, cwd, cols, rows } => {
-                let mut full_env = agent_env.clone();
+                let mut full_env = agent_env.to_vec();
                 full_env.extend(env);
                 let cwd = if cwd.is_empty() { config.default_cwd.clone() } else { PathBuf::from(cwd) };
-                agents.spawn(stream_id, SpawnSpec { bin, args, env: full_env, cwd, cols, rows }, &sink);
+                agents.spawn(stream_id, SpawnSpec { bin, args, env: full_env, cwd, cols, rows }, sink)?;
             }
+            // A reseed that failed closes the gate on running agents too.
+            Message::PtyIn { .. } | Message::Resize { .. } | Message::Signal { .. } if !resumed => {}
             Message::PtyIn { data } => agents.write(stream_id, data),
             Message::Resize { cols, rows } => agents.resize(stream_id, cols, rows),
             Message::Signal { signum } => agents.signal(stream_id, signum),
@@ -278,23 +490,29 @@ pub fn run_guest(transport: GuestTransport, config: GuestConfig) -> io::Result<(
             }
             Message::ProxyData { data } => streams.deliver(stream_id, ProxyEvent::Data(data)),
             Message::ProxyClose => streams.deliver(stream_id, ProxyEvent::Close),
-            // Guest-to-host messages have no meaning in this direction.
+            Message::AccelEvent(kind) => {
+                // Never waits on a shim; a run whose shim stopped reading is
+                // cut off and cancelled on the host.
+                if !streams.deliver_accel(stream_id, kind) {
+                    if let Err(err) = sink.send_urgent(stream_id, &Message::AccelCancel) {
+                        return Err(err);
+                    }
+                }
+            }
+            // Guest-to-host messages, and a seed off the control stream, have
+            // no meaning in this direction.
             Message::ControlPong { .. }
             | Message::PtyOut { .. }
             | Message::ExitStatus { .. }
             | Message::ProxyConnect { .. }
-            | Message::SurfaceFrame { .. } => {}
+            | Message::SurfaceFrame { .. }
+            | Message::TemplateReady
+            | Message::ResumeSeed { .. }
+            | Message::ResumeAck { .. }
+            | Message::MountAck { .. }
+            | Message::AccelOpen(_)
+            | Message::AccelCredit { .. }
+            | Message::AccelCancel => {}
         }
-    };
-
-    agents.kill_all();
-    streams.close_all();
-    if let Some(shim) = &shim {
-        shim.stop();
     }
-    #[cfg(unix)]
-    if let Some(relay) = &surface_relay {
-        relay.stop();
-    }
-    result
 }

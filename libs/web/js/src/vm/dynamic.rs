@@ -205,6 +205,15 @@ impl JsContext<'_> {
                         break;
                     }
                 }
+                if found.is_undefined()
+                    && var.fallback == crate::bytecode::VarFallback::Global
+                    && self.is_strict()
+                {
+                    let g = self.vm.global;
+                    if !self.vm.global_lex.contains_key(&name) && !self.mop_has(g, name)? {
+                        found = JsValue::HOLE;
+                    }
+                }
                 self.vm.stack.push(found);
             }
             Op::GetResolved(_) => {
@@ -227,6 +236,11 @@ impl JsContext<'_> {
             _ => {
                 let len = self.vm.stack.len();
                 let (env, v) = (self.vm.stack[len - 2], self.vm.stack[len - 1]);
+                if env.is_hole() {
+                    self.vm.stack.swap_remove(len - 2);
+                    let text = self.vm.atoms.to_rc(name);
+                    return Err(self.vm.reference_error(&format!("{text} is not defined")));
+                }
                 let Some(obj) = env.as_obj() else {
                     self.vm.stack.swap_remove(len - 2);
                     return self.dynamic_op(Op::SetDynamic(0), var, base, true);
@@ -272,7 +286,7 @@ impl Vm {
     /// are checked before the first binding is made.
     pub(super) fn declare_globals(&mut self, declarations: &[Op]) -> JsResult<()> {
         let global = self.global;
-        let extensible = self.heap.obj(global).extensible;
+        let extensible = self.heap.obj(global).extensible();
         for &decl in declarations {
             let (name, lexical) = match decl {
                 Op::DeclareGlobal(n, _) => (n, true),
@@ -305,7 +319,8 @@ impl Vm {
         for &decl in declarations {
             match decl {
                 Op::DeclareGlobal(name, is_const) => {
-                    self.global_lex.insert(name, (JsValue::HOLE, is_const));
+                    self.global_lex.insert(name, JsValue::HOLE, is_const);
+                    self.bump_global_lex_epoch();
                 }
                 Op::DeclareGlobalVar(name, function) | Op::DeclareEvalGlobalVar(name, function) => {
                     // A function takes over a configurable property; the

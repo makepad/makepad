@@ -22,11 +22,13 @@ pub mod opt;
 pub mod qmd_abi;
 pub mod regalloc;
 pub mod sched;
+pub mod shader_cache;
 pub mod sph;
 
 pub use gfx::{compile_draw, CompiledDraw, CompiledStage, DrawIo, Interp, IoLane, Stage};
 pub use isa::{isa_for, CtrlWord, Inst, Opc, PhysInst, SassArch, SassIsa, SassWord, Src};
 pub use qmd_abi::{Cbuf0Writer, QmdKernelDesc};
+pub use shader_cache::NvSassShaderCache;
 
 use makepad_shader::shader_ir::{FuncId, IrModule};
 use makepad_shader::shader_ir_compute::ComputeLayout;
@@ -108,6 +110,11 @@ pub fn lower_ir(ir: &IrModule, entry: FuncId, layout: &ComputeLayout, arch: Sass
     makepad_shader::shader_ir_precise::lower_precise(&mut m, true);
     makepad_shader::shader_ir_inline::inline_entry(&mut m, entry, 262_144)?;
     makepad_shader::shader_ir_compute::prune_const_ifs(&mut m, entry);
+    makepad_shader::shader_ir_opt::optimize_entry(
+        &mut m,
+        entry,
+        makepad_shader::shader_ir_opt::IrOptOptions { fast_math: false },
+    );
     lower::lower(&m, entry, layout, isa)
 }
 

@@ -73,10 +73,20 @@ fn shadow_root_cannot_be_inserted_as_child_or_cycle() {
     let host = el(&mut dom, outer, "div");
     let shadow = dom.attach_shadow(host, ShadowMode::Open, false).unwrap();
     let other = el(&mut dom, html, "div");
-    assert_eq!(dom.append_child(other, shadow), Err(DomError::HierarchyRequest), "a shadow root is never a child");
+    // Per WHATWG DOM §4.2.3 & §4.8, ShadowRoot inherits from DocumentFragment:
+    // inserting it into another element unpacks its children while the shadow
+    // root itself stays parentless and attached to its host.
+    let moved = el(&mut dom, shadow, "span");
+    dom.append_child(other, shadow).unwrap();
+    assert_eq!(dom.parent(shadow), None, "a shadow root itself never becomes a child");
+    assert_eq!(dom.shadow_root(host), Some(shadow));
+    assert_eq!(dom.children(shadow).count(), 0);
+    assert_eq!(dom.children(other).collect::<Vec<_>>(), [moved]);
+    assert_eq!(dom.append_child(shadow, shadow), Err(DomError::HierarchyRequest), "shadow root into itself");
     assert_eq!(dom.append_child(shadow, host), Err(DomError::HierarchyRequest), "host into its own shadow tree");
     assert_eq!(dom.append_child(shadow, outer), Err(DomError::HierarchyRequest), "host's ancestor into it");
     let inner = el(&mut dom, shadow, "p");
+    assert_eq!(dom.append_child(inner, shadow), Err(DomError::HierarchyRequest), "shadow root into descendant");
     let frag = dom.create_fragment();
     let a = text(&mut dom, frag, "a");
     let b = text(&mut dom, frag, "b");

@@ -1,0 +1,17 @@
+[package]
+name = "makepad-os-driver-apple-pcie"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS source driver: Apple Silicon PCIe root complex (apcie), RID-to-SID DART binding and MSI routing"
+publish = false
+
+[lib]
+name = "apple_pcie"
+path = "src/lib.rs"
+
+# Zero external crates, by rule: the same sources are shipped to the device as a source driver
+# (see driver.toml) and compiled there against MakepadOS's core only.
+[dependencies]
+makepad-os-core = { path = "../../core" }
+makepad-os-driver-apple-dart = { path = "../apple_dart" }

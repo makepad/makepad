@@ -1,0 +1,9 @@
+[driver]
+name = "usb_cdc_net"
+version = "0.1.0"
+root = "src/lib.rs"
+probe = "usb_cdc_net_probe"
+stage = "both"
+allow_unsafe = false
+usb_class = ["02:06:*", "02:0d:*"]
+caps = ["usb", "network"]

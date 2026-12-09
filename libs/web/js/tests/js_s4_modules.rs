@@ -520,8 +520,153 @@ fn text_and_bytes_imports_take_a_default_export_module() {
     rt.set_module_dependency(main, 0, text);
     rt.set_module_dependency(main, 1, bytes);
     run(&mut rt, main);
-    // Without a typed import hook, `import()` supports no attribute.
+    // Without a typed import hook, `import()` rejects unsupported attributes with TypeError (ECMA-262 §13.3.10.1).
     script(&mut rt, "import('a.txt', { with: { type: 'text' } }).then(yes, no)");
     drain(&mut rt);
-    script(&mut rt, "eq(state, 'error'); eq(reason.name, 'SyntaxError')");
+    script(&mut rt, "eq(state, 'error'); eq(reason.name, 'TypeError')");
+}
+
+#[test]
+fn json_modules_and_request_attributes() {
+    let mut rt = runtime();
+    rt.set_stress_gc(true);
+    let main = compile(
+        &mut rt,
+        "main",
+        "import obj from './data.json' with { type: 'json' };
+         import prim from './null.json' with { type: 'json' };
+         import arr from './arr.json' with { type: 'json' };
+         import dup from './data.json' with { type: 'json' };
+         import custom from './extra.js' with { z: '2', a: '1' };
+         import custom2 from './extra.js' with { a: '1', z: '2' };
+         import * as ns from './data.json' with { type: 'json' };
+         eq(obj.ok, true); eq(obj.n, 42); eq(dup, obj); eq(prim, null);
+         eq(Array.isArray(arr), true); eq(arr.join(','), 'a,b');
+         eq(Object.keys(ns).join(), 'default');
+         eq(custom, 7); eq(custom2, 7);",
+    );
+    assert_eq!(
+        rt.module_requests(main).iter().map(|s| &**s).collect::<Vec<_>>(),
+        ["./data.json", "./null.json", "./arr.json", "./extra.js"]
+    );
+    assert_eq!(
+        rt.module_request_types(main),
+        [ModuleType::Json, ModuleType::Json, ModuleType::Json, ModuleType::JavaScript]
+    );
+    let attrs: Vec<Vec<(&str, &str)>> = rt
+        .module_request_attributes(main)
+        .iter()
+        .map(|a| a.iter().map(|(k, v)| (&**k, &**v)).collect())
+        .collect();
+    assert_eq!(
+        attrs,
+        vec![
+            vec![("type", "json")],
+            vec![("type", "json")],
+            vec![("type", "json")],
+            vec![("a", "1"), ("z", "2")],
+        ]
+    );
+    let data_mod = rt.json_module("./data.json", r#"{"ok": true, "n": 42}"#).unwrap();
+    let null_mod = rt.json_module("./null.json", "null").unwrap();
+    let arr_mod = rt.json_module("./arr.json", r#"["a", "b"]"#).unwrap();
+    let extra_mod = compile(&mut rt, "./extra.js", "export default 7;");
+    rt.set_module_dependency(main, 0, data_mod);
+    rt.set_module_dependency(main, 1, null_mod);
+    rt.set_module_dependency(main, 2, arr_mod);
+    rt.set_module_dependency(main, 3, extra_mod);
+    run(&mut rt, main);
+    // Invalid JSON throws SyntaxError per ECMA-262 ParseJSONModule.
+    let err = rt.json_module("./bad.json", "{bad}").unwrap_err();
+    assert_eq!(rt.exception_error_name(&err).as_deref(), Some("SyntaxError"));
+}
+
+#[test]
+fn dynamic_import_referrer_through_function_and_indirect_eval_and_attributed_hook() {
+    use makepad_js::ImportPhase;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static LOG: RefCell<Vec<(Option<ModuleId>, String, ImportPhase, Vec<(String, String)>)>> =
+            const { RefCell::new(Vec::new()) };
+    }
+    LOG.with(|l| l.borrow_mut().clear());
+
+    fn attr_hook(
+        cx: &mut JsContext<'_>,
+        referrer: Option<ModuleId>,
+        spec: &str,
+        phase: ImportPhase,
+        attrs: &[(std::rc::Rc<str>, std::rc::Rc<str>)],
+    ) -> Result<ObjId, JsException> {
+        let pairs = attrs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        LOG.with(|l| l.borrow_mut().push((referrer, spec.to_string(), phase, pairs)));
+        let ns = cx.vm.new_object();
+        cx.root(JsValue::from_obj(ns));
+        let v = cx.vm.new_string(spec);
+        let k = cx.vm.atoms.intern("spec");
+        cx.vm.define_value(ns, k, v, PropFlags::DEFAULT);
+        let ctor = JsValue::from_obj(cx.vm.realm.promise_ctor);
+        let resolve = cx.get_v(ctor, Atom::RESOLVE)?;
+        Ok(cx.call(resolve, ctor, &[JsValue::from_obj(ns)])?.as_obj().unwrap())
+    }
+
+    let mut rt = runtime();
+    rt.set_attributed_import_hook(Some(attr_hook));
+    // Classic script helper should NOT inherit a calling module's referrer.
+    script(&mut rt, "globalThis.classicImport = () => import('./from-classic.js');");
+
+    let main = compile(
+        &mut rt,
+        "dir/main.js",
+        r#"
+        const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
+        // 1. Direct Function() & AsyncFunction() inherit active module referrer.
+        const p1 = Function("return import('./via-fn.js')")();
+        const p2 = AsyncFunction("return await import('./via-async-fn.js')")();
+        // 2. Nested closure inside Function() inherits active module referrer.
+        const p3 = Function("return () => import('./via-nested-fn.js')")()();
+        // 3. Indirect eval inherits active module referrer.
+        const p4 = (0, eval)("import('./via-indirect-eval.js')");
+        // 4. Attributed dynamic import (e.g. CSS module) passes sorted attributes & phase.
+        const p5 = import('./style.css', { with: { z: '2', type: 'css', a: '1' } });
+        const p6 = import.defer('./lazy.js');
+        // 5. Classic script function keeps classic referrer (None).
+        const p7 = globalThis.classicImport();
+        // 6. Invalid options/attributes still reject with TypeError.
+        const p8 = import('./bad.css', { with: { type: 123 } }).then(() => 'ok', e => e.name);
+        const p9 = import('./bad2.css', 'not-obj').then(() => 'ok', e => e.name);
+        globalThis.res = Promise.all([p1, p2, p3, p4, p5, p6, p7, p8, p9]);
+        "#,
+    );
+    run(&mut rt, main);
+    script(
+        &mut rt,
+        "res.then(xs => { globalThis.summary = xs.map(x => typeof x === 'string' ? x : x.spec).join(','); });",
+    );
+    drain(&mut rt);
+    script(
+        &mut rt,
+        "eq(summary, './via-fn.js,./via-async-fn.js,./via-nested-fn.js,./via-indirect-eval.js,./style.css,./lazy.js,./from-classic.js,TypeError,TypeError');",
+    );
+
+    LOG.with(|l| {
+        let log = l.borrow();
+        assert_eq!(log.len(), 7);
+        assert_eq!(log[0], (Some(main), "./via-fn.js".into(), ImportPhase::Evaluation, vec![]));
+        assert_eq!(log[1], (Some(main), "./via-async-fn.js".into(), ImportPhase::Evaluation, vec![]));
+        assert_eq!(log[2], (Some(main), "./via-nested-fn.js".into(), ImportPhase::Evaluation, vec![]));
+        assert_eq!(log[3], (Some(main), "./via-indirect-eval.js".into(), ImportPhase::Evaluation, vec![]));
+        assert_eq!(
+            log[4],
+            (
+                Some(main),
+                "./style.css".into(),
+                ImportPhase::Evaluation,
+                vec![("a".into(), "1".into()), ("type".into(), "css".into()), ("z".into(), "2".into())],
+            )
+        );
+        assert_eq!(log[5], (Some(main), "./lazy.js".into(), ImportPhase::Defer, vec![]));
+        assert_eq!(log[6], (None, "./from-classic.js".into(), ImportPhase::Evaluation, vec![]));
+    });
 }

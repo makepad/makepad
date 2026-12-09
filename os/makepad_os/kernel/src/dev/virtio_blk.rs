@@ -44,7 +44,7 @@ struct Blk {
 // The raw pointer is the driver's own page.
 unsafe impl Send for Blk {}
 
-static BLK: KMutex<Option<Blk>> = KMutex::new(None);
+static BLK: KMutex<Option<Blk>, { makepad_os_core::lockdep::rank::KMUTEX_BLK_DEV }> = KMutex::new(None);
 /// For the interrupt handler and `quiesce`, which must not take the mutex.
 static MMIO_BASE: AtomicU64 = AtomicU64::new(0);
 static GSI: AtomicU32 = AtomicU32::new(u32::MAX);

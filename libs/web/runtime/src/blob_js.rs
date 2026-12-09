@@ -2,13 +2,13 @@
 use crate::charset::{self, Charset};
 use crate::events_js::{dispatch, LiveEvent};
 use crate::fetch_js::{option, Capability};
-use crate::interaction::{form_fields, form_owner, is_submit_button};
+use crate::interaction::{form_fields_with_coords, form_owner, is_submit_button};
 use crate::js_host::{accessor, arena_root, arg, field, method, own, with_host, HostClass, WebHost};
 use crate::session::{Events, PageSession};
 use crate::web_apis::{for_each_iterable, utf8_lossy_len};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{GcTracer, JsContext, JsValue, NativeCallback, ObjId, ObjectKind};
+use makepad_js::{GcTracer, JsContext, JsValue, NativeCallback, ObjId};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -45,11 +45,18 @@ fn normalize_mime(s: &str) -> String {
 #[derive(Clone)]
 pub(crate) enum FormDataEntry {
     Text(String),
-    File(BlobData),
+    File { data: BlobData, obj: Option<ObjId> },
 }
 #[derive(Default)]
 pub(crate) struct FormDataState {
     pub entries: Vec<(String, FormDataEntry)>,
+}
+impl FormDataState {
+    pub fn trace(&self, tr: &mut GcTracer<'_>) {
+        for (_, v) in &self.entries {
+            if let FormDataEntry::File { obj: Some(o), .. } = v { tr.mark_obj(*o); }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -181,10 +188,7 @@ fn grow_blob(vm: &mut Vm, used: usize, add: usize, limit: usize) -> JsResult<()>
 }
 fn is_buffer(vm: &Vm, v: JsValue) -> bool {
     v.as_obj().is_some_and(|o| {
-        matches!(
-            vm.heap.obj(o).kind,
-            ObjectKind::ArrayBuffer { .. } | ObjectKind::TypedArray { .. } | ObjectKind::DataView { .. }
-        )
+        vm.is_buffer_source(o)
     })
 }
 fn crlf(s: &str) -> String {
@@ -315,7 +319,8 @@ fn construct_form_data(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResul
                 }
                 Some(button)
             };
-            entries = form_fields(dom, root, form, submitter)
+            let coords = submitter.and_then(|s| h.attrs.image_submit_coords.get(&s).copied());
+            entries = form_fields_with_coords(dom, root, form, submitter, coords)
                 .0
                 .into_iter()
                 .map(|(k, v)| (k, FormDataEntry::Text(v)))
@@ -329,7 +334,8 @@ fn construct_form_data(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResul
 fn entry_value(vm: &mut Vm, h: &mut WebHost, value: FormDataEntry) -> JsValue {
     match value {
         FormDataEntry::Text(s) => vm.new_string(&s),
-        FormDataEntry::File(b) => alloc_blob(vm, h, b),
+        FormDataEntry::File { obj: Some(o), .. } => JsValue::from_obj(o),
+        FormDataEntry::File { data, obj: None } => alloc_blob(vm, h, data),
     }
 }
 pub(crate) fn pair_values(vm: &mut Vm, h: &mut WebHost, t: JsValue) -> JsResult<Vec<(String, JsValue)>> {
@@ -356,6 +362,7 @@ fn form_op(cx: &mut JsContext, t: JsValue, a: &[JsValue], op: &str) -> JsResult<
         }
         let blob = with_host(cx, |vm, h| Ok(h.try_id(vm, a[1], HostClass::Blob).map(|id| h.host_blobs[&id].clone())))?;
         Some(if let Some(mut blob) = blob {
+            let reuse_file = blob.name.is_some() && a.len() <= 2;
             if blob.name.is_none() {
                 blob.last_modified = with_host(cx, |_, h| Ok(h.clock.date_now().trunc()))?;
             }
@@ -365,7 +372,12 @@ fn form_op(cx: &mut JsContext, t: JsValue, a: &[JsValue], op: &str) -> JsResult<
             if blob.name.is_none() {
                 blob.name = Some("blob".into());
             }
-            FormDataEntry::File(blob)
+            let obj = if reuse_file {
+                a[1].as_obj()
+            } else {
+                with_host(cx, |vm, h| Ok(alloc_blob(vm, h, blob.clone()).as_obj()))?
+            };
+            FormDataEntry::File { data: blob, obj }
         } else {
             if a.len() > 2 {
                 return Err(cx.vm.type_error("Filename requires a Blob"));
@@ -401,33 +413,30 @@ fn form_op(cx: &mut JsContext, t: JsValue, a: &[JsValue], op: &str) -> JsResult<
 }
 fn encode_multipart(vm: &mut Vm, entries: &[(String, FormDataEntry)], entropy: [u8; 8]) -> JsResult<(Vec<u8>, String)> {
     let boundary = format!("----MakepadFormBoundary{:016x}", u64::from_be_bytes(entropy));
-    let escape = |s: &str| s.replace('"', "%22").replace('\r', "%0D").replace('\n', "%0A");
-    let mut out = Vec::new();
+    let mut net_entries = Vec::with_capacity(entries.len());
+    let mut est = boundary.len() + 6;
     for (name, value) in entries {
         vm.tick()?;
-        let mut head = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"", escape(&crlf(name)));
-        let text;
-        let bytes = match value {
+        let val = match value {
             FormDataEntry::Text(s) => {
-                text = crlf(s);
-                text.as_bytes()
+                est = est.saturating_add(name.len()).saturating_add(s.len()).saturating_add(64);
+                makepad_web_net::FormDataValue::Text(s.clone())
             }
-            FormDataEntry::File(b) => {
-                let filename = escape(b.name.as_deref().unwrap_or("blob"));
-                let mime = if b.mime.is_empty() { "application/octet-stream" } else { &b.mime };
-                head.push_str(&format!("; filename=\"{filename}\"\r\nContent-Type: {mime}"));
-                b.slice_bytes()
+            FormDataEntry::File { data: b, .. } => {
+                let slice = b.slice_bytes();
+                est = est.saturating_add(name.len()).saturating_add(slice.len()).saturating_add(96);
+                makepad_web_net::FormDataValue::File {
+                    filename: b.name.as_deref().unwrap_or("blob").to_owned(),
+                    content_type: b.mime.clone(),
+                    bytes: slice.to_vec(),
+                }
             }
         };
-        vm.check_alloc(out.len().saturating_add(head.len()).saturating_add(bytes.len()).saturating_add(6))?;
-        out.extend_from_slice(head.as_bytes());
-        out.extend_from_slice(b"\r\n\r\n");
-        out.extend_from_slice(bytes);
-        out.extend_from_slice(b"\r\n");
+        vm.check_alloc(est)?;
+        net_entries.push(makepad_web_net::FormDataEntry { name: name.clone(), value: val });
     }
-    let end = format!("--{boundary}--\r\n");
-    vm.check_alloc(out.len().saturating_add(end.len()))?;
-    out.extend_from_slice(end.as_bytes());
+    let out = makepad_web_net::serialize_multipart(&net_entries, &boundary);
+    vm.check_alloc(out.len())?;
     Ok((out, format!("multipart/form-data; boundary={boundary}")))
 }
 pub(crate) fn body_from_js(
@@ -625,6 +634,7 @@ fn read_result(vm: &mut Vm, blob: &BlobData, mode: ReadMode) -> JsResult<JsValue
                         .sum::<usize>()
                         + 3 * (bytes.len() % 2)
                 }
+                _ => bytes.len().saturating_mul(3),
             };
             vm.check_string_len(length)?;
             let text = charset::decode_with(bytes, enc);

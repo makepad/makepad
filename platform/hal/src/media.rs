@@ -288,27 +288,44 @@ pub type AudioFn = extern "C" fn(ctx: *mut std::ffi::c_void, block: *mut AudioBl
 /// (`call_scope`: under a host that runs several apps in one process, the app that registered
 /// it, on whatever thread the device calls it).
 #[derive(Clone, Copy)]
-#[cfg_attr(makepad_os, allow(dead_code))]
 pub struct AudioEntry {
     f: AudioFn,
     ctx: usize,
     scope: crate::call_scope::Scope,
 }
 
-#[cfg_attr(makepad_os, allow(dead_code))]
 impl AudioEntry {
-    /// The entry of an `AudioEntry` command, on the app's thread that submitted it (None: `entry`
-    /// 0, the slot is cleared).
-    pub(crate) fn from_cmd(entry: u64, ctx: u64) -> Option<AudioEntry> {
-        // SAFETY: a non-zero `entry` is the address of the `extern "C" fn` the app registered
+    pub(crate) fn registered(entry: u64, ctx: u64) -> Option<AudioEntry> {
+        // The HAL wire supplies the app's registered extern "C" function on the submitting thread.
         (entry != 0).then(|| AudioEntry { f: unsafe { std::mem::transmute::<usize, AudioFn>(entry as usize) }, ctx: ctx as usize, scope: crate::call_scope::Scope::here() })
     }
 
-    /// Calls the entry with `block` (the device's realtime thread).
     #[inline]
-    pub(crate) fn call(&self, block: &mut AudioBlock) {
+    pub(crate) fn invoke(&self, block: &mut AudioBlock) {
         self.scope.call(|| (self.f)(self.ctx as *mut std::ffi::c_void, block))
     }
+
+    // Desktop device backends are inside the HAL. The resident Linux-targeted
+    // MakepadOS host crosses a crate boundary with the same callback ABI.
+    #[cfg(not(all(makepad_os, target_os = "linux")))]
+    pub(crate) fn from_cmd(entry: u64, ctx: u64) -> Option<Self> { Self::registered(entry, ctx) }
+    #[cfg(not(all(makepad_os, target_os = "linux")))]
+    #[inline]
+    pub(crate) fn call(&self, block: &mut AudioBlock) { self.invoke(block) }
+
+    /// Capture the submitting app's scope. Zero clears the callback.
+    /// # Safety
+    /// A nonzero address must be an `AudioFn` accepting this context.
+    #[cfg(all(makepad_os, target_os = "linux"))]
+    pub unsafe fn from_cmd(entry: u64, ctx: u64) -> Option<Self> { Self::registered(entry, ctx) }
+
+    /// Invoke an admitted callback on its device thread.
+    /// # Safety
+    /// Hold its entry slot. Each plane must be valid for the stated frame count
+    /// and the callback and its context must remain live throughout the call.
+    #[cfg(all(makepad_os, target_os = "linux"))]
+    #[inline]
+    pub unsafe fn call(&self, block: &mut AudioBlock) { self.invoke(block) }
 }
 
 /// The entry one device slot calls, shared by the thread that replaces it (the HAL's command

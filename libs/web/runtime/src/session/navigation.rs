@@ -56,11 +56,12 @@ pub(crate) fn window_open(cx: &mut JsContext, _: JsValue, args: &[JsValue]) -> J
             return Err(h.dom_exception(vm, "SecurityError", "A web document cannot open a local file"));
         }
         let new_tab = !matches!(target.as_str(), "" | "_self" | "_parent" | "_top");
+        let user_activated = h.consume_user_activation();
         h.events_out.push(RuntimeEvent::OpenUrl {
             url: url.to_string(), new_tab, initiator: NavigationInitiator {
                 origin: h.page.origin.clone(), document_url: h.page.url.to_string(),
                 referrer_policy: if no_referrer { ReferrerPolicy::NoReferrer } else { h.page.referrer_policy },
-                user_activated: h.input.user_activation,
+                user_activated,
             },
         });
         Ok(if new_tab { JsValue::NULL } else { JsValue::from_obj(vm.global) })
@@ -87,6 +88,14 @@ impl PageSession {
 
     /// Goes to `url`. `by_user` is a navigation the host asked for; otherwise
     /// the page did (a link, script), with the page as initiator and referrer.
+    pub(crate) fn navigate_location(&mut self, url: Url, replace: bool, user_activated: bool, events: &mut Events) {
+        if replace && url.scheme() == "file" && !self.host.page.is_file { return console(events, format!("a page may not open {url}")); }
+        let restore = url.fragment().map(|f| Restore::Fragment(f.into()));
+        let mut job = self.host.page_nav(url);
+        job.user_activated = user_activated;
+        if replace { self.fetch_document_with(job, Intent::ReplaceDocument, restore, events); } else { self.navigate_with(job, events); }
+    }
+
     pub(crate) fn navigate(&mut self, url: Url, by_user: bool, events: &mut Events) {
         let job = if by_user { NavFetchJob::browser(url) } else { self.host.page_nav(url) };
         self.navigate_with(job, events)

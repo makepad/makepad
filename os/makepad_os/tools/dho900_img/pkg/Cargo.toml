@@ -1,0 +1,19 @@
+# The signed `.mkp-dho900` release package: pure-Rust Ed25519 (RFC 8032), SHA-512, a strict JSON
+# manifest and the container. No `[workspace]` of its own and no dependency on the RK3399 driver,
+# so both `dho900-img` (its own workspace, which excludes this folder) and the desktop
+# MakepadOS Installer (a member of the repository workspace) link it.
+[package]
+name = "makepad-os-dho900-pkg"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Signed .mkp-dho900 release packages for MakepadOS on the Rigol DHO800/DHO900: Ed25519, SHA-512, manifest, container"
+publish = false
+
+[lib]
+name = "dho900_pkg"
+path = "src/lib.rs"
+
+# Zero external crates, by rule. SHA-256 comes from the core crate.
+[dependencies]
+makepad-os-core = { path = "../../../core" }

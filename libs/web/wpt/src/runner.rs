@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Serving the tests ([`WptFsTransport`]) and running them on a pool of
 //! worker threads ([`run_wpt_cases`]).
 //!
@@ -13,11 +15,11 @@ use crate::{
 };
 use makepad_web_net::{Host, NetError, NetLimits, NetTransport, RawHttpRequest, RawHttpResponse};
 use makepad_web_paint::{
-    diff_framebuffers, encode_ppm, rasterize_display_list, render_diff_image, AhemTextMeasurer, PixelDiff, RgbaFramebuffer,
-    SoftwareResources,
+    diff_framebuffers, encode_ppm, rasterize_display_list, render_diff_image, PixelDiff, RgbaFramebuffer,
+    SoftwareResources, SoftwareTextMeasurer,
 };
 use makepad_web_runtime::{PageSession, ResourceOp, RuntimeConfig, RuntimeEvent};
-use makepad_web_types::{PageCommand, PageEvent, Size};
+use makepad_web_types::{Color, DisplayList, PageCommand, PageEvent, Size};
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -25,12 +27,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// The origin every test page is served from.
-pub const WPT_ORIGIN: &str = "http://wpt.test";
 /// Virtual time a testharness page gets before it counts as timed out.
 const HARNESS_VIRTUAL_MS: f64 = 5_000.0;
 /// Animation frames a `reftest-wait` page gets to take the class off.
-const REFTEST_WAIT_FRAMES: usize = 60;
+const REFTEST_WAIT_FRAMES: usize = 200;
 const FRAME: Duration = Duration::from_millis(16);
 /// How deep a reference's own references are followed.
 const MAX_REF_CHAIN: usize = 4;
@@ -76,7 +76,7 @@ fn content_type(path: &str) -> &'static str {
 /// An XHTML page as the HTML that builds the same tree; other files as they are.
 fn as_html(path: &str, bytes: Vec<u8>) -> Vec<u8> {
     if path.ends_with(".xht") || path.ends_with(".xhtml") {
-        crate::xhtml::xhtml_to_html(&String::from_utf8_lossy(&bytes)).into_bytes()
+        crate::xhtml::xhtml_to_html_bytes(&bytes)
     } else {
         bytes
     }
@@ -96,9 +96,9 @@ impl WptFsTransport {
     }
 
     /// The bytes and content type at `path` (relative to the served root,
-    /// `/`-separated, no query).
+    /// `/`-separated; any trailing `?query` is stripped for file lookup).
     pub fn resolve(&self, path: &str) -> Option<(Vec<u8>, &'static str)> {
-        let path = path.trim_start_matches('/');
+        let path = path.split(['?', '#']).next().unwrap_or(path).trim_start_matches('/');
         let s = &self.state;
         if let Some((text, ty)) = shims::always(path).or_else(|| s.fast_shims.then(|| shims::fast(path)).flatten()) {
             let mut bytes = text.as_bytes().to_vec();
@@ -111,7 +111,8 @@ impl WptFsTransport {
             return Some((as_html(path, bytes.clone()), ty));
         }
         // A reference every suite shares stands in when the checkout is a partial one.
-        let shared = || shims::shared_reference(path).map(|(text, ty)| (as_html(path, text.as_bytes().to_vec()), ty));
+        let shared = || shims::shared_reference(path).or_else(|| shims::missing_fallback(path))
+            .map(|(text, ty)| (as_html(path, text.as_bytes().to_vec()), ty));
         let Some(root) = s.root.as_ref() else { return shared() };
         if path.split('/').any(|p| p == ".." || p.contains('\\')) {
             return None;
@@ -150,7 +151,7 @@ impl NetTransport for WptFsTransport {
     }
 }
 
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -329,29 +330,68 @@ pub(crate) fn parse_json(text: &str) -> Option<Json> {
 /// One `PageSession` and the pictures its frames name.
 struct Session {
     page: PageSession,
+    scripted: bool,
+    origin: String,
     resources: SoftwareResources,
+    measurer: SoftwareTextMeasurer,
     console: Vec<String>,
+    commands: Vec<String>,
+    input: crate::testdriver::InputState,
     eval_results: Vec<(u64, bool, String)>,
 }
 
 impl Session {
-    fn new(viewport: Size, transport: &WptFsTransport, enable_js: bool) -> Self {
+    fn new(viewport: Size, server: &crate::WptLoopbackServer, enable_js: bool) -> Self {
         let config = RuntimeConfig { enable_js, fetch_workers: 2, enable_ahem_font: true, ..RuntimeConfig::default() };
         Self {
-            page: PageSession::with_transport(viewport, config, transport.clone()),
+            page: PageSession::with_transport(viewport, config, server.transport()),
+            scripted: enable_js,
+            origin: server.origin(),
             resources: SoftwareResources::default(),
+            measurer: SoftwareTextMeasurer::default(),
             console: Vec::new(),
+            commands: Vec::new(),
+            input: Default::default(),
             eval_results: Vec::new(),
         }
     }
 
-    fn take(&mut self, events: Vec<RuntimeEvent>) {
+    fn take(&mut self, mut events: Vec<RuntimeEvent>) {
+        const MAX_FONT_REFLOW_POLLS: usize = 16;
+        // A reflow poll can deliver another face. Lay out against each new font snapshot.
+        for _ in 0..MAX_FONT_REFLOW_POLLS {
+            if !self.take_events(events) { return; }
+            self.measurer.fonts = self.resources.fonts.clone();
+            self.page.invalidate_fonts();
+            events = self.page.poll(&mut self.measurer);
+        }
+        if self.take_events(events) {
+            self.measurer.fonts = self.resources.fonts.clone();
+            self.page.invalidate_fonts();
+            eprintln!("wpt: font changes continued after {MAX_FONT_REFLOW_POLLS} reflow polls, layout pending");
+        }
+    }
+
+    fn take_events(&mut self, events: Vec<RuntimeEvent>) -> bool {
+        let mut fonts_changed = false;
         for e in events {
             match e {
                 RuntimeEvent::Resource(op) => match op {
                     ResourceOp::Clear => {
                         self.resources.images.clear();
                         self.resources.canvases.clear();
+                        self.resources.svgs.clear();
+                        fonts_changed |= self.resources.fonts.clear();
+                    }
+                    ResourceOp::PutFont { handle, family, weight_min, weight_max, italic, unicode_ranges, sfnt_bytes } => {
+                        fonts_changed |= self.resources.fonts.put(handle.0, &family, weight_min, weight_max, italic, &unicode_ranges, &sfnt_bytes);
+                    }
+                    ResourceOp::RemoveFont { handle } => {
+                        fonts_changed |= self.resources.fonts.remove(handle.0);
+                    }
+                    ResourceOp::SetFontOrder { handles } => {
+                        let order: Vec<_> = handles.into_iter().map(|h| h.0).collect();
+                        fonts_changed |= self.resources.fonts.set_order(&order);
                     }
                     ResourceOp::PutImageRgba { handle, width, height, rgba } => {
                         self.resources.images.insert(handle, RgbaFramebuffer { width, height, rgba });
@@ -362,37 +402,85 @@ impl Session {
                     ResourceOp::RemoveCanvas { handle } => {
                         self.resources.canvases.remove(&handle);
                     }
+                    ResourceOp::PutSvg { handle, source } => {
+                        self.resources.put_svg(handle, &source);
+                    }
+                    ResourceOp::RemoveSvg { handle } => {
+                        self.resources.remove_svg(handle);
+                    }
                     _ => {}
                 },
-                RuntimeEvent::Page(PageEvent::Console { message, .. }) => self.console.push(message),
+                RuntimeEvent::Page(PageEvent::Console { message, .. }) => {
+                    if let Some(cmd) = message.strip_prefix(crate::testdriver::PREFIX) { self.commands.push(cmd.into()); }
+                    else { self.console.push(message); }
+                }
                 RuntimeEvent::Page(PageEvent::EvalResult { id, ok, value }) => self.eval_results.push((id, ok, value)),
                 _ => {}
             }
         }
+        fonts_changed
+    }
+
+    fn dispatch_input(&mut self) {
+        for cmd in std::mem::take(&mut self.commands) {
+            let Some((id, plan)) = self.input.decode(&cmd) else { continue };
+            let reply = match plan {
+                Ok(ticks) => {
+                    for tick in ticks {
+                        for input in tick.events {
+                            let ev = self.page.handle_command(PageCommand::Input(input), &mut self.measurer);
+                            self.take(ev);
+                        }
+                        let ev = self.page.advance_time(tick.duration, true, &mut self.measurer);
+                        self.take(ev);
+                    }
+                    format!("window.__wptTdResolve({id})")
+                }
+                Err(reason) => format!("window.__wptTdReject({id}, '{reason}')"),
+            };
+            self.eval(0, &reply);
+        }
     }
 
     /// Loads `path`; false when it is still loading at `deadline`.
-    fn load(&mut self, path: &str, m: &mut AhemTextMeasurer, deadline: Instant) -> bool {
+    fn load(&mut self, path: &str, deadline: Instant) -> bool {
         self.console.clear();
+        self.commands.clear();
+        self.input = Default::default();
         self.eval_results.clear();
-        let url = format!("{WPT_ORIGIN}/{path}");
-        let ev = self.page.handle_command(PageCommand::Navigate { url }, m);
+        let url = format!("{}/{path}", self.origin);
+        let ev = self.page.handle_command(PageCommand::Navigate { url }, &mut self.measurer);
         self.take(ev);
-        let ev = self.page.poll_until_idle(m, deadline.saturating_duration_since(Instant::now()));
-        self.take(ev);
+        let mut advanced = Duration::ZERO;
+        let slice = Duration::from_millis(if self.scripted { 5 } else { 25 });
+        while self.page.is_loading() && Instant::now() < deadline {
+            if !self.commands.is_empty() { self.dispatch_input(); continue }
+            let due = self.scripted && (self.page.has_pending_raf() || self.page.next_wakeup().is_some());
+            if due && advanced.as_secs_f64() * 1000.0 < HARNESS_VIRTUAL_MS {
+                self.frame();
+                advanced += FRAME;
+            }
+            if self.page.is_loading() && self.commands.is_empty() {
+                // A wakeup can also be the wall-clock first-paint deadline for a
+                // pending stylesheet. Give the fetch worker time even after a frame.
+                let poll = if due { Duration::from_millis(1) } else { slice };
+                let ev = self.page.poll_until_idle(&mut self.measurer, poll.min(deadline.saturating_duration_since(Instant::now())));
+                self.take(ev);
+            }
+        }
         !self.page.is_loading()
     }
 
-    fn eval(&mut self, id: u64, source: &str, m: &mut AhemTextMeasurer) -> Option<String> {
-        let ev = self.page.handle_command(PageCommand::EvalJs { id, source: source.into() }, m);
+    fn eval(&mut self, id: u64, source: &str) -> Option<String> {
+        let ev = self.page.handle_command(PageCommand::EvalJs { id, source: source.into() }, &mut self.measurer);
         self.take(ev);
         let at = self.eval_results.iter().position(|(i, ..)| *i == id)?;
         let (_, ok, value) = self.eval_results.remove(at);
         ok.then_some(value)
     }
 
-    fn frame(&mut self, m: &mut AhemTextMeasurer) {
-        let ev = self.page.advance_time(FRAME, true, m);
+    fn frame(&mut self) {
+        let ev = self.page.advance_time(FRAME, true, &mut self.measurer);
         self.take(ev);
     }
 
@@ -425,7 +513,7 @@ impl Verdict {
 }
 
 struct Worker<'a> {
-    transport: &'a WptFsTransport,
+    transport: &'a crate::WptLoopbackServer,
     config: &'a WptRunConfig,
     static_session: Option<Session>,
     scripted: Option<Session>,
@@ -453,23 +541,43 @@ impl Worker<'_> {
     /// Renders `path` as a reftest screenshot: after load, after
     /// `reftest-wait` comes off, with the frame's pictures.
     fn render(&mut self, path: &str, scripted: bool, deadline: Instant) -> Result<RgbaFramebuffer, Verdict> {
-        let mut m = AhemTextMeasurer;
-        self.next_eval += 1;
-        let id = self.next_eval;
+        self.next_eval += 2;
+        let (id, rendered_id) = (self.next_eval - 1, self.next_eval);
         let s = self.session(scripted);
-        if !s.load(path, &mut m, deadline) {
+        if !s.load(path, deadline) {
             return Err(Verdict::new(WptOutcome::Timeout, format!("{path} did not finish loading")));
         }
         if scripted {
-            s.frame(&mut m);
+            s.dispatch_input();
+            s.frame();
             let check = "document.documentElement.classList.contains('reftest-wait')";
-            let mut frames = 0;
-            while s.eval(id, check, &mut m).as_deref() == Some("true") {
-                if frames == REFTEST_WAIT_FRAMES || Instant::now() >= deadline {
-                    return Err(Verdict::new(WptOutcome::Timeout, format!("{path} kept reftest-wait")));
+            if s.eval(id, check).as_deref() == Some("true") {
+                // WPT reftest spec: fire `TestRendered` on the root element after the initial render.
+                let _ = s.eval(rendered_id, "document.documentElement.dispatchEvent(new Event('TestRendered'))");
+                s.frame();
+                let mut frames = 0;
+                let mut waited = 0.0;
+                while s.eval(id, check).as_deref() == Some("true") {
+                    if frames == REFTEST_WAIT_FRAMES || waited >= HARNESS_VIRTUAL_MS || Instant::now() >= deadline {
+                        return Err(Verdict::new(WptOutcome::Timeout, format!("{path} kept reftest-wait")));
+                    }
+                    s.dispatch_input();
+                    if s.page.is_loading() && !s.page.has_pending_raf() {
+                        let ev = s.page.poll_until_idle(&mut s.measurer, Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())));
+                        s.take(ev);
+                    }
+                    let step = if s.page.has_pending_raf() || s.page.is_loading() {
+                        FRAME
+                    } else if let Some(wake) = s.page.next_wakeup() {
+                        wake.clamp(FRAME, Duration::from_millis(250))
+                    } else {
+                        FRAME
+                    };
+                    let ev = s.page.advance_time(step, true, &mut s.measurer);
+                    s.take(ev);
+                    waited += step.as_secs_f64() * 1000.0;
+                    frames += 1;
                 }
-                s.frame(&mut m);
-                frames += 1;
             }
         }
         s.snapshot().ok_or_else(|| Verdict::new(WptOutcome::Error, format!("{path} painted no frame")))
@@ -482,6 +590,7 @@ impl Worker<'_> {
         id: &str,
         test: &RgbaFramebuffer,
         refs: &[ReftestLink],
+        variant: &str,
         depth: usize,
         deadline: Instant,
     ) -> Result<Verdict, Verdict> {
@@ -493,11 +602,21 @@ impl Worker<'_> {
             if link.relation == RefRelation::Match && matched {
                 continue;
             }
-            let (scripted, chain) = self.page_has_script(&link.ref_path);
-            if self.transport.resolve(&link.ref_path).is_none() {
-                return Err(Verdict::new(WptOutcome::Error, format!("missing reference {}", link.ref_path)));
-            }
-            let reference = self.render(&link.ref_path, scripted, deadline)?;
+            let ref_path = if variant.is_empty() || link.ref_path.contains(['?', '#']) {
+                std::borrow::Cow::Borrowed(link.ref_path.as_str())
+            } else {
+                std::borrow::Cow::Owned(format!("{}{variant}", link.ref_path))
+            };
+            let (reference, chain) = if link.ref_path == "about:blank" {
+                let blank = DisplayList { viewport: self.config.viewport, background: Color::WHITE, ..Default::default() };
+                (rasterize_display_list(&blank, &SoftwareResources::default()), Vec::new())
+            } else {
+                let (scripted, chain) = self.page_has_script(&ref_path);
+                if self.transport.resolve(&link.ref_path).is_none() {
+                    return Err(Verdict::new(WptOutcome::Error, format!("missing reference {}", link.ref_path)));
+                }
+                (self.render(&ref_path, scripted, deadline)?, chain)
+            };
             let diff = diff_framebuffers(test, &reference);
             last_diff = Some(diff);
             let within = link.fuzzy.matches(&diff);
@@ -505,7 +624,7 @@ impl Worker<'_> {
                 RefRelation::Match => {
                     match_seen = true;
                     within && (depth + 1 >= MAX_REF_CHAIN || chain.is_empty()
-                        || self.compare(id, &reference, &chain, depth + 1, deadline)?.outcome == WptOutcome::Pass)
+                        || self.compare(id, &reference, &chain, variant, depth + 1, deadline)?.outcome == WptOutcome::Pass)
                 }
                 RefRelation::Mismatch => !within,
             };
@@ -549,34 +668,38 @@ impl Worker<'_> {
         let _ = std::fs::write(dir.join(format!("{stem}.diff.ppm")), encode_ppm(&render_diff_image(test, reference)));
     }
 
-    fn reftest(&mut self, case: &WptCase, deadline: Instant) -> Verdict {
-        let test = match self.render(&case.rel_path, case.has_script, deadline) {
+    fn reftest(&mut self, case: &WptCase, path: &str, deadline: Instant) -> Verdict {
+        let test = match self.render(path, case.has_script, deadline) {
             Ok(fb) => fb,
             Err(v) => return v,
         };
-        match self.compare(&case.id, &test, &case.refs, 0, deadline) {
+        let variant = path.strip_prefix(&case.rel_path).unwrap_or("");
+        match self.compare(&case.id, &test, &case.refs, variant, 0, deadline) {
             Ok(v) | Err(v) => v,
         }
     }
 
     /// Runs a `check-layout-th.js` or `testharness.js` page until its
     /// report line, advancing virtual time while it waits.
-    fn harness(&mut self, case: &WptCase, deadline: Instant) -> Verdict {
-        let mut m = AhemTextMeasurer;
+    fn harness(&mut self, path: &str, deadline: Instant) -> Verdict {
         let s = self.session(true);
-        if !s.load(&case.rel_path, &mut m, deadline) {
+        if !s.load(path, deadline) {
             return Verdict::new(WptOutcome::Timeout, "page did not finish loading");
         }
         let mut waited = 0.0;
         while s.report().is_none() {
-            let idle = !s.page.has_pending_raf() && s.page.next_wakeup().is_none();
+            if !s.commands.is_empty() && Instant::now() < deadline {
+                s.dispatch_input();
+                continue;
+            }
+            let idle = s.commands.is_empty() && !s.page.has_pending_raf() && s.page.next_wakeup().is_none();
             if idle || waited >= HARNESS_VIRTUAL_MS || Instant::now() >= deadline {
                 let why = if idle { "no report and nothing left to run" } else { "no report in time" };
                 let errors = s.errors();
                 return Verdict::new(WptOutcome::Timeout, if errors.is_empty() { why.to_owned() } else { format!("{why}: {errors}") });
             }
             let step = s.page.next_wakeup().unwrap_or(FRAME).clamp(Duration::ZERO, FRAME);
-            let ev = s.page.advance_time(step, true, &mut m);
+            let ev = s.page.advance_time(step, true, &mut s.measurer);
             s.take(ev);
             waited += step.as_secs_f64() * 1000.0 + 0.001;
         }
@@ -615,9 +738,27 @@ impl Worker<'_> {
             Verdict::new(WptOutcome::Skip, reason.clone())
         } else {
             let deadline = started + self.config.per_test_timeout;
-            match catch_unwind(AssertUnwindSafe(|| match case.kind {
-                WptTestKind::Reftest => self.reftest(case, deadline),
-                WptTestKind::CheckLayout | WptTestKind::Testharness => self.harness(case, deadline),
+            match catch_unwind(AssertUnwindSafe(|| {
+                let mut run = |path: &str| match case.kind {
+                    WptTestKind::Reftest => self.reftest(case, path, deadline),
+                    WptTestKind::CheckLayout | WptTestKind::Testharness => self.harness(path, deadline),
+                };
+                if case.variants.is_empty() { return run(&case.rel_path) }
+                let base = case.rel_path.split(['?', '#']).next().unwrap_or(&case.rel_path);
+                let mut subtests = Vec::new();
+                let mut verdict = Verdict::new(WptOutcome::Pass, "");
+                for variant in &case.variants {
+                    let path = format!("{base}{variant}");
+                    verdict = run(&path);
+                    for t in &mut verdict.subtests { t.name = format!("{path}: {}", t.name) }
+                    subtests.append(&mut verdict.subtests);
+                    if verdict.outcome != WptOutcome::Pass {
+                        verdict.detail = format!("{path}: {}", verdict.detail);
+                        break;
+                    }
+                }
+                verdict.subtests = subtests;
+                verdict
             })) {
                 Ok(v) => v,
                 Err(panic) => {
@@ -652,8 +793,7 @@ pub fn run_wpt_cases(
 ) -> WptReport {
     let started = Instant::now();
     let selected = config.select(cases);
-    let transport = WptFsTransport::new(config.wpt_root.as_deref(), virtual_files, config.use_fast_shims)
-        .with_body_onload_stand_in(config.body_onload_stand_in);
+    let transport = crate::WptLoopbackServer::start(config.wpt_root.as_deref(), virtual_files, config.use_fast_shims, config.body_onload_stand_in);
     let cursor = AtomicUsize::new(0);
     let slots: Mutex<Vec<Option<WptCaseResult>>> = Mutex::new(vec![None; selected.len()]);
     let threads = config.threads.max(1).min(selected.len().max(1));

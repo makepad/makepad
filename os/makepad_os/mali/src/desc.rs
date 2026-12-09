@@ -36,23 +36,28 @@ pub mod swizzle {
     pub const RRRR: u16 = pack(R, R, R, R); // 0x000
 }
 
-/// ARM Mali Midgard 8-bit pixel / attribute format identifiers.
-///
-/// Encoding: `[2:0]` = channel width/float (`3=8b, 4=16b, 5=32b, 7=F32`), `[4:3]` = `(channels - 1)`,
-/// `[7:5]` = format class (`0x20=SINT, 0x40=UNORM, 0x60=SNORM, 0x80=UINT`; `UNORM | FLOAT` = F32).
+/// ARM Mali Midgard v5 8-bit pixel / attribute format identifiers (`v5.xml` `Format` enum):
+/// - `UNORM`: `R8=163 (0xA3), RG8=171 (0xAB), RGBA8=187 (0xBB)`
+/// - `UINT`:  `R32UI=133 (0x85), RG32UI=141 (0x8D), RGBA32UI=157 (0x9D)`
+/// - `FLOAT16`: `R16F=199 (0xC7), RG16F=207 (0xCF), RGB16F=215 (0xD7), RGBA16F=223 (0xDF)`
+/// - `FLOAT32`: `R32F=167 (0xA7), RG32F=175 (0xAF), RGB32F=183 (0xB7), RGBA32F=191 (0xBF)`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum MaliFormat {
-    R8Unorm = 0x40 | (0 << 3) | 3,
-    Rg8Unorm = 0x40 | (1 << 3) | 3,
-    Rgba8Unorm = 0x40 | (3 << 3) | 3,
-    R32Uint = 0x80 | (0 << 3) | 5,
-    Rg32Uint = 0x80 | (1 << 3) | 5,
-    Rgba32Uint = 0x80 | (3 << 3) | 5,
-    R32F = 0x40 | (0 << 3) | 7,
-    Rg32F = 0x40 | (1 << 3) | 7,
-    Rgb32F = 0x40 | (2 << 3) | 7,
-    Rgba32F = 0x40 | (3 << 3) | 7,
+    R8Unorm = 163,    // 0xA3
+    Rg8Unorm = 171,   // 0xAB
+    Rgba8Unorm = 187, // 0xBB
+    R32Uint = 133,    // 0x85
+    Rg32Uint = 141,   // 0x8D
+    Rgba32Uint = 157, // 0x9D
+    R16F = 199,       // 0xC7
+    Rg16F = 207,      // 0xCF
+    Rgb16F = 215,     // 0xD7
+    Rgba16F = 223,    // 0xDF
+    R32F = 167,       // 0xA7
+    Rg32F = 175,      // 0xAF
+    Rgb32F = 183,     // 0xB7
+    Rgba32F = 191,    // 0xBF
 }
 
 impl MaliFormat {
@@ -63,6 +68,25 @@ impl MaliFormat {
             2 => Self::Rg32F,
             3 => Self::Rgb32F,
             _ => Self::Rgba32F,
+        }
+    }
+
+    /// Choose the matching 16-bit float vector format for `1..=4` components.
+    pub const fn f16_lanes(lanes: u8) -> Self {
+        match lanes {
+            1 => Self::R16F,
+            2 => Self::Rg16F,
+            3 => Self::Rgb16F,
+            _ => Self::Rgba16F,
+        }
+    }
+
+    /// Choose the matching 16-bit or 32-bit float vector format for `1..=4` components.
+    pub const fn lanes_for(lanes: u8, is_f16: bool) -> Self {
+        if is_f16 {
+            Self::f16_lanes(lanes)
+        } else {
+            Self::f32_lanes(lanes)
         }
     }
 }
@@ -165,10 +189,10 @@ impl JobHeader {
             f |= 1 << 9;
         }
         if self.suppress_prefetch {
-            f |= 1 << 10;
+            f |= 1 << 11;
         }
         if self.enable_texture_mapper {
-            f |= 1 << 11;
+            f |= 1 << 12;
         }
         f
     }
@@ -197,8 +221,8 @@ impl JobHeader {
             job_type,
             barrier: flags & (1 << 8) != 0,
             invalidate_cache: flags & (1 << 9) != 0,
-            suppress_prefetch: flags & (1 << 10) != 0,
-            enable_texture_mapper: flags & (1 << 11) != 0,
+            suppress_prefetch: flags & (1 << 11) != 0,
+            enable_texture_mapper: flags & (1 << 12) != 0,
             job_index: get_u16(b, 0x12),
             dep1: get_u16(b, 0x14),
             dep2: get_u16(b, 0x16),
@@ -315,7 +339,8 @@ impl FragmentJob {
     }
 }
 
-/// Midgard v5 Tiler block (64 bytes, embedded at offset `0x40..0x80` of `Mfbd`).
+/// Midgard v5 Tiler block (72 bytes, embedded at offset `0x38..0x80` of `Mfbd` — verified on
+/// live Mali-T860 r2p0 silicon).
 ///
 /// Set `hierarchy_mask = TILER_DISABLED (0x1000)` for a clear-only fragment pass with no geometry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -327,22 +352,25 @@ pub struct MidgardTiler {
     pub polygon_list_body: u64,
     pub heap_start: u64,
     pub heap_end: u64,
-    /// Hierarchy level weights (6 words fill the 64-byte embedded block;
-    /// HARDWARE VERIFY (T860 r2p0): confirm whether standalone 72-byte weights[8] is ever read).
-    pub weights: [u32; 6],
+    /// Hierarchy level weights (8 words fill `0x60..0x80` of `Mfbd`).
+    pub weights: [u32; 8],
 }
 
 impl MidgardTiler {
-    pub const SIZE: usize = 64;
+    pub const SIZE: usize = 72;
     /// Disables polygon list traversal on clear-only fragment jobs.
     pub const HIERARCHY_DISABLED: u16 = 0x1000;
-    /// Standard 8-level hierarchical binning mask (`0x00FF`, 16×16 up to 2048×2048).
+    /// Full 8-level hierarchical binning (`0x00FF` = 16, 32, 64, 128, 256, 512, 1024, 2048 px bins)
+    /// so UI quads, text glyphs, and scope traces only visit the exact tiles they intersect.
     pub const HIERARCHY_DEFAULT: u16 = 0x00FF;
 
     /// Compute the polygon list header size (bytes) for `(width, height)` with active hierarchy levels.
     pub const fn polygon_list_header_bytes(width: u32, height: u32, hierarchy_mask: u16) -> u32 {
         if hierarchy_mask & Self::HIERARCHY_DISABLED != 0 {
             return 0;
+        }
+        if hierarchy_mask == 0x0080 {
+            return 0x800; // Proven T39..T50 exact body offset for single top-level bin
         }
         let mut tiles_x = width.div_ceil(16);
         let mut tiles_y = height.div_ceil(16);
@@ -356,8 +384,9 @@ impl MidgardTiler {
             tiles_y = tiles_y.div_ceil(2);
             level += 1;
         }
-        // Each hierarchy slot holds an 8-byte pointer; align header up to 4 KiB.
-        let raw = total_entries * 8;
+        // Each hierarchy slot holds an 8-byte header entry (plus 512 B header alignment margin);
+        // align header up to 4 KiB.
+        let raw = total_entries * 8 + 512;
         ((raw + 4095) / 4096) * 4096
     }
 
@@ -370,7 +399,7 @@ impl MidgardTiler {
             polygon_list_body: 0,
             heap_start: 0,
             heap_end: 0,
-            weights: [0; 6],
+            weights: [0; 8],
         }
     }
 
@@ -390,15 +419,11 @@ impl MidgardTiler {
     }
 }
 
-/// Midgard v5 Multi-Target Framebuffer Descriptor (`Mfbd`: 128 bytes = 64 B parameters + 64 B tiler).
+/// Midgard v5 Multi-Target Framebuffer Descriptor (`Mfbd`: 128 bytes = 56 B parameters + 72 B tiler,
+/// verified byte-for-byte on live Mali-T860 r2p0 silicon).
 ///
 /// Immediately followed in memory (at `+0x80`) by `rt_count` × 64-byte [`MfbdColorTarget`] structs
 /// (when `has_zs_crc_ext == false`).
-///
-/// HARDWARE VERIFY (T860 r2p0):
-/// - Word 12 (`0x30`) encodes tile buffer allocation (`color_buffer_alloc_flags`, default `0x01000`
-///   = 4 KiB per 16×16 tile), `rt_count_1 = (rt_count - 1) << 19`, and `rt_count_2 = rt_count << 24`.
-/// - Confirm on live T860 r2p0 silicon with `submit_clear` before enabling draw passes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Mfbd {
     pub tls_base: u64,
@@ -409,7 +434,7 @@ pub struct Mfbd {
     pub height: u16,
     pub bound_min_x: u16,
     pub bound_min_y: u16,
-    /// Tile buffer allocation / tie-break flags in word 12 bits `[18:0]` (default `0x01000`).
+    /// Tile buffer allocation / tie-break flags in word 11 bits `[18:0]` (default `0x01000`).
     pub color_buffer_alloc_flags: u32,
     pub rt_count: u8,
     pub has_zs_crc_ext: bool,
@@ -421,6 +446,10 @@ pub struct Mfbd {
 impl Mfbd {
     pub const SIZE: usize = 128;
     pub const DEFAULT_COLOR_BUF_FLAGS: u32 = 0x0000_1000;
+    /// Mandatory Midgard v5 `shared_workgroup_count` (`0x1F` at `MFBD + 0x04`, verified on T860 r2p0).
+    pub const SHARED_WORKGROUP_COUNT: u32 = 0x0000_001F;
+    /// Mandatory Midgard v5 `mfbd_flags` (`0x100 << 8 = 0x0001_0000` at `MFBD + 0x30`, verified on T860 r2p0).
+    pub const MFBD_FLAGS_DEFAULT: u32 = 0x0001_0000;
 
     pub const fn new(width: u16, height: u16, tiler: MidgardTiler) -> Self {
         Self {
@@ -446,36 +475,38 @@ impl Mfbd {
         let w_m1 = self.width.saturating_sub(1);
         let h_m1 = self.height.saturating_sub(1);
 
-        // Words 0..5: Local storage (TLS / WLS).
+        // Words 0..7 (`0x00..0x20`): Local storage (`mali_shared_memory`):
+        // - `0x04`: `shared_workgroup_count = 0x1F` (verified on Mali-T860 r2p0!)
+        // - `0x08`: `tls_base` (`scratchpad`)
+        // - `0x10`: `sample_locations` (64-byte sample table VA)
+        // - `0x18`: `wls_base` (0)
+        put_u32(&mut b, 0x04, Self::SHARED_WORKGROUP_COUNT);
         put_u64(&mut b, 0x08, self.tls_base);
-        put_u64(&mut b, 0x10, self.wls_base);
-        // Words 6..7: Sample locations pointer.
-        put_u64(&mut b, 0x18, self.sample_locations);
-        // Word 8: Frame number.
-        put_u32(&mut b, 0x20, self.frame_number);
-        // Word 9: width1 - 1, height1 - 1.
-        put_u16(&mut b, 0x24, w_m1);
-        put_u16(&mut b, 0x26, h_m1);
-        // Word 10: bound_min_x, bound_min_y.
-        put_u16(&mut b, 0x28, self.bound_min_x);
-        put_u16(&mut b, 0x2A, self.bound_min_y);
-        // Word 11: width2 - 1, height2 - 1.
-        put_u16(&mut b, 0x2C, w_m1);
-        put_u16(&mut b, 0x2E, h_m1);
-        // Word 12: color buffer allocation + rt_count_1 (off-by-one) + rt_count_2.
+        put_u64(&mut b, 0x10, self.sample_locations);
+        put_u64(&mut b, 0x18, self.wls_base);
+        // Word 8 (`0x20`): width1 - 1, height1 - 1.
+        put_u16(&mut b, 0x20, w_m1);
+        put_u16(&mut b, 0x22, h_m1);
+        // Word 9 (`0x24`): zero3 (bound_min_x, bound_min_y = 0).
+        put_u16(&mut b, 0x24, self.bound_min_x);
+        put_u16(&mut b, 0x26, self.bound_min_y);
+        // Word 10 (`0x28`): width2 - 1, height2 - 1.
+        put_u16(&mut b, 0x28, w_m1);
+        put_u16(&mut b, 0x2A, h_m1);
+        // Word 11 (`0x2C`): unk1[18:0]=0x01000 | rt_count_1[20:19]=(rt-1) | zs_crc[21] | rt_count_2[26:24]=rt.
         let rt1 = (self.rt_count.saturating_sub(1) as u32) & 0x3;
         let rt2 = (self.rt_count as u32) & 0x7;
-        let mut w12 = (self.color_buffer_alloc_flags & 0x0007_FFFF) | (rt1 << 19) | (rt2 << 24);
+        let mut w11 = (self.color_buffer_alloc_flags & 0x0007_FFFF) | (rt1 << 19) | (rt2 << 24);
         if self.has_zs_crc_ext {
-            w12 |= 1 << 21;
+            w11 |= 1 << 21;
         }
-        put_u32(&mut b, 0x30, w12);
-        // Word 13: clear_depth.
+        put_u32(&mut b, 0x2C, w11);
+        // Word 12 (`0x30`): clear_stencil[7:0] | mfbd_flags[31:8] (0x0001_0000 verified on T860 r2p0).
+        put_u32(&mut b, 0x30, (self.clear_stencil as u32) | Self::MFBD_FLAGS_DEFAULT);
+        // Word 13 (`0x34`): clear_depth.
         put_u32(&mut b, 0x34, self.clear_depth.to_bits());
-        // Word 14: clear_stencil.
-        put_u32(&mut b, 0x38, self.clear_stencil as u32);
-        // Words 16..31: embedded Tiler block.
-        b[0x40..0x80].copy_from_slice(&self.tiler.to_bytes());
+        // Words 14..31 (`0x38..0x80`, 72 bytes): embedded MidgardTiler block (verified on T860 r2p0!).
+        b[0x38..0x80].copy_from_slice(&self.tiler.to_bytes());
         b
     }
 }
@@ -492,34 +523,27 @@ pub enum ColorTargetFormat {
 }
 
 impl ColorTargetFormat {
-    /// Midgard v5 `MfbdColorTarget` format word (offset `0x04`).
+    /// Exact Midgard v5 `struct mali_rt_format` word 1 (offset `+0x04`), verified on live Mali-T860 r2p0:
+    /// - `[2:0]`   `unk2 = 1` (writeback enable)
+    /// - `[4:3]`   `nr_channels = 3` (4 channels)
+    /// - `[8:5]`   `unk3 = 0` (`R8G8B8A8`)
+    /// - `[9]`     `unk4 = 0`
+    /// - `[11:10]` `block = 2` (`MALI_BLOCK_LINEAR`)
+    /// - `[15:12]` `flags = 0`
+    /// - `[27:16]` `swizzle` (`BGRA = 0x60A`, `BGR1 = 0xA0A`, `RGBA = 0x688`)
+    /// - `[30:28]` `zero = 0`
+    /// - `[31]`    `no_preload` (`1` to force-clear & write back clean tiles, `0` to preserve)
     ///
-    /// Encoding (Midgard v5 RT format word):
-    /// - `[2:0]`   internal format (`1 = R8G8B8A8` unorm8 in tile buffer)
-    /// - `[4:3]`   block format (`0 = TILED`, `2 = LINEAR`, `3 = AFBC`)
-    /// - `[11:8]`  writeback pixel format (`8 = R8G8B8A8`)
-    /// - `[23:12]` 12-bit channel swizzle (`RGBA=0x688`, `BGRA=0x60A`, `BGR1=0xA0A`)
-    /// - `[24]`    writeback enable (`1`)
-    /// - `[25]`    clean pixel write enable (`1` so cleared tiles write back to RAM!)
-    ///
-    /// HARDWARE VERIFY (T860 r2p0): verify exact bit shift of `writeback_block_format` (`LINEAR=2`)
-    /// and `clean_pixel_write_enable` on live T860 r2p0 with `submit_clear`.
+    /// For `Bgra8888Linear` with clear enabled, this encodes `0x860A_0819` (proven on T860 r2p0!).
     pub const fn encode_rt_format(self, write_clean_pixels: bool) -> u32 {
-        const INTERNAL_R8G8B8A8: u32 = 1;
-        const BLOCK_LINEAR: u32 = 2;
-        const WB_R8G8B8A8: u32 = 8;
         let swiz = match self {
             Self::Bgra8888Linear => swizzle::BGRA as u32,
             Self::Xrgb8888Linear => swizzle::BGR1 as u32,
             Self::Rgba8888Linear => swizzle::RGBA as u32,
         };
-        let mut word = INTERNAL_R8G8B8A8
-            | (BLOCK_LINEAR << 3)
-            | (WB_R8G8B8A8 << 8)
-            | (swiz << 12)
-            | (1 << 24); // write_enable
+        let mut word = 1u32 | (3u32 << 3) | (2u32 << 10) | (swiz << 16);
         if write_clean_pixels {
-            word |= 1 << 25;
+            word |= 1u32 << 31;
         }
         word
     }
@@ -542,11 +566,7 @@ pub fn pack_clear_rgba8(rgba: [f32; 4]) -> u32 {
 }
 
 /// 64-byte Midgard v5 Render Target (`MfbdColorTarget`) descriptor, placed at `mfbd + 0x80`.
-///
-/// HARDWARE VERIFY (T860 r2p0):
-/// - `flags` (`0x00`): `0x0400_0000` (writeback + tile buffer offset 0; bit `0` = clear enable).
-/// - `framebuffer_stride` (`0x10`): linear row stride in bytes (`width * 4` for 32-bpp linear).
-/// - `clear_color` (`0x30..0x40`): packed unorm8 color replicated across all 4 words.
+/// Verified live on Mali-T860 r2p0 (`0x0400_0000` / `0x860A_0819` -> hardware scanout writeback!).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MfbdColorTarget {
     pub flags: u32,
@@ -561,8 +581,8 @@ pub struct MfbdColorTarget {
 
 impl MfbdColorTarget {
     pub const SIZE: usize = 64;
+    /// Proven Mali-T860 r2p0 `struct mali_rt_format` word 0 (`unk1 = 0x0400_0000`).
     pub const DEFAULT_FLAGS: u32 = 0x0400_0000;
-    pub const FLAG_CLEAR_ENABLE: u32 = 1 << 0;
 
     pub fn new_linear(
         framebuffer: u64,
@@ -570,16 +590,21 @@ impl MfbdColorTarget {
         format: ColorTargetFormat,
         clear_rgba: Option<[f32; 4]>,
     ) -> Self {
+        // Verified live on Mali-T860 r2p0 (`T15a`): MFBD `clear_color` words are written
+        // directly to linear scanout memory in target channel order (pre-swizzled for BGRA/XRGB).
         let (clear_enable, clear_word) = match clear_rgba {
-            Some(c) => (true, pack_clear_rgba8(c)),
+            Some([r, g, b, a]) => {
+                let swizzled = match format {
+                    ColorTargetFormat::Bgra8888Linear => [b, g, r, a],
+                    ColorTargetFormat::Xrgb8888Linear => [b, g, r, 1.0],
+                    ColorTargetFormat::Rgba8888Linear => [r, g, b, a],
+                };
+                (true, pack_clear_rgba8(swizzled))
+            }
             None => (false, 0),
         };
-        let mut flags = Self::DEFAULT_FLAGS;
-        if clear_enable {
-            flags |= Self::FLAG_CLEAR_ENABLE;
-        }
         Self {
-            flags,
+            flags: Self::DEFAULT_FLAGS,
             format,
             write_clean_pixels: clear_enable,
             clear_enable,
@@ -591,12 +616,20 @@ impl MfbdColorTarget {
     }
 
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        // Exact Midgard v5 `struct mali_render_target` (64 bytes, placed at `mfbd + 0x80`):
+        // - `0x00..0x08`: `struct mali_rt_format` (8 bytes)
+        // - `0x08..0x10`: `zero1` (0)
+        // - `0x10..0x20`: `afbc` (0 for linear surfaces)
+        // - `0x20..0x28`: `framebuffer: u64`
+        // - `0x28..0x2C`: `zero2[3:0] | (framebuffer_stride / 16)[31:4]` (= `stride_bytes & !0xF`)
+        // - `0x2C..0x30`: `layer_stride` (`surface_stride`)
+        // - `0x30..0x40`: `clear_color[4]`
         let mut b = [0u8; Self::SIZE];
         put_u32(&mut b, 0x00, self.flags);
         put_u32(&mut b, 0x04, self.format.encode_rt_format(self.write_clean_pixels));
-        put_u64(&mut b, 0x08, self.framebuffer);
-        put_u32(&mut b, 0x10, self.framebuffer_stride);
-        put_u32(&mut b, 0x14, self.surface_stride);
+        put_u64(&mut b, 0x20, self.framebuffer);
+        put_u32(&mut b, 0x28, self.framebuffer_stride & !0xF);
+        put_u32(&mut b, 0x2C, self.surface_stride);
         for (i, &w) in self.clear_color.iter().enumerate() {
             put_u32(&mut b, 0x30 + i * 4, w);
         }
@@ -629,26 +662,26 @@ pub enum IndexType {
 }
 
 /// Encode Midgard packed invocation bitfields (`invocation_count`, `invocation_shifts`,
-/// `workgroups_x_shift_3`) for `vertex_count` vertices × `instance_count` instances.
+/// `job_task_split`) for `vertex_count` vertices × `instance_count` instances.
 ///
-/// Midgard treats vertex shading as a 2D compute launch `(1, vertex_count, instance_count)`:
-/// - `size_y_shift = 0`, `size_z_shift = 0`
-/// - `workgroups_x_shift = ceil_log2(vertex_count)`
-/// - `workgroups_y_shift = workgroups_x_shift`
-/// - `workgroups_z_shift = workgroups_x_shift + ceil_log2(instance_count)`
+/// Verified live on Mali-T860 r2p0 (`V12a`/`V12c`/`V12e`):
+/// Midgard Vertex/Tiler jobs map `(1, vertex_count, instance_count)` workgroups with local
+/// size `(1, 1, 1)`:
+/// - `size_y_shift = 0` (`[4:0]`), `size_z_shift = 0` (`[9:5]`)
+/// - `workgroups_x_shift = 0` (`[15:10]`), `workgroups_y_shift = 0` (`[21:16]`, MUST be 0!)
+/// - `workgroups_z_shift = ceil_log2(vertex_count)` (`[27:22]`)
+/// - `workgroups_x_shift_2 = 2` (`MALI_SPLIT_MIN_EFFICIENT`, `[31:28]`)
 pub fn pack_invocations(vertex_count: u32, instance_count: u32) -> (u32, u32, u32) {
     let v = vertex_count.max(1);
     let inst = instance_count.max(1);
     let v_bits = (32 - (v - 1).leading_zeros()).min(31);
-    let i_bits = (32 - (inst - 1).leading_zeros()).min(31 - v_bits);
-    let wg_x = v_bits;
-    let wg_y = v_bits;
-    let wg_z = v_bits + i_bits;
+    let wg_z_shift = if inst <= 1 { 32 } else { v_bits };
+    let thread_group_split = 2u32; // MALI_SPLIT_MIN_EFFICIENT
 
-    let invocation_count = (v - 1) | ((inst - 1) << wg_x);
-    let invocation_shifts =
-        ((wg_x & 0x3F) << 10) | ((wg_y & 0x3F) << 16) | ((wg_z & 0x3F) << 22) | ((wg_x & 0x0F) << 28);
-    (invocation_count, invocation_shifts, wg_x & 0x3F)
+    let invocation_count = (v - 1) | ((inst - 1) << v_bits);
+    let invocation_shifts = ((wg_z_shift & 0x3F) << 22) | ((thread_group_split & 0x0F) << 28);
+    // `job_task_split` (bits `[29:26]` Vertex / `[31:26]` Tiler): 5 (32) for Vertex / 6 (64) for Tiler.
+    (invocation_count, invocation_shifts, 5u32)
 }
 
 /// Midgard Vertex/Tiler prefix (invocation + draw parameters, 32 bytes).
@@ -686,20 +719,67 @@ impl VertexTilerPrefix {
 
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
         let mut b = [0u8; Self::SIZE];
-        let (inv_count, inv_shifts, wg_x3) = pack_invocations(self.vertex_count, self.instance_count);
+        let (inv_count, inv_shifts, _task_split) =
+            pack_invocations(self.vertex_count, self.instance_count);
         put_u32(&mut b, 0x00, inv_count);
         put_u32(&mut b, 0x04, inv_shifts);
-        let draw_word = (self.draw_mode as u32 & 0xF)
-            | ((self.index_type as u32 & 0x7) << 8)
-            | ((wg_x3 & 0x3F) << 26);
-        put_u32(&mut b, 0x08, draw_word);
-        put_u32(&mut b, 0x0C, self.offset_bias_correction as u32);
-        put_u32(&mut b, 0x10, 0);
-        put_u32(&mut b, 0x14, self.index_count.saturating_sub(1));
-        put_u32(&mut b, 0x18, self.base_vertex_offset as u32);
-        put_u32(&mut b, 0x1C, 0);
+        if self.draw_mode == DrawMode::None {
+            // Midgard v5 Compute/Vertex job parameters (`v5.xml`): 4-bit `Job Task Split` at `[29:26]` = 5!
+            put_u32(&mut b, 0x08, 5u32 << 26);
+        } else {
+            // JOB_TYPE_TILER: `job_task_split = 6`, draw_mode[3:0], index_type[10:8], index_count-1 @ +0x14.
+            let task_split = 6u32;
+            let draw_word = (self.draw_mode as u32 & 0xF)
+                | ((self.index_type as u32 & 0x7) << 8)
+                | ((task_split & 0x3F) << 26);
+            put_u32(&mut b, 0x08, draw_word);
+            put_u32(&mut b, 0x0C, self.offset_bias_correction as u32);
+            put_u32(&mut b, 0x10, 0);
+            put_u32(&mut b, 0x14, self.index_count.saturating_sub(1));
+            put_u32(&mut b, 0x18, self.base_vertex_offset as u32);
+            put_u32(&mut b, 0x1C, 0);
+        }
         b
     }
+}
+
+/// Panfrost/Midgard padded vertex count (`pan_padded_vertex_count`): rounds `n` up to the
+/// next hardware-representable `(2*m + 1) << e` (`m in 0..=4`).
+pub const fn padded_vertex_count(vertex_count: u32) -> u32 {
+    if vertex_count <= 1 {
+        return 1;
+    }
+    if vertex_count < 10 {
+        return vertex_count;
+    }
+    if vertex_count < 20 {
+        return (vertex_count + 1) & !1;
+    }
+    let highest = 32 - vertex_count.leading_zeros();
+    let n = highest - 4;
+    let nibble = (vertex_count >> n) & 0xF;
+    let middle_two = (nibble >> 1) & 0x3;
+    match middle_two {
+        0b00 => {
+            if (nibble & 1) == 0 {
+                (1u32 << n) * 9
+            } else {
+                (1u32 << (n + 1)) * 5
+            }
+        }
+        0b01 => (1u32 << (n + 2)) * 3,
+        0b10 => (1u32 << (n + 1)) * 7,
+        _ => 1u32 << (n + 4),
+    }
+}
+
+/// Encode a padded count `n = (2*m + 1) << e` into Midgard's 8-bit `padded` descriptor field
+/// (`[4:0] = e`, `[7:5] = m`). `1 -> 0x00`, `4 -> 0x02`, `6 -> 0x21`.
+pub const fn pack_padded_u8(n: u32) -> u8 {
+    let p = padded_vertex_count(n);
+    let e = p.trailing_zeros();
+    let m = p >> (e + 1);
+    (((m & 0x7) << 5) | (e & 0x1F)) as u8
 }
 
 /// Midgard Vertex/Tiler postfix (`DrawPayload`, 128 bytes): all resource pointers for a draw call.
@@ -717,7 +797,7 @@ pub struct DrawPayload {
     pub varying_meta: u64,
     pub viewport: u64,
     pub occlusion_query: u64,
-    /// Tagged MFBD pointer (shared with Fragment job for Tiler jobs; 0 for Vertex jobs).
+    /// Tagged MFBD pointer for Tiler jobs, or 64-byte TLS descriptor (`word1 = 0x1F`) for Vertex jobs.
     pub fbd: u64,
     /// Pointer to array of `u64` GPU VAs pointing to [`Texture2d`] descriptors.
     pub textures: u64,
@@ -731,30 +811,63 @@ pub struct DrawPayload {
 impl DrawPayload {
     pub const SIZE: usize = 128;
 
-    pub const GL_FRONT_FACE_CCW: u32 = 1 << 0;
-    pub const GL_CULL_FRONT: u32 = 1 << 1;
-    pub const GL_CULL_BACK: u32 = 1 << 2;
-    pub const GL_POSITION_VARYING: u32 = 1 << 3;
+    /// Midgard v5 `Draw` flags (`word 0`, verified live on Mali-T860 r2p0):
+    /// - `[0]`: `four_components_per_vertex` (`gl_Position` is vec4)
+    /// - `[1]`: `draw_descriptor_is_64b` (MUST be 1 for 64-bit descriptors!)
+    /// - `[2]`: `texture_descriptor_is_64b`
+    /// - `[5]`: `front_face_ccw`
+    /// - `[6]`: `cull_front_face`
+    /// - `[7]`: `cull_back_face`
+    pub const GL_FOUR_COMPONENTS_PER_VERTEX: u32 = 1 << 0;
+    pub const GL_DRAW_DESCRIPTOR_IS_64B: u32 = 1 << 1;
+    pub const GL_TEXTURE_DESCRIPTOR_IS_64B: u32 = 1 << 2;
+    pub const GL_FRONT_FACE_CCW: u32 = 1 << 5;
+    pub const GL_CULL_FRONT: u32 = 1 << 6;
+    pub const GL_CULL_BACK: u32 = 1 << 7;
+    pub const GL_VERTEX_64B: u32 =
+        Self::GL_DRAW_DESCRIPTOR_IS_64B | Self::GL_TEXTURE_DESCRIPTOR_IS_64B;
+    pub const GL_POSITION_VARYING: u32 =
+        Self::GL_FOUR_COMPONENTS_PER_VERTEX | Self::GL_DRAW_DESCRIPTOR_IS_64B | Self::GL_TEXTURE_DESCRIPTOR_IS_64B;
 
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        // Exact Midgard v5 64-bit `struct mali_vertex_tiler_postfix` (PROVEN on live T860 r2p0:
+        // V8f/V8g/V8h/T32/T50 confirmed `textures @ job+0x60`, `samplers @ job+0x68`,
+        // `push_uniforms @ job+0x70`, `shader_rsd @ job+0x78`, `fbd/tls @ job+0xB0`!):
+        // - `+0x00` (`job+0x40`): `gl_enables: u32` (`0x07` Vertex / Tiler)
+        // - `+0x04` (`job+0x44`): `offset_start: u32` (`draw_start`)
+        // - `+0x08` (`job+0x48`): `primitive_size / zero5: u64`
+        // - `+0x10` (`job+0x50`): `position_varying: u64`
+        // - `+0x18` (`job+0x58`): `uniform_buffers: u64`
+        // - `+0x20` (`job+0x60`): `textures: u64` (PROVEN T50!)
+        // - `+0x28` (`job+0x68`): `samplers: u64` (PROVEN T50!)
+        // - `+0x30` (`job+0x70`): `push_uniforms: u64` (PROVEN T32!)
+        // - `+0x38` (`job+0x78`): `shader_rsd: u64` (PROVEN V8g!)
+        // - `+0x40` (`job+0x80`): `attributes: u64` (also fragment varyings on Tiler — PROVEN T50!)
+        // - `+0x48` (`job+0x88`): `attribute_meta: u64` (also fragment varying_meta on Tiler — PROVEN T50!)
+        // - `+0x50` (`job+0x90`): `varyings: u64`
+        // - `+0x58` (`job+0x98`): `varying_meta: u64`
+        // - `+0x60` (`job+0xA0`): `viewport: u64`
+        // - `+0x68` (`job+0xA8`): `occlusion_query: u64`
+        // - `+0x70` (`job+0xB0`): `fbd: u64` (tagged MFBD for Tiler, TLS with word1=0x1F for Vertex — PROVEN V8h!)
+        // - `+0x78` (`job+0xB8`): `0` (padding to 128 B)
         let mut b = [0u8; Self::SIZE];
         put_u32(&mut b, 0x00, self.gl_enables);
         put_u32(&mut b, 0x04, self.draw_start);
-        put_u64(&mut b, 0x08, self.index_array);
+        put_u64(&mut b, 0x08, 0);
         put_u64(&mut b, 0x10, self.position_varying);
-        put_u64(&mut b, 0x18, self.uniforms);
-        put_u64(&mut b, 0x20, self.shader_rsd);
-        put_u64(&mut b, 0x28, self.attributes);
-        put_u64(&mut b, 0x30, self.attribute_meta);
-        put_u64(&mut b, 0x38, self.varyings);
-        put_u64(&mut b, 0x40, self.varying_meta);
-        put_u64(&mut b, 0x48, self.viewport);
-        put_u64(&mut b, 0x50, self.occlusion_query);
-        put_u64(&mut b, 0x58, self.fbd);
-        put_u64(&mut b, 0x60, self.textures);
-        put_u64(&mut b, 0x68, self.samplers);
-        put_u64(&mut b, 0x70, self.uniform_buffers);
-        put_u32(&mut b, 0x78, self.primitive_size.to_bits());
+        put_u64(&mut b, 0x18, self.uniform_buffers);
+        put_u64(&mut b, 0x20, self.textures);
+        put_u64(&mut b, 0x28, self.samplers);
+        put_u64(&mut b, 0x30, self.uniforms);
+        put_u64(&mut b, 0x38, self.shader_rsd);
+        put_u64(&mut b, 0x40, self.attributes);
+        put_u64(&mut b, 0x48, self.attribute_meta);
+        put_u64(&mut b, 0x50, self.varyings);
+        put_u64(&mut b, 0x58, self.varying_meta);
+        put_u64(&mut b, 0x60, self.viewport);
+        put_u64(&mut b, 0x68, self.occlusion_query);
+        put_u64(&mut b, 0x70, self.fbd);
+        put_u64(&mut b, 0x78, self.primitive_size.to_bits() as u64);
         b
     }
 }
@@ -788,6 +901,8 @@ impl VertexTilerJob {
         let mut b = [0u8; Self::SIZE];
         b[0x00..0x20].copy_from_slice(&self.header.to_bytes());
         b[0x20..0x40].copy_from_slice(&self.prefix.to_bytes());
+        // Midgard v5 `Primitive` (`0x28..0x40`) holds the 64-bit `indices` pointer at `0x38..0x40`.
+        put_u64(&mut b, 0x38, self.payload.index_array);
         b[0x40..0xC0].copy_from_slice(&self.payload.to_bytes());
         b
     }
@@ -829,49 +944,45 @@ impl BlendDescriptor {
         }
     }
 
-    /// Encode Midgard fixed-function blend equation (`rgb_func[11:0] | alpha_func[23:12]`).
-    ///
-    /// Midgard fixed-function blend factor encodings (per channel group, 12 bits):
-    /// - bits `[1:0]` = op (`0=ADD, 1=SUB, 2=REV_SUB`)
-    /// - bits `[4:2]` = `a` factor (`0=ZERO, 1=ONE, 2=SRC_ALPHA, 3=DST_ALPHA, 4=CONST`)
-    /// - bits `[7:5]` = `b` factor (negated/complemented when bit 8 set)
+    /// Encode Midgard v5 MFBD fixed-function blend equation (`A + B * C`, bit 11 = `InvertC`):
+    /// `rgb_func[11:0] | alpha_func[23:12] | color_mask[31:28]`.
     pub const fn equation_word(&self) -> u32 {
-        match self.mode {
-            BlendMode::Opaque => 0x0012_2122, // src * 1 + dst * 0 (RGB & A)
-            BlendMode::PremultipliedAlpha => 0x0012_3123, // src * 1 + dst * (1 - src_a)
-            BlendMode::StraightAlpha => 0x0012_3223, // src * src_a + dst * (1 - src_a)
-            BlendMode::Additive => 0x0012_1121, // src * 1 + dst * 1
-        }
+        let mask = ((self.color_write_mask as u32) & 0x0F) << 28;
+        let modes = match self.mode {
+            BlendMode::Opaque => 0x0012_2122,             // Src + Src*Zero
+            BlendMode::PremultipliedAlpha => 0x00D3_2D32, // Src + Dest*(1 - SrcAlpha)
+            BlendMode::StraightAlpha => 0x00D3_2503,      // RGB: Dest + (Src-Dest)*SrcAlpha; A: SrcA + DestA*(1-SrcA)
+            BlendMode::Additive => 0x0093_2932,           // Src + Dest*(1 - Zero)
+        };
+        modes | mask
     }
 
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        // Exact Midgard v5 MFBD `Blend[0]` layout at `RSD + 0x40..0x50` (PROVEN T40..T49!):
+        // - `+0x00`: `flags` (`bit 0 = load_destination`, `bit 1 = blend_shader`, `bit 9 = fixed_fn_enable`)
+        // - `+0x04`: `0`
+        // - `+0x08`: `equation_word` (`rgb[11:0] | alpha[23:12] | color_mask[31:28]`)
+        // - `+0x0C`: `constant` (f32)
         let mut b = [0u8; Self::SIZE];
-        let mut flags = (self.color_write_mask as u32 & 0x0F) | (1 << 8); // fixed-function blend
+        let mut flags = 0x0200u32; // fixed_function_enable (bit 9)
         if self.mode != BlendMode::Opaque {
-            flags |= 1 << 9; // load destination tile buffer for blending
+            flags |= 0x0001u32; // load_destination (bit 0)
         }
         put_u32(&mut b, 0x00, flags);
-        put_u32(&mut b, 0x04, self.equation_word());
-        put_u32(&mut b, 0x08, self.constant_alpha.to_bits());
-        put_u32(&mut b, 0x0C, 0);
+        put_u32(&mut b, 0x04, 0);
+        put_u32(&mut b, 0x08, self.equation_word());
+        put_u32(&mut b, 0x0C, self.constant_alpha.to_bits());
         b
     }
 }
 
-/// 64-byte Midgard v5 Renderer State Descriptor (`RSD`, 64-byte aligned).
-///
-/// `shader_ptr` encodes `(code_va & !0xF) | (first_tag & 0xF)` where `first_tag` is the
-/// 4-bit Midgard VLIW bundle tag of the very first instruction bundle!
-///
-/// HARDWARE VERIFY (T860 r2p0):
-/// - Confirm `midgard1` word `0x10` packing (`uniform_count`, `work_register_count`,
-///   `uniform_buffer_count`, `flags`) and `properties` word `0x14` (`early_z`, `depth_func`)
-///   against live T860 r2p0 silicon once `submit_clear` passes.
+/// 80-byte Midgard v5 MFBD Renderer State Descriptor (`RSD`: 64-byte header + 16-byte MFBD `Blend[0]`
+/// at `+0x40..0x50`, verified byte-for-byte on live Mali-T860 r2p0 silicon `T39..T49`!).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RendererStateDescriptor {
     /// 16-byte aligned shader binary GPU VA (without tag bits).
     pub shader_code_va: u64,
-    /// First Midgard bundle tag (`0x3=TEX, 0x5=LDST, 0x8..0xB=ALU_4..16`), OR'd into bits `[3:0]`.
+    /// First Midgard bundle tag (`0x3=TEX, 0x5=LDST, 0x8..0xF=ALU`), OR'd into bits `[3:0]`.
     pub first_tag: u8,
     pub sampler_count: u16,
     pub texture_count: u16,
@@ -882,13 +993,14 @@ pub struct RendererStateDescriptor {
     /// Number of 16-byte vec4 work registers (`1..=16`, `r0..r15`).
     pub work_reg_count: u8,
     pub uniform_buffer_count: u8,
+    pub is_fragment: bool,
     pub uses_discard: bool,
     pub reads_fragcoord: bool,
     pub blend: BlendDescriptor,
 }
 
 impl RendererStateDescriptor {
-    pub const SIZE: usize = 64;
+    pub const SIZE: usize = 80;
 
     pub const fn new(
         shader_code_va: u64,
@@ -906,6 +1018,7 @@ impl RendererStateDescriptor {
             uniform_reg_count,
             work_reg_count,
             uniform_buffer_count: 0,
+            is_fragment: false,
             uses_discard: false,
             reads_fragcoord: false,
             blend: BlendDescriptor::new(BlendMode::Opaque),
@@ -926,41 +1039,57 @@ impl RendererStateDescriptor {
         put_u16(&mut b, 0x0C, self.attribute_count);
         put_u16(&mut b, 0x0E, self.varying_count);
 
-        // Word 4 (`0x10`): Midgard shader resource counts & flags.
-        let mut m1_flags = 0u32;
-        if self.uses_discard {
-            m1_flags |= 1 << 0; // shader_modifies_coverage / discard
+        // Word 4 (`0x10`): Exact Midgard v5 `Renderer Properties` (`v5.xml:652-665`):
+        // - `[7:0]`   `Uniform buffer count`
+        // - `[9:8]`   `Depth source` (`0 = Minimum`)
+        // - `[10]`    `Force early-z` (`1` when fragment has no discard)
+        // - `[12]`    `Shader contains discard`
+        // - `[15]`    `Forward pixel kill` (`1` when fragment has no discard)
+        // - `[20:16]` `Work register count`
+        // - `[25:21]` `Uniform count`
+        let mut flags_lo = (self.uniform_buffer_count as u32) & 0xFF;
+        if self.is_fragment {
+            if self.uses_discard {
+                flags_lo |= 1 << 12; // Shader contains discard
+            } else {
+                flags_lo |= (1 << 10) | (1 << 15); // Force early-z | Forward pixel kill
+            }
         }
-        if self.reads_fragcoord {
-            m1_flags |= 1 << 1;
-        }
-        let word4 = (self.uniform_reg_count as u32 & 0x1F)
-            | ((self.work_reg_count.max(1) as u32 & 0x1F) << 8)
-            | ((self.uniform_buffer_count as u32 & 0x1F) << 16)
-            | (m1_flags << 24);
+        let word4 = (flags_lo & 0xFFFF)
+            | ((self.work_reg_count.max(1) as u32 & 0x1F) << 16)
+            | ((self.uniform_reg_count as u32 & 0x1F) << 21);
         put_u32(&mut b, 0x10, word4);
 
-        // Word 5 (`0x14`): depth/alpha properties (`depth_func = ALWAYS (7)`, no depth write).
-        let word5 = 7u32; // ALWAYS
-        put_u32(&mut b, 0x14, word5);
-        // Word 6 (`0x18`): multisample sample mask = 0xFFFF.
-        put_u32(&mut b, 0x18, 0x0000_FFFF);
-        // Word 7 (`0x1C`): stencil_mask_misc (front/back stencil off).
+        // Words 5..7 (`0x14..0x1F`): `Depth units`, `Depth factor`, `Depth bias clamp` = 0.0 (`v5.xml:716-718`).
+        put_u32(&mut b, 0x14, 0);
+        put_u32(&mut b, 0x18, 0);
         put_u32(&mut b, 0x1C, 0);
-        // Words 12..15 (`0x30..0x40`): RT0 BlendDescriptor.
-        b[0x30..0x40].copy_from_slice(&self.blend.to_bytes());
+        // Word 8 (`0x20`): `Multisample, Misc` (`v5.xml:675-688`):
+        // `Sample mask[15:0] = 0xFFFF`, `Depth function[26:24] = 7 (ALWAYS)`.
+        put_u32(&mut b, 0x20, 0x0700_FFFF);
+        // Word 9 (`0x24`): `Stencil Mask, Misc` (`v5.xml:690-702`):
+        // `Stencil mask front/back[15:0] = 0xFFFF`, `Alpha test compare function[23:21] = 7 (ALWAYS)`.
+        put_u32(&mut b, 0x24, 0x00E0_FFFF);
+        // Words 10..11 (`0x28..0x2F`): `Stencil front` & `Stencil back` (`v5.xml:704-711`):
+        // `Mask[15:8] = 0xFF`, `Compare Function[18:16] = 7 (ALWAYS)`.
+        put_u32(&mut b, 0x28, 0x0007_FF00);
+        put_u32(&mut b, 0x2C, 0x0007_FF00);
+        // Words 12..15 (`0x30..0x3F`): `Alpha reference`, `Thread Balancing`, `Legacy Blend Shader` = 0.
+        // Words 16..19 (`0x40..0x4F`): MFBD RT0 BlendDescriptor (`v5.xml:491-502`).
+        b[0x40..0x50].copy_from_slice(&self.blend.to_bytes());
         b
     }
 }
 
-/// Addressing mode in low 3 bits of [`AttributeBuffer`].
+/// Addressing mode in low 3 bits of [`AttributeBuffer`] (PROVEN live on Mali-T860 r2p0 `T70b`:
+/// `PotDivide = 2` gives `v_id >> shift`, `Modulus = 3` gives `v_id % (1 << shift)`!).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u64)]
 pub enum AttrBufferMode {
     Disabled = 0,
     Linear = 1,
-    Modulus = 2,
-    PotDivide = 3,
+    PotDivide = 2,
+    Modulus = 3,
     NpotDivide = 4,
     Linear3d = 5,
 }
@@ -1004,10 +1133,23 @@ impl AttributeBuffer {
         }
     }
 
+    /// Per-vertex buffer wrapped modulo `1 << shift` across instances (`v_id % (1 << shift)` — PROVEN T70b!).
+    pub const fn modulus(elements: u64, stride: u32, size: u32, shift: u8) -> Self {
+        Self {
+            elements,
+            mode: AttrBufferMode::Modulus,
+            shift,
+            extra_flags: 0,
+            stride,
+            size,
+        }
+    }
+
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
         let mut b = [0u8; Self::SIZE];
-        let ptr_word = (self.elements & 0x00FF_FFFF_FFFF_FFF8)
-            | (self.mode as u64 & 0x7)
+        // Midgard v5 `Attribute Buffer` (`v5.xml`): `[5:0]` Type (6b), `[55:6]` 64B-aligned Pointer!
+        let ptr_word = (self.elements & 0x00FF_FFFF_FFFF_FFC0)
+            | (self.mode as u64 & 0x3F)
             | (((self.shift as u64) & 0x1F) << 56)
             | (((self.extra_flags as u64) & 0x7) << 61);
         put_u64(&mut b, 0x00, ptr_word);
@@ -1022,7 +1164,7 @@ impl AttributeBuffer {
 pub struct AttributeMeta {
     pub buffer_index: u8,
     pub swizzle: u16,
-    pub format: MaliFormat,
+    pub format: u8,
     pub offset: u32,
 }
 
@@ -1030,6 +1172,11 @@ impl AttributeMeta {
     pub const SIZE: usize = 8;
 
     pub const fn new(buffer_index: u8, format: MaliFormat, swizzle: u16, offset: u32) -> Self {
+        Self::with_raw_format(buffer_index, format as u8, swizzle, offset)
+    }
+
+    /// Build a descriptor using the hardware format byte, including formats absent from `MaliFormat`.
+    pub const fn with_raw_format(buffer_index: u8, format: u8, swizzle: u16, offset: u32) -> Self {
         Self {
             buffer_index,
             swizzle,
@@ -1040,7 +1187,9 @@ impl AttributeMeta {
 
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
         let mut b = [0u8; Self::SIZE];
-        let w0 = (self.buffer_index as u32)
+        // Midgard v5 `Attribute` (`v5.xml`): `[8:0]` buffer_index, `[9]` Offset enable = 1, `[31:10]` Pixel Format.
+        let w0 = (self.buffer_index as u32 & 0x1FF)
+            | (1 << 9)
             | (((self.swizzle as u32) & 0x0FFF) << 10)
             | ((self.format as u32) << 22);
         put_u32(&mut b, 0x00, w0);
@@ -1139,24 +1288,33 @@ impl Texture2d {
         let mut b = [0u8; Self::SIZE];
         put_u16(&mut b, 0x00, self.width.saturating_sub(1));
         put_u16(&mut b, 0x02, self.height.saturating_sub(1));
-        put_u16(&mut b, 0x04, 0); // depth - 1
+        put_u16(&mut b, 0x04, 0); // depth / sample_count - 1
         put_u16(&mut b, 0x06, 0); // array_size - 1
 
-        // `mali_texture_format`: swizzle[11:0], format[19:12], srgb[20], layout=LINEAR(2)[23:21],
-        // dim=2D(2)[25:24], manual_stride(1)[26].
+        // Exact Midgard v5 `Texture` (`v5.xml` + `MALI_PACK_FMT`):
+        // - `[11:0]`  swizzle (12 bits)
+        // - `[19:12]` format (8-bit `MaliFormat`)
+        // - `[20]`    srgb
+        // - `[21]`    0 (MUST be 0!)
+        // - `[23:22]` Dimension (`2 = 2D`)
+        // - `[27:24]` Texel ordering (`1 = Tiled, 2 = Linear, 12 = AFBC`)
+        // - `[29:28]` Surface Type (`3 = 64 With Strides`)
         let mut fmt = (self.swizzle as u32 & 0x0FFF)
             | ((self.format as u32) << 12)
-            | (2 << 21) // LINEAR
-            | (2 << 24) // 2D
-            | (1 << 26); // manual_stride
+            | (2 << 22) // Dimension = 2D
+            | (2 << 24) // Texel ordering = Linear
+            | (3 << 28); // Surface Type = 64 With Strides
         if self.srgb {
             fmt |= 1 << 20;
         }
         put_u32(&mut b, 0x08, fmt);
-        put_u32(&mut b, 0x0C, swizzle::RGBA as u32);
+        put_u32(&mut b, 0x0C, 0); // Levels - 1 = 0 at [31:24], [23:0] = 0
+        // Word 4 (`0x10`): View swizzle (`RGBA = 0x688` identity; format swizzle is already in `Format[11:0]`).
+        put_u32(&mut b, 0x10, swizzle::RGBA as u32);
+        // Surface With Stride at +0x20: Pointer (u64), Row stride (i32), Surface stride (i32).
         put_u64(&mut b, 0x20, self.payload_va);
         put_u32(&mut b, 0x28, self.row_stride);
-        put_u32(&mut b, 0x2C, 0);
+        put_u32(&mut b, 0x2C, self.row_stride.saturating_mul(self.height as u32));
         b
     }
 }
@@ -1209,12 +1367,15 @@ impl Sampler {
 
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
         let mut b = [0u8; Self::SIZE];
+        // Exact Midgard v5 `Sampler` (`v5.xml`):
+        // - `[0]` Magnify Nearest, `[1]` Minify Nearest, `[4:3]` Mipmap Mode (0=Nearest),
+        // - `[5]` Normalized Coordinates, `[6]` Isotropic LOD
         let mut filter_mode: u16 = match self.filter {
-            FilterMode::Nearest => 0x0001 | 0x0004, // min=nearest, mag=nearest
-            FilterMode::Linear => 0x0000,           // min=linear, mag=linear
+            FilterMode::Nearest => 0x0001 | 0x0002, // mag=nearest | min=nearest
+            FilterMode::Linear => 0x0000,           // mag=linear | min=linear
         };
         if self.normalized_coords {
-            filter_mode |= 1 << 8; // MALI_SAMP_NORM_COORDS
+            filter_mode |= 1 << 5;
         }
         put_u16(&mut b, 0x00, filter_mode);
         put_u16(&mut b, 0x02, self.lod_bias as u16);
@@ -1222,7 +1383,8 @@ impl Sampler {
         put_u16(&mut b, 0x06, self.max_lod as u16);
         let wrap = (self.wrap_s as u32 & 0xF)
             | ((self.wrap_t as u32 & 0xF) << 4)
-            | ((WrapMode::ClampToEdge as u32 & 0xF) << 8);
+            | ((WrapMode::ClampToEdge as u32 & 0xF) << 8)
+            | (1u32 << 15); // Seamless Cube Map (default true)
         put_u32(&mut b, 0x08, wrap);
         for (i, &c) in self.border_color.iter().enumerate() {
             put_u32(&mut b, 0x10 + i * 4, c.to_bits());
@@ -1232,15 +1394,16 @@ impl Sampler {
 }
 
 /// Encode an 8-byte Midgard Uniform Buffer descriptor (`u64`):
-/// bits `[63:8]` = 256-byte aligned base GPU VA, bits `[7:0]` = number of 16-byte vec4 entries.
+/// PROVEN on live Mali-T860 r2p0 (`T54`: `as_fault_address = 0x00F5_1400` for `0xF514_0000`):
+/// bits `[55:8]` = unshifted byte GPU VA (`base_va << 8`), bits `[7:0]` = number of 16-byte vec4 entries.
 #[inline]
 pub const fn encode_ubo_entry(base_va: u64, size_bytes: usize) -> u64 {
     if size_bytes == 0 {
         return 0;
     }
     let raw = (size_bytes + 15) / 16;
-    let vec4s = if raw > 255 { 255 } else { raw } as u64;
-    (base_va & !0xFF) | vec4s
+    let entries_m1 = if raw > 4096 { 4095 } else { raw - 1 } as u64;
+    (((base_va >> 4) & 0x000F_FFFF_FFFF_FFFF) << 12) | (entries_m1 & 0xFFF)
 }
 
 // Compile-time descriptor size assertions.
@@ -1248,14 +1411,14 @@ const _: () = {
     assert!(JobHeader::SIZE == 32);
     assert!(WriteValueJob::SIZE == 64);
     assert!(FragmentJob::SIZE == 64);
-    assert!(MidgardTiler::SIZE == 64);
+    assert!(MidgardTiler::SIZE == 72);
     assert!(Mfbd::SIZE == 128);
     assert!(MfbdColorTarget::SIZE == 64);
     assert!(VertexTilerPrefix::SIZE == 32);
     assert!(DrawPayload::SIZE == 128);
     assert!(VertexTilerJob::SIZE == 192);
     assert!(BlendDescriptor::SIZE == 16);
-    assert!(RendererStateDescriptor::SIZE == 64);
+    assert!(RendererStateDescriptor::SIZE == 80);
     assert!(AttributeBuffer::SIZE == 16);
     assert!(AttributeMeta::SIZE == 8);
     assert!(Viewport::SIZE == 32);

@@ -397,57 +397,132 @@ fn ancestor(repo: &std::path::Path, a: &str, b: &str) -> Result<bool, String> {
     .unwrap_or_else(|| Err(format!("push carrier: {}: no repository", repo.display())))
 }
 
-/// `push {"remap":"<file>"}`: after a rewrite of origin's public history the ledger's public names
-/// follow it. The file has one `<old> <new>` line per rewritten commit (the rewrite's commit map);
-/// each entry's `commit` and `origin_was` found there takes its new name. Refused, nothing changed,
-/// unless the newest entry then names origin/work's tip: the next push's `since`, and so its
-/// credits, stay those of the last push.
-fn remap(ctx: &Ctx, path: &str) -> Result<String, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("push remap: {path}: {e}"))?;
+fn parse_remap_map(text: &str, path: &str) -> Result<std::collections::HashMap<String, String>, String> {
+    use std::collections::hash_map::Entry;
     let oid = |s: &str| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit());
     let mut map = std::collections::HashMap::new();
     for (n, line) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
         let mut w = line.split_whitespace();
-        match (w.next(), w.next(), w.next()) {
-            (Some(old), Some(new), None) if oid(old) && oid(new) => map.insert(old.to_string(), new.to_string()),
+        let (old, new) = match (w.next(), w.next(), w.next()) {
+            (Some(old), Some(new), None) if oid(old) && oid(new) => (old.to_ascii_lowercase(), new.to_ascii_lowercase()),
             _ => return Err(format!("push remap: {path}:{}: not `<old sha> <new sha>`", n + 1)),
         };
-    }
-    let repo = &ctx.repo;
-    git(repo, &["fetch", "-q", "origin", "work"])?;
-    let origin = git(repo, &["rev-parse", "refs/remotes/origin/work"])?;
-    let changed = ctx.store.update(|d| {
-        let mut pushes = d.pushes.clone();
-        let changed = remap_pushes(&mut pushes, &map);
-        match pushes.last() {
-            Some(p) if p.commit == origin => {
-                d.pushes = pushes;
-                Ok(changed)
+        match map.entry(old) {
+            Entry::Vacant(entry) => { entry.insert(new); }
+            Entry::Occupied(entry) if entry.get() != &new => {
+                return Err(format!("push remap: {path}:{}: conflicting mapping for {} ({} vs {})", n + 1, super::short(entry.key()), super::short(entry.get()), super::short(&new)));
             }
-            last => Err(format!("push remap: the newest push would name {}, origin/work is {}: nothing changed", last.map_or("nothing".into(), |p| super::short(&p.commit)), super::short(&origin))),
+            Entry::Occupied(_) => {}
         }
-    })??;
-    ctx.store.event("push", Sev::Info, format!("push remap: {changed} ledger names follow the rewrite of origin ({} commits mapped); origin/work {}", map.len(), super::short(&origin)), None);
-    Ok(format!("{{\"remapped\":{changed},\"mapped\":{},\"origin\":{}}}", map.len(), json_str(&origin)))
+    }
+    Ok(map)
 }
 
-/// Renames each push's `commit` and `origin_was` found in `map`; how many names changed.
-fn remap_pushes(pushes: &mut [Pushed], map: &std::collections::HashMap<String, String>) -> usize {
+/// Returns the number of fields changed and the distinct work commits they now name.
+fn remap_pushes(pushes: &mut [Pushed], map: &std::collections::HashMap<String, String>) -> (usize, Vec<String>) {
     let mut changed = 0;
+    let mut work_targets = Vec::new();
     for p in pushes {
         for name in [&mut p.commit, &mut p.origin_was] {
-            if let Some(new) = map.get(name.as_str()) {
+            if let Some(new) = map.get(name.as_str()).filter(|new| new.as_str() != name.as_str()) {
                 *name = new.clone();
                 changed += 1;
             }
         }
+        if let Some(new) = map.get(p.pair.work.as_str()).filter(|new| new.as_str() != p.pair.work.as_str()) {
+            p.pair.work = new.clone();
+            changed += 1;
+            if !work_targets.contains(new) {
+                work_targets.push(new.clone());
+            }
+        }
     }
-    changed
+    (changed, work_targets)
+}
+
+fn verify_commit(repo: &std::path::Path, sha: &str) -> Result<(), String> {
+    let resolved = git(repo, &["rev-parse", "-q", "--verify", &format!("{sha}^{{commit}}")])
+        .map_err(|_| format!("push remap: pair.work {} does not resolve to a commit: nothing changed", super::short(sha)))?;
+    if resolved != sha {
+        return Err(format!("push remap: pair.work {} resolves to {}, not a commit object: nothing changed", super::short(sha), super::short(&resolved)));
+    }
+    Ok(())
+}
+
+fn apply_remap(repo: &std::path::Path, origin: &str, pushes: &mut Vec<Pushed>, map: &std::collections::HashMap<String, String>) -> Result<usize, String> {
+    let mut next = pushes.clone();
+    let (changed, work_targets) = remap_pushes(&mut next, map);
+    let last = match next.last() {
+        Some(p) if p.commit == origin => p,
+        last => return Err(format!("push remap: the newest push would name {}, origin/work is {}: nothing changed", last.map_or("nothing", |p| super::short(&p.commit)), super::short(origin))),
+    };
+    for sha in &work_targets {
+        verify_commit(repo, sha)?;
+    }
+    if !work_targets.contains(&last.pair.work) {
+        verify_commit(repo, &last.pair.work)?;
+    }
+    *pushes = next;
+    Ok(changed)
+}
+
+/// After a rewrite of origin's public history or local work history, the ledger's commit names
+/// follow it. Each `<old> <new>` line remaps matching `commit`, `origin_was` and `pair.work` fields.
+/// Refused unless the newest entry names origin/work and every remapped `pair.work` and the
+/// newest entry's `pair.work` resolve to commit objects.
+fn remap(ctx: &Ctx, path: &str) -> Result<String, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("push remap: {path}: {e}"))?;
+    let map = parse_remap_map(&text, path)?;
+    let repo = &ctx.repo;
+    git(repo, &["fetch", "-q", "origin", "work"])?;
+    let origin = git(repo, &["rev-parse", "refs/remotes/origin/work"])?;
+    let snapshot = ctx.store.read(|d| d.pushes.clone());
+    let mut candidate = snapshot.clone();
+    let changed = apply_remap(repo, &origin, &mut candidate, &map)?;
+    ctx.store.try_update(|d| {
+        if d.pushes != snapshot {
+            return Err("push remap: push ledger changed concurrently; retry: nothing changed".into());
+        }
+        d.pushes = candidate;
+        Ok(())
+    })?;
+    ctx.store.event("push", Sev::Info, format!("push remap: {changed} ledger names follow history rewrite ({} commits mapped); origin/work {}", map.len(), super::short(&origin)), None);
+    Ok(format!("{{\"remapped\":{changed},\"mapped\":{},\"origin\":{}}}", map.len(), json_str(&origin)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn init_repo(prefix: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for args in [vec!["init", "-q"], vec!["config", "user.name", "t"], vec!["config", "user.email", "t@t"]] {
+            git(&dir, &args).unwrap();
+        }
+        dir
+    }
+
+    fn commit_files(dir: &std::path::Path, files: &[(&str, &str)], message: &str) -> String {
+        for (path, text) in files {
+            let p = dir.join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+        git(dir, &["add", "-A"]).unwrap();
+        git(dir, &["commit", "-q", "-m", message]).unwrap();
+        git(dir, &["rev-parse", "HEAD"]).unwrap()
+    }
+
+    fn build_push(dir: &std::path::Path, since: &str, origin: &str, tip: &str) -> (String, Vec<String>, Pushed) {
+        let mut groups = Groups::between(dir, origin, tip).unwrap();
+        groups.credit(dir, since).unwrap();
+        let set = groups.build(dir, &[], &|n, of| Some(part_note(n, of, tip, "")), &|_| None).unwrap();
+        let last = set.last().unwrap().1.clone();
+        git(dir, &["update-ref", "refs/remotes/origin/work", &last]).unwrap();
+        (commit_rows(&groups, &set), set.into_iter().map(|(_, sha)| sha).collect(), Pushed { pair: Pair::new(tip, ""), commit: last, origin_was: origin.to_string(), at_ms: 0, files: 0 })
+    }
 
     #[test]
     fn safety_extra_parents_must_be_reachable_from_origin() {
@@ -480,30 +555,9 @@ mod tests {
     /// are errors.
     #[test]
     fn a_local_commit_resolves_to_the_pushed_commit_that_carries_its_credit() {
-        let dir = std::env::temp_dir().join(format!("devhub-carrier-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        for args in [vec!["init", "-q"], vec!["config", "user.name", "t"], vec!["config", "user.email", "t@t"]] {
-            git(&dir, &args).unwrap();
-        }
-        let commit = |files: &[(&str, &str)], message: &str| {
-            for (path, text) in files {
-                let p = dir.join(path);
-                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-                std::fs::write(p, text).unwrap();
-            }
-            git(&dir, &["add", "-A"]).unwrap();
-            git(&dir, &["commit", "-q", "-m", message]).unwrap();
-            git(&dir, &["rev-parse", "HEAD"]).unwrap()
-        };
-        let push = |since: &str, origin: &str, tip: &str| {
-            let mut groups = Groups::between(&dir, origin, tip).unwrap();
-            groups.credit(&dir, since).unwrap();
-            let set = groups.build(&dir, &[], &|n, of| Some(part_note(n, of, tip, "")), &|_| None).unwrap();
-            let last = set.last().unwrap().1.clone();
-            git(&dir, &["update-ref", "refs/remotes/origin/work", &last]).unwrap();
-            (commit_rows(&groups, &set), set.into_iter().map(|(_, sha)| sha).collect::<Vec<_>>(), Pushed { pair: Pair::new(tip, ""), commit: last, origin_was: origin.to_string(), at_ms: 0, files: 0 })
-        };
+        let dir = init_repo("devhub-carrier");
+        let commit = |files: &[(&str, &str)], message: &str| commit_files(&dir, files, message);
+        let push = |since: &str, origin: &str, tip: &str| build_push(&dir, since, origin, tip);
         let base = commit(&[(group::BLOCKS_FILE, "block First\nlibs/a/*\nblock Second\nlibs/b/*\nblock Rest\n*\n"), ("libs/a/x.rs", "1\n"), ("libs/b/y.rs", "1\n")], "base");
         git(&dir, &["update-ref", "refs/remotes/origin/work", &base]).unwrap();
         let credit = "Co-Authored-By: octo-cat <1+octo-cat@users.noreply.github.com>";
@@ -581,6 +635,121 @@ mod tests {
         assert_eq!(ledger.borrow().len(), 1, "a send that did not go out leaves no record");
         assert!(send(&record, &|| Err("cut".into()), &|| true, &p1).is_err());
         assert_eq!(ledger.borrow().len(), 2, "one that went out keeps it");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn remap_parses_normalizes_and_rewrites_commit_origin_and_work() {
+        use crate::state::short;
+        let a = "ab".repeat(20);
+        let b = "b".repeat(40);
+        let c = "c".repeat(40);
+        let d = "de".repeat(20);
+        let e = "e".repeat(40);
+        let f = "f".repeat(40);
+        let same = "1".repeat(40);
+        let mixed = format!(" \t\n  {}  \t {}  \n\n{a} {d}", "aB".repeat(20), d.to_uppercase());
+        let map = parse_remap_map(&format!("{mixed}\n{b} {e}\n{c} {f}\n{same} {same}"), "map").unwrap();
+        assert_eq!(map.len(), 4, "duplicates count once after normalization");
+        assert_eq!(map.get(&a), Some(&d));
+        let conflict = parse_remap_map(&format!("{mixed}\n{a} {e}"), "map").unwrap_err();
+        assert_eq!(conflict, format!("push remap: map:5: conflicting mapping for {} ({} vs {})", short(&a), short(&d), short(&e)));
+        for line in [format!("abc {d}"), format!("{a} {}", "g".repeat(40)), a.clone(), format!("{a} {d} extra")] {
+            assert_eq!(parse_remap_map(&format!("\n{line}"), "map").unwrap_err(), "push remap: map:2: not `<old sha> <new sha>`");
+        }
+
+        let row = |commit: &str, origin: &str, work: &str| Pushed {
+            commit: commit.into(), origin_was: origin.into(), pair: Pair::new(work, &a), ..Pushed::default()
+        };
+        let mut pushes = [row(&a, "", &c), row(&b, &a, &c), row(&same, &b, &b)];
+        assert_eq!(remap_pushes(&mut pushes, &map), (7, vec![f.clone(), e.clone()]));
+        assert_eq!(pushes, [row(&d, "", &f), row(&e, &d, &f), row(&same, &e, &e)], "commercial main keeps its original SHA");
+        assert_eq!(remap_pushes(&mut pushes, &map), (0, vec![]));
+    }
+
+    #[test]
+    fn apply_remap_validates_work_targets_and_origin_atomically() {
+        let dir = init_repo("devhub-remap-validate");
+        let w1 = commit_files(&dir, &[("file", "1")], "first");
+        let w2 = commit_files(&dir, &[("file", "2")], "second");
+        let tree = git(&dir, &["rev-parse", &format!("{w2}^{{tree}}")]).unwrap();
+        git(&dir, &["tag", "-a", "v1", "-m", "annotated", &w2]).unwrap();
+        let tag = git(&dir, &["rev-parse", "refs/tags/v1"]).unwrap();
+        let orig = commit_files(&dir, &[("file", "public")], "public");
+        git(&dir, &["update-ref", "refs/remotes/origin/work", &orig]).unwrap();
+        let missing1 = "b".repeat(40);
+        let missing2 = "c".repeat(40);
+        let initial = vec![
+            Pushed { pair: Pair::new(&missing1, ""), commit: w1.clone(), ..Pushed::default() },
+            Pushed { pair: Pair::new(&missing2, ""), commit: orig.clone(), origin_was: w1.clone(), ..Pushed::default() },
+        ];
+        let mut pushes = initial.clone();
+        let valid = std::collections::HashMap::from([
+            (missing1.clone(), w1.clone()), (missing2.clone(), w2.clone()), ("dead".repeat(10), "beef".repeat(10)),
+        ]);
+        let mut refused = |map, reason: &str| {
+            let err = apply_remap(&dir, &orig, &mut pushes, &map).unwrap_err();
+            assert!(err.contains(reason) && err.contains("nothing changed"), "{err}");
+            assert_eq!(pushes, initial, "a refusal must preserve the entire ledger");
+        };
+        for (target, reason) in [("a".repeat(40), "does not resolve to a commit"), (tree, "does not resolve to a commit"), (tag, "not a commit object")] {
+            let mut map = valid.clone();
+            map.insert(missing1.clone(), target);
+            refused(map, reason);
+        }
+        let mut wrong_origin = std::collections::HashMap::new();
+        wrong_origin.insert(orig.clone(), w2.clone());
+        refused(wrong_origin, "newest push would name");
+        refused([(missing1, w1.clone())].into(), "does not resolve to a commit");
+        let mut empty = Vec::new();
+        assert!(apply_remap(&dir, &orig, &mut empty, &valid).unwrap_err().contains("would name nothing"));
+        assert!(empty.is_empty());
+
+        assert_eq!(apply_remap(&dir, &orig, &mut pushes, &valid), Ok(2));
+        let mut expected = initial;
+        expected[0].pair.work = w1;
+        expected[1].pair.work = w2.clone();
+        assert_eq!(pushes, expected);
+        let mut again = valid;
+        again.insert(w2.clone(), w2);
+        assert_eq!(apply_remap(&dir, &orig, &mut pushes, &again), Ok(0));
+        assert_eq!(pushes, expected);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn remap_restores_credit_and_carrier_after_work_history_rewrite() {
+        let dir = init_repo("devhub-remap-credit-carrier");
+        let base = commit_files(&dir, &[
+            (group::BLOCKS_FILE, "block First\nlibs/a/*\nblock Second\nlibs/b/*\nblock Rest\n*\n"),
+            ("libs/a/x.rs", "1"), ("libs/b/y.rs", "1"),
+        ], "base");
+        let p0 = Pushed { pair: Pair::new(&base, ""), commit: base.clone(), ..Pushed::default() };
+        let port = "port\n\nIntake: makepad#11\nCo-Authored-By: octo-cat <1+octo-cat@users.noreply.github.com>";
+        let w1 = commit_files(&dir, &[("libs/b/y.rs", "2")], port);
+        let w2 = commit_files(&dir, &[("libs/a/x.rs", "2")], "second change");
+        let (_, first_areas, mut p1) = build_push(&dir, &base, &base, &w1);
+        let (_, second_areas, mut p2) = build_push(&dir, &w1, &p1.commit, &w2);
+        let origin = p2.commit.clone();
+
+        git(&dir, &["checkout", "-q", "--detach", &base]).unwrap();
+        let w1_rewritten = commit_files(&dir, &[("libs/b/y.rs", "2")], &format!("rewritten {port}"));
+        let w2_rewritten = commit_files(&dir, &[("libs/a/x.rs", "2")], "rewritten second change");
+        let w3_new = commit_files(&dir, &[("libs/b/y.rs", "3")],
+            "new port\n\nIntake: makepad#12\nCo-Authored-By: contributor-two <2+contributor-two@users.noreply.github.com>");
+        p1.pair.work = "b".repeat(40);
+        p2.pair.work = "c".repeat(40);
+        let map = [(p1.pair.work.clone(), w1_rewritten.clone()), (p2.pair.work.clone(), w2_rewritten.clone())].into();
+        let mut pushes = vec![p0, p1, p2];
+        let mut groups = Groups::between(&dir, &origin, &w3_new).unwrap();
+        assert!(groups.credit(&dir, &pushes.last().unwrap().pair.work).is_err());
+        assert!(carrier(&dir, &pushes, &w2_rewritten).is_err());
+
+        assert_eq!(apply_remap(&dir, &origin, &mut pushes, &map), Ok(2));
+        groups.credit(&dir, &pushes.last().unwrap().pair.work).unwrap();
+        assert_eq!(groups.contributors, ["", "Contributors: contributor-two (#12)", ""], "only the newly pushed port receives credit");
+        assert_eq!(carrier(&dir, &pushes, &w2_rewritten).unwrap().as_ref(), Some(&second_areas[0]));
+        assert_eq!(carrier(&dir, &pushes, &w1_rewritten).unwrap().as_ref(), Some(&first_areas[0]));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Browser chrome and CEF page colours follow the active system theme.
 
 use makepad_widgets::*;
@@ -10,7 +11,6 @@ pub struct Palette {
     /// Active tab + toolbar.
     pub background: String,
     pub foreground: String,
-    pub dark_foreground: String,
     pub bright_foreground: String,
     pub muted: String,
     pub accent: String,
@@ -28,27 +28,142 @@ impl Palette {
             darker_background: hex("color_bg_container"),
             background: hex("color_bg_app"),
             foreground: hex("color_text"),
-            dark_foreground: hex("color_text_disabled"),
             bright_foreground: hex("color_text_hover"),
             muted: hex("color_bevel_outset_2"),
             accent: hex("color_focus"),
         }
     }
 
-    /// Bind the browser's Splash roles directly to the installed theme.
+    /// Bind the browser's Chrome Refresh 2023+ Splash palette tokens, following
+    /// the active system theme's light/dark polarity.
     pub fn splash_source(&self) -> String {
-        String::from("mod.browser_theme = {\n\
-            darker_background: mod.theme.color_bg_container\n\
-            background: mod.theme.color_bg_app\n\
-            dark_background: mod.theme.color_bg_container\n\
-            lighter_background: mod.theme.color_fg_app\n\
-            foreground: mod.theme.color_text\n\
-            dark_foreground: mod.theme.color_text_disabled\n\
-            bright_foreground: mod.theme.color_text_hover\n\
-            muted: mod.theme.color_bevel_outset_2\n\
-            selection: mod.theme.color_bg_highlight\n\
-            accent: mod.theme.color_focus\n\
-            }\ntrue\n")
+        if self.is_dark() {
+            String::from(
+                "mod.browser_theme = {\n\
+                frame: #x202124ff\n\
+                frame_inactive: #x292a2dff\n\
+                toolbar: #x35363aff\n\
+                toolbar_border: #x47494eff\n\
+                tab_hover: #x2d2f34ff\n\
+                tab_sep: #x5f636899\n\
+                tab_text: #xe8eaedff\n\
+                tab_text_inactive: #x9aa0a6ff\n\
+                tab_icon_inactive: #x9aa0a6ff\n\
+                tab_btn_hover: #xffffff20\n\
+                toolbar_icon: #xe8eaedff\n\
+                toolbar_icon_muted: #x9aa0a6ff\n\
+                toolbar_icon_disabled: #x686c72ff\n\
+                btn_hover: #xffffff1a\n\
+                btn_down: #xffffff28\n\
+                omnibox_bg: #x202124ff\n\
+                omnibox_bg_hover: #x292a2dff\n\
+                omnibox_bg_focus: #x202124ff\n\
+                omnibox_ring: #x8ab4f8ff\n\
+                omnibox_chip_bg: #x35363aff\n\
+                omnibox_chip_bg_focus: #x35363aff\n\
+                omnibox_chip_hover: #x47494eff\n\
+                omnibox_text: #xe8eaedff\n\
+                omnibox_placeholder: #x9aa0a6ff\n\
+                omnibox_cursor: #x8ab4f8ff\n\
+                omnibox_selection: #x8ab4f844\n\
+                menu_bg: #x292a2dff\n\
+                menu_border: #x494b50ff\n\
+                menu_shadow: #x00000066\n\
+                menu_hover: #xffffff14\n\
+                menu_down: #xffffff22\n\
+                menu_divider: #xffffff1c\n\
+                status_bg: #x292a2dff\n\
+                status_border: #x3c4043ff\n\
+                dt_tag: #xff9da4ff dt_attr: #x93c5fdff dt_value: #xa8db9cff\n\
+                dt_toolbar_bg: #x292a2dff dt_surface_subtle: #x242528ff dt_card_bg: #x292a2dff\n\
+                dt_hairline: #x3c4043ff dt_row_line: #xffffff12 dt_indent_guide: #xffffff17\n\
+                dt_input_bg: #x1b1c1eff dt_input_border: #x46494eff dt_input_border_hover: #x5f6368ff\n\
+                dt_pill_active: #x8ab4f830 dt_pill_active_hover: #x8ab4f845 dt_badge_bg: #xffffff17\n\
+                dt_row_hover: #xffffff0d dt_row_selected: #x8ab4f826 dt_tab_active: #xffffff0c\n\
+                dt_accent: #x8ab4f8ff dt_accent_text: #xa8c7faff dt_punct: #x9aa0a6ff dt_prop: #x78d9ecff\n\
+                dt_danger: #xf28b82ff dt_danger_hover: #xf28b8229\n\
+                dt_warn: #xfdd663ff dt_warn_bg: #xfdd6631a dt_error: #xf28b82ff dt_error_bg: #xf28b821e\n\
+                dt_ok: #x81c995ff dt_ok_bg: #x81c99526 dt_info: #x8ab4f8ff dt_info_bg: #x8ab4f826\n\
+                dt_box_margin: #x5e4329ff dt_box_border: #x5f5226ff dt_box_padding: #x3b5232ff\n\
+                dt_box_content: #x2c4a66ff dt_box_line: #xffffff38 dt_box_text: #xe8eaedff\n\
+                console_bg: #x202124ff\n\
+                console_header: #x292a2dff\n\
+                console_input_bg: #x292a2dff\n\
+                console_input_border: #x494b50ff\n\
+                }\ntrue\n",
+            )
+        } else {
+            String::from(
+                "mod.browser_theme = {\n\
+                frame: #xdee1e6ff\n\
+                frame_inactive: #xe8eaedff\n\
+                toolbar: #xffffffff\n\
+                toolbar_border: #xdadce0ff\n\
+                tab_hover: #xcfd5ddff\n\
+                tab_sep: #x5f636866\n\
+                tab_text: #x202124ff\n\
+                tab_text_inactive: #x444746ff\n\
+                tab_icon_inactive: #x5f6368ff\n\
+                tab_btn_hover: #x00000014\n\
+                toolbar_icon: #x3c4043ff\n\
+                toolbar_icon_muted: #x5f6368ff\n\
+                toolbar_icon_disabled: #xadb1b6ff\n\
+                btn_hover: #x00000010\n\
+                btn_down: #x0000001c\n\
+                omnibox_bg: #xf1f3f4ff\n\
+                omnibox_bg_hover: #xe8eaedff\n\
+                omnibox_bg_focus: #xffffffff\n\
+                omnibox_ring: #x1a73e8ff\n\
+                omnibox_chip_bg: #xffffffff\n\
+                omnibox_chip_bg_focus: #xf1f3f4ff\n\
+                omnibox_chip_hover: #xe2e5e9ff\n\
+                omnibox_text: #x202124ff\n\
+                omnibox_placeholder: #x5f6368ff\n\
+                omnibox_cursor: #x1a73e8ff\n\
+                omnibox_selection: #x1a73e833\n\
+                menu_bg: #xffffffff\n\
+                menu_border: #xdadce0ff\n\
+                menu_shadow: #x00000028\n\
+                menu_hover: #x0000000d\n\
+                menu_down: #x00000018\n\
+                menu_divider: #xe8eaedff\n\
+                status_bg: #xf8f9faff\n\
+                status_border: #xdadce0ff\n\
+                dt_tag: #x8c1648ff dt_attr: #x114792ff dt_value: #x237238ff\n\
+                dt_toolbar_bg: #xf1f3f4ff dt_surface_subtle: #xf8f9faff dt_card_bg: #xffffffff\n\
+                dt_hairline: #xdadce0ff dt_row_line: #x00000012 dt_indent_guide: #x00000017\n\
+                dt_input_bg: #xffffffff dt_input_border: #xc4c7cbff dt_input_border_hover: #x9aa0a6ff\n\
+                dt_pill_active: #x1a73e81f dt_pill_active_hover: #x1a73e830 dt_badge_bg: #x0000000f\n\
+                dt_row_hover: #x0000000a dt_row_selected: #x1a73e81c dt_tab_active: #x00000009\n\
+                dt_accent: #x1a73e8ff dt_accent_text: #x0b57d0ff dt_punct: #x5f6368ff dt_prop: #xb3261eff\n\
+                dt_danger: #xc5221fff dt_danger_hover: #xd930251a\n\
+                dt_warn: #x8a5000ff dt_warn_bg: #xfef7e0ff dt_error: #xc5221fff dt_error_bg: #xfce8e6ff\n\
+                dt_ok: #x137333ff dt_ok_bg: #xe6f4eaff dt_info: #x1a73e8ff dt_info_bg: #xe8f0feff\n\
+                dt_box_margin: #xf9cc9dff dt_box_border: #xfde9a8ff dt_box_padding: #xc3d9a5ff\n\
+                dt_box_content: #xa9cbe8ff dt_box_line: #x00000033 dt_box_text: #x202124ff\n\
+                console_bg: #xffffffff\n\
+                console_header: #xf1f3f4ff\n\
+                console_input_bg: #xf1f3f4ff\n\
+                console_input_border: #xdadce0ff\n\
+                }\ntrue\n",
+            )
+        }
+    }
+
+    pub fn chrome_icon_on(&self) -> Vec4f {
+        if self.is_dark() {
+            parse_hex("#e8eaed").unwrap()
+        } else {
+            parse_hex("#3c4043").unwrap()
+        }
+    }
+
+    pub fn chrome_icon_off(&self) -> Vec4f {
+        if self.is_dark() {
+            parse_hex("#686c72").unwrap()
+        } else {
+            parse_hex("#adb1b6").unwrap()
+        }
     }
 
     /// Evaluate `mod.browser_theme` into the VM. Call after
@@ -74,9 +189,14 @@ impl Palette {
         0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z < 0.5
     }
 
-    /// The new-tab page: a data URL in the theme's colours, so a fresh tab
-    /// never flashes white.
+    /// The new-tab page: a data URL in the Chrome theme's colours, so a fresh tab
+    /// never flashes white and stays crisp in both dark and light modes.
     pub fn new_tab_url(&self) -> String {
+        let (bg, fg, fgb, fgd) = if self.is_dark() {
+            ("#202124", "#e8eaed", "#e8eaed", "#9aa0a6")
+        } else {
+            ("#ffffff", "#202124", "#202124", "#5f6368")
+        };
         let html = format!(
             "<!doctype html><html><head><meta charset=utf-8><title>New Tab</title>\
              <style>html,body{{margin:0;height:100%;background:{bg};color:{fg};\
@@ -86,10 +206,6 @@ impl Palette {
              .s{{color:{fgd}}}</style></head><body><div class=c>\
              <div class=n>browser</div><div class=s>Type a URL or search in the box above</div>\
              </div></body></html>",
-            bg = self.darker_background,
-            fg = self.foreground,
-            fgb = self.bright_foreground,
-            fgd = self.dark_foreground,
         );
         format!("data:text/html;charset=utf-8,{}", percent_encode(&html))
     }
@@ -186,9 +302,35 @@ pub fn native_welcome_url(palette: &Palette) -> String {
     format!("data:text/html;charset=utf-8,{}", percent_encode(&html))
 }
 
+/// Address shown in the omnibox (built-in start/new-tab URLs stay hidden).
+pub fn shown_url_for(url: &str) -> String {
+    if is_new_tab_url(url) || is_native_welcome_url(url) {
+        String::new()
+    } else {
+        url.to_string()
+    }
+}
+
 /// Is this the native engine's start page (never shown in the omnibox)?
 pub fn is_native_welcome_url(url: &str) -> bool {
     url.starts_with(WELCOME_PREFIX)
+}
+
+/// The "About browser" info page as a themed `data:` URL.
+pub fn about_page_url(palette: &Palette, native: bool) -> String {
+    let engine = if native {
+        "pages parsed, styled, laid out and painted by the native Rust engine."
+    } else {
+        "pages rendered by Chromium in the browser host, shown as shared GPU textures."
+    };
+    let html = format!(
+        "<!doctype html><title>About browser</title><body style=\"background:{bg};color:{fg};font:14px -apple-system,Helvetica,sans-serif;padding:32px\">\
+         <h2 style=\"font-weight:500\">browser</h2>\
+         <p>Makepad chrome; {engine}</p></body>",
+        bg = palette.darker_background,
+        fg = palette.foreground,
+    );
+    format!("data:text/html;charset=utf-8,{}", percent_encode(&html))
 }
 
 pub fn parse_hex(s: &str) -> Option<Vec4f> {
@@ -284,6 +426,70 @@ mod tests {
     }
 
     #[test]
+    fn dark_and_light_chrome_palettes_apply_cleanly() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.with_vm(|vm| {
+            crate::makepad_widgets::script_mod(vm);
+            let _ = vm.take_errors();
+            let dark = Palette {
+                darker_background: "#202124ff".into(),
+                background: "#35363aff".into(),
+                foreground: "#e8eaedff".into(),
+                bright_foreground: "#ffffffff".into(),
+                muted: "#5f6368ff".into(),
+                accent: "#8ab4f8ff".into(),
+            };
+            let light = Palette {
+                darker_background: "#dee1e6ff".into(),
+                background: "#ffffffff".into(),
+                foreground: "#202124ff".into(),
+                bright_foreground: "#000000ff".into(),
+                muted: "#dadce0ff".into(),
+                accent: "#1a73e8ff".into(),
+            };
+            assert!(dark.is_dark() && !light.is_dark());
+            assert!(is_new_tab_url(&dark.new_tab_url()));
+            assert!(is_new_tab_url(&light.new_tab_url()));
+            assert_ne!(dark.chrome_icon_on(), light.chrome_icon_on());
+            assert_ne!(dark.chrome_icon_off(), light.chrome_icon_off());
+
+            for (label, pal) in [("dark", &dark), ("light", &light)] {
+                let src = pal.splash_source();
+                let mod_id = ScriptMod::new(env!("CARGO_MANIFEST_DIR"), "browser_theme_test", "browser_theme_test.splash", 0, 0, &src, &[]);
+                vm.eval(mod_id);
+                let errs = vm.take_errors();
+                assert!(errs.is_empty(), "{label} browser_theme splash errors: {errs:?}");
+                // Every chrome module, in the app's order (each builds on the ones before it).
+                let modules: [(&str, fn(&mut ScriptVm) -> ScriptValue); 17] = [
+                    ("loading", crate::loading::script_mod),
+                    ("theme controls", crate::theme::script_mod),
+                    ("console", crate::console::script_mod),
+                    ("styles", crate::devtools_styles::script_mod),
+                    ("elements", crate::devtools_dom::script_mod),
+                    ("network", crate::devtools_network::script_mod),
+                    ("application", crate::devtools_application::script_mod),
+                    ("performance", crate::devtools_perf::script_mod),
+                    ("sources", crate::devtools_sources::script_mod),
+                    ("devtools", crate::devtools::script_mod),
+                    ("tab_strip", crate::tab_strip::script_mod),
+                    ("media_ui", crate::media_ui::script_mod),
+                    ("bookmarks", crate::bookmarks::script_mod),
+                    ("chrome", crate::chrome::script_mod),
+                    ("find_bar", crate::find_bar::script_mod),
+                    ("site_perms_ui", crate::site_perms_ui::script_mod),
+                    ("settings_page", crate::settings_page::script_mod),
+                ];
+                for (name, module) in modules {
+                    module(vm);
+                    let errs = vm.take_errors();
+                    assert!(errs.is_empty(), "{label} {name}::script_mod errors: {errs:?}");
+                }
+            }
+        });
+    }
+
+    #[test]
     fn argb_is_opaque() {
         // CEF paints the page on this before the site composites; a
         // transparent (or zero) colour is what makes a page open black.
@@ -298,5 +504,100 @@ mod tests {
             assert_eq!(p.page_background_argb(), 0xff00_0000 | (ground.to_u32() >> 8),
                 "the CEF fill must match the themed ground the page sits on");
         });
+    }
+}
+
+script_mod! {
+    use mod.prelude.widgets_internal.*
+    use mod.widgets.*
+    // DevTools controls own every state colour, so the system theme's focus
+    // and hover faces never leak in. Corner radii are Sdf2d radii (drawn 2x).
+    mod.widgets.DtButton = ButtonFlatter{
+        height: 22 margin: 0 padding: Inset{left: 7 right: 7}
+        align: Align{x: 0.5 y: 0.5}
+        draw_text +: {
+            color: mod.browser_theme.tab_text color_hover: mod.browser_theme.tab_text
+            color_down: mod.browser_theme.tab_text color_focus: mod.browser_theme.tab_text
+            text_style: theme.font_regular{font_size: 9.5}
+        }
+        draw_bg +: {
+            color: #0000 color_hover: mod.browser_theme.btn_hover color_down: mod.browser_theme.btn_down
+            color_focus: #0000 border_size: 0.0 border_radius: 2.5
+        }
+    }
+    // Filter and sub-tab pills: muted at rest, an accent-tinted pill when on.
+    // `devtools::mark_button` switches between the two looks.
+    mod.widgets.DtPill = mod.widgets.DtButton{
+        height: 20 padding: Inset{left: 9 right: 9}
+        draw_text +: {color: mod.browser_theme.tab_text_inactive color_focus: mod.browser_theme.tab_text_inactive}
+        draw_bg +: {border_radius: 5.0}
+    }
+    mod.widgets.DtPillOn = mod.widgets.DtPill{
+        draw_text +: {
+            color: mod.browser_theme.dt_accent_text color_hover: mod.browser_theme.dt_accent_text
+            color_down: mod.browser_theme.dt_accent_text color_focus: mod.browser_theme.dt_accent_text
+        }
+        draw_bg +: {
+            color: mod.browser_theme.dt_pill_active color_hover: mod.browser_theme.dt_pill_active_hover
+            color_down: mod.browser_theme.dt_pill_active_hover color_focus: mod.browser_theme.dt_pill_active
+        }
+    }
+    mod.widgets.DtDangerButton = mod.widgets.DtButton{
+        draw_text +: {
+            color: mod.browser_theme.dt_danger color_hover: mod.browser_theme.dt_danger
+            color_down: mod.browser_theme.dt_danger color_focus: mod.browser_theme.dt_danger
+        }
+        draw_bg +: {color_hover: mod.browser_theme.dt_danger_hover color_down: mod.browser_theme.dt_danger_hover}
+    }
+    mod.widgets.DtCode = Label{
+        width: Fill draw_text +: {color: mod.browser_theme.tab_text text_style: theme.font_code{font_size: 9}}
+    }
+    mod.widgets.DtMuted = mod.widgets.DtCode{draw_text +: {color: mod.browser_theme.tab_text_inactive}}
+    mod.widgets.DtField = TextInputFlat{
+        width: Fill height: 22 margin: 0 padding: Inset{left: 8 right: 8 top: 3 bottom: 3}
+        draw_text +: {
+            color: mod.browser_theme.omnibox_text color_hover: mod.browser_theme.omnibox_text
+            color_focus: mod.browser_theme.omnibox_text color_down: mod.browser_theme.omnibox_text
+            color_empty: mod.browser_theme.omnibox_placeholder color_empty_hover: mod.browser_theme.omnibox_placeholder
+            color_empty_focus: mod.browser_theme.omnibox_placeholder
+            text_style: theme.font_code{font_size: 9}
+        }
+        draw_bg +: {
+            border_radius: 2.5 border_size: 1.0
+            color: mod.browser_theme.dt_input_bg color_hover: mod.browser_theme.dt_input_bg
+            color_focus: mod.browser_theme.dt_input_bg color_down: mod.browser_theme.dt_input_bg
+            color_empty: mod.browser_theme.dt_input_bg
+            border_color: mod.browser_theme.dt_input_border border_color_empty: mod.browser_theme.dt_input_border
+            border_color_hover: mod.browser_theme.dt_input_border_hover
+            border_color_focus: mod.browser_theme.omnibox_ring border_color_down: mod.browser_theme.omnibox_ring
+        }
+        draw_cursor +: {color: mod.browser_theme.omnibox_cursor}
+        draw_selection +: {
+            color: mod.browser_theme.omnibox_selection color_hover: mod.browser_theme.omnibox_selection
+            color_focus: mod.browser_theme.omnibox_selection color_down: mod.browser_theme.omnibox_selection
+            color_empty: mod.browser_theme.omnibox_selection
+        }
+    }
+    // A pane toolbar: a calm surface with a 1px hairline along its bottom.
+    mod.widgets.DtBar = SolidView{
+        width: Fill height: 30 flow: Right align: Align{y: 0.5} spacing: 3
+        padding: Inset{left: 6 right: 6 bottom: 1}
+        draw_bg +: {
+            color: mod.browser_theme.dt_surface_subtle
+            line: uniform(mod.browser_theme.dt_hairline)
+            pixel: fn() {
+                if self.pos.y * self.rect_size.y >= self.rect_size.y - 1.0 {return Pal.premul(self.line)}
+                return Pal.premul(self.color)
+            }
+        }
+    }
+    mod.widgets.DtVDivider = SolidView{
+        width: 1 height: 16 margin: Inset{left: 4 right: 4} draw_bg +: {color: mod.browser_theme.dt_hairline}
+    }
+    mod.widgets.DtHairline = SolidView{width: Fill height: 1 draw_bg +: {color: mod.browser_theme.dt_hairline}}
+    // A segmented control well; DtPill children sit inside it.
+    mod.widgets.DtSegment = RoundedView{
+        width: Fit height: 24 flow: Right align: Align{y: 0.5} spacing: 2 padding: 2
+        draw_bg +: {color: mod.browser_theme.dt_input_bg border_size: 1.0 border_color: mod.browser_theme.dt_hairline border_radius: 6.0}
     }
 }

@@ -85,14 +85,14 @@ const fn decoding_tree() -> [[i16; 2]; 256] {
 }
 static TREE: [[i16; 2]; 256] = decoding_tree();
 
-pub(super) fn encoded_len(bytes: &[u8]) -> usize {
+pub(crate) fn encoded_len(bytes: &[u8]) -> usize {
     let bits = bytes.iter().fold(0u64, |sum, b| {
         sum.saturating_add(u64::from(CODES[*b as usize].1))
     });
     usize::try_from(bits.div_ceil(8)).unwrap_or(usize::MAX)
 }
 
-pub(super) fn encode(bytes: &[u8], out: &mut Vec<u8>) {
+pub(crate) fn encode(bytes: &[u8], out: &mut Vec<u8>) {
     let mut buffer = 0u64;
     let mut pending = 0;
     for &byte in bytes {
@@ -112,7 +112,7 @@ pub(super) fn encode(bytes: &[u8], out: &mut Vec<u8>) {
 
 // Continue validating after the caller's limit is reached. The connection
 // still needs the rest of the block to keep its dynamic table in sync.
-pub(super) fn decode(bytes: &[u8], limit: usize) -> Result<Option<Vec<u8>>, NetError> {
+pub(crate) fn decode(bytes: &[u8], limit: usize) -> Result<Option<Vec<u8>>, NetError> {
     let mut output = Some(Vec::with_capacity(bytes.len().min(limit)));
     let mut node = 0;
     let mut tail_bits = 0;

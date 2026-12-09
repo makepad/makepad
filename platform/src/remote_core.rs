@@ -2974,7 +2974,12 @@ impl VideoCapture {
         if packets.is_empty() {
             if let Some(left) = &mut self.credits.left { *left += 1; }
         }
-        let codec = match self.codec { StreamVideoCodec::H264 => "h264", StreamVideoCodec::Hevc => "hevc" };
+        let codec = match self.codec {
+            StreamVideoCodec::H264 => "h264",
+            StreamVideoCodec::Hevc => "hevc",
+            StreamVideoCodec::Vp9 => "vp9",
+            StreamVideoCodec::Av1 => "av1",
+        };
         let window = args.window.unwrap_or(0);
         let mut records = Vec::with_capacity(packets.len());
         for packet in packets {

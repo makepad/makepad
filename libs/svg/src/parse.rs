@@ -1,775 +1,639 @@
-/// Main SVG parser: takes an SVG string, parses it with the HTML parser,
-/// and walks the HtmlDoc to build an SvgDocument.
-use makepad_html::{parse_html, HtmlWalker};
-use makepad_live_id::*;
+#![forbid(unsafe_code)]
+//! Zero-dependency, iterative SVG 2 parser building unified `SvgDocument` trees.
+//! - Uses `crate::xml::parse_xml_arena` and `crate::css` (no `makepad-html` / `makepad-live-id`).
+//! - Hoists `<defs>` and `id="..."` targets from ANY nesting depth via `crate::parse_defs`.
+//! - Folds `<g>` nesting beyond `MAX_GROUP_DEPTH` iteratively (zero recursion, safe on 1 MiB stack).
 
-use crate::animate::{parse_animate_element, parse_animate_transform_element};
-use crate::color::parse_color;
+use crate::css::{collect_element_props, collect_style_rules, CssRule};
 use crate::document::*;
-use crate::gradient::{parse_linear_gradient, parse_radial_gradient, parse_stop};
-use crate::path::VectorPath;
-use crate::path_data::parse_path_data;
-use crate::style::parse_style_from_element;
-use crate::transform::parse_transform;
-use crate::units::{parse_length, parse_number, parse_points, parse_viewbox};
+pub(crate) use crate::parse_defs::resolve_unresolved_to_scene;
+use crate::parse_defs::{build_unresolved_subtree, collect_child_animations, hoist_all_defs};
+use crate::style::{apply_props_to_style, parse_css_bg_color};
+use crate::transform::{eval_transform_ops, parse_transform, parse_transform_ops, SvgTransformOp};
+use crate::values::{
+    parse_len, parse_preserve_aspect_ratio, parse_viewbox, viewbox_matrix, LenContext,
+    PreserveAspectRatio, SvgLen,
+};
+use crate::xml::{parse_xml_arena, XmlArena, MAX_XML_DEPTH, MAX_XML_NODES};
+use std::collections::HashMap;
+use std::fmt;
 
 /// Groups nest at most this deep in the tree; deeper groups fold into the group at this depth.
 pub const MAX_GROUP_DEPTH: usize = 128;
 
-/// What the parse folded away, for the caller's one log line. `None` on the document when
-/// nothing was.
+/// Hard security/DoS limits for parsing, resolving, and tessellating untrusted SVGs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SvgLimits {
+    pub max_xml_depth: usize,
+    pub max_xml_nodes: usize,
+    pub max_use_depth: usize,
+    pub max_expanded_nodes: usize,
+    pub max_path_vertices: usize,
+}
+
+impl Default for SvgLimits {
+    fn default() -> Self {
+        Self {
+            max_xml_depth: MAX_XML_DEPTH,
+            max_xml_nodes: MAX_XML_NODES,
+            max_use_depth: 32,
+            max_expanded_nodes: 16_384,
+            max_path_vertices: 262_144,
+        }
+    }
+}
+
+/// Options controlling SVG parsing behavior and DoS limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SvgParseOptions {
+    /// Spec default is `true` (black). Legacy Makepad UI compat wrapper passes `false` (white).
+    pub default_fill_black: bool,
+    pub limits: SvgLimits,
+}
+
+impl Default for SvgParseOptions {
+    fn default() -> Self {
+        Self { default_fill_black: true, limits: SvgLimits::default() }
+    }
+}
+
+impl SvgParseOptions {
+    /// Web/SVG 2 spec-conforming options (`default_fill_black: true`).
+    pub fn web() -> Self {
+        Self::default()
+    }
+
+    /// Backwards-compatible Makepad UI options (`default_fill_black: false`).
+    pub fn compat() -> Self {
+        Self { default_fill_black: false, limits: SvgLimits::default() }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SvgError {
+    EmptyInput,
+    NoSvgRoot,
+    NodeLimitExceeded { limit: usize },
+}
+
+impl fmt::Display for SvgError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SvgError::EmptyInput => write!(f, "empty SVG input"),
+            SvgError::NoSvgRoot => write!(f, "no <svg> root element found"),
+            SvgError::NodeLimitExceeded { limit } => write!(f, "SVG exceeded max XML node limit ({limit})"),
+        }
+    }
+}
+
+impl std::error::Error for SvgError {}
+
+/// What the parse folded away when groups nested past `MAX_GROUP_DEPTH`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SvgCollapse {
-    /// The deepest group nesting the input had.
     pub deepest: usize,
-    /// How many groups were folded into the level-`MAX_GROUP_DEPTH` group.
     pub groups: usize,
-    /// How many `animate` / `animateTransform` elements on folded groups were dropped.
     pub animations_dropped: usize,
 }
 
-pub fn parse_svg(svg_str: &str) -> SvgDocument {
-    let mut errors = None;
-    let doc = parse_html(svg_str, &mut errors, InternLiveId::No);
-    let mut walker = doc.new_walker();
-    let mut svg_doc = SvgDocument::default();
+/// Parses SVG markup using the provided `SvgParseOptions`.
+pub fn parse_svg_with(source: &str, opts: &SvgParseOptions) -> Result<SvgDocument, SvgError> {
+    if source.trim().is_empty() {
+        return Err(SvgError::EmptyInput);
+    }
+    let arena = parse_xml_arena(source, opts.limits.max_xml_nodes);
+    let Some(root_idx) = arena.root else {
+        return Err(SvgError::NoSvgRoot);
+    };
+
+    let rules = collect_style_rules(&arena, root_idx);
+    let root_el = &arena.nodes[root_idx];
+    let mut doc = SvgDocument::default();
+    doc.default_fill_black = opts.default_fill_black;
+    for node in arena.nodes.iter().filter(|n| n.tag == "style") {
+        doc.style_css.push_str(&node.text);
+        doc.style_css.push('\n');
+    }
+
+    doc.viewbox = root_el.attr("viewbox").and_then(parse_viewbox);
+    doc.width_len = root_el.attr("width").and_then(parse_len);
+    doc.height_len = root_el.attr("height").and_then(parse_len);
+    doc.width = doc.width_len.and_then(abs_svg_len);
+    doc.height = doc.height_len.and_then(abs_svg_len);
+    if let Some(par) = root_el.attr("preserveaspectratio") {
+        doc.preserve_aspect_ratio = parse_preserve_aspect_ratio(par);
+    }
+
+    let (root_props, _) = collect_element_props(&arena, root_idx, &rules);
+    if let Some(bg) = root_props.get("background-color").or_else(|| root_props.get("background")) {
+        doc.root_background = parse_css_bg_color(bg);
+    }
+    let (ov_x, ov_y) = parse_overflow_visible(&root_props);
+    doc.overflow_x_visible = ov_x;
+    doc.overflow_y_visible = ov_y;
+
+    let initial_style = if opts.default_fill_black {
+        SvgStyle::svg_default()
+    } else {
+        SvgStyle::default()
+    };
+    let mut base_style = apply_props_to_style(&initial_style, &root_props, true);
+    doc.root_filter = std::mem::take(&mut base_style.filter_steps);
+    let root_contents = root_props
+        .get("display")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("contents"));
+
+    let basis = doc.viewbox.map_or_else(|| doc.logical_size(), |vb| {
+        if vb.width > 0.0 && vb.height > 0.0 { (vb.width, vb.height) } else { doc.logical_size() }
+    });
+
+    hoist_all_defs(&arena, root_idx, &rules, &base_style, basis, opts.limits.max_xml_depth, &mut doc);
+
     let mut notes = SvgCollapse::default();
-
-    // Find the <svg> root element
-    while !walker.done() {
-        if let Some(tag) = walker.open_tag_lc() {
-            if tag == live_id!(svg) {
-                parse_svg_root(&mut walker, &mut svg_doc, &mut notes);
-                break;
-            }
-        }
-        walker.walk();
-    }
-
-    if notes.groups > 0 {
-        svg_doc.collapse = Some(notes);
-    }
-    svg_doc.resolve_gradient_hrefs();
-    svg_doc
-}
-
-fn parse_svg_root(walker: &mut HtmlWalker, doc: &mut SvgDocument, notes: &mut SvgCollapse) {
-    // Extract viewBox, width, height
-    if let Some(vb) = walker.find_attr_lc(live_id!(viewbox)) {
-        doc.viewbox = parse_viewbox(vb);
-    }
-    if let Some(w) = walker.find_attr_lc(live_id!(width)) {
-        doc.width = parse_length(w);
-    }
-    if let Some(h) = walker.find_attr_lc(live_id!(height)) {
-        doc.height = parse_length(h);
-    }
-
-    // Parse style/presentation attributes from the root <svg> element
-    // so that attributes like `fill="none"` are properly inherited by children.
-    let default_style = parse_style_from_element(walker, &SvgStyle::default());
-    walker.walk();
-
-    while !walker.done() {
-        if walker.close_tag_lc() == Some(live_id!(svg)) {
-            break;
-        }
-        if let Some(tag) = walker.open_tag_lc() {
-            match tag {
-                t if t == live_id!(defs) => {
-                    parse_defs(walker, &mut doc.defs, notes);
-                }
-                _ => {
-                    if let Some(node) = parse_node(walker, &default_style, 0, notes) {
-                        doc.root.push(node);
-                        continue; // parse_node already advanced walker
-                    }
-                }
-            }
-        }
-        walker.walk();
-    }
-}
-
-fn parse_defs(walker: &mut HtmlWalker, defs: &mut SvgDefs, notes: &mut SvgCollapse) {
-    walker.walk();
-    while !walker.done() {
-        if walker.close_tag_lc() == Some(live_id!(defs)) {
-            break;
-        }
-        if let Some(tag) = walker.open_tag_lc() {
-            match tag {
-                t if t == live_id!(lineargradient) => {
-                    let (id, mut grad) = parse_linear_gradient(walker);
-                    parse_gradient_stops(walker, &mut grad, live_id!(lineargradient));
-                    if let Some(id) = id {
-                        defs.gradients.insert(id, grad);
-                    }
-                    continue;
-                }
-                t if t == live_id!(radialgradient) => {
-                    let (id, mut grad) = parse_radial_gradient(walker);
-                    parse_gradient_stops(walker, &mut grad, live_id!(radialgradient));
-                    if let Some(id) = id {
-                        defs.gradients.insert(id, grad);
-                    }
-                    continue;
-                }
-                t if t == live_id!(symbol) => {
-                    parse_symbol(walker, defs, notes);
-                    continue;
-                }
-                t if t == live_id!(filter) => {
-                    if let Some(filter) = parse_filter(walker) {
-                        defs.filters.insert(filter.id.clone(), filter);
-                    }
-                    continue;
-                }
-                _ => {
-                    walker.jump_to_close();
-                }
-            }
-        }
-        walker.walk();
-    }
-}
-
-fn parse_filter(walker: &mut HtmlWalker) -> Option<SvgFilter> {
-    let id = walker.find_attr_lc(live_id!(id))?.to_string();
-    let mut effects = Vec::new();
-
-    // State for assembling feGaussianBlur + feOffset + feFlood into a DropShadow
-    let mut blur_std_dev: Option<f32> = None;
-    let mut offset_dx: Option<f32> = None;
-    let mut offset_dy: Option<f32> = None;
-    let mut flood_color: Option<(f32, f32, f32, f32)> = None;
-
-    walker.walk();
-    while !walker.done() {
-        if walker.close_tag_lc() == Some(live_id!(filter)) {
-            break;
-        }
-        if let Some(tag) = walker.open_tag_lc() {
-            match tag {
-                t if t == live_id!(fedropshadow) => {
-                    let dx = walker
-                        .find_attr_lc(live_id!(dx))
-                        .and_then(parse_number)
-                        .unwrap_or(2.0);
-                    let dy = walker
-                        .find_attr_lc(live_id!(dy))
-                        .and_then(parse_number)
-                        .unwrap_or(2.0);
-                    let std_dev = walker
-                        .find_attr_lc(live_id!(stddeviation))
-                        .and_then(parse_number)
-                        .unwrap_or(2.0);
-                    let color = walker
-                        .find_attr_lc(live_id!(flood - color))
-                        .and_then(|s| parse_color(s))
-                        .unwrap_or((0.0, 0.0, 0.0, 1.0));
-                    let opacity = walker
-                        .find_attr_lc(live_id!(flood - opacity))
-                        .and_then(parse_number)
-                        .unwrap_or(1.0);
-                    effects.push(SvgFilterEffect::DropShadow {
-                        dx,
-                        dy,
-                        std_dev,
-                        color: (color.0, color.1, color.2, color.3 * opacity),
-                    });
-                    walker.jump_to_close();
-                }
-                t if t == live_id!(fegaussianblur) => {
-                    blur_std_dev = walker
-                        .find_attr_lc(live_id!(stddeviation))
-                        .and_then(parse_number);
-                    walker.jump_to_close();
-                }
-                t if t == live_id!(feoffset) => {
-                    offset_dx = walker.find_attr_lc(live_id!(dx)).and_then(parse_number);
-                    offset_dy = walker.find_attr_lc(live_id!(dy)).and_then(parse_number);
-                    walker.jump_to_close();
-                }
-                t if t == live_id!(feflood) => {
-                    flood_color = walker
-                        .find_attr_lc(live_id!(flood - color))
-                        .and_then(|s| parse_color(s));
-                    if let Some(opacity) = walker
-                        .find_attr_lc(live_id!(flood - opacity))
-                        .and_then(parse_number)
-                    {
-                        if let Some(ref mut c) = flood_color {
-                            c.3 *= opacity;
-                        }
-                    }
-                    walker.jump_to_close();
-                }
-                _ => {
-                    walker.jump_to_close();
-                }
-            }
-        }
-        walker.walk();
-    }
-
-    // If we collected blur+offset components, assemble into a DropShadow
-    if effects.is_empty() && blur_std_dev.is_some() {
-        effects.push(SvgFilterEffect::DropShadow {
-            dx: offset_dx.unwrap_or(0.0),
-            dy: offset_dy.unwrap_or(0.0),
-            std_dev: blur_std_dev.unwrap_or(2.0),
-            color: flood_color.unwrap_or((0.0, 0.0, 0.0, 0.6)),
-        });
-    }
-
-    if effects.is_empty() {
-        return None;
-    }
-
-    Some(SvgFilter { id, effects })
-}
-
-fn parse_symbol(walker: &mut HtmlWalker, defs: &mut SvgDefs, notes: &mut SvgCollapse) {
-    let id = walker.find_attr_lc(live_id!(id)).map(|s| s.to_string());
-    let viewbox = walker
-        .find_attr_lc(live_id!(viewbox))
-        .and_then(parse_viewbox);
-    let default_style = SvgStyle::default();
-    let mut children = Vec::new();
-
-    walker.walk();
-    while !walker.done() {
-        if walker.close_tag_lc() == Some(live_id!(symbol)) {
-            walker.walk();
-            if let Some(id) = id {
-                defs.symbols.insert(
-                    id.clone(),
-                    SvgSymbol {
-                        id,
-                        viewbox,
-                        children,
-                    },
-                );
-            }
-            return;
-        }
-        if walker.open_tag_lc().is_some() {
-            if let Some(node) = parse_node(walker, &default_style, 0, notes) {
-                children.push(node);
-                continue;
-            }
-        }
-        walker.walk();
-    }
-    if let Some(id) = id {
-        defs.symbols.insert(
-            id.clone(),
-            SvgSymbol {
-                id,
-                viewbox,
-                children,
-            },
+    if !base_style.display_none && !root_contents {
+        build_render_trees(
+            &arena,
+            &root_el.children,
+            &base_style,
+            &rules,
+            basis,
+            &mut doc.root,
+            &mut doc.nodes,
+            &mut notes,
         );
     }
+    if notes.groups > 0 {
+        doc.collapse = Some(notes);
+    }
+
+    doc.resolve_gradient_hrefs();
+    doc.resolve_pattern_hrefs();
+    Ok(doc)
 }
 
-fn parse_gradient_stops(walker: &mut HtmlWalker, grad: &mut SvgGradient, close_tag: LiveId) {
-    walker.walk();
-    while !walker.done() {
-        if walker.close_tag_lc() == Some(close_tag) {
-            break;
-        }
-        if let Some(tag) = walker.open_tag_lc() {
-            if tag == live_id!(stop) {
-                grad.stops.push(parse_stop(walker));
-                // Skip to close of <stop> (usually self-closing)
-                walker.walk(); // move past the stop element
-                continue;
-            }
-        }
-        walker.walk();
+/// Backwards-compatible SVG parser wrapper (never returns `Err`; defaults unspecified fill
+/// to white for existing Makepad UI icons until Slice 3 migrates them).
+pub fn parse_svg(svg_str: &str) -> SvgDocument {
+    parse_svg_with(svg_str, &SvgParseOptions::compat()).unwrap_or_default()
+}
+
+fn abs_svg_len(l: SvgLen) -> Option<f32> {
+    match l {
+        SvgLen::Px(v) => Some(v),
+        SvgLen::Em(e) => Some(e * 16.0),
+        SvgLen::Ex(x) => Some(x * 8.0),
+        SvgLen::Rem(r) => Some(r * 16.0),
+        SvgLen::Pct(_) | SvgLen::Calc { .. } => None,
     }
 }
 
-/// `depth` is the number of groups open around this node.
-fn parse_node(
-    walker: &mut HtmlWalker,
-    parent_style: &SvgStyle,
-    depth: usize,
+pub(crate) fn parse_overflow_visible(props: &HashMap<String, String>) -> (bool, bool) {
+    let (mut vx, mut vy) = (false, false);
+    if let Some(ov) = props.get("overflow") {
+        let mut toks = ov.split_ascii_whitespace();
+        if let Some(first) = toks.next() {
+            vx = first.eq_ignore_ascii_case("visible");
+            vy = toks.next().map_or(vx, |second| second.eq_ignore_ascii_case("visible"));
+        }
+    }
+    if let Some(ovx) = props.get("overflow-x") {
+        vx = ovx.trim().eq_ignore_ascii_case("visible");
+    }
+    if let Some(ovy) = props.get("overflow-y") {
+        vy = ovy.trim().eq_ignore_ascii_case("visible");
+    }
+    (vx, vy)
+}
+
+pub(crate) fn resolve_transform_from_props(
+    attr_tf: Option<&str>,
+    css_tf: Option<&str>,
+    basis: (f32, f32),
+    font_size: f32,
+) -> (Transform2d, Vec<SvgTransformOp>) {
+    let ops = css_tf
+        .and_then(|s| parse_transform_ops(s, true))
+        .or_else(|| attr_tf.and_then(|s| parse_transform_ops(s, false)));
+    if let Some(ops) = ops {
+        let m = eval_transform_ops(
+            &ops,
+            [0.0, 0.0, basis.0, basis.1],
+            LenContext { basis: basis.0, font_size, root_font_size: 16.0 },
+        );
+        return (m, ops);
+    }
+    let m = css_tf.or(attr_tf).map(parse_transform).unwrap_or_default();
+    (m, Vec::new())
+}
+
+fn scene_leaf_to_legacy(node: &SvgSceneNode, basis: (f32, f32)) -> Option<SvgNode> {
+    let (vw, vh) = basis;
+    let diag = vw.hypot(vh) * std::f32::consts::FRAC_1_SQRT_2;
+    let ctx = |b: f32| LenContext { basis: b, font_size: node.style.font_size, root_font_size: 16.0 };
+    Some(match &node.kind {
+        SvgSceneKind::Path { path } => SvgNode::Path(SvgPath {
+            id: node.id.clone(),
+            style: node.style.clone(),
+            transform: node.transform,
+            path: path.clone(),
+            animations: node.animations.clone(),
+            animate_transforms: node.animate_transforms.clone(),
+        }),
+        SvgSceneKind::Rect { x, y, width, height, rx, ry } => {
+            let w = width.resolve_ctx(ctx(vw)).max(0.0);
+            let h = height.resolve_ctx(ctx(vh)).max(0.0);
+            let (rx_v, ry_v) = match (rx, ry) {
+                (Some(a), Some(b)) => (a.resolve_ctx(ctx(vw)).max(0.0), b.resolve_ctx(ctx(vh)).max(0.0)),
+                (Some(a), None) => { let v = a.resolve_ctx(ctx(vw)).max(0.0); (v, v) }
+                (None, Some(b)) => { let v = b.resolve_ctx(ctx(vh)).max(0.0); (v, v) }
+                (None, None) => (0.0, 0.0),
+            };
+            SvgNode::Rect(SvgRect {
+                id: node.id.clone(),
+                style: node.style.clone(),
+                transform: node.transform,
+                x: x.resolve_ctx(ctx(vw)),
+                y: y.resolve_ctx(ctx(vh)),
+                width: w,
+                height: h,
+                rx: rx_v.min(w * 0.5),
+                ry: ry_v.min(h * 0.5),
+                animations: node.animations.clone(),
+                animate_transforms: node.animate_transforms.clone(),
+            })
+        }
+        SvgSceneKind::Circle { cx, cy, r } => SvgNode::Circle(SvgCircle {
+            id: node.id.clone(),
+            style: node.style.clone(),
+            transform: node.transform,
+            cx: cx.resolve_ctx(ctx(vw)),
+            cy: cy.resolve_ctx(ctx(vh)),
+            r: r.resolve_ctx(ctx(diag)).max(0.0),
+            animations: node.animations.clone(),
+            animate_transforms: node.animate_transforms.clone(),
+        }),
+        SvgSceneKind::Ellipse { cx, cy, rx, ry } => SvgNode::Ellipse(SvgEllipse {
+            id: node.id.clone(),
+            style: node.style.clone(),
+            transform: node.transform,
+            cx: cx.resolve_ctx(ctx(vw)),
+            cy: cy.resolve_ctx(ctx(vh)),
+            rx: rx.resolve_ctx(ctx(vw)).max(0.0),
+            ry: ry.resolve_ctx(ctx(vh)).max(0.0),
+            animations: node.animations.clone(),
+            animate_transforms: node.animate_transforms.clone(),
+        }),
+        SvgSceneKind::Line { x1, y1, x2, y2 } => SvgNode::Line(SvgLine {
+            id: node.id.clone(),
+            style: node.style.clone(),
+            transform: node.transform,
+            x1: x1.resolve_ctx(ctx(vw)),
+            y1: y1.resolve_ctx(ctx(vh)),
+            x2: x2.resolve_ctx(ctx(vw)),
+            y2: y2.resolve_ctx(ctx(vh)),
+            animations: node.animations.clone(),
+            animate_transforms: node.animate_transforms.clone(),
+        }),
+        SvgSceneKind::Polyline { points } => SvgNode::Polyline(SvgPolyline {
+            id: node.id.clone(),
+            style: node.style.clone(),
+            transform: node.transform,
+            points: points.clone(),
+            animations: node.animations.clone(),
+            animate_transforms: node.animate_transforms.clone(),
+        }),
+        SvgSceneKind::Polygon { points } => SvgNode::Polygon(SvgPolygon {
+            id: node.id.clone(),
+            style: node.style.clone(),
+            transform: node.transform,
+            points: points.clone(),
+            animations: node.animations.clone(),
+            animate_transforms: node.animate_transforms.clone(),
+        }),
+        SvgSceneKind::Use { href, x, y, width, height } => SvgNode::Use(SvgUse {
+            id: node.id.clone(),
+            href: href.clone(),
+            x: x.resolve_ctx(ctx(vw)),
+            y: y.resolve_ctx(ctx(vh)),
+            width: width.map(|l| l.resolve_ctx(ctx(vw))),
+            height: height.map(|l| l.resolve_ctx(ctx(vh))),
+            style: node.style.clone(),
+            transform: node.transform,
+            animations: node.animations.clone(),
+            animate_transforms: node.animate_transforms.clone(),
+        }),
+        _ => return None,
+    })
+}
+
+/// Iteratively walks `root_children` in `arena`, producing BOTH `out_legacy` (with `<g>` folded
+/// at `MAX_GROUP_DEPTH`) and `out_scene` (full SVG 2 scene tree), using O(1) call-stack depth.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_render_trees(
+    arena: &XmlArena,
+    root_children: &[usize],
+    root_style: &SvgStyle,
+    rules: &[CssRule],
+    root_basis: (f32, f32),
+    out_legacy: &mut Vec<SvgNode>,
+    out_scene: &mut Vec<SvgSceneNode>,
     notes: &mut SvgCollapse,
-) -> Option<SvgNode> {
-    let tag = walker.open_tag_lc()?;
-    if tag == live_id!(g) {
-        return Some(parse_group(walker, parent_style, depth + 1, notes));
-    }
-    parse_leaf(walker, tag, parent_style)
-}
-
-/// The elements that never contain other nodes, so never recurse.
-fn parse_leaf(walker: &mut HtmlWalker, tag: LiveId, parent_style: &SvgStyle) -> Option<SvgNode> {
-    match tag {
-        t if t == live_id!(path) => Some(parse_path(walker, parent_style)),
-        t if t == live_id!(rect) => Some(parse_rect(walker, parent_style)),
-        t if t == live_id!(circle) => Some(parse_circle(walker, parent_style)),
-        t if t == live_id!(ellipse) => Some(parse_ellipse(walker, parent_style)),
-        t if t == live_id!(line) => Some(parse_line(walker, parent_style)),
-        t if t == live_id!(polyline) => Some(parse_polyline(walker, parent_style)),
-        t if t == live_id!(polygon) => Some(parse_polygon(walker, parent_style)),
-        t if t == live_id!(use) => Some(parse_use(walker, parent_style)),
-        _ => {
-            walker.jump_to_close();
-            walker.walk();
-            None
-        }
-    }
-}
-
-fn parse_common_attrs(walker: &HtmlWalker) -> (Option<String>, Transform2d) {
-    let id = walker.find_attr_lc(live_id!(id)).map(|s| s.to_string());
-    let transform = walker
-        .find_attr_lc(live_id!(transform))
-        .map(|s| parse_transform(s))
-        .unwrap_or_default();
-    (id, transform)
-}
-
-fn parse_child_animations(
-    walker: &mut HtmlWalker,
-    close_tag: LiveId,
-    animations: &mut Vec<SvgAnimate>,
-    animate_transforms: &mut Vec<SvgAnimateTransform>,
 ) {
-    walker.walk();
-    while !walker.done() {
-        if walker.close_tag_lc() == Some(close_tag) {
-            break;
-        }
-        if let Some(tag) = walker.open_tag_lc() {
-            if tag == live_id!(animate) {
-                animations.push(parse_animate_element(walker));
-                walker.walk();
-                continue;
-            }
-            if tag == live_id!(animatetransform) {
-                animate_transforms.push(parse_animate_transform_element(walker));
-                walker.walk();
-                continue;
-            }
-            // Skip unknown child elements
-            walker.jump_to_close();
-        }
-        walker.walk();
-    }
-}
-
-fn parse_group(
-    walker: &mut HtmlWalker,
-    parent_style: &SvgStyle,
-    depth: usize,
-    notes: &mut SvgCollapse,
-) -> SvgNode {
-    notes.deepest = notes.deepest.max(depth);
-    let style = parse_style_from_element(walker, parent_style);
-    let (id, transform) = parse_common_attrs(walker);
-    let mut group = SvgGroup {
-        id,
-        style: style.clone(),
-        transform,
-        children: Vec::new(),
-        animations: Vec::new(),
-        animate_transforms: Vec::new(),
-    };
-
-    walker.walk();
-    while !walker.done() {
-        if walker.close_tag_lc() == Some(live_id!(g)) {
-            walker.walk();
-            return SvgNode::Group(group);
-        }
-        if let Some(tag) = walker.open_tag_lc() {
-            if tag == live_id!(animate) {
-                group.animations.push(parse_animate_element(walker));
-                walker.walk();
-                continue;
-            }
-            if tag == live_id!(animatetransform) {
-                group
-                    .animate_transforms
-                    .push(parse_animate_transform_element(walker));
-                walker.walk();
-                continue;
-            }
-            if depth == MAX_GROUP_DEPTH && tag == live_id!(g) {
-                parse_collapsed(walker, &group.style, &mut group.children, depth + 1, notes);
-                continue;
-            }
-            if let Some(node) = parse_node(walker, &group.style, depth, notes) {
-                group.children.push(node);
-                continue;
-            }
-        }
-        walker.walk();
-    }
-    SvgNode::Group(group)
-}
-
-/// At an open `<g>` past the bound: reads through its matching close, pushing every leaf below it
-/// into `into`, each with the folded groups' transforms composed into its own and the style the
-/// nested tree would have given it. A loop with its own stack; it never recurses. `depth` is the
-/// nesting depth of the first folded group.
-fn parse_collapsed(
-    walker: &mut HtmlWalker,
-    parent_style: &SvgStyle,
-    into: &mut Vec<SvgNode>,
-    depth: usize,
-    notes: &mut SvgCollapse,
-) {
-    // One entry per open folded group: its computed style and its transform composed with the
-    // folded groups around it.
-    let mut open: Vec<(SvgStyle, Transform2d)> = Vec::new();
-    while !walker.done() {
-        if walker.close_tag_lc() == Some(live_id!(g)) {
-            open.pop();
-            walker.walk();
-            if open.is_empty() {
-                return;
-            }
-            continue;
-        }
-        if let Some(tag) = walker.open_tag_lc() {
-            if tag == live_id!(g) {
-                let style = parse_style_from_element(
-                    walker,
-                    open.last().map_or(parent_style, |(style, _)| style),
-                );
-                let (_, own) = parse_common_attrs(walker);
-                let xf = match open.last() {
-                    Some((_, outer)) => own.then(outer),
-                    None => own,
-                };
-                open.push((style, xf));
-                notes.groups += 1;
-                notes.deepest = notes.deepest.max(depth + open.len() - 1);
-                walker.walk();
-                continue;
-            }
-            if tag == live_id!(animate) || tag == live_id!(animatetransform) {
-                notes.animations_dropped += 1;
-                walker.jump_to_close();
-                walker.walk();
-                continue;
-            }
-            let (style, xf) = open.last().unwrap();
-            if let Some(mut node) = parse_leaf(walker, tag, style) {
-                let own = node.transform_mut();
-                *own = own.then(xf);
-                into.push(node);
-            }
-            continue;
-        }
-        walker.walk();
-    }
-}
-
-fn parse_path(walker: &mut HtmlWalker, parent_style: &SvgStyle) -> SvgNode {
-    let style = parse_style_from_element(walker, parent_style);
-    let (id, transform) = parse_common_attrs(walker);
-    let mut path = VectorPath::new();
-    if let Some(d) = walker.find_attr_lc(live_id!(d)) {
-        parse_path_data(d, &mut path);
+    enum ContainerKind {
+        Root,
+        Group {
+            id: Option<String>,
+            transform: Transform2d,
+            transform_ops: Vec<SvgTransformOp>,
+            animations: Vec<SvgAnimate>,
+            animate_transforms: Vec<SvgAnimateTransform>,
+        },
+        NestedSvg {
+            id: Option<String>,
+            x: SvgLen,
+            y: SvgLen,
+            width: Option<SvgLen>,
+            height: Option<SvgLen>,
+            viewbox: Option<ViewBox>,
+            preserve_aspect_ratio: PreserveAspectRatio,
+            overflow_x_visible: bool,
+            overflow_y_visible: bool,
+            transform: Transform2d,
+            transform_ops: Vec<SvgTransformOp>,
+            legacy_xf: Transform2d,
+            animations: Vec<SvgAnimate>,
+            animate_transforms: Vec<SvgAnimateTransform>,
+        },
+        Folded {
+            folded_xf: Transform2d,
+        },
     }
 
-    let mut svg_path = SvgPath {
-        id,
-        style,
-        transform,
-        path,
-        animations: Vec::new(),
-        animate_transforms: Vec::new(),
-    };
+    struct Frame {
+        children_ids: Vec<usize>,
+        cursor: usize,
+        style: SvgStyle,
+        basis: (f32, f32),
+        group_depth: usize,
+        kind: ContainerKind,
+        legacy_out: Vec<SvgNode>,
+        scene_out: Vec<SvgSceneNode>,
+    }
 
-    // Check for child animations
-    parse_child_animations(
-        walker,
-        live_id!(path),
-        &mut svg_path.animations,
-        &mut svg_path.animate_transforms,
-    );
-    walker.walk();
-    SvgNode::Path(svg_path)
-}
+    let mut stack = vec![Frame {
+        children_ids: root_children.to_vec(),
+        cursor: 0,
+        style: root_style.clone(),
+        basis: root_basis,
+        group_depth: 0,
+        kind: ContainerKind::Root,
+        legacy_out: Vec::new(),
+        scene_out: Vec::new(),
+    }];
 
-fn parse_rect(walker: &mut HtmlWalker, parent_style: &SvgStyle) -> SvgNode {
-    let style = parse_style_from_element(walker, parent_style);
-    let (id, transform) = parse_common_attrs(walker);
-    let x = walker
-        .find_attr_lc(live_id!(x))
-        .and_then(parse_length)
-        .unwrap_or(0.0);
-    let y = walker
-        .find_attr_lc(live_id!(y))
-        .and_then(parse_length)
-        .unwrap_or(0.0);
-    let width = walker
-        .find_attr_lc(live_id!(width))
-        .and_then(parse_length)
-        .unwrap_or(0.0);
-    let height = walker
-        .find_attr_lc(live_id!(height))
-        .and_then(parse_length)
-        .unwrap_or(0.0);
-    let rx = walker
-        .find_attr_lc(live_id!(rx))
-        .and_then(parse_length)
-        .unwrap_or(0.0);
-    let ry = walker
-        .find_attr_lc(live_id!(ry))
-        .and_then(parse_length)
-        .unwrap_or(rx);
+    while let Some(top) = stack.last_mut() {
+        if top.cursor < top.children_ids.len() {
+            let cid = top.children_ids[top.cursor];
+            top.cursor += 1;
+            let el = &arena.nodes[cid];
+            let tag = el.tag.as_str();
+            if matches!(
+                tag,
+                "defs" | "lineargradient" | "radialgradient" | "clippath" | "mask" | "pattern"
+                    | "symbol" | "filter" | "style" | "title" | "desc" | "metadata" | "view"
+                    | "animate" | "animatetransform"
+            ) {
+                continue;
+            }
+            let parent_style = top.style.clone();
+            let basis = top.basis;
+            let cur_depth = top.group_depth;
+            let parent_folded_xf = match &top.kind {
+                ContainerKind::Folded { folded_xf } => Some(*folded_xf),
+                _ => None,
+            };
 
-    let mut rect = SvgRect {
-        id,
-        style,
-        transform,
-        x,
-        y,
-        width,
-        height,
-        rx,
-        ry,
-        animations: Vec::new(),
-        animate_transforms: Vec::new(),
-    };
+            let (props, css_tf) = collect_element_props(arena, cid, rules);
+            let is_contents = props.get("display").is_some_and(|v| v.trim().eq_ignore_ascii_case("contents"));
+            let mut style = apply_props_to_style(&parent_style, &props, false);
+            let (mut transform, mut transform_ops) =
+                resolve_transform_from_props(el.attr("transform"), css_tf.as_deref(), basis, style.font_size);
 
-    parse_child_animations(
-        walker,
-        live_id!(rect),
-        &mut rect.animations,
-        &mut rect.animate_transforms,
-    );
-    walker.walk();
-    SvgNode::Rect(rect)
-}
+            if is_contents {
+                if matches!(tag, "g" | "a" | "switch" | "svg" | "use") {
+                    style.opacity = 1.0;
+                    style.clip_path = None;
+                    style.mask = None;
+                    style.filter = None;
+                    style.filter_steps.clear();
+                    style.backdrop_filter_steps.clear();
+                    transform = Transform2d::identity();
+                    transform_ops.clear();
+                } else {
+                    style.display_none = true;
+                }
+            }
+            if style.display_none {
+                continue;
+            }
 
-fn parse_circle(walker: &mut HtmlWalker, parent_style: &SvgStyle) -> SvgNode {
-    let style = parse_style_from_element(walker, parent_style);
-    let (id, transform) = parse_common_attrs(walker);
-    let cx = walker
-        .find_attr_lc(live_id!(cx))
-        .and_then(parse_number)
-        .unwrap_or(0.0);
-    let cy = walker
-        .find_attr_lc(live_id!(cy))
-        .and_then(parse_number)
-        .unwrap_or(0.0);
-    let r = walker
-        .find_attr_lc(live_id!(r))
-        .and_then(parse_number)
-        .unwrap_or(0.0);
+            if matches!(tag, "g" | "a" | "switch") {
+                let next_depth = cur_depth + 1;
+                notes.deepest = notes.deepest.max(next_depth);
+                let (animations, animate_transforms) = collect_child_animations(arena, cid);
+                if next_depth > MAX_GROUP_DEPTH {
+                    notes.groups += 1;
+                    notes.animations_dropped += animations.len() + animate_transforms.len();
+                    let folded_xf = match parent_folded_xf {
+                        Some(outer) => transform.then(&outer),
+                        None => transform,
+                    };
+                    stack.push(Frame {
+                        children_ids: el.children.clone(),
+                        cursor: 0,
+                        style,
+                        basis,
+                        group_depth: next_depth,
+                        kind: ContainerKind::Folded { folded_xf },
+                        legacy_out: Vec::new(),
+                        scene_out: Vec::new(),
+                    });
+                } else {
+                    stack.push(Frame {
+                        children_ids: el.children.clone(),
+                        cursor: 0,
+                        style,
+                        basis,
+                        group_depth: next_depth,
+                        kind: ContainerKind::Group {
+                            id: el.attr("id").map(str::to_owned),
+                            transform,
+                            transform_ops,
+                            animations,
+                            animate_transforms,
+                        },
+                        legacy_out: Vec::new(),
+                        scene_out: Vec::new(),
+                    });
+                }
+                continue;
+            }
 
-    let mut circ = SvgCircle {
-        id,
-        style,
-        transform,
-        cx,
-        cy,
-        r,
-        animations: Vec::new(),
-        animate_transforms: Vec::new(),
-    };
+            if tag == "svg" {
+                let next_depth = cur_depth + 1;
+                let (animations, animate_transforms) = collect_child_animations(arena, cid);
+                if next_depth > MAX_GROUP_DEPTH {
+                    notes.groups += 1;
+                    notes.animations_dropped += animations.len() + animate_transforms.len();
+                    let folded_xf = match parent_folded_xf {
+                        Some(outer) => transform.then(&outer),
+                        None => transform,
+                    };
+                    stack.push(Frame {
+                        children_ids: el.children.clone(),
+                        cursor: 0,
+                        style,
+                        basis,
+                        group_depth: next_depth,
+                        kind: ContainerKind::Folded { folded_xf },
+                        legacy_out: Vec::new(),
+                        scene_out: Vec::new(),
+                    });
+                } else if is_contents {
+                    stack.push(Frame {
+                        children_ids: el.children.clone(),
+                        cursor: 0,
+                        style,
+                        basis,
+                        group_depth: next_depth,
+                        kind: ContainerKind::Group {
+                            id: el.attr("id").map(str::to_owned),
+                            transform,
+                            transform_ops,
+                            animations,
+                            animate_transforms,
+                        },
+                        legacy_out: Vec::new(),
+                        scene_out: Vec::new(),
+                    });
+                } else {
+                    let x = el.attr("x").and_then(parse_len).unwrap_or(SvgLen::Px(0.0));
+                    let y = el.attr("y").and_then(parse_len).unwrap_or(SvgLen::Px(0.0));
+                    let width = el.attr("width").and_then(parse_len);
+                    let height = el.attr("height").and_then(parse_len);
+                    let viewbox = el.attr("viewbox").and_then(parse_viewbox);
+                    let par = el.attr("preserveaspectratio").map(parse_preserve_aspect_ratio).unwrap_or_default();
+                    let (ov_x, ov_y) = parse_overflow_visible(&props);
+                    let rw = width.map_or(basis.0, |l| l.resolve(basis.0));
+                    let rh = height.map_or(basis.1, |l| l.resolve(basis.1));
+                    let child_basis = viewbox.map_or((rw, rh), |vb| (vb.width, vb.height));
+                    let mut legacy_xf = Transform2d::translate(x.resolve(basis.0), y.resolve(basis.1)).then(&transform);
+                    if let Some(ref vb) = viewbox {
+                        legacy_xf = viewbox_matrix(vb, rw, rh, par).then(&legacy_xf);
+                    }
+                    stack.push(Frame {
+                        children_ids: el.children.clone(),
+                        cursor: 0,
+                        style,
+                        basis: child_basis,
+                        group_depth: next_depth,
+                        kind: ContainerKind::NestedSvg {
+                            id: el.attr("id").map(str::to_owned),
+                            x, y, width, height, viewbox,
+                            preserve_aspect_ratio: par,
+                            overflow_x_visible: ov_x,
+                            overflow_y_visible: ov_y,
+                            transform,
+                            transform_ops,
+                            legacy_xf,
+                            animations,
+                            animate_transforms,
+                        },
+                        legacy_out: Vec::new(),
+                        scene_out: Vec::new(),
+                    });
+                }
+                continue;
+            }
 
-    parse_child_animations(
-        walker,
-        live_id!(circle),
-        &mut circ.animations,
-        &mut circ.animate_transforms,
-    );
-    walker.walk();
-    SvgNode::Circle(circ)
-}
-
-fn parse_ellipse(walker: &mut HtmlWalker, parent_style: &SvgStyle) -> SvgNode {
-    let style = parse_style_from_element(walker, parent_style);
-    let (id, transform) = parse_common_attrs(walker);
-    let cx = walker
-        .find_attr_lc(live_id!(cx))
-        .and_then(parse_number)
-        .unwrap_or(0.0);
-    let cy = walker
-        .find_attr_lc(live_id!(cy))
-        .and_then(parse_number)
-        .unwrap_or(0.0);
-    let rx = walker
-        .find_attr_lc(live_id!(rx))
-        .and_then(parse_number)
-        .unwrap_or(0.0);
-    let ry = walker
-        .find_attr_lc(live_id!(ry))
-        .and_then(parse_number)
-        .unwrap_or(0.0);
-
-    let mut ell = SvgEllipse {
-        id,
-        style,
-        transform,
-        cx,
-        cy,
-        rx,
-        ry,
-        animations: Vec::new(),
-        animate_transforms: Vec::new(),
-    };
-
-    parse_child_animations(
-        walker,
-        live_id!(ellipse),
-        &mut ell.animations,
-        &mut ell.animate_transforms,
-    );
-    walker.walk();
-    SvgNode::Ellipse(ell)
-}
-
-fn parse_line(walker: &mut HtmlWalker, parent_style: &SvgStyle) -> SvgNode {
-    let style = parse_style_from_element(walker, parent_style);
-    let (id, transform) = parse_common_attrs(walker);
-    let x1 = walker
-        .find_attr_lc(live_id!(x1))
-        .and_then(parse_number)
-        .unwrap_or(0.0);
-    let y1 = walker
-        .find_attr_lc(live_id!(y1))
-        .and_then(parse_number)
-        .unwrap_or(0.0);
-    let x2 = walker
-        .find_attr_lc(live_id!(x2))
-        .and_then(parse_number)
-        .unwrap_or(0.0);
-    let y2 = walker
-        .find_attr_lc(live_id!(y2))
-        .and_then(parse_number)
-        .unwrap_or(0.0);
-
-    let mut line = SvgLine {
-        id,
-        style,
-        transform,
-        x1,
-        y1,
-        x2,
-        y2,
-        animations: Vec::new(),
-        animate_transforms: Vec::new(),
-    };
-
-    parse_child_animations(
-        walker,
-        live_id!(line),
-        &mut line.animations,
-        &mut line.animate_transforms,
-    );
-    walker.walk();
-    SvgNode::Line(line)
-}
-
-fn parse_polyline(walker: &mut HtmlWalker, parent_style: &SvgStyle) -> SvgNode {
-    let style = parse_style_from_element(walker, parent_style);
-    let (id, transform) = parse_common_attrs(walker);
-    let points = walker
-        .find_attr_lc(live_id!(points))
-        .map(|s| parse_points(s))
-        .unwrap_or_default();
-
-    let mut poly = SvgPolyline {
-        id,
-        style,
-        transform,
-        points,
-        animations: Vec::new(),
-        animate_transforms: Vec::new(),
-    };
-
-    parse_child_animations(
-        walker,
-        live_id!(polyline),
-        &mut poly.animations,
-        &mut poly.animate_transforms,
-    );
-    walker.walk();
-    SvgNode::Polyline(poly)
-}
-
-fn parse_polygon(walker: &mut HtmlWalker, parent_style: &SvgStyle) -> SvgNode {
-    let style = parse_style_from_element(walker, parent_style);
-    let (id, transform) = parse_common_attrs(walker);
-    let points = walker
-        .find_attr_lc(live_id!(points))
-        .map(|s| parse_points(s))
-        .unwrap_or_default();
-
-    let mut poly = SvgPolygon {
-        id,
-        style,
-        transform,
-        points,
-        animations: Vec::new(),
-        animate_transforms: Vec::new(),
-    };
-
-    parse_child_animations(
-        walker,
-        live_id!(polygon),
-        &mut poly.animations,
-        &mut poly.animate_transforms,
-    );
-    walker.walk();
-    SvgNode::Polygon(poly)
-}
-
-fn parse_use(walker: &mut HtmlWalker, parent_style: &SvgStyle) -> SvgNode {
-    let style = parse_style_from_element(walker, parent_style);
-    let (id, transform) = parse_common_attrs(walker);
-    let x = walker
-        .find_attr_lc(live_id!(x))
-        .and_then(parse_number)
-        .unwrap_or(0.0);
-    let y = walker
-        .find_attr_lc(live_id!(y))
-        .and_then(parse_number)
-        .unwrap_or(0.0);
-    let width = walker.find_attr_lc(live_id!(width)).and_then(parse_length);
-    let height = walker.find_attr_lc(live_id!(height)).and_then(parse_length);
-
-    // SVG <use> href can be href="..." or xlink:href="..."
-    let href = walker
-        .find_attr_lc(live_id!(href))
-        .or_else(|| walker.find_attr_lc(live_id!(xlink:href)))
-        .unwrap_or("")
-        .trim_start_matches('#')
-        .to_string();
-
-    let mut svg_use = SvgUse {
-        id,
-        href,
-        x,
-        y,
-        width,
-        height,
-        style,
-        transform,
-        animations: Vec::new(),
-        animate_transforms: Vec::new(),
-    };
-
-    parse_child_animations(
-        walker,
-        live_id!(use),
-        &mut svg_use.animations,
-        &mut svg_use.animate_transforms,
-    );
-    walker.walk();
-    SvgNode::Use(svg_use)
+            let unres = build_unresolved_subtree(arena, cid, rules, 4);
+            if let Some(mut scene_node) = resolve_unresolved_to_scene(&unres, &parent_style, basis, 4) {
+                if let Some(folded) = parent_folded_xf {
+                    scene_node.transform = scene_node.transform.then(&folded);
+                }
+                if let Some(legacy_node) = scene_leaf_to_legacy(&scene_node, basis) {
+                    top.legacy_out.push(legacy_node);
+                }
+                top.scene_out.push(scene_node);
+            }
+        } else if let Some(done) = stack.pop() {
+            match done.kind {
+                ContainerKind::Root => {
+                    *out_legacy = done.legacy_out;
+                    *out_scene = done.scene_out;
+                    return;
+                }
+                ContainerKind::Folded { .. } => {
+                    if let Some(parent) = stack.last_mut() {
+                        parent.legacy_out.extend(done.legacy_out);
+                        parent.scene_out.extend(done.scene_out);
+                    }
+                }
+                ContainerKind::Group { id, transform, transform_ops, animations, animate_transforms } => {
+                    if let Some(parent) = stack.last_mut() {
+                        parent.legacy_out.push(SvgNode::Group(SvgGroup {
+                            id: id.clone(),
+                            style: done.style.clone(),
+                            transform,
+                            children: done.legacy_out,
+                            animations: animations.clone(),
+                            animate_transforms: animate_transforms.clone(),
+                        }));
+                        parent.scene_out.push(SvgSceneNode {
+                            id,
+                            style: done.style,
+                            transform,
+                            transform_ops,
+                            kind: SvgSceneKind::Group(done.scene_out),
+                            animations,
+                            animate_transforms,
+                            prepared_path_anims: Vec::new(),
+                        });
+                    }
+                }
+                ContainerKind::NestedSvg {
+                    id, x, y, width, height, viewbox, preserve_aspect_ratio,
+                    overflow_x_visible, overflow_y_visible, transform, transform_ops,
+                    legacy_xf, animations, animate_transforms,
+                } => {
+                    if let Some(parent) = stack.last_mut() {
+                        parent.legacy_out.push(SvgNode::Group(SvgGroup {
+                            id: id.clone(),
+                            style: done.style.clone(),
+                            transform: legacy_xf,
+                            children: done.legacy_out,
+                            animations: animations.clone(),
+                            animate_transforms: animate_transforms.clone(),
+                        }));
+                        parent.scene_out.push(SvgSceneNode {
+                            id,
+                            style: done.style,
+                            transform,
+                            transform_ops,
+                            kind: SvgSceneKind::NestedSvg {
+                                x, y, width, height, viewbox, preserve_aspect_ratio,
+                                overflow_x_visible, overflow_y_visible,
+                                children: done.scene_out,
+                            },
+                            animations,
+                            animate_transforms,
+                            prepared_path_anims: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -782,7 +646,6 @@ mod tests {
         format!("<svg>{}{}{}</svg>", open.repeat(depth), leaf, "</g>".repeat(depth))
     }
 
-    /// The deepest group nesting on any path from the root, walked with an explicit stack.
     fn group_depth(doc: &SvgDocument) -> usize {
         let mut deepest = 0;
         let mut stack: Vec<(&SvgNode, usize)> = doc.root.iter().map(|n| (n, 0)).collect();
@@ -795,8 +658,6 @@ mod tests {
         deepest
     }
 
-    /// Every rect with its fill and its origin, composing transforms as `render_group` does
-    /// (the child's own transform first, then the group's), in document order.
     fn rects(doc: &SvgDocument) -> Vec<(Option<SvgPaint>, (f32, f32))> {
         let mut out = Vec::new();
         let mut stack: Vec<(&SvgNode, Transform2d)> =
@@ -805,7 +666,7 @@ mod tests {
             match node {
                 SvgNode::Group(g) => {
                     let xf = g.transform.then(&parent);
-                    stack.extend(g.children.iter().rev().map(|n| (n, xf.clone())));
+                    stack.extend(g.children.iter().rev().map(|n| (n, xf)));
                 }
                 SvgNode::Rect(r) => {
                     let xf = r.transform.then(&parent);
@@ -836,7 +697,6 @@ mod tests {
         assert_eq!(rects(&doc)[0].1, (128.0, 0.0), "128 levels are not folded");
         assert_eq!(doc.collapse, None, "nothing folded at the bound");
 
-        // A folded group's style reaches its leaves; leaves keep document order.
         let svg = format!(
             "<svg>{}<g fill=\"red\"><rect x=\"1\" width=\"1\" height=\"1\"/></g><g transform=\"translate(0,5)\"><rect x=\"2\" width=\"1\" height=\"1\"/></g>{}</svg>",
             "<g>".repeat(128),
@@ -848,7 +708,6 @@ mod tests {
         assert!(matches!(found[0].0, Some(SvgPaint::Color(r, _, _, _)) if r == 1.0), "folded fill is inherited: {:?}", found[0].0);
         assert_eq!((found[0].1, found[1].1), ((1.0, 0.0), (2.0, 5.0)), "document order and transforms");
 
-        // An animation on a folded group is dropped and counted; the leaf stays put.
         let svg = format!(
             "<svg>{}<g transform=\"translate(3,0)\"><animateTransform attributeName=\"transform\" type=\"rotate\" from=\"0\" to=\"90\" dur=\"1s\"/>{}</g>{}</svg>",
             "<g>".repeat(128),
@@ -860,7 +719,6 @@ mod tests {
         assert_eq!(rects(&doc)[0].1, (3.0, 0.0), "the leaf is at the static position");
         assert!(!doc.has_animations(), "the dropped animation is gone");
 
-        // The stack: a 4000-level input parses, is walked by the readers and dropped on 1 MiB.
         std::thread::Builder::new()
             .stack_size(1 << 20)
             .spawn(|| {

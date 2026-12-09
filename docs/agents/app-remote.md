@@ -413,3 +413,13 @@ before using it for a task.
 
 For design feedback, styling and structural source edits (`design <op>`),
 see [Tweaker](tweaker.md).
+
+## Ownership, focus, CEF profiles, and cleanup
+
+- **Owned instances only:** Launch any app you intend to inspect or drive with `--remote`. Do not drive or stop unrelated user instances. When replacing an app in the active development workflow, close the old process gracefully, verify it exits, and launch the replacement with the same workspace and state.
+- **Keep windows unfocused:** Remote windows stay visible but unfocused; do not activate them or set `MAKEPAD_FOCUS=1` unless the user explicitly asks to bring one forward.
+- **Subagents stay hidden:** Subagent verification runs use `MAKEPAD_HIDE_WINDOWS=1 <bin> --remote`; only the main session opens a visible inspection window.
+- **Standing user-interaction authorization:** User interaction with an app in the active development workflow does not suspend agent testing or require a handoff. Read `activity`, pass `if_user_seq`, and on `user_intervened` inspect `applied` and current state, refresh the counter, and continue without replaying an already-applied toggle/edit blindly.
+- **CEF profiles and state:** CEF apps store browser state at `$HOME/.makepad-cef/<executable name>` unless `MAKEPAD_CEF_PROFILE_DIR` is set (so renamed/hash-pinned binaries start empty). When replacing a user's CEF app, pass `MAKEPAD_CEF_PROFILE_DIR` pointing to the profile the user's instance used; hidden native tests must set their own distinct test profile. Never run two instances on the user's profile at once, and preserve `MAKEPAD_HOME` and asset roots.
+- **No OS screenshots:** Capture only the app's own drawable via `grab`, `gq`, `tweak grab`, or an app capture hook. OS/window/display screenshots are forbidden (ask the user if native chrome matters).
+- **Graceful shutdown:** Finish test sessions with `gq` (or `close` / `quit` if grabbing is unavailable). Confirm the process exits; fall back to killing only its exact recorded PID. No launched process may outlive the task unless the user explicitly asked to keep it open.

@@ -1,0 +1,14 @@
+# MakepadOS source-driver manifest for Intel PCIe Ethernet NICs:
+# - igc 2.5GbE: I225 / I226
+# - e1000e 1GbE: 82574L (discrete / QEMU -device e1000e) + 82577/82579/I217/I218/I219 PCH
+[driver]
+name = "intel_nic"
+version = "0.1.0"
+root = "src/lib.rs"
+probe = "intel_nic_probe"
+remove = "intel_nic_remove"
+stage = "boot"
+allow_unsafe = false
+pci_class = "02:00"
+caps = ["pci", "mmio", "dma", "irq", "network"]
+pci = ["8086:15f2", "8086:15f3", "8086:0d9f", "8086:3100", "8086:3101", "8086:5502", "8086:5503", "8086:125b", "8086:125c", "8086:125d", "8086:10d3", "8086:10ea", "8086:10ef", "8086:1502", "8086:1503", "8086:153a", "8086:153b", "8086:155a", "8086:1559", "8086:15a0", "8086:15a1", "8086:15a2", "8086:15a3", "8086:156f", "8086:1570", "8086:15b7", "8086:15b8", "8086:15d7", "8086:15d8", "8086:15e3", "8086:0d4c", "8086:0d4d", "8086:0d4e", "8086:0d4f", "8086:15fb", "8086:15fc", "8086:1a1c", "8086:1a1d", "8086:1a1e", "8086:1a1f", "8086:550a", "8086:550b"]

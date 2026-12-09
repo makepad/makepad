@@ -8,12 +8,17 @@ use crate::vm::{JsContext, NativeCallback, Vm};
 
 mod array;
 mod array_buffer;
+pub(crate) mod array_fast;
 mod array_iter;
 pub(crate) mod async_driver;
+pub(crate) mod atomics;
 pub(crate) mod disposable;
 pub(crate) mod resizable;
+pub(crate) mod shadow_realm;
+pub(crate) mod shared_buffer;
 mod immutable;
 mod json_raw;
+mod json_stringify;
 mod math_sum;
 mod base64;
 mod bigint;
@@ -21,7 +26,7 @@ mod collections;
 mod date;
 pub(crate) mod typed_array;
 mod error;
-mod function;
+pub(crate) mod function;
 pub(crate) mod generator;
 pub(crate) mod intl;
 mod global;
@@ -29,7 +34,7 @@ pub(crate) mod iterator;
 pub(crate) mod iterator_helpers;
 mod iterator_more;
 mod iterator_zip;
-mod json;
+pub(crate) mod json;
 mod math;
 mod set_methods;
 pub(crate) mod promise;
@@ -41,6 +46,7 @@ mod regexp_legacy;
 pub(crate) mod proxy;
 mod string;
 mod symbol;
+pub(crate) mod temporal;
 pub(crate) mod weak_ref;
 
 pub(crate) fn install(vm: &mut Vm) {
@@ -63,13 +69,17 @@ pub(crate) fn install(vm: &mut Vm) {
     iterator::install(vm);
     generator::install(vm);
     array_buffer::install(vm);
+    shared_buffer::install(vm);
     typed_array::install(vm);
+    atomics::install(vm);
     base64::install(vm);
     collections::install(vm);
     weak_ref::install(vm);
     async_driver::install(vm);
     disposable::install(vm);
     intl::install(vm);
+    temporal::install(vm);
+    shadow_realm::install(vm);
 }
 
 /// One row of a method table: name, `length`, implementation.

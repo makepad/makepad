@@ -217,7 +217,7 @@ impl Metal {
             let has: bool = unsafe { msg_send![dev.device, supportsTextureSampleCount: n as u64] };
             if has { m | n } else { m }
         });
-        let mut formats = (1u64 << format::COUNT) - 1;
+        let mut formats = ((1u64 << format::COUNT) - 1) | (1u64 << format::RGBA8_SRGB);
         if !texture_compression.0 {
             formats &= !(1 << format::BC7 | 1 << format::BC5);
         }
@@ -667,7 +667,7 @@ impl Backend for Metal {
         // an app session's compiled pipelines wait for the next session (a restart in place makes
         // the same ones again); what the session before left and this one did not take goes
         let pipes = self.pipe.take_session(sid);
-        if sid != HOST {
+        if sid != HOST && !world.session(sid).is_some_and(|s| s.auxiliary) {
             self.kept = pipes.iter().filter_map(|(_, p)| p.state.compiled(&p.desc)).collect();
             self.kept_ns = crate::clock_ns();
         }
@@ -862,6 +862,115 @@ impl Gpu for Metal {
         }
     }
 
+    fn buffer_copy(&mut self, s: &mut Session, src: Id, dst: Id, src_off: u64, dst_off: u64, len: u64) {
+        let sid = s.id;
+        let (cb, seq) = self.ensure_batch();
+        encode_uploads(cb, &mut self.uploads);
+        let src_obj = self.buf.get_mut(sid, src.index).filter(|b| b.gen == src.gen).map(|b| {
+            b.last_bound = seq;
+            b.buffer.as_id()
+        });
+        let dst_obj = self.buf.get_mut(sid, dst.index).filter(|b| b.gen == dst.gen).map(|b| {
+            b.last_bound = seq;
+            b.buffer.as_id()
+        });
+        let (Some(src_obj), Some(dst_obj)) = (src_obj, dst_obj) else { return };
+        unsafe {
+            let blit: ObjcId = msg_send![cb, blitCommandEncoder];
+            if blit != nil {
+                let _: () = msg_send![
+                    blit,
+                    copyFromBuffer: src_obj
+                    sourceOffset: src_off
+                    toBuffer: dst_obj
+                    destinationOffset: dst_off
+                    size: len
+                ];
+                let _: () = msg_send![blit, endEncoding];
+            }
+        }
+    }
+
+    fn buffer_clear(&mut self, s: &mut Session, id: Id, off: u64, len: u64) {
+        let sid = s.id;
+        let (cb, seq) = self.ensure_batch();
+        encode_uploads(cb, &mut self.uploads);
+        let Some(dst_obj) = self.buf.get_mut(sid, id.index).filter(|b| b.gen == id.gen).map(|b| {
+            b.last_bound = seq;
+            b.buffer.as_id()
+        }) else { return };
+        unsafe {
+            let blit: ObjcId = msg_send![cb, blitCommandEncoder];
+            if blit != nil {
+                let _: () = msg_send![blit, fillBuffer: dst_obj range: NSRange { location: off, length: len } value: 0u8];
+                let _: () = msg_send![blit, endEncoding];
+            }
+        }
+    }
+
+    fn texture_copy(&mut self, s: &mut Session, src: Id, dst: Id, p: &TextureCopyParams) {
+        let (cb, seq) = self.ensure_batch();
+        encode_uploads(cb, &mut self.uploads);
+        let Some(src_obj) = frame::texture_obj(&mut self.tex, self.dev.device, s, src, seq) else { return };
+        let Some(dst_obj) = frame::texture_obj(&mut self.tex, self.dev.device, s, dst, seq) else { return };
+        let src_is_vol = s.textures.get(s.id, src).is_ok_and(|t| t.val.is_volume());
+        let dst_is_vol = s.textures.get(s.id, dst).is_ok_and(|t| t.val.is_volume());
+        unsafe {
+            let blit: ObjcId = msg_send![cb, blitCommandEncoder];
+            if blit != nil {
+                if src_is_vol || dst_is_vol {
+                    let src_origin = MTLOrigin { x: p.src_origin[0] as u64, y: p.src_origin[1] as u64, z: p.src_origin[2] as u64 };
+                    let dst_origin = MTLOrigin { x: p.dst_origin[0] as u64, y: p.dst_origin[1] as u64, z: p.dst_origin[2] as u64 };
+                    let size = MTLSize { width: p.extent[0] as u64, height: p.extent[1] as u64, depth: p.extent[2] as u64 };
+                    let _: () = msg_send![
+                        blit,
+                        copyFromTexture: src_obj
+                        sourceSlice: p.src_layer as u64
+                        sourceLevel: p.src_mip as u64
+                        sourceOrigin: src_origin
+                        sourceSize: size
+                        toTexture: dst_obj
+                        destinationSlice: p.dst_layer as u64
+                        destinationLevel: p.dst_mip as u64
+                        destinationOrigin: dst_origin
+                    ];
+                } else {
+                    let src_origin = MTLOrigin { x: p.src_origin[0] as u64, y: p.src_origin[1] as u64, z: 0 };
+                    let dst_origin = MTLOrigin { x: p.dst_origin[0] as u64, y: p.dst_origin[1] as u64, z: 0 };
+                    let size = MTLSize { width: p.extent[0] as u64, height: p.extent[1] as u64, depth: 1 };
+                    for slice_i in 0..p.extent[2] {
+                        let _: () = msg_send![
+                            blit,
+                            copyFromTexture: src_obj
+                            sourceSlice: (p.src_layer + p.src_origin[2] + slice_i) as u64
+                            sourceLevel: p.src_mip as u64
+                            sourceOrigin: src_origin
+                            sourceSize: size
+                            toTexture: dst_obj
+                            destinationSlice: (p.dst_layer + p.dst_origin[2] + slice_i) as u64
+                            destinationLevel: p.dst_mip as u64
+                            destinationOrigin: dst_origin
+                        ];
+                    }
+                }
+                let _: () = msg_send![blit, endEncoding];
+            }
+        }
+    }
+
+    fn texture_generate_mips(&mut self, s: &mut Session, id: Id) {
+        let (cb, seq) = self.ensure_batch();
+        encode_uploads(cb, &mut self.uploads);
+        let Some(obj) = frame::texture_obj(&mut self.tex, self.dev.device, s, id, seq) else { return };
+        unsafe {
+            let blit: ObjcId = msg_send![cb, blitCommandEncoder];
+            if blit != nil {
+                let _: () = msg_send![blit, generateMipmapsForTexture: obj];
+                let _: () = msg_send![blit, endEncoding];
+            }
+        }
+    }
+
     fn pipeline_create(&mut self, s: &mut Session, id: Id, dialect: u32, blob: &PipelineBlob, _attr: Attr) -> PipeStatus {
         if dialect != self::dialect::MSL {
             return PipeStatus::Failed(format!("the Metal backend takes MSL, not dialect {dialect}"));
@@ -869,13 +978,13 @@ impl Gpu for Metal {
         if blob.desc.compute.len != 0 { return self.create_compute(s, id, blob); }
         let Ok(source) = std::str::from_utf8(blob.code) else { return PipeStatus::Failed("the pipeline source is not utf8".into()) };
         // the same pipeline of the session before (a restart in place): its states, no compile
-        let taken = self.kept.iter().position(|c| c.is(source, &blob.desc)).map(|i| self.kept.swap_remove(i));
+        let taken = self.kept.iter().position(|c| c.is(source, &blob.desc, blob.render_state)).map(|i| self.kept.swap_remove(i));
         let ready = taken.is_some();
         if ready {
             self.kept_ns = crate::clock_ns();
             s.stats.pipelines_taken += 1;
         }
-        let state = pipeline::create(&self.dev, s.id, id, s.font_frames.clone(), source, &blob.desc, s.string(blob.desc.name).unwrap_or("unnamed"), taken);
+        let state = pipeline::create(&self.dev, s.id, id, s.font_frames.clone(), source, &blob.desc, blob.render_state, s.string(blob.desc.name).unwrap_or("unnamed"), taken);
         let stats = crate::gpu_prof::source_stats(source).into();
         let prof_source = crate::gpu_prof::keep_sources().then(|| state.source.clone());
         self.pipe.insert(s.id, id.index, pipeline::Pipe { gen: id.gen, state, desc: blob.desc, storage: crate::compute::records(blob.raw, blob.desc.storage_buffers).unwrap_or_default(), bindings: blob.bindings.as_slice().into(), announced: ready, stats, source: prof_source });
@@ -887,7 +996,7 @@ impl Gpu for Metal {
     fn pipeline_wanted_in(&mut self, s: &mut Session, id: Id, layout: u32, desc: &PipelineLayout) -> bool {
         let Some(pipe) = self.pipe.get(s.id, id.index).filter(|p| p.gen == id.gen) else { return false };
         let count = desc.colors.iter().position(|f| *f == PipelineLayout::ABSENT).unwrap_or(desc.colors.len());
-        let mut formats = [MTLPixelFormat::BGRA8Unorm; 4];
+        let mut formats = [MtlFmt::BGRA8_UNORM; 4];
         for (slot, &format) in formats.iter_mut().zip(&desc.colors[..count]) {
             let texture = if format == format::WINDOW_TARGET { frame::embedded_target(s, desc.window).unwrap_or(Id::NONE) } else { Id::NONE };
             *slot = frame::attachment_format(s, texture, format);
@@ -897,11 +1006,11 @@ impl Gpu for Metal {
             _ => 1,
         };
         let depth = if desc.depth == PipelineLayout::ABSENT {
-            MTLPixelFormat::Invalid
+            MtlFmt::INVALID
         } else if format::is_depth(desc.depth) {
-            mtl_format(desc.depth).unwrap_or(MTLPixelFormat::Depth32Float)
+            mtl_format(desc.depth).unwrap_or(MtlFmt::DEPTH32_FLOAT)
         } else {
-            MTLPixelFormat::Depth32Float
+            MtlFmt::DEPTH32_FLOAT
         };
         pipe.state.want_layout(&self.dev, layout, &formats[..count], depth, samples);
         true

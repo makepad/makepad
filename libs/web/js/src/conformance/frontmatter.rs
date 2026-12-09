@@ -5,27 +5,13 @@ use super::{Test262Case, Test262Flag, Test262Metadata, Test262Negative};
 use crate::EvalPhase;
 use std::path::{Path, PathBuf};
 
-/// Features outside ECMA-262 proper (Intl, host agents, Stage 3 proposals)
-/// that a run skips unless asked to include every feature. A feature
-/// matches an entry equal to it or starting with it and a non-alphanumeric
-/// character (`Intl` covers `Intl.Locale` and `Intl-enumeration`).
-pub const UNSUPPORTED_NON_CORE_FEATURES: &[&str] = &[
-    "Intl",
-    "Temporal",
-    "ShadowRealm",
-    "Atomics",
-    "SharedArrayBuffer",
-    "decorators",
-    "source-phase-imports",
-    "import-defer",
-    "json-modules",
-    "tail-call-optimization",
-    "IsHTMLDDA",
-    "cross-realm",
-];
+/// Features outside ECMA-262 proper that a run skips unless asked to include
+/// every feature. Full pure-Rust ECMA-402 `Intl` is implemented in Wave 7,
+/// so `"Intl"` is enabled by default.
+pub const UNSUPPORTED_NON_CORE_FEATURES: &[&str] = &[];
 
-/// Directories of a checkout that are not ECMA-262 conformance tests.
-const NON_CORE_DIRS: &[&str] = &["intl402/", "staging/"];
+/// Directories of a checkout that are not ratified ECMA-262 / ECMA-402 conformance tests.
+const NON_CORE_DIRS: &[&str] = &["staging/"];
 
 /// The first unsupported feature `features` names, if any.
 pub fn unsupported_feature(features: &[String]) -> Option<&str> {
@@ -114,7 +100,8 @@ pub fn parse_frontmatter(source: &str) -> Test262Metadata {
     let mut block_scalar = false;
     let (mut es5id, mut es6id) = (None, None);
     let (mut neg_phase, mut neg_type) = (None, None);
-    for line in body[..end].lines() {
+    let normalized = body[..end].replace("\r\n", "\n").replace('\r', "\n");
+    for line in normalized.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             if block_scalar && key == Key::Description && !meta.description.is_empty() {
@@ -238,8 +225,6 @@ pub fn discover_test262_dir(root: &Path, subdir: Option<&str>, skip_unsupported_
                 skip_reason = Some(format!("non-core folder {dir}"));
             } else if let Some(f) = unsupported_feature(&meta.features) {
                 skip_reason = Some(format!("unsupported feature {f}"));
-            } else if meta.has_flag(Test262Flag::CanBlockIsTrue) {
-                skip_reason = Some("needs an agent that can block".to_string());
             }
         }
         cases.push(Test262Case { category: category_for_path(&id), id, source, meta, disk_path: Some(path), skip_reason });

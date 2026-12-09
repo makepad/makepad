@@ -1,0 +1,250 @@
+#![forbid(unsafe_code)]
+//! Keys for [`PageSession`]: `keydown` / `keypress` / `keyup` with their legacy codes, the
+//! text a key types, caret and edit keys in text controls, range and select steps, and the
+//! keyboard scrolling of the viewport.
+
+use super::*;
+
+/// The legacy `keyCode` / `which` of a key, as pages still test (`e.keyCode === 13`).
+pub(super) fn legacy_key_code(key: &str) -> f64 {
+    let code = match key {
+        "Enter" => 13, "Escape" => 27, "Backspace" => 8, "Tab" => 9, " " => 32, "ArrowLeft" => 37, "ArrowUp" => 38,
+        "ArrowRight" => 39, "ArrowDown" => 40, "Delete" => 46, "Shift" => 16, "Control" => 17, "Alt" => 18,
+        "Meta" => 91, "PageUp" => 33, "PageDown" => 34, "End" => 35, "Home" => 36,
+        k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => k.as_bytes()[0].to_ascii_uppercase(),
+        _ => 0,
+    };
+    f64::from(code)
+}
+
+impl PageSession {
+    /// A key press or release, or the text it typed.
+    pub(super) fn key_input(&mut self, input: &WebInputEvent, events: &mut Events) {
+        let document = self.document;
+        match *input {
+            WebInputEvent::KeyDown {ref key,ref code,shift,ctrl,alt,meta} |
+            WebInputEvent::KeyUp {ref key,ref code,shift,ctrl,alt,meta} => {
+                let down = matches!(input,WebInputEvent::KeyDown{..});
+                let key_doc = self.host.input.key_doc.filter(|&d| self.host.is_active_doc(d));
+                let target = self.host.input.focus.or(key_doc).unwrap_or(self.host.page.doc);
+                let kc = legacy_key_code(key);
+                let flags = [("shiftKey",shift),("ctrlKey",ctrl),("altKey",alt),("metaKey",meta)];
+                let init = EventInit { strings:&[("key",key),("code",code)], numbers:&[("keyCode",kc),("which",kc)],
+                    flags:&flags,..Default::default() };
+                if down { self.host.input.suppress_text = false; self.host.input.suppress_newline = false; }
+                let mut allowed = self.fire_node(target,if down {"keydown"} else {"keyup"},"KeyboardEvent",true,true,init,events);
+                // The legacy `keypress` of a key that makes a character (UI Events §A.1.2).
+                let printable = key == "Enter" || key.chars().count() == 1;
+                if self.document == document && down && allowed && printable && !ctrl && !meta {
+                    let char_code = if key == "Enter" { 13.0 } else { f64::from(key.chars().next().map_or(0, u32::from)) };
+                    let target = self.host.input.focus.or(key_doc).unwrap_or(self.host.page.doc);
+                    let init = EventInit { strings:&[("key",key),("code",code)],
+                        numbers:&[("charCode",char_code),("keyCode",char_code),("which",char_code)], flags:&flags,..Default::default() };
+                    allowed = self.fire_node(target,"keypress","KeyboardEvent",true,true,init,events);
+                }
+                if down && !allowed && printable { self.host.input.suppress_text = true; }
+                if self.document == document && down && allowed {
+                    let field = self.host.input.focus.filter(|&n| self.host.page.dom.element_data(n).is_some_and(is_text_control));
+                    if let Some(node) = field.filter(|_| (ctrl || meta) && !alt && key.eq_ignore_ascii_case("a")) {
+                        let value = control_value(&self.host.page.dom, node);
+                        select_text(&mut self.host, node, &value, 0, value.encode_utf16().count());
+                        if self.patch_form(node) { self.host.dirty.paint = true; } else { self.host.dirty.layout = true; }
+                        self.fire_node(node, "select", "Event", true, false, Default::default(), events);
+                    } else if !self.edit_key_down(key,shift,ctrl,alt,meta,events) && !ctrl && !meta {
+                        self.key(key,shift,events);
+                    }
+                }
+            }
+            WebInputEvent::TextInput {ref text} => {
+                let paired_return = std::mem::take(&mut self.host.input.suppress_newline) && matches!(text.as_str(), "\r" | "\n" | "\r\n");
+                if !std::mem::take(&mut self.host.input.suppress_text) && !paired_return && !self.edit_text(text,events) { self.type_text(text,events) }
+            }
+            _ => {}
+        }
+    }
+
+    /// Moves a select's choice by `step` options, round the end when `wrap`.
+    pub(super) fn step_select(&mut self, node: NodeId, step: isize, wrap: bool) {
+        let options = options(&self.host.page.dom, node);
+        let Some(current) = selected_option(&self.host.page.dom, node, &options) else { return };
+        let count = options.len() as isize;
+        let mut next = current as isize + step;
+        next = if wrap { next.rem_euclid(count) } else { next.clamp(0, count - 1) };
+        let value = options[next as usize].value.clone();
+        if let Some(form) = self.host.page.dom.form_state_mut(node) {
+            form.value = Some(value);
+            self.host.dirty.style = true;
+        }
+    }
+
+    fn key(&mut self, key: &str, shift: bool, events: &mut Events) {
+        if key == "Tab" { return self.tab_focus(shift, events); }
+        if self.host.input.carousel.focused_pseudo.is_some() && self.carousel_key(key) { return; }
+        if let Some(focus) = self.host.input.focus {
+            let Some(data) = self.host.page.dom.element_data(focus) else { return };
+            if is_range(data) {
+                if is_disabled(&self.host.page.dom,focus) { return; }
+                let r = range_params(data);
+                let old = r.value(data);
+                let line = if r.step > 0. { r.step } else { (r.max*0.01-r.min*0.01).abs() };
+                let page = (r.max*0.1-r.min*0.1).max(line);
+                let next = match key {
+                    "ArrowUp"|"ArrowRight" => old+line, "ArrowDown"|"ArrowLeft" => old-line,
+                    "PageUp" => old+page, "PageDown" => old-page, "Home" => r.min, "End" => r.max, _ => return,
+                };
+                let v = r.snap(next);
+                if v != old { self.set_value(focus,v.to_string()); self.control_changed(focus,events); }
+                return;
+            }
+            if is_text_control(data) {
+                let multiline = data.is_html("textarea");
+                return self.edit_key(focus, key, multiline, shift, events);
+            }
+            if data.is_html("select") && matches!(key, "ArrowUp" | "ArrowDown") {
+                self.step_select(focus, if key == "ArrowUp" { -1 } else { 1 }, false);
+                return self.control_changed(focus,events);
+            }
+            if matches!(key, "Enter" | " ") {
+                return self.activate(focus, events);
+            }
+        }
+        let page = self.host.paint_tree.viewport.height * PAGE_STEP;
+        let at = self.host.paint_tree.viewport_scroll;
+        let to = match key {
+            "ArrowUp" => Point::new(at.x, at.y - LINE_STEP),
+            "ArrowDown" => Point::new(at.x, at.y + LINE_STEP),
+            "ArrowLeft" => Point::new(at.x - LINE_STEP, at.y),
+            "ArrowRight" => Point::new(at.x + LINE_STEP, at.y),
+            "PageUp" => Point::new(at.x, at.y - page),
+            "PageDown" => Point::new(at.x, at.y + page),
+            " " => Point::new(at.x, if shift { at.y - page } else { at.y + page }),
+            "Home" => Point::new(at.x, 0.0),
+            "End" => Point::new(at.x, self.host.paint_tree.content_size.height),
+            _ => return,
+        };
+        self.scroll_viewport(to);
+    }
+
+    /// The text of the focused field, when it takes edits.
+    fn editable(&self, node: NodeId) -> Option<String> {
+        let data = self.host.page.dom.element_data(node)?;
+        if !is_text_control(data) || data.attr("readonly").is_some() || is_disabled(&self.host.page.dom, node) {
+            return None;
+        }
+        Some(control_value(&self.host.page.dom, node))
+    }
+
+    pub(crate) fn set_value(&mut self, node: NodeId, value: String) {
+        let synced = self.host.page.generation == Some(self.host.page.dom.generation());
+        if let Some(form) = self.host.page.dom.form_state_mut(node) {
+            form.value = Some(value);
+            if synced { self.host.sync_dom_generation(); }
+            if self.patch_form(node) { self.host.dirty.paint = true; }
+            else if self.host.page.dom.element_data(node).is_some_and(|e| e.is_html("textarea")) && !self.host.dirty.style {
+                if !self.host.dirty.local_layout_roots.contains(&node) {
+                    self.host.dirty.local_layout_roots.push(node);
+                }
+            } else { self.host.dirty.layout = true; }
+        }
+    }
+
+    fn edit_key(&mut self, node: NodeId, key: &str, multiline: bool, shift: bool, events: &mut Events) {
+        let value = control_value(&self.host.page.dom, node);
+        let (anchor, focus) = text_selection(&self.host, node, &value);
+        let at = byte_at16(&value, focus);
+        let prev = focus - value[..at].chars().next_back().map_or(0, char::len_utf16);
+        let next = focus + value[at..].chars().next().map_or(0, char::len_utf16);
+        let moved = match key {
+            "ArrowLeft" if !shift && anchor != focus => Some(anchor.min(focus)),
+            "ArrowRight" if !shift && anchor != focus => Some(anchor.max(focus)),
+            "ArrowLeft" => Some(prev),
+            "ArrowRight" => Some(next),
+            "Home" => Some(if multiline { value[..at].rsplit_once('\n').map_or(0, |(s, _)| s.encode_utf16().count() + 1) } else { 0 }),
+            "End" => Some(focus + value[at..].split('\n').next().unwrap_or("").encode_utf16().count()),
+            _ => None,
+        };
+        if let Some(moved) = moved {
+            select_text(&mut self.host, node, &value, if shift { anchor } else { moved }, moved);
+            if self.patch_form(node) { self.host.dirty.paint = true; }
+            else if self.host.page.dom.element_data(node).is_some_and(|e| e.is_html("textarea")) && !self.host.dirty.style {
+                if !self.host.dirty.local_layout_roots.contains(&node) {
+                    self.host.dirty.local_layout_roots.push(node);
+                }
+            } else { self.host.dirty.layout = true; }
+            return;
+        }
+        match key {
+            "Backspace" | "Delete" => {
+                let kind = if key == "Backspace" { "deleteContentBackward" } else { "deleteContentForward" };
+                if self.editable(node).is_none() || !self.before_input(node, kind, None, events) { return; }
+                let Some(mut value) = self.editable(node).filter(|_| self.host.input.focus == Some(node)) else { return };
+                let (a, b) = text_selection(&self.host, node, &value);
+                if a == b {
+                    let at = byte_at16(&value, b);
+                    let other = if key == "Backspace" {
+                        b - value[..at].chars().next_back().map_or(0, char::len_utf16)
+                    } else { b + value[at..].chars().next().map_or(0, char::len_utf16) };
+                    if a == other { return; }
+                    select_text(&mut self.host, node, &value, a, other);
+                }
+                replace_selection(&mut self.host, node, &mut value, "");
+                self.set_value(node, value);
+                self.fire_node(node, "input", "InputEvent", true, false,
+                    EventInit { strings: &[("inputType", kind)], ..Default::default() }, events);
+            }
+            "Enter" if multiline => {
+                self.type_text("\n", events);
+                self.host.input.suppress_newline = true;
+            }
+            "Enter" => {
+                // Implicit submission goes through the form's first submit button.
+                let (dom, doc) = (&self.host.page.dom, self.host.page.dom.subtree_root(node));
+                let Some(form) = form_owner(dom, doc, node) else { return };
+                let button = dom.descendants(doc).find(|&n| {
+                    dom.element_data(n).is_some_and(is_submit_button) && form_owner(dom, doc, n) == Some(form)
+                });
+                if button.is_none_or(|b| !is_disabled(dom, b)) {
+                    self.submit(node, button, events);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn type_text(&mut self, text: &str, events: &mut Events) {
+        self.insert_control_text(text, "insertText", events);
+    }
+
+    pub(crate) fn insert_control_text(&mut self, text: &str, kind: &str, events: &mut Events) {
+        let Some(node) = self.host.input.focus else { return };
+        let Some(value) = self.editable(node) else { return };
+        let Some(data) = self.host.page.dom.element_data(node) else { return };
+        let multiline = data.is_html("textarea");
+        let (a, b) = text_selection(&self.host, node, &value);
+        let length = value.encode_utf16().count() - a.abs_diff(b);
+        let mut room = data
+            .attr("maxlength")
+            .and_then(|m| m.trim().parse::<usize>().ok())
+            .map_or(usize::MAX, |max| max.saturating_sub(length));
+        let typed: String = text.chars().filter(|&c| !c.is_control() || (multiline && c == '\n')).take_while(|c| {
+            if let Some(rest) = room.checked_sub(c.len_utf16()) { room = rest; true } else { false }
+        }).collect();
+        if typed.is_empty() || !self.before_input(node, kind, Some(&typed), events) {
+            return;
+        }
+        let Some(mut value) = self.editable(node).filter(|_| self.host.input.focus == Some(node)) else { return };
+        replace_selection(&mut self.host, node, &mut value, &typed);
+        self.set_value(node, value);
+        self.fire_node(node,"input","InputEvent",true,false,EventInit { strings:&[("data",&typed),("inputType",kind)],..Default::default() },events);
+    }
+
+    /// The cancelable `beforeinput` before an edit of a text control (Input Events 2 §4.4);
+    /// false when the page canceled it or left the document.
+    fn before_input(&mut self, node: NodeId, kind: &str, data: Option<&str>, events: &mut Events) -> bool {
+        if !self.host.events.has_any_listener(&self.host.page.dom, node, "beforeinput") { return true; }
+        let document = self.document;
+        let strings = [("inputType", kind), ("data", data.unwrap_or(""))];
+        let init = EventInit { strings: &strings[..if data.is_some() { 2 } else { 1 }], ..Default::default() };
+        self.fire_node(node, "beforeinput", "InputEvent", true, true, init, events) && self.document == document
+    }
+}

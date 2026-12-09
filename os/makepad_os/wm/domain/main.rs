@@ -32,7 +32,10 @@ pub mod surface;
 
 use compositor::{cursor_rect, Compositor, Dispatch};
 use makepados_host_api as host;
-use surface::{cursor_shape, WmGpuFrameDesc, WmGpuOp, WmInputEvent, WmRect, WM_GPU_MAX_OPS};
+use surface::{
+    cursor_shape, WmGpuFrameDesc, WmGpuOp, WmInputEvent, WmRect, WM_EV_CLIPBOARD_READY,
+    WM_EV_IME_CANCEL, WM_EV_IME_COMMIT, WM_EV_IME_PREEDIT, WM_EV_TEXT_UTF8, WM_GPU_MAX_OPS,
+};
 
 /// As many surfaces as the image holds.
 const MAX_SURFACES: usize = 32;
@@ -139,7 +142,19 @@ pub fn main() {
 
         // Input first: a click decides the focus the keys after it go to.
         while let Some(ev) = host::pop_global_input() {
-            comp.handle_input(from_host(&ev), &mut out);
+            let local_ev = from_host(&ev);
+            match local_ev.kind {
+                WM_EV_TEXT_UTF8
+                | WM_EV_IME_PREEDIT
+                | WM_EV_IME_COMMIT
+                | WM_EV_IME_CANCEL
+                | WM_EV_CLIPBOARD_READY => {
+                    if let Some(focus) = comp.focused() {
+                        out.push((focus, local_ev));
+                    }
+                }
+                _ => comp.handle_input(local_ev, &mut out),
+            }
         }
 
         // The surfaces as they are now.

@@ -1,4 +1,5 @@
-//! xHCI: USB keyboards and mice, on root ports and behind hubs, as input events.
+//! xHCI: USB keyboards and mice, on root ports and behind hubs, as input events, and the USB
+//! class devices (`makepad_os_usb_class`) on the same controllers.
 //!
 //! The driver is `makepad_os_core::xhci`; this file gives it the machine. Every function of
 //! class `0C:03:30` is a controller: its memory decoding and bus mastering are switched on,
@@ -36,6 +37,7 @@ use makepad_os_core::hal::HalError;
 use makepad_os_core::usb::MAX_REPORT_EVENTS;
 use makepad_os_core::virtio::EV_SYN;
 use makepad_os_core::xhci::{halt_controller, Controller, Note};
+use makepad_os_usb_class::{ControllerCaps, KernelUsbHost, Platform, POLL_NS};
 
 const MAX_CONTROLLERS: usize = 8;
 const RING_LEN: usize = 256;
@@ -117,6 +119,26 @@ impl DmaAlloc for CountedDma {
 }
 
 type Ctl = Controller<Bar, CountedDma>;
+
+/// What the USB class drivers (`makepad_os_usb_class`) need of the kernel: the clock and the
+/// futex its waiters sleep on.
+pub struct UsbPlatform;
+
+impl Platform for UsbPlatform {
+    fn assert_lock_context() {
+        use makepad_os_core::hal::Arch;
+        assert!(!crate::arch::x86_64::X64::in_rt_mode(), "Hard-RT violation: acquired UsbMutex on RT core");
+    }
+    fn now_ns() -> u64 {
+        monotonic_ns()
+    }
+    fn wait(word: &AtomicU32, seen: u32, timeout_ns: Option<u64>) {
+        futex_wait(word, seen, timeout_ns);
+    }
+    fn wake(word: &AtomicU32) {
+        futex_wake(word, u32::MAX);
+    }
+}
 
 // A controller is built on its starter's stack before it moves to the heap, and a kernel
 // thread's stack is 64 KiB.
@@ -250,6 +272,9 @@ fn controller_thread(index: usize) {
     let Some(word) = pci::irq_seq_word(unit.irq.load(Ordering::Acquire)) else { return };
     let clock = KClock::new(word);
     let mut dma = CountedDma { live: &unit.dma_live };
+    // The class devices (audio, MIDI, video, storage, serial, Ethernet, full HID) on this
+    // controller; boot keyboards and mice stay the driver's own.
+    let mut host = KernelUsbHost::<UsbPlatform>::new(index as u8, word);
     while ctl.is_running() {
         // Read before the pump: an interrupt during it ends the sleep below at once.
         let seq = word.load(Ordering::Acquire);
@@ -258,12 +283,18 @@ fn controller_thread(index: usize) {
         }
         loop {
             ctl.set_input_room(unit.room());
-            let more = ctl.pump(&mut dma, &clock, &mut |event| unit.push(event));
+            let more = ctl.pump_with(&mut dma, &clock, &mut |event| unit.push(event), &mut host);
             report(index, &mut ctl);
             if !more {
                 break;
             }
         }
+        // The class devices' jobs, streams and polled endpoints: while any is busy the thread
+        // comes back within `POLL_NS` instead of the idle period.
+        let busy = {
+            let mut caps = ControllerCaps { ctl: &mut ctl, dma: &mut dma, clock: &clock, input: &mut |event| unit.push(event) };
+            host.service(&mut caps, &mut |event| unit.push(event), unit.room())
+        };
         #[cfg(feature = "selftest")]
         {
             let s = ctl.summary();
@@ -279,14 +310,17 @@ fn controller_thread(index: usize) {
         if starved && unit.room() >= MAX_REPORT_EVENTS {
             continue;
         }
-        futex_wait(word, seq, Some(IDLE_NS));
+        futex_wait(word, seq, Some(if busy { POLL_NS } else { IDLE_NS }));
     }
     // The controller stopped by itself (an error of its own, or it was removed). If it did
     // not confirm that it is halted and reset it may still write the memory it was given: the
     // function loses bus mastering at once, before anything else.
     unit.base.store(0, Ordering::Release);
     let function = unit.function.load(Ordering::Acquire);
-    let mut quiet = ctl.is_quiet() || ctl.halt(&clock);
+    let mut quiet = ctl.is_quiet() || ctl.halt_with(&clock, &mut host);
+    // A controller that stopped by itself saw no detach: every class device goes now, its
+    // waiters answered with ENODEV and its held keys owed as releases.
+    host.detach_all();
     if !quiet {
         quiet = pci::stop_device(function).is_ok();
         kprintln!(
@@ -298,11 +332,15 @@ fn controller_thread(index: usize) {
     }
     // What its keyboards and mice held down is still owed to whoever reads the input: the
     // releases go out as the ring takes them, like any other event.
-    while ctl.owes_releases() && !STOP.load(Ordering::Acquire) {
+    while (ctl.owes_releases() || host.owes_releases()) && !STOP.load(Ordering::Acquire) {
         let seq = word.load(Ordering::Acquire);
         ctl.set_input_room(unit.room());
         ctl.pump(&mut dma, &clock, &mut |event| unit.push(event));
-        let starved = ctl.owes_releases();
+        {
+            let mut caps = ControllerCaps { ctl: &mut ctl, dma: &mut dma, clock: &clock, input: &mut |event| unit.push(event) };
+            host.service(&mut caps, &mut |event| unit.push(event), unit.room());
+        }
+        let starved = ctl.owes_releases() || host.owes_releases();
         unit.starved.store(starved, Ordering::Release);
         // `input_poll` wakes this thread when it made room and sees the flag.
         if starved && unit.room() < 2 {

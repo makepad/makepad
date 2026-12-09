@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Registered custom properties (CSS Properties and Values API 1): the `@property` rule, its
 //! syntax strings, and the pass that gives a registered name its initial value and its
 //! inheritance.
@@ -70,7 +71,7 @@ pub enum RegisterError {
     Syntax,
 }
 
-const CSS_WIDE: [&str; 6] = ["initial", "inherit", "unset", "revert", "revert-layer", "default"];
+const CSS_WIDE: [&str; 7] = ["initial", "inherit", "unset", "revert", "revert-layer", "revert-rule", "default"];
 
 /// Parses a syntax string (§5.1): `*`, or `|`-separated components, each a `<type>` or an
 /// identifier, with an optional `+` or `#`.
@@ -128,7 +129,8 @@ fn matches_type(ty: &SyntaxType, c: &[Token]) -> bool {
     match ty {
         SyntaxType::Length => parse_length(c, &ctx).is_some(),
         SyntaxType::Number => parse_number(c, &ctx).is_some(),
-        SyntaxType::Percentage => percentage(c),
+        SyntaxType::Percentage => percentage(c)
+            || matches!(crate::calc::parse_calc(c, &ctx), Some(crate::calc::CalcVal::Lin { unit: crate::calc::CalcUnit::Percent, .. } | crate::calc::CalcVal::Node(_, crate::calc::CalcUnit::Percent, _))),
         SyntaxType::LengthPercentage => percentage(c) || crate::values::parse_length_percentage(c, &ctx).is_some(),
         SyntaxType::Color => parse_color(c, Color::BLACK).is_some(),
         SyntaxType::Image => crate::cascade::is_url(c) || crate::bg_parse::parse_background_images(c, &ctx,
@@ -137,8 +139,8 @@ fn matches_type(ty: &SyntaxType, c: &[Token]) -> bool {
         SyntaxType::Integer => matches!(c, [Token::Number { is_integer: true, .. }])
             || (matches!(c, [Token::Function(_), ..]) && parse_number(c, &ctx).is_some()),
         SyntaxType::Angle => !matches!(c, [Token::Number { .. }]) && parse_angle(c).is_some(),
-        SyntaxType::Time => dimension(c, &["s", "ms"]),
-        SyntaxType::Resolution => dimension(c, &["dppx", "dpi", "dpcm", "x"]),
+        SyntaxType::Time => dimension(c, &["s", "ms"]) || crate::calc::parse_time(c, &ctx).is_some(),
+        SyntaxType::Resolution => dimension(c, &["dppx", "dpi", "dpcm", "x"]) || crate::calc::parse_resolution(c, &ctx).is_some(),
         // One function, however many operations it expands to (`translate3d()` gives two).
         SyntaxType::TransformFunction => matches!(c, [Token::Function(_), ..]) && crate::transform::transforms(c, &ctx).is_some_and(|l| !l.is_empty()),
         SyntaxType::TransformList => crate::transform::transforms(c, &ctx).is_some_and(|l| !l.is_empty()),
@@ -183,10 +185,15 @@ impl PropertyRule {
             None if syntax != Syntax::Universal => return None,
             Some(v) if syntax != Syntax::Universal && (!matches_syntax(&syntax, v) || !computationally_independent(v)) => return None,
             // The universal syntax takes any value that is not a CSS-wide keyword.
-            Some(v) if comp_ident(v).is_some_and(|w| CSS_WIDE[..5].iter().any(|k| w.eq_ignore_ascii_case(k))) || contains_var(v) => return None,
+            Some(v) if comp_ident(v).is_some_and(|w| CSS_WIDE[..6].iter().any(|k| w.eq_ignore_ascii_case(k))) || contains_var(v) => return None,
             _ => {}
         }
-        Some(PropertyRule { name: name.to_string(), syntax, inherits, initial: initial.map(|v| Arc::new(v.to_vec())) })
+        let mut rule = PropertyRule { name: name.to_string(), syntax, inherits, initial: initial.map(|v| Arc::new(v.to_vec())) };
+        if let Some(init) = &rule.initial {
+            let computed = crate::values_fn::compute_registered_tokens(&rule, init, &LengthCtx::default(), false);
+            rule.initial = Some(Arc::new(computed));
+        }
+        Some(rule)
     }
 }
 
@@ -227,6 +234,11 @@ impl Registry {
         self.rules.get(name).is_some_and(|(_, script)| *script)
     }
 
+    /// Drops all stylesheet `@property` rules while preserving script registrations.
+    pub(crate) fn clear_sheet_rules(&mut self) {
+        self.rules.retain(|_, (_, script)| *script);
+    }
+
     /// A later `@property` of the same name replaces an earlier one, but never a script registration.
     pub(crate) fn add_rule(&mut self, rule: PropertyRule) {
         if !self.rules.get(&rule.name).is_some_and(|(_, script)| *script) {
@@ -254,20 +266,20 @@ impl Registry {
     /// value when the parent has none; one that does not inherit is back at its initial value.
     /// The declared values are resolved against this map, so a `var()` reads it too.
     ///
-    /// O(registered) lookups, and the map is cloned only when a value changes.
+    /// O(registered) lookups. It is the parent's own `Arc` when no registered value changes;
+    /// else a layer over it holding only the changed names, never a copy of the parent.
     pub(crate) fn base(&self, parent: &Arc<CustomProperties>) -> Arc<CustomProperties> {
-        let mut out = parent.clone();
+        if self.rules.is_empty() {
+            return Arc::clone(parent);
+        }
+        let mut delta = Vec::new();
         for (name, (rule, _)) in &self.rules {
             let value = if rule.inherits { parent.get(name).or(rule.initial.as_ref()) } else { rule.initial.as_ref() };
-            if out.get(name) != value {
-                let map = Arc::make_mut(&mut out);
-                match value {
-                    Some(v) => map.insert(name.clone(), v.clone()),
-                    None => map.remove(name),
-                };
+            if parent.get(name) != value {
+                delta.push((Arc::from(name.as_str()), value.cloned()));
             }
         }
-        out
+        CustomProperties::with_delta(Arc::clone(parent), delta)
     }
 }
 

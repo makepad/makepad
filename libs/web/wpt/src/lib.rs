@@ -6,13 +6,17 @@
 //! reftests (`<link rel=match|mismatch>`, rendered by the software
 //! rasterizer and compared pixel by pixel within `<meta name=fuzzy>`),
 //! `check-layout-th.js` layout assertions and `testharness.js` tests. Pages
-//! load through [`WptFsTransport`] from a built-in corpus, a WPT checkout on
-//! disk (`MAKEPAD_WPT_ROOT`) or both, never from the network. A pool of
+//! load through [`WptLoopbackServer`] from a built-in corpus, a WPT checkout on
+//! disk (`MAKEPAD_WPT_ROOT`) or both. A pool of
 //! worker threads each reuses one script-free and one scripted
 //! `PageSession`, so a run costs no thread or realm per test.
 //!
 //! [`WptReport`] scores a run per module and per test kind, as JSON and
 //! Markdown, and [`compare_reports`] diffs two runs (fixed and regressed).
+//!
+//! The `cts-web` runner (`cts_web_core`, enabled via `--features cts-3d`) runs the external
+//! WebAudio (WPT), WebGL 1/2 (Khronos) and WebGPU CTS suites headless, on a loopback
+//! `http://localhost` origin.
 
 mod corpus_core;
 mod corpus_hard;
@@ -21,12 +25,31 @@ mod corpus_real_pages;
 mod corpus_wave3;
 mod corpus_wave4;
 mod corpus_wave5;
+#[cfg(feature = "cts-3d")]
+pub mod cts_web_core;
+#[cfg(feature = "cts-3d")]
+pub mod cts_web_report;
+#[cfg(feature = "cts-3d")]
+pub mod cts_web_server;
+#[cfg(feature = "cts-3d")]
+pub mod cts_webaudio;
+#[cfg(feature = "cts-3d")]
+pub mod cts_webgl;
+#[cfg(feature = "cts-3d")]
+pub mod cts_webgpu;
 mod discovery;
+mod http_pipes;
+mod http_server;
+mod http_sub;
+#[cfg(test)]
+mod http_tests;
 mod runner;
 mod shims;
+mod testdriver;
 mod xhtml;
 
 pub use discovery::{case_for, discover_wpt_dir, module_key, parse_metadata, wpt_root_from_env, PageMetadata};
+pub use http_server::{LoopbackPorts, WptLoopbackServer, WptLoopbackTransport};
 pub use runner::{run_wpt_cases, WptFsTransport};
 
 use makepad_web_paint::{FuzzySpec, PixelDiff};
@@ -75,6 +98,8 @@ pub struct WptCase {
     pub module: String,
     /// Served at `http://wpt.test/<rel_path>`.
     pub rel_path: String,
+    /// Query/fragment variants share this case's ID and score.
+    pub variants: Vec<String>,
     pub kind: WptTestKind,
     /// The references of a reftest.
     pub refs: Vec<ReftestLink>,

@@ -118,6 +118,8 @@ pub fn reg_config() -> RegConfig {
     RegConfig {
         int_caller: vec![9, 10, 11, 12, 13, 2, 3, 4, 5, 6, 7],
         int_callee: vec![19, 20, 21, 22, 23, 24, 25, 26, 27, 28],
+        abi_arg_int: &[0, 1, 2, 3, 4, 5, 6, 7],
+        abi_ret_int: &[0, 1],
         flt_caller: vec![16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 0, 1, 2, 3, 4, 5, 6, 7],
         flt_callee: vec![8, 9, 10, 11, 12, 13, 14, 15],
         slot_index_free: false,
@@ -129,6 +131,23 @@ pub fn reg_config() -> RegConfig {
         float_windows: true,
         defers: arm64_defers,
     }
+}
+
+/// Allocatable registers for a body, including ABI restrictions on aggregate result moves.
+pub fn reg_config_for_func(options: &relax_session::Options, f: &Func) -> RegConfig {
+    let mut cfg = reg_config();
+    let mut has_c_int_parts_ret = false;
+    if let Some(RetPlan::Parts(parts)) = f.cabi.as_ref().map(|s| cabi::plan(s, s.conv.target()).ret) {
+        cfg.flt_caller.retain(|x| *x >= 8);
+        has_c_int_parts_ret = parts.iter().any(|p| matches!(p.loc, PLoc::Int(_)));
+    }
+    if !crate::stats::opt_off(options, "-a64x018") {
+        if !has_c_int_parts_ret {
+            cfg.int_caller.extend_from_slice(&[0, 1]);
+        }
+        cfg.int_caller.push(X8);
+    }
+    cfg
 }
 
 /// Instructions whose code leaves the condition flags alone (no compare, test or flag-setting
@@ -181,6 +200,10 @@ fn arm64_defers(b: &Block, k: usize, uses: &[u32]) -> bool {
         },
         Inst::IBin(IOp::Mul, it, t, a, m) if it.bits == 64 && a != t && m != t && once(t) => mul_add_next(t, next),
         Inst::IBinI(IOp::Mul, it, t, a, _) if it.bits == 64 && a != t && once(t) => mul_add_next(t, next),
+        Inst::INot(it, t, a) if (it.bits == 64 || it == U32) && a != t && once(t) => match *next {
+            Inst::IBin(IOp::And | IOp::Or | IOp::Xor, n, _, x, y) => rotated_width(it, n) && (x == t) != (y == t),
+            _ => false,
+        },
         Inst::IBit(BitOp::Bswap | BitOp::Rev, t, _) if once(t) => matches!(*next, Inst::IBinI(IOp::Shr, it, _, x, 32 | 48) if x == t && it.bits == 64 && !it.signed),
         _ => false,
     }
@@ -270,13 +293,20 @@ fn arm64_remat_cost(r: &Remat) -> u8 {
 /// results, aggregate result registers) and the vector sequences with v4-v7 temporaries.
 /// v0-v7 are allocatable caller-saved registers everywhere else (reg_config).
 fn arm64_clobbers(options: &relax_session::Options, f: &Func, i: &Inst) -> u64 {
-    match i {
+    let regs = match i {
         Inst::Call(Callee::Asm(b), _, _) => b.regs | V0_7,
         // RELAX_OPT=-lowvregs: min / max and lane inserts lose v0-v7 again
         Inst::VX(VX::FMinNum(_) | VX::FMaxNum(_) | VX::Insert(..), ..) if crate::stats::opt_off(options, "-lowvregs") => V0_7,
         _ if keeps_v0_7(f, i) => 0,
         _ => V0_7,
-    }
+    };
+    let uses_x8 = match i {
+        Inst::AtomicRmw(op, ..) => options.target == "aarch64-unknown-none" || !lse_atomics() || matches!(op, RmwOp::Nand),
+        Inst::AtomicCas(..) => options.target == "aarch64-unknown-none" || !lse_atomics(),
+        Inst::Copy(_, _, n) => *n > 256,
+        _ => false,
+    };
+    regs | (u64::from(uses_x8) << X8)
 }
 
 /// pair_access's stand-in memory kind for VLoad / VStore pairs
@@ -293,7 +323,7 @@ fn keeps_v0_7(f: &Func, i: &Inst) -> bool {
     use VW::*;
     match i {
         Inst::Iconst(..) | Inst::IBinI(..) | Inst::ICmpI(..) | Inst::ICmp(..) | Inst::IBin(..) | Inst::IBit(..) | Inst::INeg(..) | Inst::INot(..) => true,
-        Inst::SlotAddr(..) | Inst::Addr(..) | Inst::FnAddr(..) | Inst::Mov(..) | Inst::Load(..) | Inst::Store(..) | Inst::LoadX(..) | Inst::StoreX(..) => true,
+        Inst::SlotAddr(..) | Inst::Addr(..) | Inst::FnAddr(..) | Inst::TlsStatic(..) | Inst::Mov(..) | Inst::Load(..) | Inst::Store(..) | Inst::LoadX(..) | Inst::StoreX(..) => true,
         Inst::Fconst(..) | Inst::FBin(..) | Inst::FUnary(..) | Inst::FCmp(..) | Inst::FMulAdd(..) | Inst::Sel(..) | Inst::SelCmp(..) | Inst::Conv(..) | Inst::Copy(..) => true,
         Inst::VLoad(..) | Inst::VStore(..) | Inst::VLoadX(..) | Inst::VStoreX(..) | Inst::VConst(..) | Inst::VSplat(..) | Inst::VExtract(..) | Inst::VInsert(..) => true,
         Inst::VSel(..) | Inst::VFma(..) | Inst::VAny(..) | Inst::VGather(..) => true,
@@ -402,9 +432,19 @@ impl Env {
             Reloc::Thunk(id) => self.slots.callable(id),
             Reloc::Call(id) => self.slots.thunk(id),
             Reloc::Body(id) => self.slots.body(id),
-            // the TSD slot's byte offset (ldr x16, [x16, #offset]); under Relax on Android the
-            // two-load key as it is (`TLS_TWO_LOAD`)
-            Reloc::TlsKey => if TLS_TWO_LOAD { self.tls_key } else { self.tls_key * 8 },
+            // macOS / Android: TSD or bionic slot byte offset (`ldr x16, [x16, #offset]`);
+            // native Linux AArch64: signed i32 byte offset from tpidr_el0 (`TLS_BYTE_OFFSET`);
+            // under Relax on Android / Linux: the two-load key as-is (`TLS_TWO_LOAD`).
+            Reloc::TlsKey => {
+                if TLS_TWO_LOAD {
+                    self.tls_key
+                } else if TLS_BYTE_OFFSET {
+                    debug_assert!(i32::try_from(self.tls_key as i64).is_ok());
+                    self.tls_key as i32 as i64 as u64
+                } else {
+                    self.tls_key * 8
+                }
+            }
             Reloc::TlsSlow => self.tls_slow,
             Reloc::Resume => self.resume,
             Reloc::Value(v) => v,
@@ -1600,6 +1640,7 @@ impl<'a> Gen<'a> {
                             }
                             cells = cells.max(1 + n);
                         }
+                        Callee::Asm(_) => {}
                         _ => {
                             let (ni, nf) = count_classes(self.f, a);
                             let over = ni.saturating_sub(INT_ARGS) + nf.saturating_sub(FLT_ARGS);
@@ -1806,7 +1847,11 @@ impl<'a> Gen<'a> {
                 // readable at the next instruction (deferred reads)
                 if let Some(k) = deferred.take() {
                     let first = &b.insts[k];
-                    let done = self.shifted_operand(options, first, inst, true).is_some() || self.narrow_bswap(options, first, inst, true).is_some() || self.mul_add(options, first, inst, true).is_some() || self.carry_or_lane(options, first, inst, true).is_some();
+                    let done = self.shifted_operand(options, first, inst, true).is_some()
+                        || self.bit_not_op(options, first, inst, true).is_some()
+                        || self.narrow_bswap(options, first, inst, true).is_some()
+                        || self.mul_add(options, first, inst, true).is_some()
+                        || self.carry_or_lane(options, first, inst, true).is_some();
                     debug_assert!(done, "a deferred pair no longer matches");
                     continue;
                 }
@@ -1821,10 +1866,16 @@ impl<'a> Gen<'a> {
                 }
                 if ii + 1 < ne {
                     // a shift by a constant feeding only the next add/sub/and/or/xor: the shifted
-                    // register operand form (`eor d, a, b, lsl #13`); a 64-bit byte swap whose only
-                    // use shifts the low half back down: the 32-bit forms (u32 / u16
-                    // from_be_bytes: rev w; rev16 w). Emitted with the next instruction (above).
-                    if arm64_defers(b, ii, &self.al.uses) && (self.shifted_operand(options, inst, &b.insts[ii + 1], false).is_some() || self.narrow_bswap(options, inst, &b.insts[ii + 1], false).is_some() || self.mul_add(options, inst, &b.insts[ii + 1], false).is_some() || self.carry_or_lane(options, inst, &b.insts[ii + 1], false).is_some()) {
+                    // register operand form (`eor d, a, b, lsl #13`); a bitwise NOT feeding only
+                    // the next and/or/xor (`bic`/`orn`/`eon`); a 64-bit byte swap whose only use
+                    // shifts the low half back down (`rev w; rev16 w`). Emitted with the next instruction.
+                    if arm64_defers(b, ii, &self.al.uses)
+                        && (self.shifted_operand(options, inst, &b.insts[ii + 1], false).is_some()
+                            || self.bit_not_op(options, inst, &b.insts[ii + 1], false).is_some()
+                            || self.narrow_bswap(options, inst, &b.insts[ii + 1], false).is_some()
+                            || self.mul_add(options, inst, &b.insts[ii + 1], false).is_some()
+                            || self.carry_or_lane(options, inst, &b.insts[ii + 1], false).is_some())
+                    {
                         deferred = Some(ii);
                         continue;
                     }
@@ -2468,7 +2519,7 @@ impl<'a> Gen<'a> {
                 rf += 1;
             }
         }
-        // aggregate result registers -> cells (x0/x1/v0-v3 are never allocated)
+        // Stage aggregate result registers before the scalar moves and caller-save restores.
         if let RetPlan::Parts(parts) = &plan.ret {
             for (j, pt) in parts.iter().enumerate() {
                 let o = st + 8 * (1 + j as i64);
@@ -2705,18 +2756,25 @@ impl<'a> Gen<'a> {
 
     /// x16 = this thread's thread-local block. Fast path: the block pointer sits in a word of
     /// the thread's slot array (macOS: pthread TSD slot `key` at tpidrro_el0; Android: bionic
-    /// TLS_SLOT_APP at tpidr_el0, os/tls.rs; under Relax on Android a word of the outermost
-    /// runtime's block, `TLS_TWO_LOAD`); a null slot or word calls `tls_slow`, which keeps every
-    /// register but x16/x17 (glue), so no saves here; lr is preserved by the frame record. With
-    /// `cold_tls` the read falls straight through and the call is in a stub after the body.
+    /// TLS_SLOT_APP at tpidr_el0; native Linux AArch64: signed i32 byte offset above tpidr_el0,
+    /// `TLS_BYTE_OFFSET`; under Relax on Android / Linux a word of the outermost runtime's block,
+    /// `TLS_TWO_LOAD`); a null slot or word calls `tls_slow`, which keeps every register but
+    /// x16/x17 (glue), so no saves here; lr is preserved by the frame record. With `cold_tls` the
+    /// read falls straight through and the call is in a stub after the body.
     fn tls_block_ip0(&mut self) {
-        // mrs x16, <thread slot base>; and x16, x16, #~7
         self.a.e(MRS_SLOT_BASE | IP0 as u32);
-        self.a.e(AND_SLOT_BASE);
+        if MASK_SLOT_BASE {
+            self.a.e(AND_SLOT_BASE);
+        }
         let none = if TLS_TWO_LOAD {
             // (a 64-bit key: from the pool)
             self.ldr_reloc(IP1, Reloc::TlsKey);
             Some(tls_two_loads(&mut self.a))
+        } else if TLS_BYTE_OFFSET {
+            self.ldr_reloc(IP1, Reloc::TlsKey);
+            // ldr x16, [x16, w17, sxtw]
+            self.a.e(0xF860_C800 | (IP1 as u32) << 16 | (IP0 as u32) << 5 | IP0 as u32);
+            None
         } else {
             let at = (self.a.pos() * 4) as u32;
             self.a.e(LDRX | (IP0 as u32) << 5 | IP0 as u32);
@@ -2870,6 +2928,18 @@ impl<'a> Gen<'a> {
         self.ldr_reloc(IP1, Reloc::Sym(off));
         let rd = self.def_i(d, S0);
         self.a.rrr(0x8B00_0000, rd, IP0, IP1);
+        self.fin_i(d, rd);
+    }
+
+    /// d = tpidr_el0 + sext32(off): static TLS address on Linux AArch64 (`os::tls::mod fixed`).
+    fn tls_static(&mut self, d: VReg, off: Sym) {
+        // mrs x16, tpidr_el0
+        self.a.e(MRS_TPIDR_EL0 | IP0 as u32);
+        // unit.rs stores `off as u32 as u64`; sxtw sign-extends w17 to handle signed i32 offsets.
+        self.ldr_reloc(IP1, Reloc::Sym(off));
+        let rd = self.def_i(d, S0);
+        // add xd, x16, w17, sxtw
+        self.a.e(0x8B20_C000 | (IP1 as u32) << 16 | (IP0 as u32) << 5 | rd as u32);
         self.fin_i(d, rd);
     }
 
@@ -3057,7 +3127,8 @@ impl<'a> Gen<'a> {
     /// outputs out of them. The allocator keeps every other value out of `b.regs` over the block
     /// (arm64_clobbers), so no input's source and no output's home is one of them; values in
     /// caller-saved registers that live across it are saved as around a call. Inputs bound for a
-    /// backend scratch register go last (loading another input may use one).
+    /// backend scratch register go last. Far spill addresses use IP1, so it is loaded last
+    /// among inputs and drained first among outputs.
     fn asm_block(&mut self, b: &AsmBlock, args: &[VReg], rets: &[VReg]) {
         let saves = self.al.saves.get(&self.cur_pos).cloned().unwrap_or_default();
         for (v, slot) in &saves {
@@ -3067,7 +3138,7 @@ impl<'a> Gen<'a> {
         }
         let scratch = |r: crate::asm::PReg| if r.vec { r.n == FS0 || r.n == FS1 || r.n == FS2 } else { matches!(r.n, S0 | S1 | IP0 | IP1) };
         let mut order: Vec<usize> = (0..args.len()).collect();
-        order.sort_by_key(|&k| scratch(b.ins[k]));
+        order.sort_by_key(|&k| (scratch(b.ins[k]), !b.ins[k].vec && b.ins[k].n == IP1));
         for k in order {
             let (v, r) = (args[k], b.ins[k]);
             if r.vec {
@@ -3099,14 +3170,44 @@ impl<'a> Gen<'a> {
         if b.opts & ASM_NORETURN != 0 {
             return;
         }
-        for (k, &v) in rets.iter().enumerate() {
-            let r = b.outs[k];
+        let mut out_order: Vec<usize> = (0..rets.len()).collect();
+        out_order.sort_by_key(|&k| (!(!b.outs[k].vec && b.outs[k].n == IP1), !scratch(b.outs[k])));
+        for (pos_i, &k) in out_order.iter().enumerate() {
+            let (v, r) = (rets[k], b.outs[k]);
+            if self.al.loc[v.0 as usize] == Loc::None {
+                continue;
+            }
             if r.vec {
                 let x = self.def_f(v, r.n);
                 self.vmov(x, r.n);
                 self.fin_f(v, x);
             } else {
                 let x = self.def_i(v, r.n);
+                if x == IP1 {
+                    if let Loc::Stack(o) = self.al.loc[v.0 as usize] {
+                        let off = self.spill_sp(o);
+                        let imm_ok = (off >= 0 && off % 8 == 0 && off / 8 < 4096) || (-256..256).contains(&off);
+                        if !imm_ok && !self.al.store_skip.contains(&(self.cur_pos, v.0)) {
+                            // ldst needs IP1 for the address. Preserve its value in a free
+                            // scratch register, saving S0 temporarily if all three hold outputs.
+                            let rem_mask = out_order[pos_i + 1..].iter().fold(0u32, |m, &j| {
+                                if !b.outs[j].vec { m | (1u32 << b.outs[j].n) } else { m }
+                            });
+                            if let Some(tmp) = [S0, S1, IP0].into_iter().find(|&t| rem_mask & (1u32 << t) == 0) {
+                                self.a.mov(tmp, IP1);
+                                self.fin_i(v, tmp);
+                            } else {
+                                self.a.e(0xF81F_0FE0 | S0 as u32); // str x14, [sp, #-16]!
+                                self.a.mov(S0, IP1);
+                                self.a.ldst(STRX, 8, S0, SP, off + 16);
+                                self.a.e(0xF841_07E0 | S0 as u32); // ldr x14, [sp], #16
+                                self.last_spill = None;
+                                self.def_win_copy(v, IP1);
+                            }
+                            continue;
+                        }
+                    }
+                }
                 self.a.mov(x, r.n);
                 self.fin_i(v, x);
             }
@@ -4039,6 +4140,35 @@ impl<'a> Gen<'a> {
         // (the w form of a 32-bit pair: bit 31 clear)
         let base = if it.bits == 32 { base & !0x8000_0000 } else { base };
         self.a.e(base | kind << 22 | (ra as u32) << 16 | k << 10 | (rx as u32) << 5 | rd as u32);
+        self.fin_i(d, rd);
+        Some(())
+    }
+
+    /// `t = !a; d = other &|^ t` (`t` used once, 64-bit or `u32`) as `bic` / `orn` / `eon`.
+    fn bit_not_op(&mut self, options: &relax_session::Options, not_inst: &Inst, next: &Inst, emit: bool) -> Option<()> {
+        let Inst::INot(it, t, a) = *not_inst else { return None };
+        if !(it.bits == 64 || it == U32) || a == t || self.al.uses[t.0 as usize] != 1 || isel_flags(options) & A64_FUSE == 0 {
+            return None;
+        }
+        let Inst::IBin(op @ (IOp::And | IOp::Or | IOp::Xor), n, d, x, y) = *next else { return None };
+        if !rotated_width(it, n) || (x == t) == (y == t) {
+            return None;
+        }
+        if !emit {
+            return Some(());
+        }
+        let other = if x == t { y } else { x };
+        let base = match op {
+            IOp::And => 0x8A20_0000u32, // bic
+            IOp::Or => 0xAA20_0000u32,  // orn
+            IOp::Xor => 0xCA20_0000u32, // eon
+            _ => unreachable!(),
+        };
+        let base = if it.bits == 32 { base & !0x8000_0000 } else { base };
+        let r_other = self.use_i(other, S0);
+        let ra = self.use_i(a, S1);
+        let rd = self.def_i(d, S0);
+        self.a.rrr(base, rd, r_other, ra);
         self.fin_i(d, rd);
         Some(())
     }
@@ -5072,8 +5202,14 @@ impl<'a> Gen<'a> {
             Inst::Copy(dst, src, size) if *size > 256 => {
                 // x8 = dst, x17 = src, x16 = 16-byte chunks: ldp/stp post-index loop
                 let rd = self.use_i(*dst, S0);
-                self.a.mov(X8, rd);
                 let rs = self.use_i(*src, S1);
+                let rs = if rs == X8 {
+                    self.a.mov(S1, X8);
+                    S1
+                } else {
+                    rs
+                };
+                self.a.mov(X8, rd);
                 self.a.mov(IP1, rs);
                 let size = *size as i64;
                 self.a.mov_imm(IP0, size / 16);
@@ -5180,8 +5316,7 @@ impl<'a> Gen<'a> {
             }
             Inst::AtomicLoad(..) | Inst::AtomicStore(..) | Inst::AtomicRmw(..) | Inst::AtomicCas(..) | Inst::Fence(..) => self.atomic(i, options),
             Inst::TlsAddr(d, off) => self.tls_addr(*d, *off),
-            // static TLS is placed for x86-64 Linux only (compiler os/tls.rs)
-            Inst::TlsStatic(..) => unreachable!("arm64: no static TLS placement"),
+            Inst::TlsStatic(d, off) => self.tls_static(*d, *off),
             Inst::Cpuid(..) | Inst::Xgetbv(..) => unreachable!("x86 CPU query rejected before arm64 emission"),
             Inst::FpEnv(true, x) => {
                 // msr fpcr, xt
@@ -6524,10 +6659,12 @@ pub fn compile_freq(options: &relax_session::Options, f: &Func, env: &Env, freq:
             if matches!(i, Inst::Cpuid(..) | Inst::Xgetbv(..)) {
                 return Err(format!("{}: CPUID/XGETBV require x86_64; unsupported on arm64", f.name));
             }
-            if let Inst::Call(_, _, r) = i {
-                let (ri, rf) = count_classes(f, r);
-                if ri > 2 || rf > 2 {
-                    return Err(format!("{}: call with more than 2 integer or 2 float results", f.name));
+            if let Inst::Call(c, _, r) = i {
+                if !matches!(c, Callee::Asm(_)) {
+                    let (ri, rf) = count_classes(f, r);
+                    if ri > 2 || rf > 2 {
+                        return Err(format!("{}: call with more than 2 integer or 2 float results", f.name));
+                    }
                 }
             }
         }
@@ -6620,26 +6757,7 @@ pub fn compile_freq(options: &relax_session::Options, f: &Func, env: &Env, freq:
     }
     // the backend-internal rewrites above run after the last pipeline verify
     cur.verify_after("arm64 backend rewrites (legalize/switch/folds/hoist/share/sink)")?;
-    // v0-v7 are allocatable outside the instructions that name them (arm64_clobbers), except
-    // in an `extern "C"` body returning an aggregate in registers: its Ret loads the parts into
-    // v0-v3 before the result moves (c_ret_parts)
-    let mut cfg = RegConfig { sym_class: env.sym_class, ..reg_config() };
-    if cur.cabi.as_ref().is_some_and(|s| matches!(cabi::plan(s, s.conv.target()).ret, RetPlan::Parts(_))) {
-        cfg.flt_caller.retain(|x| *x >= 8);
-    }
-    let leaf = cur.blocks.iter().all(|b| !b.insts.iter().any(|i| matches!(i, Inst::Call(..))));
-    // likewise x0 / x1 (integer results: the return's moves place them) and x8 (the large-copy and
-    // atomic loops' scratch) in a function that calls nothing: small leaf fns kept values in
-    // callee-saved registers and saved / restored them on every return path
-    if leaf {
-        cfg.int_caller.extend_from_slice(&[0, 1]);
-        let x8_free = cur.blocks.iter().all(|b| {
-            !b.insts.iter().any(|i| matches!(i, Inst::AtomicLoad(..) | Inst::AtomicStore(..) | Inst::AtomicRmw(..) | Inst::AtomicCas(..)) || matches!(i, Inst::Copy(_, _, n) if *n > 256))
-        });
-        if x8_free {
-            cfg.int_caller.push(X8);
-        }
-    }
+    let cfg = RegConfig { sym_class: env.sym_class, ..reg_config_for_func(options, &cur) };
     let (split, mut al0, _) = regalloc::allocate_split(options, &cur, &cfg, thorough, freq);
     if let Some(g) = split {
         cur = std::borrow::Cow::Owned(g);
@@ -6860,10 +6978,16 @@ pub fn thunk(slot_addr: u64) -> Vec<u8> {
 pub fn entry_thunk(id: u32, tls: u32, key: u64, slow: u64, body: u64) -> Vec<u8> {
     let mut a = Asm { w: Vec::new(), flags: None };
     a.e(MRS_SLOT_BASE | IP0 as u32);
-    a.e(AND_SLOT_BASE);
+    if MASK_SLOT_BASE {
+        a.e(AND_SLOT_BASE);
+    }
     let none = if TLS_TWO_LOAD {
         a.mov_imm(IP1, key as i64);
         Some(tls_two_loads(&mut a))
+    } else if TLS_BYTE_OFFSET {
+        a.mov_imm(IP1, key as i32 as i64);
+        a.e(0xF860_C800 | (IP1 as u32) << 16 | (IP0 as u32) << 5 | IP0 as u32);
+        None
     } else {
         a.mov_imm(IP1, (key * 8) as i64);
         a.e(0xF860_6800 | (IP1 as u32) << 16 | (IP0 as u32) << 5 | IP0 as u32);
@@ -7101,14 +7225,16 @@ pub const TLS_SLOW_FRAME: u32 = 640;
 
 /// This thread's thread-local block in x16, preserving every other register JIT code may hold
 /// (x0-x15, q0-q31): the fast path `tls_addr` inlines (slot `key` of the thread's slot
-/// array, or under Relax on Android the word `TLS_TWO_LOAD` reads), and when the slot is still
-/// null `host() -> block`. `tls_addr` calls it after its own fast path found null; a prologue
+/// array, byte offset `key` from `tpidr_el0` on native Linux AArch64, or under Relax on
+/// Android / Linux the word `TLS_TWO_LOAD` reads), and when the slot is still null
+/// `host() -> block`. `tls_addr` calls it after its own fast path found null; a prologue
 /// that needs the domain base calls it directly.
 pub fn tls_slow(host: u64, key: u64) -> Vec<u8> {
     let mut a = Asm { w: Vec::new(), flags: None };
-    // mrs x16, <slot base>; and x16, x16, #~7
     a.e(MRS_SLOT_BASE | IP0 as u32);
-    a.e(AND_SLOT_BASE);
+    if MASK_SLOT_BASE {
+        a.e(AND_SLOT_BASE);
+    }
     if TLS_TWO_LOAD {
         // mov x17, #key; the two loads; cbz x16, slow; ret
         a.mov_imm(IP1, key as i64);
@@ -7118,6 +7244,13 @@ pub fn tls_slow(host: u64, key: u64) -> Vec<u8> {
         let slow = a.pos();
         a.patch(none, slow);
         a.patch(unset, slow);
+    } else if TLS_BYTE_OFFSET {
+        // mov x17, #sext32(key); ldr x16, [x16, w17, sxtw]
+        a.mov_imm(IP1, key as i32 as i64);
+        a.e(0xF860_C800 | (IP1 as u32) << 16 | (IP0 as u32) << 5 | IP0 as u32);
+        // cbz x16, +2 (past the ret): the block exists, return it
+        a.e(0xB400_0000 | 2 << 5 | IP0 as u32);
+        a.ret();
     } else {
         // mov x17, #key*8; ldr x16, [x16, x17]
         a.mov_imm(IP1, (key * 8) as i64);
@@ -7151,31 +7284,38 @@ pub fn tls_slow(host: u64, key: u64) -> Vec<u8> {
     words_to_bytes(&a.w)
 }
 
-/// `mrs xN, <register holding the thread's slot array>` (N or-ed in). macOS: tpidrro_el0 (the
-/// pthread TSD base; its low 3 bits carry the cpu number, masked off after). Android: tpidr_el0,
-/// bionic's thread pointer = its TLS slot array (bionic libc/platform/bionic/tls_defines.h).
-/// `and x16, x16, #~7` (mask 0xffff_ffff_ffff_fff8): the slot array's base without the low 3
-/// bits, which carry the cpu number in macOS's tpidrro_el0 (a no-op on Android, whose tpidr_el0
-/// is the slot array itself).
+/// `mrs xN, tpidr_el0` (N or-ed in): Linux / Android thread pointer.
+const MRS_TPIDR_EL0: u32 = 0xD53B_D040;
+/// `mrs xN, tpidrro_el0` (N or-ed in): Apple pthread TSD base (low 3 bits carry the CPU id).
+#[cfg(not(any(target_os = "android", target_os = "linux")))]
+const MRS_TPIDRRO_EL0: u32 = 0xD53B_D060;
+
+/// `and x16, x16, #~7` (mask 0xffff_ffff_ffff_fff8): clears macOS tpidrro_el0's low-3-bit CPU id.
+const MASK_SLOT_BASE: bool = !cfg!(any(target_os = "android", target_os = "linux"));
 const AND_SLOT_BASE: u32 = 0x927D_F000 | (IP0 as u32) << 5 | IP0 as u32;
 
 #[cfg(not(any(target_os = "android", target_os = "linux")))]
-const MRS_SLOT_BASE: u32 = 0xD53B_D060;
+const MRS_SLOT_BASE: u32 = MRS_TPIDRRO_EL0;
 #[cfg(any(target_os = "android", target_os = "linux"))]
-const MRS_SLOT_BASE: u32 = 0xD53B_D040;
+const MRS_SLOT_BASE: u32 = MRS_TPIDR_EL0;
 
-/// Under Relax on Android a runtime's block pointer is a word of the outermost runtime's block,
-/// which that runtime keeps in bionic's TLS_SLOT_APP: the key holds the slot's byte offset from
-/// tpidr_el0 in its high half and the word's offset in that block in its low half (os/tls.rs
-/// android `cell_key`), as `x64::TLS_TWO_LOAD`.
-pub const TLS_TWO_LOAD: bool = cfg!(target_os = "android") && cfg!(relax);
+/// Under Relax on Android and Linux a runtime's block pointer is a word of the outermost
+/// runtime's block: the key holds the outer cell's signed i32 byte offset from tpidr_el0 in its
+/// high half and the word's u32 byte offset in that block in its low half (os/tls.rs `cell_key`),
+/// as `x64::TLS_TWO_LOAD`.
+pub const TLS_TWO_LOAD: bool = cfg!(any(target_os = "android", target_os = "linux")) && cfg!(relax);
 
-/// With x16 = the thread's slot array and x17 = a two-load key (`TLS_TWO_LOAD`): x16 = the
+/// On native Linux AArch64 (`not(relax)`), `Env::tls_key` holds a signed i32 byte offset from
+/// `tpidr_el0` (not an 8-byte slot index), loaded via `Pool64` + `ldr x16, [x16, w17, sxtw]` so
+/// static TLS blocks larger than 32 KiB (e.g. with `PROGRAM_TLS`) stay in reach.
+pub const TLS_BYTE_OFFSET: bool = cfg!(target_os = "linux") && !TLS_TWO_LOAD;
+
+/// With x16 = the thread's slot/TP base and x17 = a two-load key (`TLS_TWO_LOAD`): x16 = the
 /// outermost runtime's block, then this runtime's word in it. Returns the `cbz` taken when the
 /// thread has no outermost block yet, for the caller to patch to its slow path.
 fn tls_two_loads(a: &mut Asm) -> usize {
-    // add x16, x16, x17, lsr #32; ldr x16, [x16]
-    a.e(0x8B40_8000 | (IP1 as u32) << 16 | (IP0 as u32) << 5 | IP0 as u32);
+    // add x16, x16, x17, asr #32; ldr x16, [x16]
+    a.e(0x8B80_8000 | (IP1 as u32) << 16 | (IP0 as u32) << 5 | IP0 as u32);
     a.e(0xF940_0000 | (IP0 as u32) << 5 | IP0 as u32);
     let none = a.cbz(IP0);
     // ldr x16, [x16, w17, uxtw]
@@ -7183,10 +7323,18 @@ fn tls_two_loads(a: &mut Asm) -> usize {
     none
 }
 
+/// `thread_pointer() -> u64`: returns `tpidr_el0` (`mrs x0, tpidr_el0; ret`), used by Linux
+/// AArch64 static TLS initialization (`os/tls.rs` `mod fixed`).
+pub fn thread_pointer_reader() -> Vec<u8> {
+    words_to_bytes(&[MRS_TPIDR_EL0, 0xD65F_03C0])
+}
+
 pub fn tsd_reader() -> Vec<u8> {
     let mut a = Asm { w: Vec::new(), flags: None };
     a.e(MRS_SLOT_BASE | IP0 as u32);
-    a.e(AND_SLOT_BASE);
+    if MASK_SLOT_BASE {
+        a.e(AND_SLOT_BASE);
+    }
     // ldr x0, [x16, x0, lsl #3]
     a.e(0xF860_7800 | (IP0 as u32) << 5);
     a.ret();
@@ -7198,9 +7346,11 @@ pub fn tsd_reader() -> Vec<u8> {
 pub fn tls2_reader() -> Vec<u8> {
     let mut a = Asm { w: Vec::new(), flags: None };
     a.e(MRS_SLOT_BASE | IP0 as u32);
-    a.e(AND_SLOT_BASE);
-    // add x16, x16, x0, lsr #32; ldr x16, [x16]; cbz x16, +3
-    a.e(0x8B40_8000 | (IP0 as u32) << 5 | IP0 as u32);
+    if MASK_SLOT_BASE {
+        a.e(AND_SLOT_BASE);
+    }
+    // add x16, x16, x0, asr #32; ldr x16, [x16]; cbz x16, +3
+    a.e(0x8B80_8000 | (IP0 as u32) << 5 | IP0 as u32);
     a.e(0xF940_0000 | (IP0 as u32) << 5 | IP0 as u32);
     a.e(0xB400_0000 | 3 << 5 | IP0 as u32);
     // ldr x0, [x16, w0, uxtw]; ret
@@ -7212,9 +7362,125 @@ pub fn tls2_reader() -> Vec<u8> {
     words_to_bytes(&a.w)
 }
 
+#[cfg(test)]
+mod cross_tests {
+    use super::*;
+
+    pub(super) fn block(f: &mut Func, insts: Vec<Inst>, term: Term) {
+        let bi = f.block() as usize;
+        f.blocks[bi].pos = vec![0; insts.len()];
+        f.blocks[bi].insts = insts;
+        f.blocks[bi].term = term;
+    }
+
+    pub(super) fn emit(f: &Func, flags: &[&str]) -> Compiled {
+        f.verify().unwrap();
+        let mut options = relax_session::Options::default();
+        options.opt.push("+checkra".into());
+        options.opt.extend(flags.iter().map(|s| s.to_string()));
+        compile(&options, f, &Env::standalone(true)).unwrap()
+    }
+
+    pub(super) fn words(body: &Compiled) -> Vec<u32> {
+        body.code[..body.text_len as usize].chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect()
+    }
+
+    // Expose each asm result in operand order through the function's first parameter.
+    fn emit_asm_outputs(f: &mut Func, mut insts: Vec<Inst>, asm: AsmBlock, args: Vec<VReg>) -> Compiled {
+        let results: Vec<_> = asm.outs.iter().map(|_| f.vreg(Cls::I)).collect();
+        insts.push(Inst::Call(Callee::Asm(Box::new(asm)), args, results.clone()));
+        for (k, v) in results.into_iter().enumerate() {
+            insts.push(Inst::Store(Mem::Int(8, false), f.params[0], k as i32 * 8, v));
+        }
+        block(f, insts, Term::Ret(vec![]));
+        emit(f, &[])
+    }
+
+    #[test]
+    fn arm64_asm_block_four_int_outputs_and_checkra() {
+        let mut f = Func::new("asm_four".into(), 0);
+        let dst = f.vreg(Cls::I);
+        f.params.push(dst);
+        let mut a = Asm { w: vec![], flags: None };
+        let expected = [1u64 << 63, 0x1234_5678_9abc_def0, u64::MAX, 42];
+        for (reg, value) in expected.into_iter().enumerate() {
+            a.mov_imm(reg as u8, value as i64);
+        }
+        let mut asm = AsmBlock::opaque(vec![]);
+        asm.outs = (0..4).map(crate::asm::PReg::int).collect();
+        asm.writes = 0xf;
+        asm.regs = asm.writes;
+        asm.code = words_to_bytes(&a.w);
+        let body = emit_asm_outputs(&mut f, vec![], asm, vec![]);
+        assert!(words(&body).windows(a.w.len()).any(|w| w == a.w), "four inline asm results compile with +checkra");
+        #[cfg(target_arch = "aarch64")]
+        {
+            let code = crate::exec::Code::new(&body.code).unwrap();
+            let run: extern "C" fn(&mut [u64; 4]) = unsafe { std::mem::transmute(code.ptr()) };
+            let mut out = [0; 4];
+            run(&mut out);
+            assert_eq!(out, expected);
+        }
+
+        let mut f = Func::new("fn_three".into(), 0);
+        let results = (0..3).map(|_| f.vreg(Cls::I)).collect();
+        block(&mut f, vec![Inst::Call(Callee::Fn(0), vec![], results)], Term::Ret(vec![]));
+        let options = relax_session::Options { opt: vec!["+checkra".into()], ..Default::default() };
+        let err = compile(&options, &f, &Env::standalone(true)).err().expect("ordinary calls still use the two-register return ABI");
+        assert_eq!(err, "fn_three: call with more than 2 integer or 2 float results");
+    }
+
+    #[test]
+    fn arm64_asm_block_ip1_output_and_far_spill_preserve_all_outputs() {
+        use crate::asm::PReg;
+        for first in [S0, 0] {
+            let mut f = Func::new("asm_far_spill".into(), 0);
+            let [dst, ip1_in, s1_in, slot_addr] = std::array::from_fn(|_| f.vreg(Cls::I));
+            f.params.extend([dst, ip1_in, s1_in]);
+            let slot = f.slot(40_960, 16);
+            // IP1 and S1 pass their inputs through. Naming IP1 first among the inputs
+            // and last among the results would lose it on either side in operand order.
+            let mut asm = AsmBlock::opaque([IP1, S1, 9].map(PReg::int).to_vec());
+            asm.outs = [first, S1, IP0, IP1].map(PReg::int).to_vec();
+            // Discarded clobbers occupy every allocatable GPR, forcing stack homes
+            // for the two inputs and all four results above the addressed slot.
+            asm.writes = (0..=17).chain(19..=28).fold(0u64, |mask, r| mask | (1 << r));
+            asm.regs = asm.writes;
+            let mut a = Asm { w: vec![], flags: None };
+            a.mov_imm(first, 0x1234);
+            a.mov_imm(IP0, 0x5678);
+            asm.code = words_to_bytes(&a.w);
+            let body = emit_asm_outputs(&mut f, vec![Inst::SlotAddr(slot_addr, slot)], asm, vec![ip1_in, s1_in, slot_addr]);
+            assert!(body.frame_size >= 40_960);
+            let w = words(&body);
+            let start = w.windows(a.w.len()).position(|ws| ws == a.w).unwrap();
+            assert_eq!(w[start - 1], 0xf871_6bf1, "last input is ldr x17, [sp, x17]");
+            let drain = &w[start + a.w.len()..];
+            let save_s0 = usize::from(first == S0);
+            if first == S0 {
+                assert_eq!(drain[0], 0xf81f_0fee, "preserve unread x14 on the aligned stack");
+                assert!(drain.contains(&0xf841_07ee), "restore x14 before draining it");
+            }
+            assert_eq!(drain[save_s0], 0xaa11_03ee, "stage x17 in x14 before any far store");
+            assert!(drain.contains(&0xf831_6bee), "str x14, [sp, x17] spills the staged value");
+            assert!(!drain.contains(&0xf831_6bf1), "str x17, [sp, x17] would store the offset");
+            #[cfg(target_arch = "aarch64")]
+            {
+                let code = crate::exec::Code::new(&body.code).unwrap();
+                let run: extern "C" fn(&mut [u64; 4], u64, u64) = unsafe { std::mem::transmute(code.ptr()) };
+                let mut out = [0; 4];
+                let (ip1, s1) = (0xfedc_ba98_7654_3210, 0x8877_6655_4433_2211);
+                run(&mut out, ip1, s1);
+                assert_eq!(out, [0x1234, s1, 0x5678, ip1], "all results survive with x{first} as the first output");
+            }
+        }
+    }
+}
+
 #[cfg(all(test, target_arch = "aarch64"))]
 mod tests {
     use super::*;
+    use super::cross_tests::{block, emit, words};
     use crate::rir::domain_and_u32_tests as slice;
 
     /// EmitScratch and Gen::vreg_info: a function's code, relocations and source map are the same
@@ -7293,6 +7559,23 @@ mod tests {
         assert_eq!(keys.len(), 1);
         if TLS_TWO_LOAD {
             assert_eq!(keys[0].kind, RelocKind::Pool64);
+            assert_eq!(env.reloc_value(Reloc::TlsKey), env.tls_key);
+            return;
+        }
+        if TLS_BYTE_OFFSET {
+            assert_eq!(keys[0].kind, RelocKind::Pool64);
+            assert!(!body.relocs.iter().any(|r| r.kind == RelocKind::A64LdrUImm12X));
+            // ldr x16, [x16, w17, sxtw]
+            let code_words: Vec<u32> = body.code[..body.text_len as usize].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            assert!(code_words.contains(&0xF871_CA10), "expected ldr x16, [x16, w17, sxtw]");
+            let at = keys[0].at as usize;
+            for value in [0x9020u64, (-64i64) as u64] {
+                let env2 = Env { tls_key: value, ..env };
+                assert_eq!(env2.reloc_value(Reloc::TlsKey), value);
+                crate::rir::link(&mut body.code, 0, &keys, &|_| value).unwrap();
+                let word = u64::from_le_bytes(body.code[at..at + 8].try_into().unwrap());
+                assert_eq!(word, value);
+            }
             return;
         }
         assert_eq!(keys[0].kind, RelocKind::A64LdrUImm12X);
@@ -7304,6 +7587,37 @@ mod tests {
         }
         for value in [4, 32768] {
             assert!(crate::rir::link(&mut body.code, 0, &keys, &|_| value).is_err());
+        }
+    }
+
+    #[test]
+    fn a64_tls_static_uses_tpidr_and_sxtw() {
+        let mut f = Func::new("tls_static_addr".into(), 0);
+        let r = f.vreg(Cls::I);
+        f.rets.push(Cls::I);
+        block(&mut f, vec![Inst::TlsStatic(r, Sym::new(0))], Term::Ret(vec![r]));
+        let values = [0x9040u64];
+        let env = Env { syms: values.as_ptr() as u64, ..Env::standalone(true) };
+        let body = compile(&Default::default(), &f, &env).unwrap();
+        let code_words: Vec<u32> = body.code[..body.text_len as usize].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        // mrs x16, tpidr_el0
+        assert!(code_words.contains(&(MRS_TPIDR_EL0 | IP0 as u32)), "missing mrs x16, tpidr_el0");
+        // add xd, x16, w17, sxtw
+        assert!(code_words.iter().any(|&w| (w & !0x1f) == (0x8B20_C000 | (IP1 as u32) << 16 | (IP0 as u32) << 5)), "missing add xd, x16, w17, sxtw");
+        assert!(body.relocs.iter().any(|r| r.kind == RelocKind::Pool64 && r.target == Reloc::Sym(Sym::new(0))));
+        assert_eq!(thread_pointer_reader(), words_to_bytes(&[MRS_TPIDR_EL0, 0xD65F_03C0]));
+        // tls2_reader uses ASR #32 (0x8B80_8000 | x16 << 5 | x16)
+        let reader_words: Vec<u32> = tls2_reader().chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert!(reader_words.contains(&(0x8B80_8000 | (IP0 as u32) << 5 | IP0 as u32)), "tls2_reader must use asr #32");
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        {
+            let mut linked = body.code.clone();
+            crate::rir::link(&mut linked, 0, &body.relocs, &|r| env.reloc_value(r)).unwrap();
+            let code = crate::exec::Code::new(&linked).unwrap();
+            let addr_fn: extern "C" fn() -> u64 = unsafe { std::mem::transmute(code.ptr()) };
+            let tp_code = crate::exec::Code::new(&thread_pointer_reader()).unwrap();
+            let tp_fn: extern "C" fn() -> u64 = unsafe { std::mem::transmute(tp_code.ptr()) };
+            assert_eq!(addr_fn(), tp_fn().wrapping_add(0x9040));
         }
     }
 
@@ -7395,25 +7709,6 @@ mod tests {
             assert_eq!(caught, 1, "the callee saw the aligned, intact local before unwinding");
             assert_eq!(after, canary, "x28 restored through the catch");
         }
-    }
-
-    fn block(f: &mut Func, insts: Vec<Inst>, term: Term) {
-        let bi = f.block() as usize;
-        f.blocks[bi].pos = vec![0; insts.len()];
-        f.blocks[bi].insts = insts;
-        f.blocks[bi].term = term;
-    }
-
-    fn emit(f: &Func, flags: &[&str]) -> Compiled {
-        f.verify().unwrap();
-        let mut options = relax_session::Options::default();
-        options.opt.push("+checkra".into());
-        options.opt.extend(flags.iter().map(|s| s.to_string()));
-        compile(&options, f, &Env::standalone(true)).unwrap()
-    }
-
-    fn words(body: &Compiled) -> Vec<u32> {
-        body.code[..body.text_len as usize].chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect()
     }
 
     fn minmax_count(body: &Compiled, vector: bool) -> usize {
@@ -7666,7 +7961,9 @@ mod tests {
             let immediates = of(RelocKind::A64MovzMovk);
             assert!(immediates.contains(&Reloc::Sym(Sym::new(0))) && immediates.contains(&Reloc::Sym(Sym::new(1))), "offsets in movz / movk ({case}): {immediates:?}");
             assert!(!immediates.contains(&Reloc::TlsKey), "no movz / movk for the TLS key ({case})");
-            assert_eq!(of(RelocKind::A64LdrUImm12X).contains(&Reloc::TlsKey), !TLS_TWO_LOAD);
+            let uses_uimm12x = !TLS_TWO_LOAD && !TLS_BYTE_OFFSET;
+            assert_eq!(of(RelocKind::A64LdrUImm12X).contains(&Reloc::TlsKey), uses_uimm12x);
+            assert_eq!(of(RelocKind::Pool64).contains(&Reloc::TlsKey), !uses_uimm12x);
             assert!(of(RelocKind::Pool64).contains(&Reloc::Sym(Sym::new(1).plus(-8))), "an address before its symbol keeps the pool word ({case})");
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             run_domain_leaf(args, body, env);

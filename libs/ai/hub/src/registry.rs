@@ -1256,6 +1256,30 @@ mod tests {
             "paint21/vae/diffusion_pytorch_model.bin"
         );
 
+        // MRT3: the pinned checkpoint and SpectroStream encoder, nothing more
+        // (no .tflite in the required pulls); the synthetic tier stays crate-internal.
+        let mrt3 = registry.find("mrt3-base").unwrap();
+        assert_eq!(mrt3.domain, Domain::Music);
+        assert_eq!(mrt3.backend, "mrt3");
+        assert_eq!(mrt3.host_load, Some(HostLoad::Reads));
+        assert!(mrt3.available && !mrt3.gated && mrt3.min_vram_gb.is_none());
+        let mrt3_license = mrt3.license.as_ref().expect("mrt3 license");
+        assert!(mrt3_license.name.contains("CC-BY-4.0"), "{}", mrt3_license.name);
+        assert_eq!(mrt3_license.restriction, LicenseRestriction::None);
+        assert_eq!(mrt3.files.len(), 2);
+        for (role, size, sha256) in [
+            ("mrt3-checkpoint", 9_473_004_112u64, "7cf961f6b16a21e51ed10832051a9a7f7147e0d869d54d16d040edb411ab1b96"),
+            ("spectrostream-encoder", 37_013_392, "f20c197ddcbb9cd43e1a97f9bee0d07d211f79966cd3862d9830a32885090f72"),
+        ] {
+            let file = mrt3.file_by_role(role).unwrap();
+            assert_eq!(file.repo, "google/magenta-realtime-3", "{role}");
+            assert_eq!(file.revision.as_deref(), Some("d432ee581d834114ee99e1b11cca1b1d91f5b61b"), "{role} pins the audited revision");
+            assert_eq!((file.size, file.sha256.as_deref()), (Some(size), Some(sha256)), "{role}");
+            assert!(file.cache_as.starts_with("music/mrt3-base/") && !file.optional, "{role}");
+        }
+        assert!(registry.find("mrt3-test").is_none(), "the synthetic mrt3-test tier is crate-internal and must not advertise");
+        assert!(!registry.models.iter().any(|m| m.backend == "mrt3-test"));
+
         let music3 = registry.find("minimax-music3").unwrap();
         assert_eq!(music3.domain, Domain::Music);
         assert_eq!(music3.backend, "music3");

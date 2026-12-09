@@ -1,11 +1,68 @@
+#![forbid(unsafe_code)]
 //! Value parsing: colours, lengths, `calc()`/`min()`/`max()`/`clamp()` and
 //! `var()` substitution.
 
 use crate::tokenizer::{block_end, Token};
+use std::cell::Cell;
 use std::sync::Arc;
 
+/// Thread-local unit resolution context (Ahem metrics, root line height,
+/// ancestor container query dimensions) passed without changing `LengthCtx`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct UnitExtras {
+    pub(crate) ahem: bool,
+    pub(crate) root_ahem: bool,
+    pub(crate) font_ratios: Option<crate::font_units::UnitRatios>,
+    pub(crate) root_line_height: Option<f32>,
+    pub(crate) cq_width: Option<f32>,
+    pub(crate) cq_height: Option<f32>,
+    pub(crate) sibling_index: Option<u32>,
+    pub(crate) sibling_count: Option<u32>,
+    /// Identity of the element for element-scoped `random()` keys.
+    pub(crate) random_element: Option<u64>,
+    /// The element's computed `writing-mode` is vertical: `vi`/`vb`/`cqi`/`cqb` swap axes.
+    pub(crate) vertical: bool,
+}
+
+thread_local! {
+    static UNIT_EXTRAS: Cell<UnitExtras> = const { Cell::new(UnitExtras {
+        ahem: false,
+        root_ahem: false,
+        font_ratios: None,
+        root_line_height: None,
+        cq_width: None,
+        cq_height: None,
+        sibling_index: None,
+        sibling_count: None,
+        random_element: None,
+        vertical: false,
+    }) };
+}
+
+pub(crate) struct UnitExtrasGuard(UnitExtras);
+
+impl UnitExtrasGuard {
+    pub(crate) fn push(next: UnitExtras) -> Self {
+        Self(UNIT_EXTRAS.with(|c| c.replace(next)))
+    }
+}
+
+impl Drop for UnitExtrasGuard {
+    fn drop(&mut self) {
+        UNIT_EXTRAS.with(|c| c.set(self.0));
+    }
+}
+
+pub(crate) fn set_unit_extras(next: UnitExtras) {
+    UNIT_EXTRAS.with(|c| c.set(next));
+}
+
+pub(crate) fn unit_extras() -> UnitExtras {
+    UNIT_EXTRAS.with(Cell::get)
+}
+
 pub use crate::calc::{CalcNode, MathFn, RoundStrategy};
-pub(crate) use crate::calc::{parse_angle, parse_length, parse_length_percentage, parse_number};
+pub(crate) use crate::calc::{parse_angle, parse_angle_ctx, parse_length, parse_length_percentage, parse_number};
 pub use crate::color::{parse_color, parse_color_ctx, parse_color_str, ColorCtx, NAMED_COLORS};
 
 /// What relative units resolve against.
@@ -84,6 +141,9 @@ pub enum LengthOrAuto {
     FitContent(Option<LengthPercentage>),
     /// `flex-basis: content`.
     Content,
+    /// `stretch` / `-webkit-fill-available` (`None`) or `stretch(<length-percentage>)`
+    /// (CSS Sizing 4 §3.1): the margin box fills the containing block, or the argument.
+    Stretch(Option<LengthPercentage>),
 }
 
 impl LengthOrAuto {
@@ -91,8 +151,10 @@ impl LengthOrAuto {
         LengthOrAuto::Length(LengthPercentage::Px(v))
     }
 
+    /// `auto`, or `stretch`, which behaves as the automatic size wherever a layout
+    /// mode does not resolve it against a definite containing block (CSS Sizing 4 §3.1).
     pub fn is_auto(&self) -> bool {
-        matches!(self, LengthOrAuto::Auto)
+        matches!(self, LengthOrAuto::Auto | LengthOrAuto::Stretch(_))
     }
 
     pub fn is_intrinsic(&self) -> bool {
@@ -121,26 +183,56 @@ impl LengthOrAuto {
 }
 
 pub(crate) fn unit_to_px(v: f32, unit: &str, ctx: &LengthCtx) -> Option<f32> {
-    let u = unit.to_ascii_lowercase();
-    Some(match u.as_str() {
-        "px" => v,
-        "em" => v * ctx.font_size,
-        "rem" => v * ctx.root_font_size,
-        "vw" | "svw" | "lvw" | "dvw" | "vi" => v * ctx.viewport_width / 100.0,
-        "vh" | "svh" | "lvh" | "dvh" | "vb" => v * ctx.viewport_height / 100.0,
-        "vmin" => v * ctx.viewport_width.min(ctx.viewport_height) / 100.0,
-        "vmax" => v * ctx.viewport_width.max(ctx.viewport_height) / 100.0,
+    unit_to_px_f64(f64::from(v), unit, ctx).map(|px| px as f32)
+}
+
+pub(crate) fn unit_to_px_f64(v: f64, unit: &str, ctx: &LengthCtx) -> Option<f64> {
+    // These absolute/font-relative units need no per-element unit extras.
+    if unit.eq_ignore_ascii_case("px") { return Some(v); }
+    if unit.eq_ignore_ascii_case("em") { return Some(v * f64::from(ctx.font_size)); }
+    if unit.eq_ignore_ascii_case("rem") { return Some(v * f64::from(ctx.root_font_size)); }
+    let lower;
+    let u = if unit.bytes().any(|b| b.is_ascii_uppercase()) {
+        lower = unit.to_ascii_lowercase();
+        &lower
+    } else { unit };
+    let ex = unit_extras();
+    let vw = f64::from(ctx.viewport_width);
+    let vh = f64::from(ctx.viewport_height);
+    let cqw = f64::from(ex.cq_width.unwrap_or(ctx.viewport_width));
+    let cqh = f64::from(ex.cq_height.unwrap_or(ctx.viewport_height));
+    let fs = f64::from(ctx.font_size);
+    let rfs = f64::from(ctx.root_font_size);
+    Some(match u {
+        "vw" | "svw" | "lvw" | "dvw" => v * vw / 100.0,
+        "vh" | "svh" | "lvh" | "dvh" => v * vh / 100.0,
+        // Values 4 §6.1.2: the inline and block axes follow the element's writing mode.
+        "vi" | "svi" | "lvi" | "dvi" => v * if ex.vertical { vh } else { vw } / 100.0,
+        "vb" | "svb" | "lvb" | "dvb" => v * if ex.vertical { vw } else { vh } / 100.0,
+        "vmin" | "svmin" | "lvmin" | "dvmin" => v * vw.min(vh) / 100.0,
+        "vmax" | "svmax" | "lvmax" | "dvmax" => v * vw.max(vh) / 100.0,
+        "cqw" => v * cqw / 100.0,
+        "cqh" => v * cqh / 100.0,
+        "cqi" => v * if ex.vertical { cqh } else { cqw } / 100.0,
+        "cqb" => v * if ex.vertical { cqw } else { cqh } / 100.0,
+        "cqmin" => v * cqw.min(cqh) / 100.0,
+        "cqmax" => v * cqw.max(cqh) / 100.0,
         "pt" => v * 96.0 / 72.0,
         "pc" => v * 16.0,
         "in" => v * 96.0,
         "cm" => v * 96.0 / 2.54,
         "mm" => v * 96.0 / 25.4,
         "q" => v * 96.0 / 101.6,
-        // Without font data here, `ch` and `ex` are half an em.
-        "ex" => v * ctx.font_size * 0.5,
-        "ch" => v * ctx.font_size * 0.6,
-        "lh" => v * ctx.line_height.unwrap_or(ctx.font_size * 1.2),
-        "rlh" => v * ctx.root_font_size * 1.2,
+        "ex" => v * fs * ex.font_ratios.and_then(|r| r.ex).map_or(if ex.ahem { 0.8 } else { 0.5 }, f64::from),
+        "rex" => v * rfs * if ex.root_ahem { 0.8 } else { 0.5 },
+        "ch" => v * fs * ex.font_ratios.and_then(|r| r.ch).map_or(if ex.ahem { 1.0 } else { 0.6 }, f64::from),
+        "rch" => v * rfs * if ex.root_ahem { 1.0 } else { 0.6 },
+        "cap" => v * fs * ex.font_ratios.and_then(|r| r.cap).map_or(if ex.ahem { 0.8 } else { 0.7 }, f64::from),
+        "rcap" => v * rfs * if ex.root_ahem { 0.8 } else { 0.7 },
+        "ic" => v * fs * ex.font_ratios.and_then(|r| r.ic).map_or(1.0, f64::from),
+        "ric" => v * rfs,
+        "lh" => v * ctx.line_height.map_or(fs * 1.2, f64::from),
+        "rlh" => v * ex.root_line_height.map_or(rfs * 1.2, f64::from),
         _ => return None,
     })
 }
@@ -148,21 +240,18 @@ pub(crate) fn unit_to_px(v: f32, unit: &str, ctx: &LengthCtx) -> Option<f32> {
 /// Splits a value into its top-level components: each is one token, or a
 /// whole function or bracketed block. Whitespace separates and is dropped.
 pub(crate) fn split_components(v: &[Token]) -> Vec<&[Token]> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < v.len() {
-        if v[i] == Token::Whitespace {
-            i += 1;
-        } else if v[i].is_open() {
-            let end = (block_end(v, i) + 1).min(v.len());
-            out.push(&v[i..end]);
-            i = end;
-        } else {
-            out.push(&v[i..i + 1]);
-            i += 1;
-        }
-    }
-    out
+    components(v).collect()
+}
+
+pub(crate) fn components(mut v: &[Token]) -> impl Iterator<Item = &[Token]> {
+    std::iter::from_fn(move || {
+        while let [Token::Whitespace, rest @ ..] = v { v = rest; }
+        let first = v.first()?;
+        let n = if first.is_open() { (block_end(v, 0) + 1).min(v.len()) } else { 1 };
+        let (part, rest) = v.split_at(n);
+        v = rest;
+        Some(part)
+    })
 }
 
 /// Splits a value at its top-level commas.
@@ -230,7 +319,7 @@ pub(crate) fn reference(args: &[Token]) -> Option<(&str, bool, Option<&[Token]>)
 
 /// The value of an environment variable (CSS Environment Variables 1 §2). This UA has no
 /// display cutout and no virtual keyboard, so the insets it knows are all zero.
-fn env_value(name: &str) -> Option<Token> {
+pub(crate) fn env_value(name: &str) -> Option<Token> {
     let side = |rest: &str| matches!(rest, "top" | "right" | "bottom" | "left");
     let known = name.strip_prefix("safe-area-inset-").is_some_and(side)
         || name.strip_prefix("safe-area-max-inset-").is_some_and(side)
@@ -254,6 +343,124 @@ fn extend_bounded(out: &mut Vec<Token>, more: &[Token]) -> bool {
     true
 }
 
+/// Unwraps a single outer `{ ... }` block if the trimmed token slice consists solely of one.
+pub(crate) fn unwrap_braces(tokens: &[Token]) -> &[Token] {
+    let t = crate::shorthand::trim(tokens);
+    if t.first() == Some(&Token::LeftBrace) && block_end(t, 0) + 1 == t.len() {
+        &t[1..t.len() - 1]
+    } else {
+        tokens
+    }
+}
+
+/// Splits `var()` arguments at the first top-level comma into `(name, fallback)`.
+pub(crate) fn split_var_args(args: &[Token]) -> (&[Token], Option<&[Token]>) {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == Token::Comma {
+            return (&args[..i], Some(&args[i + 1..]));
+        } else if args[i].is_open() {
+            i = (block_end(args, i) + 1).min(args.len());
+        } else {
+            i += 1;
+        }
+    }
+    (args, None)
+}
+
+/// Checks CSS Syntax 3 `<declaration-value>` syntax (no stray/mismatched closers,
+/// no `BadString`/`BadUrl`, no top-level `;` or `!`) and validates all nested `var()`/`env()` calls.
+/// `require_closed` rejects unclosed openers (used for `setProperty`/`@supports`); stylesheet
+/// declarations allow EOF auto-closing per CSS Syntax 3 §5.4.6.
+pub(crate) fn valid_declaration_value(v: &[Token], require_closed: bool) -> bool {
+    let mut stack: Vec<Token> = Vec::new();
+    let mut i = 0;
+    while i < v.len() {
+        match &v[i] {
+            Token::BadString | Token::BadUrl => return false,
+            Token::Semicolon | Token::Delim('!') if stack.is_empty() => return false,
+            Token::Function(n) if n.eq_ignore_ascii_case("var") => {
+                let end = block_end(v, i);
+                if require_closed && end >= v.len() {
+                    return false;
+                }
+                if !valid_var_args(&v[i + 1..end], require_closed) {
+                    return false;
+                }
+                i = (end + 1).min(v.len());
+                continue;
+            }
+            Token::Function(n) if n.eq_ignore_ascii_case("env") => {
+                let end = block_end(v, i);
+                if require_closed && end >= v.len() {
+                    return false;
+                }
+                let args = &v[i + 1..end];
+                let Some((_, _, fb)) = reference(args) else {
+                    return false;
+                };
+                if let Some(fb) = fb {
+                    if !valid_declaration_value(fb, require_closed) {
+                        return false;
+                    }
+                }
+                i = (end + 1).min(v.len());
+                continue;
+            }
+            Token::Function(_) | Token::LeftParen => stack.push(Token::RightParen),
+            Token::LeftBracket => stack.push(Token::RightBracket),
+            Token::LeftBrace => stack.push(Token::RightBrace),
+            t @ (Token::RightParen | Token::RightBracket | Token::RightBrace) => {
+                if stack.pop().as_ref() != Some(t) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    !require_closed || stack.is_empty()
+}
+
+pub(crate) fn valid_free_form(tokens: &[Token], allow_empty: bool, require_closed: bool) -> bool {
+    let t = crate::shorthand::trim(tokens);
+    if t.is_empty() {
+        return allow_empty;
+    }
+    if t[0] == Token::LeftBrace {
+        let end = block_end(t, 0);
+        if end + 1 != t.len() {
+            return false;
+        }
+        let inner = crate::shorthand::trim(&t[1..end]);
+        if !allow_empty && inner.is_empty() {
+            return false;
+        }
+        return valid_declaration_value(inner, require_closed);
+    }
+    let mut i = 0;
+    while i < t.len() {
+        if t[i] == Token::LeftBrace {
+            return false;
+        }
+        i = if t[i].is_open() { (block_end(t, i) + 1).min(t.len()) } else { i + 1 };
+    }
+    valid_declaration_value(t, require_closed)
+}
+
+pub(crate) fn valid_var_args(args: &[Token], require_closed: bool) -> bool {
+    let (name_raw, fallback) = split_var_args(args);
+    if !valid_free_form(name_raw, false, require_closed) {
+        return false;
+    }
+    if let Some(fb) = fallback {
+        if !valid_free_form(fb, true, require_closed) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Replaces every `var(--name, fallback)` and `env(name, fallback)` in `tokens`. `None` when a
 /// reference has neither a value nor a fallback, or when the result is too long (both invalid
 /// at computed-value time).
@@ -266,42 +473,78 @@ pub(crate) fn substitute_vars(
         return None;
     }
     let mut out = Vec::with_capacity(tokens.len());
+    let mut failed = false;
     let mut i = 0;
     while i < tokens.len() {
         match &tokens[i] {
             Token::Function(n) if n.eq_ignore_ascii_case("var") => {
                 let end = block_end(tokens, i);
-                let (name, indexed, fallback) = reference(&tokens[i + 1..end])?;
-                if !name.starts_with("--") || indexed {
-                    return None;
-                }
-                let fits = match lookup(name) {
-                    Some(v) => extend_bounded(&mut out, &v),
-                    None => extend_bounded(&mut out, &substitute_vars(fallback?, lookup, depth + 1)?),
+                let (name_raw, fallback) = split_var_args(&tokens[i + 1..end]);
+                let name_inner = unwrap_braces(name_raw);
+                let resolved_name = if contains_var(name_inner) {
+                    substitute_vars(name_inner, lookup, depth + 1)
+                } else {
+                    Some(name_inner.to_vec())
                 };
-                if !fits {
-                    return None;
+                let valid_name = resolved_name.as_deref().and_then(|t| match crate::shorthand::trim(t) {
+                    [Token::Ident(name)] if name.starts_with("--") && name.len() > 2 => Some(name.clone()),
+                    _ => None,
+                });
+                let looked = valid_name.as_deref().and_then(&mut *lookup);
+                if !failed {
+                    match looked {
+                        Some(v) => {
+                            if !extend_bounded(&mut out, &v) {
+                                failed = true;
+                            }
+                        }
+                        None => match fallback {
+                            Some(fb) => {
+                                let fb_inner = unwrap_braces(fb);
+                                match substitute_vars(fb_inner, lookup, depth + 1) {
+                                    Some(v) => {
+                                        if !extend_bounded(&mut out, &v) {
+                                            failed = true;
+                                        }
+                                    }
+                                    None => failed = true,
+                                }
+                            }
+                            None => failed = true,
+                        },
+                    }
                 }
-                i = end + 1;
+                i = (end + 1).min(tokens.len());
             }
             Token::Function(n) if n.eq_ignore_ascii_case("env") => {
                 let end = block_end(tokens, i);
-                let (name, indexed, fallback) = reference(&tokens[i + 1..end])?;
-                match env_value(name).filter(|_| !indexed) {
-                    Some(v) => out.push(v),
-                    None => {
-                        if !extend_bounded(&mut out, &substitute_vars(fallback?, lookup, depth + 1)?) {
-                            return None;
-                        }
+                if !failed {
+                    let Some((name, indexed, fallback)) = reference(&tokens[i + 1..end]) else {
+                        failed = true;
+                        i = (end + 1).min(tokens.len());
+                        continue;
+                    };
+                    match env_value(name).filter(|_| !indexed) {
+                        Some(v) => out.push(v),
+                        None => match fallback.and_then(|fb| substitute_vars(unwrap_braces(fb), lookup, depth + 1)) {
+                            Some(v) => {
+                                if !extend_bounded(&mut out, &v) {
+                                    failed = true;
+                                }
+                            }
+                            None => failed = true,
+                        },
                     }
                 }
-                i = end + 1;
+                i = (end + 1).min(tokens.len());
             }
             t => {
-                out.push(t.clone());
+                if !failed {
+                    out.push(t.clone());
+                }
                 i += 1;
             }
         }
     }
-    Some(out)
+    (!failed).then_some(out)
 }

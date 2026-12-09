@@ -86,15 +86,20 @@ fn composite(mode: BlendMode, b: Px, s: Px) -> Px {
 }
 
 impl Raster<'_> {
-    pub(super) fn push_group(&mut self, blend: BlendMode, isolate: bool) {
-        let layered = (isolate || blend != BlendMode::Normal) && self.hidden == 0 && self.frames.len() < MAX_STATE_DEPTH;
+    pub(super) fn push_group(&mut self, blend: BlendMode, backdrop_root: bool) {
+        let within_cap = self.frames.len() < MAX_STATE_DEPTH;
+        let layered = backdrop_root && self.hidden == 0 && within_cap;
+        let backdrop_host = !backdrop_root && self.hidden == 0 && within_cap;
+        if backdrop_host {
+            self.backdrop_hosts.push(Some(self.layers.len() - 1));
+        }
         if layered {
             let parent = self.layers.last().expect("base layer");
             let mut layer = Layer::new(intersect(parent.bounds, self.clip.bounds), [0.0; 4], 1.0);
             layer.domain = intersect(parent.domain, self.clip.bounds);
             self.layers.push(layer);
         }
-        self.push(Frame::Group { layered, blend });
+        self.push(Frame::Group { layered, blend, backdrop_host });
     }
 
     /// Puts the group's layer onto the one under it.

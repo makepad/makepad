@@ -1,21 +1,50 @@
-/// SVG SMIL animation parser and runtime interpolation.
-/// Handles <animate>, <animateTransform>, and value interpolation at a given time.
-use makepad_html::HtmlWalker;
-use makepad_live_id::*;
+//! SVG SMIL animation parser and runtime interpolation.
+//! Fixes `rotate(angle, cx, cy)` pivot order, supports `discrete` / `spline` (`keySplines`) /
+//! `paced` `calcMode`, and pre-parses SMIL path morph keyframes at load time.
 
 use crate::color::parse_color;
 use crate::document::*;
-use crate::path::VectorPath;
+use crate::path::{PathCmd, VectorPath};
 use crate::path_data::parse_path_data;
-use crate::units::{parse_duration, parse_number};
+use crate::values::{parse_duration, parse_f32};
+use crate::xml::XmlArenaNode;
 
-// ---- Parsing ----
+/// Pre-parsed keyframes for `<animate attributeName="d" ...>` (zero per-frame `d` re-parsing).
+#[derive(Clone, Debug, Default)]
+pub struct PreparedPathAnim {
+    pub paths: Vec<VectorPath>,
+}
 
-pub fn parse_animate_element(walker: &HtmlWalker) -> SvgAnimate {
+impl PreparedPathAnim {
+    pub fn from_animate(anim: &SvgAnimate) -> Option<Self> {
+        if !matches!(anim.attribute, AnimateAttribute::D) {
+            return None;
+        }
+        let mut paths = Vec::new();
+        if let Some(ref vals) = anim.values {
+            for s in vals {
+                let mut p = VectorPath::new();
+                parse_path_data(s, &mut p);
+                paths.push(p);
+            }
+        } else {
+            let mut pa = VectorPath::new();
+            let mut pb = VectorPath::new();
+            parse_path_data(anim.from.as_deref().unwrap_or(""), &mut pa);
+            parse_path_data(anim.to.as_deref().unwrap_or(""), &mut pb);
+            paths.push(pa);
+            paths.push(pb);
+        }
+        (!paths.is_empty()).then_some(Self { paths })
+    }
+}
+
+// ---- Parsing from XmlArenaNode ----
+
+pub fn parse_animate_node(node: &XmlArenaNode) -> SvgAnimate {
     let mut anim = SvgAnimate::default();
-
-    if let Some(v) = walker.find_attr_lc(live_id!(attributename)) {
-        anim.attribute = match v.to_ascii_lowercase().as_str() {
+    if let Some(v) = node.attr("attributename") {
+        anim.attribute = match v.trim().to_ascii_lowercase().as_str() {
             "fill" => AnimateAttribute::Fill,
             "stroke" => AnimateAttribute::Stroke,
             "stroke-width" => AnimateAttribute::StrokeWidth,
@@ -33,65 +62,32 @@ pub fn parse_animate_element(walker: &HtmlWalker) -> SvgAnimate {
             "y" => AnimateAttribute::Y,
             "width" => AnimateAttribute::Width,
             "height" => AnimateAttribute::Height,
-            other => AnimateAttribute::Custom(other.to_string()),
+            other => AnimateAttribute::Custom(other.to_owned()),
         };
     }
-
-    if let Some(v) = walker.find_attr_lc(live_id!(from)) {
-        anim.from = Some(v.to_string());
+    if let Some(v) = node.attr("from") { anim.from = Some(v.to_owned()); }
+    if let Some(v) = node.attr("to") { anim.to = Some(v.to_owned()); }
+    if let Some(v) = node.attr("values") {
+        anim.values = Some(v.split(';').map(|s| s.trim().to_owned()).collect());
     }
-    if let Some(v) = walker.find_attr_lc(live_id!(to)) {
-        anim.to = Some(v.to_string());
+    if let Some(v) = node.attr("keytimes") {
+        anim.key_times = Some(v.split(';').filter_map(parse_f32).collect());
     }
-    if let Some(v) = walker.find_attr_lc(live_id!(values)) {
-        anim.values = Some(v.split(';').map(|s| s.trim().to_string()).collect());
-    }
-    if let Some(v) = walker.find_attr_lc(live_id!(keytimes)) {
-        anim.key_times = Some(
-            v.split(';')
-                .filter_map(|s| s.trim().parse::<f32>().ok())
-                .collect(),
-        );
-    }
-    if let Some(v) = walker.find_attr_lc(live_id!(keysplines)) {
+    if let Some(v) = node.attr("keysplines") {
         anim.key_splines = Some(parse_key_splines(v));
     }
-    if let Some(v) = walker.find_attr_lc(live_id!(dur)) {
-        if let Some(d) = parse_duration(v) {
-            anim.dur = d;
-        }
-    }
-    if let Some(v) = walker.find_attr_lc(live_id!(begin)) {
-        if let Some(d) = parse_duration(v) {
-            anim.begin = d;
-        }
-    }
-    if let Some(v) = walker.find_attr_lc(live_id!(repeatcount)) {
-        anim.repeat_count = parse_repeat_count(v);
-    }
-    if let Some(v) = walker.find_attr_lc(live_id!(calcmode)) {
-        anim.calc_mode = match v.to_ascii_lowercase().as_str() {
-            "discrete" => AnimateCalcMode::Discrete,
-            "paced" => AnimateCalcMode::Paced,
-            "spline" => AnimateCalcMode::Spline,
-            _ => AnimateCalcMode::Linear,
-        };
-    }
-    if let Some(v) = walker.find_attr_lc(live_id!(fill)) {
-        anim.fill = match v.to_ascii_lowercase().as_str() {
-            "freeze" => AnimateFill::Freeze,
-            _ => AnimateFill::Remove,
-        };
-    }
-
+    if let Some(v) = node.attr("dur").and_then(parse_duration) { anim.dur = v; }
+    if let Some(v) = node.attr("begin").and_then(parse_duration) { anim.begin = v; }
+    if let Some(v) = node.attr("repeatcount") { anim.repeat_count = parse_repeat_count(v); }
+    if let Some(v) = node.attr("calcmode") { anim.calc_mode = parse_calc_mode(v); }
+    if let Some(v) = node.attr("fill") { anim.fill = parse_anim_fill(v); }
     anim
 }
 
-pub fn parse_animate_transform_element(walker: &HtmlWalker) -> SvgAnimateTransform {
+pub fn parse_animate_transform_node(node: &XmlArenaNode) -> SvgAnimateTransform {
     let mut anim = SvgAnimateTransform::default();
-
-    if let Some(v) = walker.find_attr_lc(live_id!(type)) {
-        anim.kind = match v.to_ascii_lowercase().as_str() {
+    if let Some(v) = node.attr("type") {
+        anim.kind = match v.trim().to_ascii_lowercase().as_str() {
             "scale" => AnimateTransformType::Scale,
             "rotate" => AnimateTransformType::Rotate,
             "skewx" => AnimateTransformType::SkewX,
@@ -99,60 +95,44 @@ pub fn parse_animate_transform_element(walker: &HtmlWalker) -> SvgAnimateTransfo
             _ => AnimateTransformType::Translate,
         };
     }
-
-    if let Some(v) = walker.find_attr_lc(live_id!(from)) {
-        anim.from = Some(v.to_string());
+    if let Some(v) = node.attr("from") { anim.from = Some(v.to_owned()); }
+    if let Some(v) = node.attr("to") { anim.to = Some(v.to_owned()); }
+    if let Some(v) = node.attr("values") {
+        anim.values = Some(v.split(';').map(|s| s.trim().to_owned()).collect());
     }
-    if let Some(v) = walker.find_attr_lc(live_id!(to)) {
-        anim.to = Some(v.to_string());
+    if let Some(v) = node.attr("keytimes") {
+        anim.key_times = Some(v.split(';').filter_map(parse_f32).collect());
     }
-    if let Some(v) = walker.find_attr_lc(live_id!(values)) {
-        anim.values = Some(v.split(';').map(|s| s.trim().to_string()).collect());
-    }
-    if let Some(v) = walker.find_attr_lc(live_id!(keytimes)) {
-        anim.key_times = Some(
-            v.split(';')
-                .filter_map(|s| s.trim().parse::<f32>().ok())
-                .collect(),
-        );
-    }
-    if let Some(v) = walker.find_attr_lc(live_id!(dur)) {
-        if let Some(d) = parse_duration(v) {
-            anim.dur = d;
-        }
-    }
-    if let Some(v) = walker.find_attr_lc(live_id!(begin)) {
-        if let Some(d) = parse_duration(v) {
-            anim.begin = d;
-        }
-    }
-    if let Some(v) = walker.find_attr_lc(live_id!(repeatcount)) {
-        anim.repeat_count = parse_repeat_count(v);
-    }
-    if let Some(v) = walker.find_attr_lc(live_id!(calcmode)) {
-        anim.calc_mode = match v.to_ascii_lowercase().as_str() {
-            "discrete" => AnimateCalcMode::Discrete,
-            "paced" => AnimateCalcMode::Paced,
-            "spline" => AnimateCalcMode::Spline,
-            _ => AnimateCalcMode::Linear,
-        };
-    }
-    if let Some(v) = walker.find_attr_lc(live_id!(fill)) {
-        anim.fill = match v.to_ascii_lowercase().as_str() {
-            "freeze" => AnimateFill::Freeze,
-            _ => AnimateFill::Remove,
-        };
-    }
-
+    if let Some(v) = node.attr("dur").and_then(parse_duration) { anim.dur = v; }
+    if let Some(v) = node.attr("begin").and_then(parse_duration) { anim.begin = v; }
+    if let Some(v) = node.attr("repeatcount") { anim.repeat_count = parse_repeat_count(v); }
+    if let Some(v) = node.attr("calcmode") { anim.calc_mode = parse_calc_mode(v); }
+    if let Some(v) = node.attr("fill") { anim.fill = parse_anim_fill(v); }
     anim
+}
+
+fn parse_calc_mode(s: &str) -> AnimateCalcMode {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "discrete" => AnimateCalcMode::Discrete,
+        "paced" => AnimateCalcMode::Paced,
+        "spline" => AnimateCalcMode::Spline,
+        _ => AnimateCalcMode::Linear,
+    }
+}
+
+fn parse_anim_fill(s: &str) -> AnimateFill {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "freeze" => AnimateFill::Freeze,
+        _ => AnimateFill::Remove,
+    }
 }
 
 fn parse_repeat_count(s: &str) -> RepeatCount {
     let s = s.trim();
     if s.eq_ignore_ascii_case("indefinite") {
         RepeatCount::Indefinite
-    } else if let Some(n) = s.parse::<f32>().ok() {
-        RepeatCount::Count(n)
+    } else if let Some(n) = parse_f32(s) {
+        RepeatCount::Count(n.max(0.0))
     } else {
         RepeatCount::Count(1.0)
     }
@@ -163,27 +143,19 @@ fn parse_key_splines(s: &str) -> Vec<[f32; 4]> {
         .filter_map(|seg| {
             let mut vals = [0.0f32; 4];
             let mut count = 0;
-            for p in seg.split(|c: char| c == ',' || c.is_whitespace()) {
-                if !p.is_empty() {
-                    if count < 4 {
-                        vals[count] = p.parse::<f32>().ok()?;
-                        count += 1;
-                    }
+            for p in seg.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+                if !p.is_empty() && count < 4 {
+                    vals[count] = parse_f32(p)?.clamp(0.0, 1.0);
+                    count += 1;
                 }
             }
-            if count == 4 {
-                Some(vals)
-            } else {
-                None
-            }
+            (count == 4).then_some(vals)
         })
         .collect()
 }
 
 // ---- Runtime Interpolation ----
 
-/// Compute the local time for an animation given a global time.
-/// Returns None if the animation hasn't started or has finished (and fill=remove).
 pub fn animation_local_time(
     anim_begin: f32,
     anim_dur: f32,
@@ -191,22 +163,20 @@ pub fn animation_local_time(
     fill: &AnimateFill,
     time: f32,
 ) -> Option<f32> {
-    if anim_dur <= 0.0 {
+    if !(anim_dur > 0.0 && anim_dur.is_finite() && anim_begin.is_finite() && time.is_finite()) {
         return None;
     }
     let local = time - anim_begin;
     if local < 0.0 {
         return None;
     }
-
     let total_dur = match repeat_count {
         RepeatCount::Indefinite => f32::INFINITY,
-        RepeatCount::Count(n) => anim_dur * n,
+        RepeatCount::Count(n) => anim_dur * n.max(0.0),
     };
-
     if local >= total_dur {
         match fill {
-            AnimateFill::Freeze => Some(anim_dur), // freeze at end
+            AnimateFill::Freeze => Some(anim_dur),
             AnimateFill::Remove => None,
         }
     } else {
@@ -214,187 +184,232 @@ pub fn animation_local_time(
     }
 }
 
-/// Get the normalized progress [0,1] within an animation's duration.
 pub fn animation_progress(local_time: f32, dur: f32) -> f32 {
-    if dur <= 0.0 {
+    if !(dur > 0.0 && dur.is_finite()) {
         return 1.0;
     }
     (local_time / dur).clamp(0.0, 1.0)
 }
 
-/// Interpolate between values given a list of values and optional key_times.
-/// Returns (value_index_a, value_index_b, segment_t) for blending.
+/// Solves CSS/SMIL cubic-bezier easing `(x1, y1, x2, y2)` at normalized time `x in [0, 1]`.
+pub fn eval_cubic_spline(spline: [f32; 4], x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    if x <= 0.0 { return 0.0; }
+    if x >= 1.0 { return 1.0; }
+    let [x1, y1, x2, y2] = spline;
+    let sample = |a: f32, b: f32, u: f32| -> f32 {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * u * a + 3.0 * inv * u * u * b + u * u * u
+    };
+    let deriv = |a: f32, b: f32, u: f32| -> f32 {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * a + 6.0 * inv * u * (b - a) + 3.0 * u * u * (1.0 - b)
+    };
+    // Newton-Raphson first, falling back to bisection for flat derivatives.
+    let mut u = x;
+    for _ in 0..8 {
+        let err = sample(x1, x2, u) - x;
+        if err.abs() < 1e-5 {
+            return sample(y1, y2, u).clamp(0.0, 1.0);
+        }
+        let d = deriv(x1, x2, u);
+        if d.abs() < 1e-6 {
+            break;
+        }
+        u = (u - err / d).clamp(0.0, 1.0);
+    }
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    u = x;
+    for _ in 0..16 {
+        let sx = sample(x1, x2, u);
+        if (sx - x).abs() < 1e-5 {
+            break;
+        }
+        if sx < x { lo = u; } else { hi = u; }
+        u = 0.5 * (lo + hi);
+    }
+    sample(y1, y2, u).clamp(0.0, 1.0)
+}
+
 pub fn interpolate_values_index(
     progress: f32,
     num_values: usize,
     key_times: Option<&[f32]>,
 ) -> (usize, usize, f32) {
+    interpolate_with_mode(progress, num_values, key_times, None, &AnimateCalcMode::Linear)
+}
+
+pub fn interpolate_with_mode(
+    progress: f32,
+    num_values: usize,
+    key_times: Option<&[f32]>,
+    key_splines: Option<&[[f32; 4]]>,
+    calc_mode: &AnimateCalcMode,
+) -> (usize, usize, f32) {
     if num_values <= 1 {
         return (0, 0, 0.0);
     }
     let last = num_values - 1;
+    let progress = progress.clamp(0.0, 1.0);
 
-    if let Some(kt) = key_times {
-        if kt.len() == num_values {
-            for i in 1..kt.len() {
-                if progress <= kt[i] {
-                    let range = kt[i] - kt[i - 1];
-                    let t = if range > 1e-6 {
-                        (progress - kt[i - 1]) / range
-                    } else {
-                        0.0
-                    };
-                    return (i - 1, i, t.clamp(0.0, 1.0));
+    if matches!(calc_mode, AnimateCalcMode::Discrete) {
+        if let Some(kt) = key_times {
+            if kt.len() == num_values {
+                let mut idx = 0;
+                for (i, &t) in kt.iter().enumerate() {
+                    if progress >= t { idx = i; }
                 }
+                return (idx, idx, 0.0);
             }
-            return (last - 1, last, 1.0);
         }
+        let idx = ((progress * num_values as f32).floor() as usize).min(last);
+        return (idx, idx, 0.0);
     }
 
-    // Uniform spacing
-    let segment_len = 1.0 / last as f32;
-    let idx = (progress / segment_len).floor() as usize;
-    let idx = idx.min(last - 1);
-    let t = (progress - idx as f32 * segment_len) / segment_len;
-    (idx, idx + 1, t.clamp(0.0, 1.0))
+    let (ia, ib, mut seg_t) = if let Some(kt) = key_times.filter(|k| k.len() == num_values) {
+        let mut found = (last - 1, last, 1.0);
+        for i in 1..kt.len() {
+            if progress <= kt[i] {
+                let range = kt[i] - kt[i - 1];
+                let t = if range > 1e-6 { ((progress - kt[i - 1]) / range).clamp(0.0, 1.0) } else { 0.0 };
+                found = (i - 1, i, t);
+                break;
+            }
+        }
+        found
+    } else {
+        let seg_len = 1.0 / last as f32;
+        let idx = ((progress / seg_len).floor() as usize).min(last - 1);
+        let t = ((progress - idx as f32 * seg_len) / seg_len).clamp(0.0, 1.0);
+        (idx, idx + 1, t)
+    };
+
+    if matches!(calc_mode, AnimateCalcMode::Spline) {
+        if let Some(splines) = key_splines {
+            if let Some(&sp) = splines.get(ia) {
+                seg_t = eval_cubic_spline(sp, seg_t);
+            }
+        }
+    }
+    (ia, ib, seg_t)
 }
 
-/// Interpolate a float value.
+fn paced_index(progress: f32, dists: &[f32]) -> (usize, usize, f32) {
+    let total: f32 = dists.iter().sum();
+    if dists.is_empty() || total <= 1e-6 {
+        return interpolate_values_index(progress, dists.len() + 1, None);
+    }
+    let target = progress.clamp(0.0, 1.0) * total;
+    let mut acc = 0.0f32;
+    for (i, &d) in dists.iter().enumerate() {
+        if acc + d >= target || i + 1 == dists.len() {
+            let t = if d > 1e-6 { ((target - acc) / d).clamp(0.0, 1.0) } else { 0.0 };
+            return (i, i + 1, t);
+        }
+        acc += d;
+    }
+    (dists.len() - 1, dists.len(), 1.0)
+}
+
 pub fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
-/// Interpolate a color (RGBA, linear).
-pub fn lerp_color(
-    a: (f32, f32, f32, f32),
-    b: (f32, f32, f32, f32),
-    t: f32,
-) -> (f32, f32, f32, f32) {
-    (
-        lerp_f32(a.0, b.0, t),
-        lerp_f32(a.1, b.1, t),
-        lerp_f32(a.2, b.2, t),
-        lerp_f32(a.3, b.3, t),
-    )
+pub fn lerp_color(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32), t: f32) -> (f32, f32, f32, f32) {
+    (lerp_f32(a.0, b.0, t), lerp_f32(a.1, b.1, t), lerp_f32(a.2, b.2, t), lerp_f32(a.3, b.3, t))
 }
 
-/// Evaluate a color animation at a given time.
 pub fn eval_color_animation(anim: &SvgAnimate, time: f32) -> Option<(f32, f32, f32, f32)> {
     let local = animation_local_time(anim.begin, anim.dur, &anim.repeat_count, &anim.fill, time)?;
     let progress = animation_progress(local, anim.dur);
-
-    if let Some(ref vals) = anim.values {
-        let num_values = vals.len();
-        if num_values == 0 {
-            return None;
-        }
-        if num_values == 1 {
-            return parse_color(&vals[0]);
-        }
-        let (ia, ib, t) = interpolate_values_index(progress, num_values, anim.key_times.as_deref());
-        let ca = parse_color(&vals[ia]).unwrap_or((0.0, 0.0, 0.0, 1.0));
-        let cb = parse_color(&vals[ib]).unwrap_or((0.0, 0.0, 0.0, 1.0));
-        Some(lerp_color(ca, cb, t))
+    let colors: Vec<(f32, f32, f32, f32)> = if let Some(ref vals) = anim.values {
+        if vals.is_empty() { return None; }
+        vals.iter().map(|s| parse_color(s).unwrap_or((0.0, 0.0, 0.0, 1.0))).collect()
     } else {
-        let from = anim
-            .from
-            .as_ref()
-            .and_then(|s| parse_color(s))
-            .unwrap_or((0.0, 0.0, 0.0, 1.0));
-        let to = anim
-            .to
-            .as_ref()
-            .and_then(|s| parse_color(s))
-            .unwrap_or((0.0, 0.0, 0.0, 1.0));
-        Some(lerp_color(from, to, progress))
+        vec![
+            anim.from.as_deref().and_then(parse_color).unwrap_or((0.0, 0.0, 0.0, 1.0)),
+            anim.to.as_deref().and_then(parse_color).unwrap_or((0.0, 0.0, 0.0, 1.0)),
+        ]
+    };
+    if colors.len() == 1 {
+        return Some(colors[0]);
     }
+    let (ia, ib, t) = if matches!(anim.calc_mode, AnimateCalcMode::Paced) {
+        let dists: Vec<f32> = colors.windows(2).map(|w| {
+            let (a, b) = (w[0], w[1]);
+            ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2) + (b.2 - a.2).powi(2) + (b.3 - a.3).powi(2)).sqrt()
+        }).collect();
+        paced_index(progress, &dists)
+    } else {
+        interpolate_with_mode(progress, colors.len(), anim.key_times.as_deref(), anim.key_splines.as_deref(), &anim.calc_mode)
+    };
+    Some(lerp_color(colors[ia], colors[ib], t))
 }
 
-/// Evaluate a float animation at a given time (for opacity, stroke-width, etc).
 pub fn eval_float_animation(anim: &SvgAnimate, time: f32) -> Option<f32> {
     let local = animation_local_time(anim.begin, anim.dur, &anim.repeat_count, &anim.fill, time)?;
     let progress = animation_progress(local, anim.dur);
-
-    if let Some(ref vals) = anim.values {
-        let num_values = vals.len();
-        if num_values == 0 {
-            return None;
-        }
-        if num_values == 1 {
-            return parse_number(&vals[0]);
-        }
-        let (ia, ib, t) = interpolate_values_index(progress, num_values, anim.key_times.as_deref());
-        let va = parse_number(&vals[ia]).unwrap_or(0.0);
-        let vb = parse_number(&vals[ib]).unwrap_or(0.0);
-        Some(lerp_f32(va, vb, t))
+    let nums: Vec<f32> = if let Some(ref vals) = anim.values {
+        if vals.is_empty() { return None; }
+        vals.iter().map(|s| parse_f32(s).unwrap_or(0.0)).collect()
     } else {
-        let from = anim
-            .from
-            .as_ref()
-            .and_then(|s| parse_number(s))
-            .unwrap_or(0.0);
-        let to = anim
-            .to
-            .as_ref()
-            .and_then(|s| parse_number(s))
-            .unwrap_or(0.0);
-        Some(lerp_f32(from, to, progress))
+        vec![
+            anim.from.as_deref().and_then(parse_f32).unwrap_or(0.0),
+            anim.to.as_deref().and_then(parse_f32).unwrap_or(0.0),
+        ]
+    };
+    if nums.len() == 1 {
+        return Some(nums[0]);
     }
+    let (ia, ib, t) = if matches!(anim.calc_mode, AnimateCalcMode::Paced) {
+        let dists: Vec<f32> = nums.windows(2).map(|w| (w[1] - w[0]).abs()).collect();
+        paced_index(progress, &dists)
+    } else {
+        interpolate_with_mode(progress, nums.len(), anim.key_times.as_deref(), anim.key_splines.as_deref(), &anim.calc_mode)
+    };
+    Some(lerp_f32(nums[ia], nums[ib], t))
 }
 
-/// Evaluate a transform animation at a given time.
 pub fn eval_transform_animation(anim: &SvgAnimateTransform, time: f32) -> Option<Transform2d> {
     let local = animation_local_time(anim.begin, anim.dur, &anim.repeat_count, &anim.fill, time)?;
     let progress = animation_progress(local, anim.dur);
-
-    if let Some(ref vals) = anim.values {
-        let num_values = vals.len();
-        if num_values == 0 {
-            return None;
-        }
-        if num_values == 1 {
-            let (nums, count) = parse_number_list(&vals[0]);
-            return Some(numbers_to_transform(&anim.kind, &nums[..count]));
-        }
-        let (ia, ib, t) = interpolate_values_index(progress, num_values, anim.key_times.as_deref());
-        let (va, va_count) = parse_number_list(&vals[ia]);
-        let (vb, vb_count) = parse_number_list(&vals[ib]);
-        let count = va_count.min(vb_count);
-        let mut interpolated = [0.0f32; 3];
-        for i in 0..count {
-            interpolated[i] = lerp_f32(va[i], vb[i], t);
-        }
-        Some(numbers_to_transform(&anim.kind, &interpolated[..count]))
+    let keyframes: Vec<([f32; 3], usize)> = if let Some(ref vals) = anim.values {
+        if vals.is_empty() { return None; }
+        vals.iter().map(|s| parse_number_list(s)).collect()
     } else {
-        let (from, from_count) = anim
-            .from
-            .as_ref()
-            .map(|s| parse_number_list(s))
-            .unwrap_or(([0.0; 3], 0));
-        let (to, to_count) = anim
-            .to
-            .as_ref()
-            .map(|s| parse_number_list(s))
-            .unwrap_or(([0.0; 3], 0));
-        let count = from_count.min(to_count);
-        if count == 0 {
-            return None;
-        }
-        let mut interpolated = [0.0f32; 3];
-        for i in 0..count {
-            interpolated[i] = lerp_f32(from[i], to[i], progress);
-        }
-        Some(numbers_to_transform(&anim.kind, &interpolated[..count]))
+        let a = anim.from.as_deref().map(parse_number_list).unwrap_or(([0.0; 3], 0));
+        let b = anim.to.as_deref().map(parse_number_list).unwrap_or(([0.0; 3], 0));
+        if a.1 == 0 || b.1 == 0 { return None; }
+        vec![a, b]
+    };
+    if keyframes.len() == 1 {
+        return Some(numbers_to_transform(&anim.kind, &keyframes[0].0[..keyframes[0].1]));
     }
+    let (ia, ib, t) = if matches!(anim.calc_mode, AnimateCalcMode::Paced) {
+        let dists: Vec<f32> = keyframes.windows(2).map(|w| {
+            let n = w[0].1.min(w[1].1);
+            (0..n).map(|k| (w[1].0[k] - w[0].0[k]).powi(2)).sum::<f32>().sqrt()
+        }).collect();
+        paced_index(progress, &dists)
+    } else {
+        interpolate_with_mode(progress, keyframes.len(), anim.key_times.as_deref(), None, &anim.calc_mode)
+    };
+    let (va, va_n) = keyframes[ia];
+    let (vb, vb_n) = keyframes[ib];
+    let count = va_n.min(vb_n);
+    let mut interp = [0.0f32; 3];
+    for i in 0..count {
+        interp[i] = lerp_f32(va[i], vb[i], t);
+    }
+    Some(numbers_to_transform(&anim.kind, &interp[..count]))
 }
 
-/// Parse up to 3 floats from a space/comma-separated string (transform values have at most 3: e.g. rotate angle cx cy).
 fn parse_number_list(s: &str) -> ([f32; 3], usize) {
     let mut vals = [0.0f32; 3];
     let mut count = 0;
-    for p in s.split(|c: char| c == ',' || c.is_whitespace()) {
+    for p in s.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
         if !p.is_empty() && count < 3 {
-            if let Ok(v) = p.parse::<f32>() {
+            if let Some(v) = parse_f32(p) {
                 vals[count] = v;
                 count += 1;
             }
@@ -406,75 +421,61 @@ fn parse_number_list(s: &str) -> ([f32; 3], usize) {
 fn numbers_to_transform(kind: &AnimateTransformType, nums: &[f32]) -> Transform2d {
     match kind {
         AnimateTransformType::Translate => {
-            let tx = nums.first().copied().unwrap_or(0.0);
-            let ty = nums.get(1).copied().unwrap_or(0.0);
-            Transform2d::translate(tx, ty)
+            Transform2d::translate(nums.first().copied().unwrap_or(0.0), nums.get(1).copied().unwrap_or(0.0))
         }
         AnimateTransformType::Scale => {
             let sx = nums.first().copied().unwrap_or(1.0);
-            let sy = nums.get(1).copied().unwrap_or(sx);
-            Transform2d::scale(sx, sy)
+            Transform2d::scale(sx, nums.get(1).copied().unwrap_or(sx))
         }
         AnimateTransformType::Rotate => {
-            let angle = nums.first().copied().unwrap_or(0.0) * std::f32::consts::PI / 180.0;
+            let angle = nums.first().copied().unwrap_or(0.0).to_radians();
             if nums.len() >= 3 {
-                let cx = nums[1];
-                let cy = nums[2];
-                Transform2d::translate(cx, cy)
-                    .then(&Transform2d::rotate(angle))
-                    .then(&Transform2d::translate(-cx, -cy))
+                // rotate(a, cx, cy) = translate(cx, cy) * rotate(a) * translate(-cx, -cy)
+                // Because `a.then(b)` applies `a` first then `b`, translate(-cx,-cy) runs first!
+                Transform2d::rotate_around(angle, nums[1], nums[2])
             } else {
                 Transform2d::rotate(angle)
             }
         }
-        AnimateTransformType::SkewX => {
-            let angle = nums.first().copied().unwrap_or(0.0) * std::f32::consts::PI / 180.0;
-            Transform2d::skew_x(angle)
-        }
-        AnimateTransformType::SkewY => {
-            let angle = nums.first().copied().unwrap_or(0.0) * std::f32::consts::PI / 180.0;
-            Transform2d::skew_y(angle)
-        }
+        AnimateTransformType::SkewX => Transform2d::skew_x(nums.first().copied().unwrap_or(0.0).to_radians()),
+        AnimateTransformType::SkewY => Transform2d::skew_y(nums.first().copied().unwrap_or(0.0).to_radians()),
     }
+    .validate_or_identity()
 }
 
-/// Evaluate path morphing animation (animate d attribute).
-/// Returns an interpolated VectorPath by lerping corresponding path commands.
-pub fn eval_path_animation(anim: &SvgAnimate, time: f32) -> Option<VectorPath> {
+/// Evaluates pre-parsed SMIL path morph animation (zero per-frame `d` string parsing).
+pub fn eval_prepared_path_animation(
+    prepared: &PreparedPathAnim,
+    anim: &SvgAnimate,
+    time: f32,
+) -> Option<VectorPath> {
     let local = animation_local_time(anim.begin, anim.dur, &anim.repeat_count, &anim.fill, time)?;
     let progress = animation_progress(local, anim.dur);
-
-    let path_strings: Vec<&str> = if let Some(ref vals) = anim.values {
-        vals.iter().map(|s| s.as_str()).collect()
-    } else {
-        let from = anim.from.as_deref().unwrap_or("");
-        let to = anim.to.as_deref().unwrap_or("");
-        vec![from, to]
-    };
-
-    if path_strings.len() < 2 {
+    if prepared.paths.is_empty() {
         return None;
     }
-
-    let (ia, ib, t) =
-        interpolate_values_index(progress, path_strings.len(), anim.key_times.as_deref());
-
-    let mut path_a = VectorPath::new();
-    let mut path_b = VectorPath::new();
-    parse_path_data(path_strings[ia], &mut path_a);
-    parse_path_data(path_strings[ib], &mut path_b);
-
-    Some(lerp_paths(&path_a, &path_b, t))
+    if prepared.paths.len() == 1 {
+        return Some(prepared.paths[0].clone());
+    }
+    let (ia, ib, t) = interpolate_with_mode(
+        progress,
+        prepared.paths.len(),
+        anim.key_times.as_deref(),
+        anim.key_splines.as_deref(),
+        &anim.calc_mode,
+    );
+    Some(lerp_paths(&prepared.paths[ia], &prepared.paths[ib], t))
 }
 
-/// Linearly interpolate two VectorPaths command-by-command.
-/// If they have different numbers of commands, uses path_a as fallback.
-fn lerp_paths(a: &VectorPath, b: &VectorPath, t: f32) -> VectorPath {
-    use crate::path::PathCmd;
+/// Compatibility entry point for path morphing animation.
+pub fn eval_path_animation(anim: &SvgAnimate, time: f32) -> Option<VectorPath> {
+    let prepared = PreparedPathAnim::from_animate(anim)?;
+    eval_prepared_path_animation(&prepared, anim, time)
+}
 
+fn lerp_paths(a: &VectorPath, b: &VectorPath, t: f32) -> VectorPath {
     let mut result = VectorPath::new();
     let len = a.cmds.len().min(b.cmds.len());
-
     for i in 0..len {
         match (&a.cmds[i], &b.cmds[i]) {
             (PathCmd::MoveTo(ax, ay), PathCmd::MoveTo(bx, by)) => {
@@ -488,27 +489,17 @@ fn lerp_paths(a: &VectorPath, b: &VectorPath, t: f32) -> VectorPath {
                 PathCmd::BezierTo(bx1, by1, bx2, by2, bx, by),
             ) => {
                 result.bezier_to(
-                    lerp_f32(*ax1, *bx1, t),
-                    lerp_f32(*ay1, *by1, t),
-                    lerp_f32(*ax2, *bx2, t),
-                    lerp_f32(*ay2, *by2, t),
-                    lerp_f32(*ax, *bx, t),
-                    lerp_f32(*ay, *by, t),
+                    lerp_f32(*ax1, *bx1, t), lerp_f32(*ay1, *by1, t),
+                    lerp_f32(*ax2, *bx2, t), lerp_f32(*ay2, *by2, t),
+                    lerp_f32(*ax, *bx, t), lerp_f32(*ay, *by, t),
                 );
             }
-            (PathCmd::Close, PathCmd::Close) => {
-                result.close();
-            }
-            // Mismatched commands: use a's command
-            _ => {
-                result.cmds.push(a.cmds[i].clone());
-            }
+            (PathCmd::Close, PathCmd::Close) => result.close(),
+            _ => result.cmds.push(a.cmds[i].clone()),
         }
     }
-    // Remaining commands from a
     for i in len..a.cmds.len() {
         result.cmds.push(a.cmds[i].clone());
     }
-
     result
 }

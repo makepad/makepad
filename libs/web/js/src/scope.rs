@@ -50,6 +50,7 @@ struct UpvalueRef {
     key: UpvalueKey,
     kind: BindingKind,
     desc: UpvalueDesc,
+    is_simple_catch: bool,
 }
 
 #[derive(Default)]
@@ -321,9 +322,38 @@ impl ScopeChain {
         root.seeded_is_with.clear();
         for (i, &(name, kind)) in bindings.iter().enumerate() {
             root.upvalues.push(UpvalueRef { key: UpvalueKey::Name(name), kind,
-                desc: UpvalueDesc { is_local: false, index: i as u16 } });
+                desc: UpvalueDesc { is_local: false, index: i as u16 }, is_simple_catch: false });
             root.seeded_env_depths.push(0);
         }
+    }
+
+    /// Seeds a deferred compile's root (`lazy.rs`) with the upvalues its
+    /// first compile resolved, at the same indices.
+    pub fn seed_upvalues(&mut self, names: &[(Atom, BindingKind)], descs: &[UpvalueDesc]) {
+        let root = self.top();
+        for (&(name, kind), &desc) in names.iter().zip(descs) {
+            root.upvalues.push(UpvalueRef { key: UpvalueKey::Name(name), kind, desc, is_simple_catch: false });
+            root.seeded_env_depths.push(0);
+        }
+    }
+
+    /// The innermost function's upvalue names and kinds, in index order;
+    /// `None` when one is an environment rather than a name.
+    pub fn upvalue_names(&self) -> Option<Vec<(Atom, BindingKind)>> {
+        let f = self.funcs.last()?;
+        f.upvalues.iter().map(|u| match u.key { UpvalueKey::Name(n) => Some((n, u.kind)), _ => None }).collect()
+    }
+
+    /// Resolves `name` as a free name of the innermost function, the way a
+    /// reference to it in the function's own code first does.
+    pub fn replay_capture(&mut self, name: Atom) -> Option<(u16, BindingKind)> {
+        let top = self.funcs.len().checked_sub(1)?;
+        self.resolve_upvalue(top, name)
+    }
+
+    /// Some scope in scope binds names dynamically (`with`, eval).
+    pub fn has_dynamic_envs(&self) -> bool {
+        self.eval_env_count != 0
     }
 
     pub fn seed_eval(&mut self, site: &DirectEvalSite) {
@@ -332,13 +362,13 @@ impl ScopeChain {
         let root = self.top();
         root.seeded_eval_envs = site.envs.len();
         for (k, env) in site.envs.iter().enumerate() {
-            root.upvalues.push(UpvalueRef { key: UpvalueKey::SeededEvalEnv(k), kind: BindingKind::Temp, desc: env.desc });
+            root.upvalues.push(UpvalueRef { key: UpvalueKey::SeededEvalEnv(k), kind: BindingKind::Temp, desc: env.desc, is_simple_catch: false });
             root.seeded_env_depths.push(0);
             root.seeded_is_with.push(env.is_with);
         }
         for b in &site.bindings {
             root.upvalues.push(UpvalueRef { key: UpvalueKey::Name(b.name), kind: b.kind,
-                desc: UpvalueDesc { is_local: b.is_local, index: b.index } });
+                desc: UpvalueDesc { is_local: b.is_local, index: b.index }, is_simple_catch: b.is_simple_catch });
             root.seeded_env_depths.push(b.env_depth);
         }
     }
@@ -350,7 +380,7 @@ impl ScopeChain {
                 Some(i) => i,
                 None => {
                     let i = ups.len();
-                    ups.push(UpvalueRef { key, kind: BindingKind::Temp, desc });
+                    ups.push(UpvalueRef { key, kind: BindingKind::Temp, desc, is_simple_catch: false });
                     i
                 }
             };
@@ -398,11 +428,16 @@ impl ScopeChain {
                         let l = self.funcs[fi].scopes[si].locals[li];
                         if l.name == Atom::ACTIVE_CTOR && !allow_super_call { continue; }
                         if l.kind == BindingKind::Temp || (l.kind == BindingKind::FuncName) != named_function || !seen.insert(l.name) { continue; }
+                        let is_simple_catch = fi == top
+                            && self.funcs[fi].scopes[si].is_simple_catch
+                            && !self.funcs[fi].scopes[..si].iter().any(|s| {
+                                !s.hidden && !s.is_simple_catch && s.locals.iter().any(|x| x.name == l.name && x.kind.is_lexical())
+                            });
                         let index = if fi == top {
                             self.funcs[fi].scopes[si].locals[li].captured = true;
                             l.slot
                         } else { self.resolve_upvalue(top, l.name).expect("visible binding").0 };
-                        bindings.push(EvalBinding { name: l.name, kind: l.kind, is_local: fi == top, index, env_depth: envs.len() as u16 });
+                        bindings.push(EvalBinding { name: l.name, kind: l.kind, is_local: fi == top, index, env_depth: envs.len() as u16, is_simple_catch });
                     }
                 }
             }
@@ -419,8 +454,9 @@ impl ScopeChain {
             let UpvalueKey::Name(name) = self.funcs[0].upvalues[i].key else { continue };
             if name == Atom::ACTIVE_CTOR && !allow_super_call { continue; }
             if seen.insert(name) {
+                let is_simple_catch = top == 0 && self.funcs[0].upvalues[i].is_simple_catch;
                 let (index, kind) = self.resolve_upvalue(top, name).unwrap();
-                bindings.push(EvalBinding { name, kind, index, is_local: false, env_depth: inner_depth + self.funcs[0].seeded_env_depths[i] });
+                bindings.push(EvalBinding { name, kind, index, is_local: false, env_depth: inner_depth + self.funcs[0].seeded_env_depths[i], is_simple_catch });
             }
         }
         DirectEvalSite { module_id: None, class_initializer: false, envs, bindings, in_function, allow_super_call,
@@ -446,7 +482,7 @@ impl ScopeChain {
         };
         let ups = &mut self.funcs[fi].upvalues;
         let index = u16::try_from(ups.len()).ok()?;
-        ups.push(UpvalueRef { key: UpvalueKey::Name(name), kind, desc });
+        ups.push(UpvalueRef { key: UpvalueKey::Name(name), kind, desc, is_simple_catch: false });
         Some((index, kind))
     }
 }

@@ -26,12 +26,13 @@ use std::collections::{HashSet, VecDeque};
 /// The newest frame requests kept while hidden. A widget keeps only its last
 /// request, and a hidden widget's chain stops at the request it made as the
 /// subtree was hidden, so a long hide only drops requests nobody waits on
-/// any more (each widget asking again on every pump).
-const MAX_FRAMES: usize = 4096;
+/// any more (each widget asking again on every pump). A scan of this many
+/// finds a duplicate in about a hash lookup's time, in 1 KB per hidden subtree.
+const MAX_FRAMES: usize = 128;
 
 #[derive(Default)]
 pub struct HeldEvents {
-    frames: HashSet<NextFrame>,
+    /// The held requests, oldest first, each once.
     order: VecDeque<NextFrame>,
     last_frame: Option<(u64, f64)>,
     /// The hidden subtree is waiting on a frame, so the next one goes through.
@@ -48,15 +49,37 @@ impl HeldEvents {
                 if std::mem::take(&mut self.wants_frame) {
                     return false;
                 }
-                for frame in &ne.set {
-                    if self.frames.insert(*frame) {
-                        self.order.push_back(*frame);
+                let mut first_new = None;
+                let mut new_count = 0usize;
+                for &frame in &ne.set {
+                    if !self.order.contains(&frame) {
+                        if first_new.is_none() {
+                            first_new = Some(frame);
+                        }
+                        new_count += 1;
                     }
                 }
-                while self.order.len() > MAX_FRAMES {
-                    if let Some(old) = self.order.pop_front() {
-                        self.frames.remove(&old);
+                if new_count == 1 {
+                    if let Some(frame) = first_new {
+                        // Drop before the push so the ring never grows past its cap.
+                        if self.order.len() == MAX_FRAMES {
+                            self.order.pop_front();
+                        }
+                        self.order.push_back(frame);
                     }
+                } else if new_count > 1 {
+                    let mut incoming: Vec<NextFrame> = ne
+                        .set
+                        .iter()
+                        .copied()
+                        .filter(|frame| !self.order.contains(frame))
+                        .collect();
+                    if incoming.len() > MAX_FRAMES {
+                        incoming.drain(..incoming.len() - MAX_FRAMES);
+                    }
+                    let drop_count = (self.order.len() + incoming.len()).saturating_sub(MAX_FRAMES);
+                    self.order.drain(..drop_count);
+                    self.order.extend(incoming);
                 }
                 self.last_frame = Some((ne.frame, ne.time));
                 true
@@ -78,8 +101,7 @@ impl HeldEvents {
     pub fn take(&mut self) -> Vec<Event> {
         let mut out = Vec::new();
         if let Some((frame, time)) = self.last_frame.take() {
-            self.order.clear();
-            let set = std::mem::take(&mut self.frames);
+            let set: HashSet<_> = self.order.drain(..).collect();
             if !set.is_empty() {
                 out.push(Event::NextFrame(NextFrameEvent { frame, time, set }));
             }
@@ -238,5 +260,50 @@ mod tests {
         hidden_log.borrow_mut().clear();
         hidden.handle_event(&mut cx, &frame(&[8]), &mut Scope::empty());
         assert_eq!(*hidden_log.borrow(), ["frame[8]"], "the replay happens once");
+    }
+
+    #[test]
+    fn held_events_caps_ring_at_max_frames_without_unbounded_growth() {
+        use super::{HeldEvents, MAX_FRAMES};
+        fn hold(held: &mut HeldEvents, frame: u64, ids: &[u64]) {
+            let set = ids.iter().map(|id| NextFrame(*id)).collect();
+            let event = Event::NextFrame(NextFrameEvent { frame, time: frame as f64, set });
+            assert!(held.hold(&event, false), "a hidden subtree holds the frames it didn't ask for");
+        }
+        let max = MAX_FRAMES as u64;
+        let mut held = HeldEvents::default();
+        // A long hide: shown widgets ask for a new frame on every pump, one of them again and again.
+        for frame in 0..max {
+            hold(&mut held, frame, &[frame, 0]);
+        }
+        assert_eq!(held.order.len(), MAX_FRAMES, "a request asked for again is held once");
+        let capacity = held.order.capacity();
+        for frame in max..10 * max {
+            hold(&mut held, frame, &[frame]);
+        }
+        hold(&mut held, 10 * max, &[10 * max - 1]);
+        assert_eq!(held.order.len(), MAX_FRAMES);
+        assert_eq!(held.order.capacity(), capacity, "the ring never grows past its size");
+
+        let Some(Event::NextFrame(replay)) = held.take().pop() else { panic!("the held frames replay") };
+        assert_eq!((replay.frame, replay.time), (10 * max, (10 * max) as f64), "as the last frame held");
+        let mut ids: Vec<u64> = replay.set.iter().map(|frame| frame.0).collect();
+        ids.sort();
+        assert_eq!(ids, (9 * max..10 * max).collect::<Vec<_>>(), "the newest requests, the oldest dropped");
+        assert!(held.is_empty() && held.order.is_empty() && held.take().is_empty(), "the replay happens once");
+
+        // A batch containing both the oldest held frame and a new one must still keep `1..=max`
+        // regardless of HashSet iteration order.
+        for seed in 0..16u64 {
+            let mut ring = HeldEvents::default();
+            for frame in 0..max {
+                hold(&mut ring, frame, &[frame]);
+            }
+            hold(&mut ring, max + seed, &[0, max]);
+            let Some(Event::NextFrame(batch_replay)) = ring.take().pop() else { panic!("batch replay") };
+            let mut batch_ids: Vec<u64> = batch_replay.set.iter().map(|f| f.0).collect();
+            batch_ids.sort();
+            assert_eq!(batch_ids, (1..=max).collect::<Vec<_>>());
+        }
     }
 }

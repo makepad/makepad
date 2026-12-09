@@ -7,7 +7,8 @@
 //! booting the guest, waiting for its init to connect), a diff of a large
 //! tree and an apply all run on the worker.
 
-use makepad_agent_vm::backend::{preview_allows, Isolation, ProcessFallbackBackend, VmImages, IMAGE_DIR, KERNEL_ENV};
+use makepad_agent_vm::backend::{preview_allows, Isolation, MakepadOsVmBackend, ProcessFallbackBackend, VmImages, IMAGE_DIR, KERNEL_ENV};
+use makepad_agent_vm::makepados_vm::{self, BridgeHosts};
 use makepad_agent_vm::cow_workspace::{DiffKind, DiffSummary, Workspace, WorkspaceMode};
 use makepad_agent_vm::init::GuestConfig;
 use makepad_agent_vm::proto::STREAM_PTY;
@@ -29,11 +30,9 @@ const SANDBOX_EXCLUDES: [&str; 3] = ["target", "node_modules", ".git"];
 /// Commands the UI may have queued toward the worker.
 const COMMAND_QUEUE: usize = 64;
 /// Guest console bytes kept for a UI that is not drawing.
-#[cfg(target_os = "macos")]
 const CONSOLE_KEEP: usize = 1 << 20;
 /// How long a booted guest has to connect to the host before the start is
 /// reported as failed.
-#[cfg(target_os = "macos")]
 const GUEST_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Host variables whose keys the egress proxy adds to requests itself, so
@@ -216,11 +215,15 @@ enum Backend {
         /// and exit if the host closed its end.
         _console_input: Option<std::fs::File>,
     },
+    /// MakepadOS's own hypervisor, through the userspace VMM.
+    MakepadOs(MakepadOsVmBackend),
     Preview(ProcessFallbackBackend),
 }
 
 /// Where the guest runs.
 enum Plan {
+    /// On MakepadOS: its hypervisor is registered.
+    MakepadOs(VmImages),
     #[cfg(target_os = "macos")]
     Hardware(VmImages),
     /// No VM, and why.
@@ -307,6 +310,9 @@ impl Worker {
         let Some(images) = (self.find_images)() else {
             return Plan::Preview(format!("No guest kernel in {IMAGE_DIR}/ (or {KERNEL_ENV})"));
         };
+        if makepados_vm::hypervisor_available() {
+            return Plan::MakepadOs(images);
+        }
         #[cfg(target_os = "macos")]
         {
             match makepad_agent_vm::vz_macos::availability() {
@@ -369,8 +375,6 @@ impl Worker {
 
     fn try_start(&mut self, request: &StartRequest) -> Result<(), String> {
         let (share, read_only) = self.prepare_workspace(request)?;
-        #[cfg(not(target_os = "macos"))]
-        let _ = read_only;
         let gate = if request.copy_on_write {
             "changes wait in the sandbox for the diff gate"
         } else {
@@ -393,11 +397,82 @@ impl Worker {
                 self.update(|shared| shared.resources = "no VM".to_string());
                 self.attach(transport, Isolation::PreviewNoIsolation, cwd, request, status)
             }
+            Plan::MakepadOs(images) => {
+                let transport = self.boot_makepados(images, share, read_only)?;
+                let status = format!("{} runs in the VM; {gate}", request.agent);
+                self.attach(transport, Isolation::HardwareVm, "/workspace".to_string(), request, status)
+            }
             #[cfg(target_os = "macos")]
             Plan::Hardware(images) => {
                 let transport = self.boot(images, share, read_only)?;
                 let status = format!("{} runs in the VM; {gate}", request.agent);
                 self.attach(transport, Isolation::HardwareVm, "/workspace".to_string(), request, status)
+            }
+        }
+    }
+
+    /// Boots the guest on MakepadOS's hypervisor and waits for its init to connect. The
+    /// guest's vsock ports are the closed table; the app gives no browser or clipboard host
+    /// yet, so ports 5001 and 5002 stay shut.
+    fn boot_makepados(&mut self, images: VmImages, share: PathBuf, read_only: bool) -> Result<HostTransport, String> {
+        use makepad_agent_vm::backend::{VmConfig, VmState};
+        use makepad_agent_vm::vmm::vsock_bridge::VsockCapabilities;
+        use std::time::Instant;
+
+        let mut config = VmConfig::new(images, share);
+        config.workspace_read_only = read_only;
+        self.status("Booting the guest");
+        let mut vm = MakepadOsVmBackend::start(&config, VsockCapabilities::default(), BridgeHosts::default()).map_err(sentence)?;
+        let resources = vm.resources().to_string();
+        self.update(|shared| shared.resources = resources);
+        if let Some(console) = vm.take_console() {
+            // Ends when the VM goes and its sender with it.
+            let (shared, wake) = (self.shared.clone(), self.wake.clone());
+            let reader = std::thread::Builder::new().name("agent-vm-console".to_string()).spawn(move || {
+                while let Ok(bytes) = console.recv() {
+                    {
+                        let mut shared = lock(&shared);
+                        if shared.console.len() + bytes.len() > CONSOLE_KEEP {
+                            let cut = shared.console.len() / 2;
+                            shared.console.drain(..cut);
+                        }
+                        shared.console.extend_from_slice(&bytes);
+                    }
+                    wake();
+                }
+            });
+            if let Err(err) = reader {
+                self.status(format!("The guest console is not shown: {err}"));
+            }
+        }
+        self.backend = Some(Backend::MakepadOs(vm));
+
+        let deadline = Instant::now() + GUEST_CONNECT_TIMEOUT;
+        loop {
+            let Some(Backend::MakepadOs(vm)) = &self.backend else {
+                return Err("The VM is gone".to_string());
+            };
+            match vm.accept_agent(Duration::from_millis(200)) {
+                Ok(Some(transport)) => return Ok(transport),
+                Ok(None) => {}
+                Err(err) => return Err(sentence(err)),
+            }
+            match vm.state() {
+                VmState::Running => {}
+                VmState::Error(why) => return Err(sentence(why)),
+                _ => return Err("The guest stopped while booting; its console is in the terminal.".to_string()),
+            }
+            while let Ok(command) = self.commands.try_recv() {
+                let cancel = matches!(command, Command::Stop(_) | Command::Reset);
+                self.deferred.push_back(command);
+                if cancel {
+                    return Err("The start was cancelled".to_string());
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err("The guest booted but its init did not connect to the host within 20 s. \
+                            Is agent-init in the root image at /usr/sbin/agent-init? The guest console is in the terminal."
+                    .to_string());
             }
         }
     }
@@ -523,6 +598,7 @@ impl Worker {
                 drop(listener);
                 Some(took)
             }
+            Backend::MakepadOs(mut vm) => Some(vm.stop_force()),
             Backend::Preview(mut backend) => Some(backend.stop_force()),
         }
     }

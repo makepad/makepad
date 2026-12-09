@@ -15,7 +15,7 @@ use super::{arg, methods};
 use crate::atom::Atom;
 use crate::error::{JsException, JsResult};
 use crate::gc::GcTracer;
-use crate::object::ObjectKind;
+use crate::object::{AsyncFromSyncData, ObjectKind};
 use crate::value::{JsValue, ObjId};
 use crate::vm::{JsContext, Vm};
 
@@ -80,7 +80,7 @@ fn suspend(cx: &mut JsContext<'_>, state: ObjId, awaited: JsValue) -> JsResult<(
     cx.root(JsValue::from_obj(promise));
     let bound_this = JsValue::from_obj(state);
     let [yes, no] = cx.vm.realm.async_steps.map(|target| {
-        let bound = cx.vm.helper(ObjectKind::BoundFn { target, bound_this, bound_args: Vec::new() }, 1);
+        let bound = cx.vm.helper(ObjectKind::new_bound_fn(target, bound_this, Vec::new()), 1);
         cx.vm.temp_roots.push(JsValue::from_obj(bound));
         bound
     });
@@ -194,7 +194,7 @@ fn from_async_setup(cx: &mut JsContext<'_>, t: &mut FromAsync) -> JsResult<()> {
         cx.root(method);
         let mut record = IteratorRecord::from_method(cx, items, method)?;
         if asynchronous.is_none() {
-            let adapter = ObjectKind::AsyncFromSync { iterator: record.object, next: record.next };
+            let adapter = ObjectKind::AsyncFromSync(Box::new(AsyncFromSyncData { iterator: record.object, next: record.next }));
             let object = JsValue::from_obj(cx.vm.alloc_object(Some(cx.vm.realm.async_from_sync_proto), adapter));
             record = IteratorRecord { object: cx.root(object), next: cx.get_v(object, Atom::NEXT)? };
         }

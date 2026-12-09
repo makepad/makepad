@@ -145,7 +145,7 @@ fn parse_madt(table: &[u8]) -> Result<MadtInfo, HalError> {
 
 /// Walks RSDP -> XSDT (or RSDT) and returns the first table with signature `sig`, checksum
 /// verified.
-fn find_sdt<'a, F>(rsdp_phys: u64, read_phys: &F, sig: &[u8; 4]) -> Result<&'a [u8], HalError>
+pub fn find_sdt<'a, F>(rsdp_phys: u64, read_phys: &F, sig: &[u8; 4]) -> Result<&'a [u8], HalError>
 where
     F: Fn(u64, usize) -> Option<&'a [u8]>,
 {
@@ -318,6 +318,8 @@ pub const PM_TIMER_HZ: u64 = 3_579_545;
 /// What the kernel reads from the FADT.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FadtInfo {
+    /// CMOS register containing the century, or zero when absent.
+    pub rtc_century_reg: u8,
     /// The I/O port of the power-management timer, 0 without one.
     pub pm_timer_port: u16,
     /// The timer counts 32 bits; without the flag, 24.
@@ -336,7 +338,7 @@ fn parse_fadt(table: &[u8]) -> Result<FadtInfo, HalError> {
     let flags = le32(table, 112);
     let port = le32(table, 76);
     let has_timer = port != 0 && port <= 0xFFFC && table[91] == 4;
-    let mut info = FadtInfo { pm_timer_port: if has_timer { port as u16 } else { 0 }, pm_timer_32bit: has_timer && flags & (1 << 8) != 0, reset: None };
+    let mut info = FadtInfo { rtc_century_reg: table[108], pm_timer_port: if has_timer { port as u16 } else { 0 }, pm_timer_32bit: has_timer && flags & (1 << 8) != 0, reset: None };
     if table.len() >= 129 && flags & (1 << 10) != 0 {
         let reg = gas(table, 116);
         // The register is one byte wide by definition; a port must be a real port.
@@ -617,6 +619,14 @@ mod tests {
         }
         put(0x100, &sdt(b"XSDT", 1, &entries));
         image
+    }
+
+    #[test]
+    fn fadt_parses_rtc_century_register() {
+        let mut table = [0; 116]; // The original, shortest FADT includes the century byte.
+        assert_eq!(parse_fadt(&table).unwrap().rtc_century_reg, 0);
+        table[108] = 0x32;
+        assert_eq!(parse_fadt(&table).unwrap().rtc_century_reg, 0x32);
     }
 
     #[test]

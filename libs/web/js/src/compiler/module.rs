@@ -7,7 +7,7 @@ use std::collections::HashSet;
 pub(crate) fn compile_module(
     parsed: ParsedModule, id: ModuleId, url: Rc<str>, atoms: &AtomTable, heap: &mut GcHeap,
 ) -> CResult<ModuleRecord> {
-    let ParsedModule { ast, root, requests, request_types, imports, exports } = parsed;
+    let ParsedModule { ast, root, requests, request_types, request_attributes, request_phases, imports, exports } = parsed;
     let node = ast.func(root);
     let mut bindings = Vec::new();
     let mut slot_kinds = Vec::new();
@@ -72,9 +72,9 @@ pub(crate) fn compile_module(
     let source_name = heap.alloc_string(url.clone());
     let (body_func, hoisted_fns) = compile_body(&ast, root, atoms, heap, source_name, CompileMode::Module(id, &bindings))?;
     Ok(ModuleRecord {
-        id, url, status: ModuleStatus::Unlinked, resolved_deps: vec![None; requests.len()], requests, request_types, default_value: None,
+        id, url, status: ModuleStatus::Unlinked, resolved_deps: vec![None; requests.len()], requests, request_types, request_attributes, request_phases, default_value: None, module_source: None, is_synthetic: false,
         slot_kinds, import_entries, local_exports, indirect_exports, star_exports, hoisted_fns, body_func,
-        has_tla: node.is_async, async_eval: false, async_eval_order: 0, upvalues: Vec::new(), namespace: None,
+        has_tla: node.is_async, async_eval: false, async_eval_order: 0, upvalues: Vec::new(), namespace: None, deferred_namespace: None,
         import_meta: None, dfs_index: 0, dfs_ancestor_index: 0, cycle_root: None, pending_async_deps: 0,
         async_parents: Vec::new(), top_level_cap: None, eval_error: None,
     })

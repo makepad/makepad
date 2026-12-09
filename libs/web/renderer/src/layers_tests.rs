@@ -262,3 +262,36 @@ fn shape_mask_handles_empty_coverage_at_device_edges() {
         assert_eq!(shape_mask(&mask, first, (2, 2), 1.), [0; 4]);
     }
 }
+
+#[test]
+fn backdrop_host_uses_root_crop_registers_reader_and_fits_budget() {
+    on_test_cx(|| {
+        let mut h = PaintHarness::new();
+        let bg = FillRect { rect: wt::Rect::new(0., 0., 60., 60.), color: wt::Color::rgb(220, 40, 40), radii: wt::BorderRadii::ZERO };
+        let r = wt::Rect::new(15., 15., 20., 20.);
+        let fg = FillRect { rect: r, color: wt::Color::rgba(255, 255, 255, 80), radii: wt::BorderRadii::ZERO };
+        let host = PushGroup { blend: wt::BlendMode::Normal, isolate: false };
+        let blur = BackdropFilter { rect: r, radii: wt::BorderRadii::ZERO, ops: vec![wt::FilterOp::Blur(2.0)] };
+        let tint = BackdropFilter { rect: r, radii: wt::BorderRadii::ZERO, ops: vec![wt::FilterOp::ColorMatrix([0.5; 20])] };
+        let ellipse = wt::ClipShape::Ellipse { center: wt::Point::new(25., 25.), radii: wt::Size::new(10., 10.) };
+
+        let cases = [
+            ("opacity_blur", vec![bg.clone(), host.clone(), PushOpacity(0.5), blur.clone(), fg.clone(), PopOpacity, PopGroup]),
+            ("folded_opacity_clip_blur", vec![bg.clone(), host.clone(), PushOpacity(0.5), PushClipShape(ellipse), blur.clone(), fg.clone(), PopClip, PopOpacity, PopGroup]),
+            ("blend_and_blur", vec![bg.clone(), host.clone(), PushGroup { blend: wt::BlendMode::Multiply, isolate: false }, blur, fg.clone(), PopGroup, PopGroup]),
+            ("isolate_matrix_and_nested", vec![bg, host, PushGroup { blend: wt::BlendMode::Normal, isolate: true }, tint.clone(), fg, tint, PopGroup, PopGroup]),
+        ];
+        for (name, items) in cases {
+            h.painter = h.cx.with_vm(DisplayListPainter::script_new_with_default);
+            let list = wt::DisplayList { viewport: wt::Size::new(60., 60.), items, ..Default::default() };
+            let p = h.paint(&list, 2);
+            assert_eq!((p.stats.layers, p.stats.layer_fallbacks), (2, 0), "{name}");
+            let allocated: u64 = p.layers.slots.iter().map(|s| {
+                let (w, h) = s.target.size();
+                u64::from(w) * u64::from(h)
+            }).sum();
+            assert!(allocated <= p.stats.layer_texels, "{name}: {allocated} allocated > {} funded", p.stats.layer_texels);
+            assert!(p.layers.slots.iter().any(|s| s.shared.is_some()), "{name}: host surface uses shared-texture split");
+        }
+    });
+}

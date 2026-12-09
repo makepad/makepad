@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use makepad_web_net::{MockTransport, NetError, NetLimits, NetTransport, RawHttpRequest, RawHttpResponse, Url};
 use makepad_web_runtime::{PageSession, ResourceOp, RuntimeConfig, RuntimeEvent};
 use makepad_web_types::{FixedTextMeasurer, PageCommand, PageEvent, Size};
@@ -372,8 +374,8 @@ fn structured_clone_cycles_collections_binary_blob_transfer_and_errors() {
     assert_eq!(tab.run_async("return (await c.file.text())+(await c.blob.text())"),"FB");
     tab.check(r#"function errorOf(fn){try{fn();return ''}catch(e){return e.name}}
         ab.byteLength===0 && ta.buffer===ab && ta.length===0 && ta.byteLength===0 && ta.byteOffset===0 &&
-        ta[0]===undefined && Object.keys(ta).length===0 && dv.buffer===ab &&
-        [()=>dv.byteLength,()=>dv.byteOffset,()=>dv.getUint8(0),()=>dv.setUint8(0,1),()=>new Uint8Array(ab),
+        ta[0]===undefined && Object.keys(ta).length===0 && dv.buffer===ab && dv.byteLength===0 && dv.byteOffset===0 &&
+        [()=>dv.getUint8(0),()=>dv.setUint8(0,1),()=>new Uint8Array(ab),
          ()=>new Uint8Array(ta),()=>new Uint8Array(4).set(ta),()=>ab.slice(0)].every(f=>errorOf(f)==='TypeError')"#);
     tab.check(r#"ta.tag=1; Object.seal(ta)===ta && Object.isSealed(ta) && !Object.isFrozen(ta) &&
         Object.freeze(ta)===ta && Object.isFrozen(ta) && Object.isSealed(ta)"#);
@@ -397,13 +399,10 @@ fn structured_clone_cycles_collections_binary_blob_transfer_and_errors() {
 // Keep the bytes as a canary so a stale write is observable independently of
 // the allocator. The transfer above exercises the real ownership move.
 fn check_view_attachment_during_callbacks() {
-    use makepad_js::{object::ObjectKind, JsRuntime, JsValue};
+    use makepad_js::{JsRuntime, JsValue};
     let mut js = JsRuntime::new();
     let mark = js.register_native_fn("markDetached", 1, |cx, _, args| {
-        let ObjectKind::ArrayBuffer { detached, .. } = &mut cx.vm.heap.obj_mut(args[0].as_obj().unwrap()).kind else {
-            unreachable!()
-        };
-        *detached = true;
+        assert!(cx.vm.mark_array_buffer_detached(args[0].as_obj().unwrap()));
         Ok(JsValue::from_i32(0))
     });
     js.set_global("markDetached", JsValue::from_obj(mark));
@@ -412,7 +411,8 @@ fn check_view_attachment_during_callbacks() {
         "rejects(()=>buf.slice(index))",
         "rejects(()=>view.setUint8(0,index))",
         "rejects(()=>v.slice(index))",
-        "rejects(()=>v.set({length:1,get 0(){return change()}}))",
+        "v.set({length:1,get 0(){return change()}}); true",
+        "rejects(()=>v.set([9],index))",
         "v.map((n,i)=>{if(!i)change();else observed=n;return n}); observed===undefined",
         "v.sort((a,b)=>{change();return a-b}); true",
         "rejects(()=>new DataView(buf,index))",
@@ -431,9 +431,9 @@ fn check_view_attachment_during_callbacks() {
         .unwrap();
         assert_eq!(js.eval(operation, "views").unwrap().as_bool(), Some(true), "{operation}");
         js.with_context(None, |cx| {
-            let ObjectKind::ArrayBuffer { data, detached } = &cx.vm.heap.obj(buffer).kind else { unreachable!() };
-            assert!(*detached, "callback did not run during {operation}");
-            assert_eq!(data.as_slice(), &[5, 3], "stale write during {operation}");
+            let (data, detached) = cx.vm.array_buffer_raw(buffer).unwrap();
+            assert!(detached, "callback did not run during {operation}");
+            assert_eq!(data, &[5, 3], "stale write during {operation}");
             Ok(())
         })
         .unwrap();

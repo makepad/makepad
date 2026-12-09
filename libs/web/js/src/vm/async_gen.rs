@@ -31,9 +31,8 @@ struct AsyncGenRequest {
 
 pub struct SuspendedFrame {
     func: FuncId,
-    code: Rc<FunctionBytecode>,
     closure: ObjId,
-    pc: usize,
+    pc: u32,
     this_val: JsValue,
     new_target: JsValue,
     stack: Vec<JsValue>,
@@ -91,9 +90,10 @@ impl Vm {
         }
     }
     fn suspend_frame(&mut self) -> JsResult<SuspendedFrame> {
-        let base = self.frames.last().unwrap().base;
+        let base = self.frames.last().unwrap().base as usize;
         self.check_alloc((self.stack.len() - base).saturating_mul(8))?;
         let f = self.frames.pop().unwrap();
+        self.switch_realm(f.caller_realm);
         let mut captured_slots = Vec::new();
         while let Some(&(slot, id)) = self.open_upvalues.last() {
             if slot < base {
@@ -104,20 +104,26 @@ impl Vm {
             captured_slots.push((slot - base, id));
         }
         captured_slots.reverse();
-        let mut try_stack = f.try_stack;
+        let mut try_stack = self.try_stack.split_off(f.try_base as usize);
         for h in &mut try_stack {
-            h.stack_len -= base;
+            h.stack_len -= f.base;
         }
+        let args = if f.args_start != u32::MAX {
+            let saved = self.saved_args.split_off(f.args_start as usize);
+            debug_assert_eq!(saved.len(), f.args_len as usize);
+            Some(saved)
+        } else {
+            None
+        };
         let sf = SuspendedFrame {
             func: f.func,
-            code: f.code,
             closure: f.closure,
             pc: f.pc,
             this_val: f.this_val,
             new_target: f.new_target,
             stack: self.stack.split_off(base),
             try_stack,
-            args: f.args,
+            args,
             captured_slots,
         };
         self.stack.truncate(base - 2);
@@ -137,22 +143,37 @@ impl Vm {
             self.heap.set_upvalue(id, Upvalue::Open(base + rel));
             self.open_upvalues.push((base + rel, id));
         }
-        let mut try_stack = sf.try_stack;
-        for h in &mut try_stack {
-            h.stack_len += base;
+        let try_base = self.try_stack.len() as u32;
+        for mut h in sf.try_stack {
+            h.stack_len += base as u32;
+            self.try_stack.push(h);
         }
+        let (args_start, args_len) = match sf.args {
+            Some(a) => {
+                let s = self.saved_args.len() as u32;
+                let l = a.len() as u32;
+                self.saved_args.extend(a);
+                (s, l)
+            }
+            None => (u32::MAX, 0),
+        };
+        let caller_realm = self.current_realm;
+        let callee_realm = self.fn_realm(sf.closure);
+        self.switch_realm(callee_realm);
+        self.heap.ensure_ic_table(sf.func);
         self.frames.push(CallFrame {
             kind,
             func: sf.func,
-            code: sf.code,
             closure: sf.closure,
+            caller_realm,
+            is_construct: false,
             pc: sf.pc,
-            base,
+            base: base as u32,
+            try_base,
+            args_start,
+            args_len,
             this_val: sf.this_val,
             new_target: sf.new_target,
-            is_construct: false,
-            args: sf.args,
-            try_stack,
         });
         Ok(())
     }
@@ -174,20 +195,20 @@ impl JsContext<'_> {
         let frame = self.vm.frames.last().unwrap();
         let kind = frame.kind;
         if op == Op::SuspendStart {
-            let is_async = frame.code.is_async;
+            let is_async = self.vm.heap.func(frame.func).is_async();
             let f = JsValue::from_obj(frame.closure);
             let default = if is_async { self.vm.realm.async_gen_proto } else { self.vm.realm.gen_proto };
             let proto = self.prototype_for_new(f, default)?;
             let sf = self.vm.suspend_frame()?;
             return Ok(JsValue::from_obj(self.vm.alloc_object(
                 Some(proto),
-                ObjectKind::Generator(GeneratorData {
+                ObjectKind::Generator(Box::new(GeneratorData {
                     state: SuspendedStart,
                     is_async,
                     frame: Some(sf),
                     async_queue: VecDeque::new(),
                     draining: false,
-                }),
+                })),
             )));
         }
         let value = self.vm.stack.pop().unwrap();
@@ -202,7 +223,7 @@ impl JsContext<'_> {
         let sf = self.vm.suspend_frame()?;
         match kind {
             FrameKind::Async { promise, caller_waiting } => {
-                let target = self.vm.alloc_object(None, ObjectKind::AsyncContext { promise, frame: Some(sf) });
+                let target = self.vm.alloc_object(None, ObjectKind::AsyncContext { promise, frame: Some(Box::new(sf)) });
                 self.attach_resume(awaited.unwrap(), target);
                 Ok(if caller_waiting { JsValue::from_obj(promise) } else { JsValue::UNDEFINED })
             }
@@ -303,18 +324,25 @@ impl JsContext<'_> {
                     }
                 }
                 Return => {
-                    let f = self.vm.frames.last_mut().unwrap();
-                    if let Some(h) = f.try_stack.iter().rposition(|h| h.is_finally) {
-                        let hval = f.try_stack[h];
-                        f.try_stack.truncate(h);
-                        f.pc = hval.handler_pc as usize;
-                        self.vm.stack.truncate(hval.stack_len);
+                    let try_base = self.vm.frames.last().unwrap().try_base as usize;
+                    if let Some(rel) = self.vm.try_stack[try_base..].iter().rposition(|h| h.is_finally) {
+                        let abs = try_base + rel;
+                        let hval = self.vm.try_stack[abs];
+                        self.vm.try_stack.truncate(abs);
+                        self.vm.frames.last_mut().unwrap().pc = hval.handler_pc;
+                        self.vm.stack.truncate(hval.stack_len as usize);
                         self.vm.stack.extend([v, JsValue::from_i32(2)]);
                     } else {
                         let f = self.vm.frames.pop().unwrap();
-                        self.vm.close_upvalues(f.base);
-                        self.vm.stack.truncate(f.base - 2);
-                        return self.finish_frame(f.kind, v);
+                        self.vm.try_stack.truncate(f.try_base as usize);
+                        if f.args_start != u32::MAX {
+                            self.vm.saved_args.truncate(f.args_start as usize);
+                        }
+                        self.vm.close_upvalues(f.base as usize);
+                        self.vm.stack.truncate(f.base as usize - 2);
+                        let res = self.finish_frame(f.kind, v);
+                        self.vm.switch_realm(f.caller_realm);
+                        return res;
                     }
                 }
             }
@@ -450,7 +478,7 @@ pub(crate) fn resume_job(cx: &mut JsContext, t: JsValue, args: &[JsValue]) -> Js
             let Some(frame) = frame.take() else { return Ok(JsValue::UNDEFINED) };
             let kind = FrameKind::Async { promise: *promise, caller_waiting: false };
             let entry = cx.vm.frames.len();
-            cx.vm.restore_frame(frame, kind)?;
+            cx.vm.restore_frame(*frame, kind)?;
             cx.run_resume(entry, k, v, false)?;
         }
         ObjectKind::Generator(d) => {

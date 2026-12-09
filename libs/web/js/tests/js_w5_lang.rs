@@ -346,3 +346,40 @@ fn references_resolve_before_the_values_they_take() {
         "no:1"
     );
 }
+
+#[test]
+fn wave3_lone_surrogates_and_utf16_semantics() {
+    check(&[
+        // Pair folding vs lone preservation, well-formedness, and UTF-16 code units.
+        ("var hi = '\\uD83D', lo = '\\uDCA9', pair = hi + lo; [hi.isWellFormed(), lo.isWellFormed(), pair.isWellFormed(), pair === '💩', hi.toWellFormed() === '\\uFFFD', hi.codePointAt(0), lo.codePointAt(0), '💩'.slice(0, 1) === hi, '💩'.slice(1, 2) === lo].join('|')",
+         "false|false|true|true|true|55357|56489|true|true"),
+        // String iteration, relational order, Map keys, and property keys distinguish lone surrogates.
+        ("var a = '\\uD800', b = '\\uD801', m = new Map([[a, 1], [b, 2], ['\\uFFFD', 3]]), o = {}; o[a] = 10; o[b] = 20; [[...'\\uD800💩\\uDC00'].map(s => s.codePointAt(0)).join(','), a < b, b < '\\uFFFD', a === '\\uFFFD', m.get(a), m.get(b), m.get('\\uFFFD'), o[a], o[b]].join('|')",
+         "55296,128169,56320|true|true|false|1|2|3|10|20"),
+        // JSON, URI, RegExp.escape, and eval regexp literals.
+        ("var s = '\\uD800', err = []; for (var fn of [encodeURI, encodeURIComponent]) { try { fn(s); } catch (e) { err.push(e.name); } } [JSON.stringify(s), JSON.parse('\"\\\\ud800\"') === s, err.join(','), decodeURI(s) === s, decodeURIComponent(s) === s, RegExp.escape(s), eval('/' + s + '/').source === s].join('|')",
+         "\"\\ud800\"|true|URIError,URIError|true|true|\\ud800|true"),
+    ]);
+}
+
+#[test]
+fn wave3_spec_order_caller_and_singletons() {
+    check(&[
+        // super[expr]: GetSuperBase precedes ToPropertyKey on read and write.
+        ("var log = []; var o = { m() { Object.setPrototypeOf(o, null); try { super[{ toString() { log.push('key'); return 'x'; } }]; } catch (e) { log.push(e.name); } } }; o.m(); log.join()",
+         "TypeError"),
+        ("var log = []; var base = { x: 1 }; var o = { m() { super[{ toString() { log.push('key'); return 'x'; } }] = (log.push('rhs'), 2); } }; Object.setPrototypeOf(o, base); o.m(); [log.join(), base.x].join('|')",
+         "rhs,key|1"),
+        // Legacy sloppy Function.prototype.caller vs strict/async/generator.
+        ("function inner() { return inner.caller; } function outer() { return inner(); } function strictFn() { 'use strict'; return inner(); } [outer() === outer, inner() === null, strictFn() === null].join()",
+         "true,true,true"),
+        // Singletons: parenthesized LHS name, try/finally completion, Function.prototype property order, using-for.
+        ("var fn; (fn) = function () {}; var c = eval('1; try { 2; } finally { 3; }'); var ord = Object.getOwnPropertyNames(Function.prototype).slice(0, 2).join(','); var n = 0; for (using of = null; n < 1; n++) {} [fn.name, c, ord, n].join('|')",
+         "|2|length,name|1"),
+    ]);
+    // Promise.try avoids re-wrapping a promise of the same constructor.
+    assert_eq!(
+        settled("var out, p = Promise.resolve(7), q = Promise.try(() => p); q.then(v => out = (q === p) + ':' + v);"),
+        "true:7"
+    );
+}

@@ -46,6 +46,8 @@ fn builtin_name(b: IrBuiltinIo) -> &'static str {
         IrBuiltinIo::InstanceIndex => "instance_index",
         IrBuiltinIo::ViewIndex => "view_index",
         IrBuiltinIo::FrontFacing => "front_facing",
+        IrBuiltinIo::PointSize => "point_size",
+        IrBuiltinIo::PointCoord => "point_coord",
         IrBuiltinIo::FragDepth | IrBuiltinIo::FragDepthGreater | IrBuiltinIo::FragDepthLess => "frag_depth",
     }
 }

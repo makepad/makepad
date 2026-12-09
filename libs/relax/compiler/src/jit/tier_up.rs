@@ -2,13 +2,46 @@
 
 use super::*;
 
+/// Transient owner-only state while an `&mut Unit` path publishes `(rec[1], rec[2], rec[5], SlotWord)`.
+pub(super) const T_REARMING: u64 = 3;
+
+/// Base for globally unique off-owner transient tokens in `rec[3]` (never collides with 0..=4).
+/// Even (`tok & 1 == 0`): `queue_counting` / `count_again_now` / `o3_pick_cold` (non-final).
+/// Odd  (`tok & 1 == 1`): `settle_unfinal` (exiting `T_FINAL`; owns the `FINAL_SLOTS` decrement).
+pub(super) const T_TRANSIENT_MIN: u64 = 8;
+
+#[inline]
+pub(super) fn is_queueing_tok(st: u64) -> bool {
+    st >= T_TRANSIENT_MIN && (st & 1) == 0
+}
+
+#[inline]
+pub(super) fn is_unfinal_tok(st: u64) -> bool {
+    st >= T_TRANSIENT_MIN && (st & 1) == 1
+}
+
+#[inline]
+pub(super) fn next_queue_tok() -> u64 {
+    TIER_TOK.fetch_add(2, Ordering::Relaxed)
+}
+
+#[inline]
+pub(super) fn next_unfinal_tok() -> u64 {
+    TIER_TOK.fetch_add(2, Ordering::Relaxed) | 1
+}
+
 impl Unit {
     /// A patch/recycle replaced a twin's code: count against its new address, even
     /// if the old version was already queued or optimised (unit lock held).
     pub(crate) fn rearm_sandbox_counter(&mut self, id: u32, code: u64) {
         debug_assert!(matches!(self.fns[id as usize].key, FnKey::Sandbox(_)));
+        self.fns[id as usize].o3_baseline.store(false, Ordering::Relaxed);
         if self.tier1.is_some() {
-            unsafe { (*tier_rec(&self.slots, id).add(3)).store(0, Ordering::Release); }
+            let rec = tier_rec(&self.slots, id);
+            let prev = unsafe { (*rec.add(3)).swap(0, Ordering::SeqCst) };
+            if prev == T_FINAL || is_unfinal_tok(prev) {
+                FINAL_SLOTS.fetch_sub(1, Ordering::Relaxed);
+            }
             self.arm_counter(id, code);
         }
     }
@@ -23,20 +56,48 @@ impl Unit {
     /// at its install (patch changed meanwhile). A final slot is the settle sweep's
     /// (settle_rearm_all). Unit lock held.
     pub(super) fn arm_after_patch(&mut self, id: u32, code: u64) {
+        self.fns[id as usize].o3_baseline.store(false, Ordering::Relaxed);
         if self.tier1.is_some() {
             let rec = tier_rec(&self.slots, id);
-            match unsafe { (*rec.add(3)).load(Ordering::Acquire) } {
-                T_COUNTING => {
-                    self.rearm_counter(id, code);
-                    return;
+            loop {
+                match unsafe { (*rec.add(3)).load(Ordering::SeqCst) } {
+                    0 => break,
+                    T_FINAL => {
+                        // Stay T_FINAL for `settle_rearm_all` (or `materialize_unfinal_stubs` on a
+                        // hot loop). Clear stale `rec[2]` pointing at the pre-patch body, leaving
+                        // `rec[1]` untouched so periodic recounts still observe `rec[1] != code`.
+                        unsafe { (*rec.add(2)).store(0, Ordering::SeqCst) };
+                        if unsafe { (*rec.add(3)).load(Ordering::SeqCst) } == T_FINAL {
+                            break;
+                        }
+                    }
+                    T_COUNTING => {
+                        if self.rearm_counter(id, code) {
+                            return;
+                        }
+                        // Non-race refusal (Ctfe, forwarder, no_codegen err) leaves T_COUNTING;
+                        // otherwise a concurrent `queue_counting` moved T_COUNTING -> tok/T_QUEUED:
+                        // retry once to reset it cleanly for the patched body.
+                        if unsafe { (*rec.add(3)).load(Ordering::SeqCst) } == T_COUNTING {
+                            return;
+                        }
+                    }
+                    st if st == T_QUEUED || is_queueing_tok(st) => {
+                        COUNTING.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| e.id != id);
+                        self.fns[id as usize].o3.store(false, Ordering::Relaxed);
+                        bail_done(self as *mut Unit, id);
+                        if unsafe { (*rec.add(3)).compare_exchange(st, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() } {
+                            break;
+                        }
+                    }
+                    st if is_unfinal_tok(st) => {
+                        if unsafe { (*rec.add(3)).compare_exchange(st, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() } {
+                            FINAL_SLOTS.fetch_sub(1, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                    _ => break,
                 }
-                T_QUEUED => {
-                    COUNTING.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| e.id != id);
-                    self.fns[id as usize].o3.store(false, Ordering::Relaxed);
-                    bail_done(self as *mut Unit, id);
-                    unsafe { (*rec.add(3)).store(0, Ordering::Release) };
-                }
-                _ => {}
             }
         }
         self.arm_counter(id, code);
@@ -51,16 +112,32 @@ impl Unit {
         let Some(threshold) = self.tier1.as_ref().map(|t| t.threshold) else { return };
         let f = &self.fns[id as usize];
         let rec = tier_rec(&self.slots, id);
-        if !f.compiled || f.alias_of.is_some() || f.o3.load(Ordering::Relaxed) || unsafe { (*rec.add(3)).load(Ordering::Acquire) } != T_QUEUED {
+        if !f.compiled || f.alias_of.is_some() || f.o3.load(Ordering::Relaxed)
+            || matches!(f.key, FnKey::Ctfe(_)) || self.forward_of(id).is_some()
+            || unsafe { (*rec.add(3)).load(Ordering::Acquire) } != T_QUEUED
+        {
             return;
         }
         let code = f.code;
+        let bytes = f.code_len as u64;
         unsafe {
+            let Some(at) = self.emit_single_count_stub(id, rec, code, bytes) else { return };
+            if (*rec.add(3)).compare_exchange(T_QUEUED, T_REARMING, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                return;
+            }
             let (now, wall) = tier_clocks();
             let (cost, _) = tier_cost_now(rec, threshold, now);
-            count_again(rec, threshold, cost, now, wall, true);
+            count_again_fields(rec, threshold, cost, now, wall, true);
+            (*rec.add(1)).store(code, Ordering::Release);
+            let keep = LOOP_CHARGED | UI_PATH | LOOP_HOT_AT | PICK_RECOUNTED | RETIER_WAIT | RETIER_FIX
+                | if self.fns[id as usize].patch_gen == 0 { WARM_CONFIRM_MASK } else { 0 };
+            (*rec.add(5)).update(Ordering::AcqRel, Ordering::Acquire, |flags| (flags & keep) | bytes);
+            (*rec.add(2)).store(at, Ordering::Release);
+            SlotWord::of(&self.slots, id).store(at, Ordering::SeqCst);
+            (*rec.add(3)).store(T_COUNTING, Ordering::SeqCst);
+            self.propagate_aliases(id, SlotWord::of(&self.slots, id).load(Ordering::SeqCst));
         }
-        self.rearm_counter(id, code);
+        crate::inspect::tierlog::note_arm(id, crate::inspect::tierlog::ARM_REARM, code);
         if tier1_trace() {
             eprintln!("O3q @{:.3} #{} counts again: a patch landed while its take ran", wall_ns() as f64 / 1e9, id);
         }
@@ -178,10 +255,10 @@ impl Unit {
         self.register_tier_unit();
         self.emit_count_stubs(&need_stub, |u, id, code, stub| unsafe {
             let rec = tier_rec(&u.slots, id);
-            (*rec.add(2)).store(stub, Ordering::Relaxed);
-            (*rec.add(3)).store(T_COUNTING, Ordering::Release);
+            (*rec.add(2)).store(stub, Ordering::Release);
             SlotWord::of(&u.slots, id).store(stub, Ordering::Release);
-            if !u.aliased_by.is_empty() { u.propagate_aliases(id, stub); }
+            (*rec.add(3)).store(T_COUNTING, Ordering::Release);
+            if !u.aliased_by.is_empty() { u.propagate_aliases(id, SlotWord::of(&u.slots, id).load(Ordering::SeqCst)); }
             crate::inspect::tierlog::note_arm(id, crate::inspect::tierlog::ARM_IMAGE, code);
         });
         // (the stubs' words were stored with Release each: one full fence orders them all)
@@ -242,9 +319,9 @@ impl Unit {
                     for (j, &(id, _)) in part.iter().enumerate() {
                         let stub = span + (j * cs) as u64;
                         let rec = tier_rec(&u.slots, id);
-                        (*rec.add(2)).store(stub, Ordering::Relaxed);
-                        (*rec.add(3)).store(T_COUNTING, Ordering::Release);
+                        (*rec.add(2)).store(stub, Ordering::Release);
                         SlotWord::of(&u.slots, id).store(stub, Ordering::Release);
+                        (*rec.add(3)).store(T_COUNTING, Ordering::Release);
                     }
                 };
                 if workers <= 1 { publish() } else { scope.spawn(publish); }
@@ -301,7 +378,7 @@ impl Unit {
     }
 
     /// Materialize only a final slot whose current, non-forwarded body still owns its word.
-    fn final_stub_target(&self, id: u32, require_rec1_match: bool) -> Option<(u64, u64)> {
+    fn final_stub_target(&self, id: u32, require_rec1_match: bool) -> Option<(u64, bool)> {
         if id as usize >= self.fns.len() { return None; }
         let f = &self.fns[id as usize];
         if self.tier1.is_none() || !f.compiled || f.alias_of.is_some() || matches!(f.key, FnKey::Ctfe(_)) || self.forward_of(id).is_some() {
@@ -310,27 +387,64 @@ impl Unit {
         let code = f.code;
         let rec = tier_rec(&self.slots, id);
         unsafe {
-            if (*rec.add(3)).load(Ordering::Acquire) != T_FINAL || code == 0
-                || SlotWord::of(&self.slots, id).load(Ordering::SeqCst) != code
-                || require_rec1_match && (*rec.add(1)).load(Ordering::Relaxed) != code {
+            // SeqCst orders against `settle_unfinal`'s `CAS(T_FINAL -> tok, SeqCst)`.
+            if (*rec.add(3)).load(Ordering::SeqCst) != T_FINAL || code == 0
+                || SlotWord::of(&self.slots, id).load(Ordering::SeqCst) != code {
                 return None;
             }
-            Some((code, (*rec.add(2)).load(Ordering::Acquire)))
+            let rec1 = (*rec.add(1)).load(Ordering::Acquire);
+            if require_rec1_match && rec1 != code {
+                return None;
+            }
+            let stub = (*rec.add(2)).load(Ordering::Acquire);
+            Some((code, stub == 0 || rec1 != code))
         }
     }
 
     pub(super) fn materialize_final_stubs_batch(&mut self, ids: &[u32], require_rec1_match: bool) {
-        let missing: Vec<_> = ids.iter().filter_map(|&id| {
-            let (code, stub) = self.final_stub_target(id, require_rec1_match)?;
-            (stub == 0).then_some((id, code))
-        }).collect();
+        let mut missing = Vec::new();
+        for &id in ids {
+            if let Some((code, true)) = self.final_stub_target(id, require_rec1_match) {
+                missing.push((id, code));
+            }
+        }
+        // Deduplicate so `publish` never runs twice on the same slot (second call would see a valid stub).
+        if missing.len() > 1 {
+            missing.sort_unstable_by_key(|&(id, _)| id);
+            missing.dedup_by_key(|x| x.0);
+        }
+        if missing.is_empty() {
+            return;
+        }
         let publish = |u: &Unit, id, code, stub| unsafe {
             let rec = tier_rec(&u.slots, id);
-            (*rec.add(1)).store(code, Ordering::Relaxed);
+            // Stop new `settle_unfinal` entrants from claiming `T_FINAL -> unfinal_tok` with a stale stub.
+            (*rec.add(2)).store(0, Ordering::SeqCst);
+            // Rule I-PUB (zero spin): directly preempt a descheduled app thread's `unfinal_tok -> T_REARMING`.
+            // Safe because `final_stub_target` proved `rec[2] == 0 || rec[1] != code` under `&mut Unit`.
+            let mut claimed = false;
+            let mut st = (*rec.add(3)).load(Ordering::SeqCst);
+            for _ in 0..8 {
+                if st != T_FINAL && !is_unfinal_tok(st) {
+                    break;
+                }
+                match (*rec.add(3)).compare_exchange(st, T_REARMING, Ordering::SeqCst, Ordering::SeqCst) {
+                    Ok(_) => {
+                        claimed = true;
+                        break;
+                    }
+                    Err(actual) => st = actual,
+                }
+            }
+            if !claimed {
+                return;
+            }
+            (*rec.add(1)).store(code, Ordering::Release);
             let bytes = u64::from(u.fns[id as usize].code_len);
             let clear = CODE_BYTES | if u.fns[id as usize].patch_gen != 0 { WARM_CONFIRM_MASK } else { 0 };
-            (*rec.add(5)).update(Ordering::Relaxed, Ordering::Relaxed, |flags| (flags & !clear) | bytes);
+            (*rec.add(5)).update(Ordering::AcqRel, Ordering::Acquire, |flags| (flags & !clear) | bytes);
             (*rec.add(2)).store(stub, Ordering::Release);
+            (*rec.add(3)).store(T_FINAL, Ordering::SeqCst);
         };
         if self.prog.session.options.no_codegen {
             for (id, code) in missing {
@@ -347,46 +461,54 @@ impl Unit {
     }
 
     pub(super) fn ensure_count_stub_for_final(&mut self, id: u32, require_rec1_match: bool) -> bool {
-        let Some((_, stub)) = self.final_stub_target(id, require_rec1_match) else { return false };
-        if stub != 0 { return true; }
+        let Some((code, needs_stub)) = self.final_stub_target(id, require_rec1_match) else { return false };
+        if !needs_stub { return true; }
         self.materialize_final_stubs_batch(&[id], require_rec1_match);
-        unsafe { (*tier_rec(&self.slots, id).add(2)).load(Ordering::Acquire) != 0 }
+        let rec = tier_rec(&self.slots, id);
+        unsafe { (*rec.add(2)).load(Ordering::Acquire) != 0 && (*rec.add(1)).load(Ordering::Acquire) == code }
+    }
+
+    unsafe fn emit_single_count_stub(&mut self, id: u32, rec: *const AtomicU64, code: u64, bytes: u64) -> Option<u64> {
+        if self.prog.session.options.no_codegen {
+            match relax_codegen::interp::count_entry(rec as u64, id, code, call_weight(bytes)) {
+                Ok(at) => Some(at),
+                Err(e) => {
+                    eprintln!("{e}");
+                    None
+                }
+            }
+        } else {
+            let at = self.code_bump(WIN_COUNTERS, x64::COUNT_STUB_SIZE as u64, 16);
+            os::mem::write_code(at, &x64::count_stub(at, rec as u64, id, code, self.hot_entry, call_weight(bytes)));
+            Some(at)
+        }
     }
 
     /// A counting slot whose code `code` replaced the code its count stub jumps to: a new count
     /// stub to `code` (weighed by its size) goes into the slot, its cost so far as it is.
-    pub(super) fn rearm_counter(&mut self, id: u32, code: u64) {
-        if matches!(self.fns[id as usize].key, FnKey::Ctfe(_)) { return; }
+    pub(super) fn rearm_counter(&mut self, id: u32, code: u64) -> bool {
+        if matches!(self.fns[id as usize].key, FnKey::Ctfe(_)) { return false; }
         let rec = tier_rec(&self.slots, id);
         unsafe {
-            // (a forwarder's calls are not counted: it takes no code of its own)
             if (*rec.add(3)).load(Ordering::Acquire) != T_COUNTING || self.forward_of(id).is_some() {
-                return;
+                return false;
             }
             let bytes = self.fns[id as usize].code_len as u64;
-            let at = if self.prog.session.options.no_codegen {
-                match relax_codegen::interp::count_entry(rec as u64, id, code, call_weight(bytes)) {
-                    Ok(at) => at,
-                    Err(e) => {
-                        eprintln!("{e}");
-                        return;
-                    }
-                }
-            } else {
-                let at = self.code_bump(WIN_COUNTERS, x64::COUNT_STUB_SIZE as u64, 16);
-                os::mem::write_code(at, &x64::count_stub(at, rec as u64, id, code, self.hot_entry, call_weight(bytes)));
-                at
-            };
-            (*rec.add(1)).store(code, Ordering::Relaxed);
+            let Some(at) = self.emit_single_count_stub(id, rec, code, bytes) else { return false };
+            if (*rec.add(3)).compare_exchange(T_COUNTING, T_REARMING, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                return false;
+            }
+            (*rec.add(1)).store(code, Ordering::Release);
             let keep = LOOP_CHARGED | UI_PATH | LOOP_HOT_AT | PICK_RECOUNTED | RETIER_WAIT | RETIER_FIX
                 | if self.fns[id as usize].patch_gen == 0 { WARM_CONFIRM_MASK } else { 0 };
-            // A call can consume a confirmation window while the owner replaces the stub.
-            (*rec.add(5)).update(Ordering::Relaxed, Ordering::Relaxed, |flags| (flags & keep) | bytes);
+            (*rec.add(5)).update(Ordering::AcqRel, Ordering::Acquire, |flags| (flags & keep) | bytes);
             (*rec.add(2)).store(at, Ordering::Release);
             SlotWord::of(&self.slots, id).store(at, Ordering::SeqCst);
-            self.propagate_aliases(id, at);
+            (*rec.add(3)).store(T_COUNTING, Ordering::SeqCst);
+            self.propagate_aliases(id, SlotWord::of(&self.slots, id).load(Ordering::SeqCst));
         }
         crate::inspect::tierlog::note_arm(id, crate::inspect::tierlog::ARM_REARM, code);
+        true
     }
 
     /// arm_counter for a slot whose kind the caller knows (`counted`: an instance that is not
@@ -415,33 +537,21 @@ impl Unit {
             let (now, wall) = tier_clocks();
             tier_count_fresh(rec, threshold, now, wall);
             let bytes = self.fns[id as usize].code_len as u64;
-            (*rec.add(1)).store(code, Ordering::Relaxed);
-            (*rec.add(5)).update(Ordering::Relaxed, Ordering::Relaxed, |old| bytes | flags | (old & RETIER_FIX));
-            // Once the threshold-one stub has fired, another caller must also enter
-            // rt_hot and wait for the build, rather than underflowing into O1.
-            let at = if self.prog.session.options.no_codegen {
-                // no-codegen: an interpreter entry of its own counts (interp::count_entry)
-                match relax_codegen::interp::count_entry(rec as u64, id, code, call_weight(bytes)) {
-                    Ok(at) => at,
-                    Err(e) => {
-                        eprintln!("{e}");
-                        (*rec.add(3)).store(0, Ordering::Relaxed);
-                        return;
-                    }
-                }
-            } else {
-                let at = self.code_bump(WIN_COUNTERS, x64::COUNT_STUB_SIZE as u64, 16);
-                os::mem::write_code(at, &x64::count_stub(at, rec as u64, id, code, self.hot_entry, call_weight(bytes)));
-                at
+            (*rec.add(1)).store(code, Ordering::Release);
+            (*rec.add(5)).update(Ordering::AcqRel, Ordering::Acquire, |old| bytes | flags | (old & RETIER_FIX));
+            let Some(at) = self.emit_single_count_stub(id, rec, code, bytes) else {
+                (*rec.add(3)).store(0, Ordering::SeqCst);
+                return;
             };
             if perf_map_on() {
                 perf_map(at, x64::COUNT_STUB_SIZE, &format!("count {}", perf_name(self, id)));
             }
-            (*rec.add(2)).store(at, Ordering::Relaxed);
-            (*rec.add(3)).store(T_COUNTING, Ordering::Release);
+            (*rec.add(2)).store(at, Ordering::Release);
             let slot = SlotWord::of(&self.slots, id);
             slot.store(at, Ordering::SeqCst);
-            self.propagate_aliases(id, at);
+            // Publish T_COUNTING strictly AFTER rec[1], rec[2], rec[5], and SlotWord are visible.
+            (*rec.add(3)).store(T_COUNTING, Ordering::SeqCst);
+            self.propagate_aliases(id, slot.load(Ordering::SeqCst));
         }
         crate::inspect::tierlog::init();
         crate::inspect::tierlog::note_arm(id, crate::inspect::tierlog::ARM_NEW, code);
@@ -516,37 +626,37 @@ impl Unit {
     /// is built at that pick (PICK_RECOUNTED). False: the slot takes no count stub (a forwarder,
     /// its record not tiered) or other code went in meanwhile: it is built now.
     pub(super) unsafe fn retier_recount(&mut self, id: u32, threshold: u64, cost: u64, now: u64, wall: u64) -> bool {
-        if matches!(self.fns[id as usize].key, FnKey::Ctfe(_)) { return false; }
-        if self.forward_of(id).is_some() {
+        if matches!(self.fns[id as usize].key, FnKey::Ctfe(_)) || self.forward_of(id).is_some() {
             return false;
         }
         let rec = tier_rec(&self.slots, id);
         if (*rec.add(3)).load(Ordering::Acquire) != T_QUEUED {
             return false;
         }
-        let s = SlotWord::of(&self.slots, id);
-        let code = s.load(Ordering::SeqCst);
+        let code = SlotWord::of(&self.slots, id).load(Ordering::SeqCst);
         let bytes = self.fns[id as usize].code_len as u64;
-        let at = if self.prog.session.options.no_codegen {
-            match relax_codegen::interp::count_entry(rec as u64, id, code, call_weight(bytes)) {
-                Ok(at) => at,
-                Err(_) => return false,
-            }
-        } else {
-            let at = self.code_bump(WIN_COUNTERS, x64::COUNT_STUB_SIZE as u64, 16);
-            os::mem::write_code(at, &x64::count_stub(at, rec as u64, id, code, self.hot_entry, call_weight(bytes)));
-            at
+        let Some(at) = self.emit_single_count_stub(id, rec, code, bytes) else {
+            return false;
         };
-        (*rec.add(1)).store(code, Ordering::Relaxed);
-        (*rec.add(5)).store(((*rec.add(5)).load(Ordering::Relaxed) & (UI_PATH | STORED_PARKED)) | RETIER_WAIT | bytes, Ordering::Relaxed);
-        (*rec.add(2)).store(at, Ordering::Release);
-        count_again(rec, threshold, cost, now, wall, true);
-        if s.compare_exchange(code, at, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-            (*rec.add(5)).fetch_and(!(RETIER_WAIT | PICK_RECOUNTED), Ordering::Relaxed);
-            (*rec.add(3)).store(T_QUEUED, Ordering::Release);
+        let s = SlotWord::of(&self.slots, id);
+        if (*rec.add(3)).compare_exchange(T_QUEUED, T_REARMING, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             return false;
         }
-        self.propagate_aliases(id, at);
+        if s.load(Ordering::SeqCst) != code {
+            (*rec.add(3)).store(T_QUEUED, Ordering::SeqCst);
+            return false;
+        }
+        (*rec.add(1)).store(code, Ordering::Release);
+        (*rec.add(5)).store(((*rec.add(5)).load(Ordering::Relaxed) & (UI_PATH | STORED_PARKED)) | RETIER_WAIT | bytes, Ordering::Release);
+        (*rec.add(2)).store(at, Ordering::Release);
+        count_again_fields(rec, threshold, cost, now, wall, true);
+        if s.compare_exchange(code, at, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            (*rec.add(5)).fetch_and(!(RETIER_WAIT | PICK_RECOUNTED), Ordering::Relaxed);
+            (*rec.add(3)).store(T_QUEUED, Ordering::SeqCst);
+            return false;
+        }
+        (*rec.add(3)).store(T_COUNTING, Ordering::SeqCst);
+        self.propagate_aliases(id, s.load(Ordering::SeqCst));
         crate::inspect::tierlog::note_arm(id, crate::inspect::tierlog::ARM_LEFT, code);
         true
     }
@@ -1263,49 +1373,62 @@ pub(super) fn rt_hot(slot: u64) -> u64 {
         if crate::forkexec::exec_child() {
             return (*tier_rec(&u.slots, slot as u32).add(1)).load(Ordering::Relaxed);
         }
-        u.exec_event(slot as u32, "call");
         let rec = tier_rec(&u.slots, slot as u32);
-        let code = (*rec.add(1)).load(Ordering::Relaxed);
+        let code = (*rec.add(1)).load(Ordering::Acquire);
+        if !u.hydrate.is_ready() {
+            if let Some(tier) = &u.tier1 {
+                (*rec).store(tier.threshold, Ordering::Relaxed);
+            }
+            return code;
+        }
+        u.exec_event(slot as u32, "call");
+        let stub0 = (*rec.add(2)).load(Ordering::Acquire);
         let s = SlotWord::of(&u.slots, slot as u32);
         // from here on atomics only (rule I-CALL)
         let _no_wait = owner::NoWait::enter();
         let (now, wall) = tier_clocks();
         let Some(threshold) = u.tier1.as_ref().map(|t| t.threshold) else { return code };
-        let mut rate = 0;
-        if (*rec.add(3)).load(Ordering::Relaxed) == T_COUNTING {
-            // a call came: its loop no longer runs in one invocation alone (rt_loop_hot)
-            if (*rec.add(5)).load(Ordering::Relaxed) & LOOP_HOT_AT != 0 {
-                (*rec.add(5)).fetch_and(!LOOP_HOT_AT, Ordering::Relaxed);
-            }
-            match tier_check(rec, threshold, now, wall) {
-                Some(r) => rate = r,
-                None => {
-                    // under the threshold: the stub stays, counting on. Baseline code that keeps
-                    // running (base_o2_div: a 64th of the threshold's cost, decayed) gets its O2
-                    // build: the cache's entry then links optimised code for it. (GAPX6: at a
-                    // quarter, the settled race ran 8% of its UI cycles in baseline code -- per-frame
-                    // UI fns each under the bar -- and 5% more in the count stubs of the tiny
-                    // callees baseline code calls without inlining; both front-end heavy.)
-                    let cost = (*rec.add(9)).load(Ordering::Relaxed);
-                    if cost >= threshold / BASE_O2_DIV && (*rec.add(5)).load(Ordering::Relaxed) & WARM_CONFIRM_MASK == 0 {
-                        note_slow_base(u, slot as u32);
+        let rate = match (*rec.add(3)).load(Ordering::Acquire) {
+            T_COUNTING => {
+                if (*rec.add(5)).load(Ordering::Relaxed) & LOOP_HOT_AT != 0 {
+                    (*rec.add(5)).fetch_and(!LOOP_HOT_AT, Ordering::Relaxed);
+                }
+                match tier_check(rec, threshold, now, wall) {
+                    Some(r) => r,
+                    None => {
+                        let cost = (*rec.add(9)).load(Ordering::Relaxed);
+                        if cost >= threshold / BASE_O2_DIV && (*rec.add(5)).load(Ordering::Relaxed) & WARM_CONFIRM_MASK == 0 {
+                            note_slow_base(u, slot as u32);
+                        }
+                        crate::inspect::tierlog::note(slot as u32, crate::inspect::tierlog::ev::CHECK, 0, cost, code);
+                        return code;
                     }
-                    crate::inspect::tierlog::note(slot as u32, crate::inspect::tierlog::ev::CHECK, 0, cost, code);
-                    return code;
                 }
             }
-        } else if (*rec.add(3)).load(Ordering::Relaxed) == T_QUEUED {
-            // queued as this call ran in its count stub (the stub leaves the slot at the
-            // queueing): the check folds the record and refills the budget; nothing is queued
-            queued_check(rec, threshold, now, wall);
-            note_ui_path(rec);
-            return code;
-        }
-        // a hot loop's cost made it hot: queued for its loops (never lukewarm)
+            T_QUEUED => {
+                queued_check(rec, threshold, now, wall);
+                note_ui_path(rec);
+                return code;
+            }
+            _ => {
+                // 0, T_REARMING, T_FINAL, or a transient token: never fall through to
+                // queue_counting without tier_check and never return a count stub.
+                return (*rec.add(1)).load(Ordering::Acquire);
+            }
+        };
         let why = if (*rec.add(5)).load(Ordering::Relaxed) & LOOP_CHARGED != 0 { Q_LOOP } else { Q_CALLS };
-        queue_counting(u, slot as u32, rec, why, rate);
+        if !queue_counting(u, slot as u32, rec, why, rate) {
+            return (*rec.add(1)).load(Ordering::Acquire);
+        }
+        // Return newer installed code from `SlotWord` (e.g. O3) only if confirmed non-stub.
         let w = s.load(Ordering::SeqCst);
-        if w == (*rec.add(2)).load(Ordering::Relaxed) { (*rec.add(1)).load(Ordering::Relaxed) } else { w }
+        let st = (*rec.add(3)).load(Ordering::SeqCst);
+        let w2 = s.load(Ordering::SeqCst);
+        if st == T_QUEUED && w == w2 && w != stub0 && w != (*rec.add(2)).load(Ordering::Acquire) {
+            w
+        } else {
+            (*rec.add(1)).load(Ordering::Acquire)
+        }
     }
 }
 }
@@ -1369,10 +1492,27 @@ pub(super) unsafe fn record_queued_cost(rec: *const AtomicU64, threshold: u64, n
 /// I-CALL: the rate in the record, published by the push's release); the workers move it into the
 /// common queue. False: it was no longer counting (another thread queued it).
 pub(super) unsafe fn queue_counting(u: &Unit, id: u32, rec: *const AtomicU64, why: u8, rate: u64) -> bool {
-    let code = (*rec.add(1)).load(Ordering::Relaxed);
-    let stub = (*rec.add(2)).load(Ordering::Relaxed);
+    let tok = next_queue_tok();
+    debug_assert!(is_queueing_tok(tok));
+    // 1. Claim exclusive transition rights `T_COUNTING -> tok` (synchronizes-with the
+    //    `rec[3].store(T_COUNTING, SeqCst)` that published `(rec[1], rec[2], SlotWord)`).
+    if (*rec.add(3)).compare_exchange(T_COUNTING, tok, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        return false;
+    }
+    // 2. Load `(code, stub)` and verify our unique `tok` is still intact (zero ABA across patches).
+    let code = (*rec.add(1)).load(Ordering::Acquire);
+    let stub = (*rec.add(2)).load(Ordering::Acquire);
+    if (*rec.add(3)).load(Ordering::SeqCst) != tok {
+        return false;
+    }
+    // 3. Strip OUR stub BEFORE committing `T_QUEUED`. Every arm/rearm allocates a unique stub
+    //    address (`code_bump` / `interp::count_entry`), so a racing live patch leaves `SlotWord`
+    //    at `new_code` or `new_stub` (!= `stub`) and this CAS fails harmlessly.
     let _ = SlotWord::of(&u.slots, id).compare_exchange(stub, code, Ordering::SeqCst, Ordering::SeqCst);
-    if (*rec.add(3)).compare_exchange(T_COUNTING, T_QUEUED, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+    // 4. Snapshot queued metadata while `rec[3] == tok` (mutually exclusive with `o3_pick_cold`),
+    //    then commit `tok -> T_QUEUED`. If a live patch invalidated `tok`, bail without touching
+    //    `TIER_QUEUED` or `TIER_INBOX`.
+    if (*rec.add(3)).load(Ordering::SeqCst) != tok {
         return false;
     }
     let why = queued_as(rec, why);
@@ -1380,11 +1520,18 @@ pub(super) unsafe fn queue_counting(u: &Unit, id: u32, rec: *const AtomicU64, wh
         let (now, wall) = tier_clocks();
         record_queued_cost(rec, t.threshold, now, wall);
     }
-    TIER_QUEUED.fetch_add(1, Ordering::Relaxed);
     note_ui_path(rec);
+    if (*rec.add(3)).compare_exchange(tok, T_QUEUED, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        return false;
+    }
+    TIER_QUEUED.fetch_add(1, Ordering::Relaxed);
     crate::inspect::tierlog::note(id, crate::inspect::tierlog::ev::QUEUE, why, rate, code);
-    tier_inbox_push(rec, id, why, rate);
-    queue::start();
+    // Skip stale push if a patch already reset `T_QUEUED`; even if another caller re-entered
+    // `T_QUEUED`, `INBOX_QUEUED` in `tier_inbox_push` strictly deduplicates `TIER_INBOX`.
+    if (*rec.add(3)).load(Ordering::Acquire) == T_QUEUED {
+        tier_inbox_push(rec, id, why, rate);
+        queue::start();
+    }
     true
 }
 
@@ -1456,17 +1603,18 @@ unsafe fn finalize_queued_leaf(u: &Unit, id: u32) -> bool {
         return false;
     }
     let rec = tier_rec(&u.slots, id);
-    let code = (*rec.add(1)).load(Ordering::Relaxed);
-    let stub = (*rec.add(2)).load(Ordering::Relaxed);
+    let code = (*rec.add(1)).load(Ordering::Acquire);
+    let stub = (*rec.add(2)).load(Ordering::Acquire);
     let slot = SlotWord::of(&u.slots, id);
     let word = slot.load(Ordering::SeqCst);
     if code == 0 || code != f.code || (word != code && word != stub)
-        || (*rec.add(3)).compare_exchange(T_QUEUED, T_FINAL, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        || (*rec.add(3)).compare_exchange(T_QUEUED, T_REARMING, Ordering::SeqCst, Ordering::SeqCst).is_err() {
         return false;
     }
     let _ = slot.compare_exchange(stub, code, Ordering::SeqCst, Ordering::SeqCst);
-    u.propagate_aliases(id, slot.load(Ordering::SeqCst));
     FINAL_SLOTS.fetch_add(1, Ordering::Relaxed);
+    (*rec.add(3)).store(T_FINAL, Ordering::SeqCst);
+    u.propagate_aliases(id, slot.load(Ordering::SeqCst));
     true
 }
 
@@ -1730,6 +1878,7 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
     let direct = direct_o3_active();
     // (a stand-in of a slot without code: kept for its first call, nothing else changes)
     let standin = STANDIN_BUILD.get();
+    let _label = (!standin).then(|| crate::postframe::ActiveLabelGuard::enter(2, &(&*up).fns[id as usize].name));
     let reach = first && O3_REACH.with(|c| c.get()).is_some();
     let first_at = std::cell::Cell::new(0u64);
     let walked = std::cell::Cell::new(None::<bool>);
@@ -2612,6 +2761,11 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
         }
         crate::inspect::remarks::record_loops(id, rk.loops);
         crate::memstat::note_big("codegen O3", &func.name, mps, || cg_shape(&func));
+        if trace {
+            if let Err(e) = &c {
+                eprintln!("O3 compile_freq failed for {}: {}", name, e);
+            }
+        }
         let c = match c {
             Err(_) if part.is_some() => {
                 outline_stat("late failure", "host code generation", 0);
@@ -2627,6 +2781,9 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
             .any(|b| b.insts.iter().any(|i| matches!(i, relax_backend::rir::Inst::Call(relax_backend::rir::Callee::Fn(c), _, _) if *c == id)));
         let frame_max = if self_call || inlined.contains(&id) { TIER1_CACHE_FRAME_MAX } else { TIER1_CACHE_FRAME_MAX_FLAT };
         if !cap_frame && c.frame_size > frame_max && !inlined.is_empty() && !inspect_o3_on() {
+            if trace {
+                eprintln!("O3 retry {} with capped frame: {} bytes exceeds {}", name, c.frame_size, frame_max);
+            }
             cap_frame = true;
             try_outline = false;
             continue;
@@ -3872,7 +4029,14 @@ mod synthetic_inline_tests {
         let destructor = u.fns[glue as usize].calls.iter().copied().find(|&c|
             matches!(u.fns[c as usize].key, FnKey::Inst(d, _) if u.prog.name(d) == "drop")).unwrap();
         assert!(rir.inl_slots.contains(&destructor), "Rc::drop in the O3 caller");
-        assert!(!calls(&rir).any(|c| c == glue || c == destructor), "the caller still calls Rc drop glue or its destructor");
+        // Slice 1 intentionally keeps out-of-line drop calls in cold/unwind pads; assert all
+        // normal (non-cold, non-unwind-only) blocks inline Rc drop glue and its destructor.
+        let cold = relax_backend::dom::cold_blocks(&rir, &relax_backend::regalloc::reachable(&rir));
+        let mut normal_calls = rir.blocks.iter().enumerate()
+            .filter(|&(bi, _)| !cold[bi])
+            .flat_map(|(_, b)| &b.insts)
+            .filter_map(|i| match i { Inst::Call(Callee::Fn(c), ..) => Some(*c), _ => None });
+        assert!(!normal_calls.any(|c| c == glue || c == destructor), "a normal-path block still calls Rc drop glue or its destructor");
         assert!(calls(&rir).any(|c| matches!(u.fns[c as usize].key, FnKey::Inst(d, _) if u.prog.name(d) == "drop_slow")),
             "the last strong reference calls the cold helper");
     }
@@ -4002,6 +4166,512 @@ mod synthetic_inline_tests {
         assert!(unsafe { compile_tier1(up, hot) }, "build the guarded caller");
         assert!(u.fns[shim as usize].history().inlined_into.contains(&hot), "the guarded target was inlined");
         assert_eq!(run_into(&mut u, entry), 2080);
+    }
+
+    #[test]
+    fn global_allocator_rg_shims_never_inlined_at_o3() {
+        isolated_test!(global_allocator_rg_shims_never_inlined_at_o3);
+        let source = r#"
+            use std::alloc::{GlobalAlloc, Layout, System};
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            struct CountingAlloc;
+            static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+            static DEALLOCS: AtomicUsize = AtomicUsize::new(0);
+
+            unsafe impl GlobalAlloc for CountingAlloc {
+                unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                    ALLOCS.fetch_add(1, Ordering::Relaxed);
+                    System.alloc(layout)
+                }
+                unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                    DEALLOCS.fetch_add(1, Ordering::Relaxed);
+                    System.dealloc(ptr, layout)
+                }
+            }
+
+            #[global_allocator]
+            static A: CountingAlloc = CountingAlloc;
+
+            #[inline(never)]
+            pub fn vec_churn(n: usize) -> u64 {
+                let mut v = Vec::new();
+                for i in 0..n {
+                    v.push(i as u64 * 3 + 1);
+                }
+                let mut s = 0u64;
+                for &x in &v {
+                    s = s.wrapping_add(x);
+                }
+                drop(v);
+                s
+            }
+
+            pub fn run_into(out: &mut u64) {
+                let s = vec_churn(16);
+                let a = ALLOCS.load(Ordering::Relaxed) as u64;
+                let d = DEALLOCS.load(Ordering::Relaxed) as u64;
+                assert!(a > 0 && d > 0);
+                *out = s;
+            }
+        "#;
+        crate::borrowck::lazy::disable_gandalf();
+        if std::env::var_os("RELAX_STD").is_none() {
+            std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
+        }
+        let path = std::env::temp_dir().join(format!("relax-synthetic-alloc-{}.rs", std::process::id()));
+        std::fs::write(&path, source).unwrap();
+        let mut session = crate::Session::default();
+        session.runtime.settle_drop = true;
+        let (prog, core, krate) = crate::load_with_std(&std::sync::Arc::new(session), path.to_str().unwrap(), "inline_test", false).unwrap();
+        std::fs::remove_file(path).unwrap();
+        crate::layout::set_root_crate(krate);
+        let defs = ["vec_churn", "run_into"].map(|name| (0..prog.defs.len() as u32).map(DefId)
+            .find(|&d| prog.def(d).krate == krate && prog.name(d) == name).unwrap());
+        let mut tcx = Tcx::new();
+        tcx.collect(&prog);
+        assert!(tcx.errors.is_empty(), "{:?}", tcx.errors);
+        let mut u = Unit::new(prog, tcx, core);
+        unsafe { UNIT = &mut *u; }
+        let [hot, entry] = owner::call(owner::Class::Program, || defs.map(|d| u.fn_id(FnKey::Inst(d, Vec::new()))));
+        assert_eq!(run_into(&mut u, entry), 376);
+        let rir = unsafe { export_o3_rir(&mut *u, hot) }.expect("vec_churn O3 RIR");
+        // Neither __rg_* shims nor CountingAlloc::dealloc/alloc may be inlined into vec_churn.
+        for &c in &rir.inl_slots {
+            let name = &u.fns[c as usize].name;
+            assert!(!name.contains("__rg_"), "allocator shim `{name}` must not inline at O3");
+            assert!(!name.contains("CountingAlloc"), "custom GlobalAlloc `{name}` must not inline at O3");
+        }
+        // Caller O3 RIR retains direct call(s) to __rg_dealloc / __rg_alloc (or __rg_checked_*).
+        let calls_rg = calls(&rir).any(|c| u.fns[c as usize].name.contains("__rg_"));
+        assert!(calls_rg, "expected direct Call to __rg_* shim in O3 RIR; callees: {:?}",
+            calls(&rir).map(|c| &*u.fns[c as usize].name).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn slice_eq_wide_matches_rustc_all_lengths() {
+        isolated_test!(slice_eq_wide_matches_rustc_all_lengths);
+        let mut expected = 0u64;
+        for n in 0..=33usize {
+            expected = expected.wrapping_mul(31).wrapping_add(1);
+            expected = expected.wrapping_add((n * 2) as u64);
+        }
+        expected = expected.wrapping_add(100);
+        let (mut u, [check_elf, entry]) = unit_with_ahead(r#"
+            #[inline(never)]
+            pub fn check_elf(bytes: &[u8]) -> bool {
+                bytes.len() >= 4 && &bytes[0..4] == b"\x7fELF"
+            }
+            pub fn run_into(out: &mut u64) {
+                let mut acc = 0u64;
+                for n in 0..=33usize {
+                    let mut a = [0u8; 34];
+                    let mut b = [0u8; 34];
+                    for i in 0..n {
+                        let v = (i as u8).wrapping_mul(37) ^ 0x5a;
+                        a[i] = v;
+                        b[i] = v;
+                    }
+                    assert!(&a[..n] == &b[..n]);
+                    acc = acc.wrapping_mul(31).wrapping_add(1);
+                    if n < 33 {
+                        assert!(&a[..n] != &b[..n + 1]);
+                    }
+                    for pos in 0..n {
+                        for bit in [1u8, 0x80u8] {
+                            b[pos] ^= bit;
+                            assert!(&a[..n] != &b[..n]);
+                            b[pos] ^= bit;
+                            assert!(&a[..n] == &b[..n]);
+                            acc = acc.wrapping_add(1);
+                        }
+                    }
+                }
+                let ia = [-1i8, 0, 127, -128, 42];
+                let mut ib = ia;
+                assert!(&ia[..] == &ib[..]);
+                ib[3] = 0;
+                assert!(&ia[..] != &ib[..]);
+                let ba = [true, false, true, true, false, false, true, false, true];
+                let mut bb = ba;
+                assert!(&ba[..] == &bb[..]);
+                bb[8] = false;
+                assert!(&ba[..] != &bb[..]);
+                let a = check_elf(b"\x7fELF\x02\x01");
+                let b = check_elf(b"\x7fELX\x02\x01");
+                let c = check_elf(b"\x7fE");
+                acc = acc.wrapping_add((a as u64) * 100 + (b as u64) * 10 + (c as u64));
+                *out = acc;
+            }
+        "#, ["check_elf", "run_into"], true);
+        assert_eq!(run_into(&mut u, entry), expected);
+        // Ensure core::slice::slice_eq / byte_slice_eq O1 RIR is materialized before O3 export.
+        let up = &mut *u as *mut Unit;
+        let ids: Vec<u32> = (0..u.fns.len() as u32)
+            .filter(|&id| u.fns[id as usize].name.contains("slice_eq"))
+            .collect();
+        for id in ids {
+            if u.fns[id as usize].rir.is_none() {
+                let _ = owner::call(owner::Class::Program, || unsafe { build_rir_mode(up, id, RirMode::Normal) });
+            }
+        }
+        let rir = unsafe { export_o3_rir(up, check_elf) }.expect("check_elf O3 RIR");
+        let reach = relax_backend::regalloc::reachable(&rir);
+        let depths = relax_backend::regalloc::loop_depths(&rir, &reach);
+        assert!(depths.iter().all(|&d| d == 0), "check_elf O3 RIR should have 0 loops:\n{}", rir.dump());
+        let loads4 = rir.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i, Inst::Load(relax_backend::rir::Mem::Int(4, false), ..) | Inst::LoadX(relax_backend::rir::Mem::Int(4, false), ..))).count();
+        let loads1 = rir.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i, Inst::Load(relax_backend::rir::Mem::Int(1, false), ..) | Inst::LoadX(relax_backend::rir::Mem::Int(1, false), ..))).count();
+        assert!(loads4 >= 1 && loads4 <= 2 && loads1 == 0, "expected wide 4-byte load (loads4={loads4}, loads1={loads1}):\n{}", rir.dump());
+    }
+
+    #[test]
+    fn from_le_be_bytes_loop_matches_rustc() {
+        isolated_test!(from_le_be_bytes_loop_matches_rustc);
+        let expected = {
+            let mut data = [0u8; 256];
+            for i in 0..256 {
+                data[i] = (i as u8).wrapping_mul(73).wrapping_add(19);
+            }
+            let mut h = 0u64;
+            for ch in data.chunks_exact(4) {
+                let le = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                let be = u32::from_be_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                let lo = u16::from_le_bytes([ch[0], ch[1]]);
+                h = h.wrapping_mul(31).wrapping_add(le as u64 ^ (be as u64).rotate_left(7) ^ lo as u64);
+            }
+            for ch in data.chunks_exact(8) {
+                let q = u64::from_le_bytes([ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7]]);
+                h ^= q.rotate_left(13);
+            }
+            let mut acc = 0xFFFF_FFFFu32;
+            for ch in data.chunks_exact(4) {
+                let w = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                acc = acc.wrapping_mul(16777619) ^ w;
+            }
+            h ^ acc as u64
+        };
+        let (mut u, [hot, entry]) = unit(r#"
+            #[inline(never)]
+            pub fn sum_le32_chunks(data: &[u8]) -> u32 {
+                let mut acc = 0xFFFF_FFFFu32;
+                let mut chunks = data.chunks_exact(4);
+                for ch in &mut chunks {
+                    let w = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                    acc = acc.wrapping_mul(16777619) ^ w;
+                }
+                acc
+            }
+            pub fn run_into(out: &mut u64) {
+                let mut data = [0u8; 256];
+                for i in 0..256 {
+                    data[i] = (i as u8).wrapping_mul(73).wrapping_add(19);
+                }
+                let mut h = 0u64;
+                for ch in data.chunks_exact(4) {
+                    let le = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                    let be = u32::from_be_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                    let lo = u16::from_le_bytes([ch[0], ch[1]]);
+                    h = h.wrapping_mul(31).wrapping_add(le as u64 ^ (be as u64).rotate_left(7) ^ lo as u64);
+                }
+                for ch in data.chunks_exact(8) {
+                    let q = u64::from_le_bytes([ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7]]);
+                    h ^= q.rotate_left(13);
+                }
+                *out = h ^ sum_le32_chunks(&data) as u64;
+            }
+        "#, ["sum_le32_chunks", "run_into"]);
+        assert_eq!(run_into(&mut u, entry), expected);
+        let rir = unsafe { export_o3_rir(&mut *u, hot) }.expect("sum_le32_chunks O3 RIR");
+        let reach = relax_backend::regalloc::reachable(&rir);
+        let depths = relax_backend::regalloc::loop_depths(&rir, &reach);
+        let loop_loads4: usize = rir.blocks.iter().enumerate()
+            .filter(|&(bi, _)| depths[bi] > 0)
+            .flat_map(|(_, b)| &b.insts)
+            .filter(|i| matches!(i, Inst::Load(relax_backend::rir::Mem::Int(4, false), ..) | Inst::LoadX(relax_backend::rir::Mem::Int(4, false), ..)))
+            .count();
+        let loop_loads1: usize = rir.blocks.iter().enumerate()
+            .filter(|&(bi, _)| depths[bi] > 0)
+            .flat_map(|(_, b)| &b.insts)
+            .filter(|i| matches!(i, Inst::Load(relax_backend::rir::Mem::Int(1, false), ..) | Inst::LoadX(relax_backend::rir::Mem::Int(1, false), ..)))
+            .count();
+        assert!(loop_loads4 >= 1 && loop_loads1 == 0,
+            "expected wide 4B load(s) and 0 1B loads in chunks_exact(4) loop (loads4={loop_loads4}, loads1={loop_loads1}):\n{}",
+            rir.dump());
+    }
+
+    #[test]
+    fn sha256_compress_o3_bit_exact_and_compact() {
+        isolated_test!(sha256_compress_o3_bit_exact_and_compact);
+        let src = r#"
+            const K: [u32; 64] = [
+                0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+                0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+                0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+                0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+                0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+                0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+                0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+                0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+            ];
+
+            #[inline(never)]
+            pub fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
+                let mut w = [0u32; 64];
+                for (i, chunk) in block.chunks_exact(4).enumerate() {
+                    w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                }
+                for i in 16..64 {
+                    let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+                    let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+                    w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+                }
+                let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+                for i in 0..64 {
+                    let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                    let ch = (e & f) ^ (!e & g);
+                    let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+                    let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                    let maj = (a & b) ^ (a & c) ^ (b & c);
+                    let t2 = s0.wrapping_add(maj);
+                    h = g;
+                    g = f;
+                    f = e;
+                    e = d.wrapping_add(t1);
+                    d = c;
+                    c = b;
+                    b = a;
+                    a = t1.wrapping_add(t2);
+                }
+                for (s, v) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+                    *s = s.wrapping_add(v);
+                }
+            }
+
+            pub fn sha256_digest(data: &[u8]) -> [u8; 32] {
+                let mut state = [
+                    0x6a09e667u32, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+                ];
+                let mut chunks = data.chunks_exact(64);
+                for ch in &mut chunks {
+                    let mut blk = [0u8; 64];
+                    blk.copy_from_slice(ch);
+                    sha256_compress(&mut state, &blk);
+                }
+                let rem = chunks.remainder();
+                let mut tail = [0u8; 128];
+                tail[..rem.len()].copy_from_slice(rem);
+                tail[rem.len()] = 0x80;
+                let total_len = if rem.len() < 56 { 64 } else { 128 };
+                let bit_len = (data.len() as u64) * 8;
+                tail[total_len - 8..total_len].copy_from_slice(&bit_len.to_be_bytes());
+                let mut b0 = [0u8; 64];
+                b0.copy_from_slice(&tail[..64]);
+                sha256_compress(&mut state, &b0);
+                if total_len == 128 {
+                    let mut b1 = [0u8; 64];
+                    b1.copy_from_slice(&tail[64..128]);
+                    sha256_compress(&mut state, &b1);
+                }
+                let mut out = [0u8; 32];
+                for (i, s) in state.iter().enumerate() {
+                    out[i * 4..i * 4 + 4].copy_from_slice(&s.to_be_bytes());
+                }
+                out
+            }
+
+            pub fn run_into(out: &mut u64) {
+                // FIPS 180-4 test vector for "abc":
+                // ba7816bf 8f01cfea 414140de 5dae2223 b00361a3 96177a9c b410ff61 f20015ad
+                let d_abc = sha256_digest(b"abc");
+                assert_eq!(u32::from_be_bytes([d_abc[0], d_abc[1], d_abc[2], d_abc[3]]), 0xba7816bf);
+                assert_eq!(u32::from_be_bytes([d_abc[28], d_abc[29], d_abc[30], d_abc[31]]), 0xf20015ad);
+                // FIPS 180-4 test vector for "":
+                // e3b0c442 98fc1c14 9afbf4c8 996fb924 27ae41e4 649b934c a495991b 7852b855
+                let d_empty = sha256_digest(b"");
+                assert_eq!(u32::from_be_bytes([d_empty[0], d_empty[1], d_empty[2], d_empty[3]]), 0xe3b0c442);
+                // Multi-block input
+                let mut big = [0u8; 200];
+                for i in 0..200 { big[i] = (i as u8).wrapping_mul(29).wrapping_add(7); }
+                let d_big = sha256_digest(&big);
+                *out = u64::from_be_bytes([d_big[0], d_big[1], d_big[2], d_big[3], d_big[4], d_big[5], d_big[6], d_big[7]]);
+            }
+        "#;
+        let (mut u, [compress, entry]) = unit(src, ["sha256_compress", "run_into"]);
+        let digest_hi = run_into(&mut u, entry);
+        assert_ne!(digest_hi, 0);
+        let rir = unsafe { export_o3_rir(&mut *u, compress) }.expect("sha256_compress O3 RIR");
+        let rotls = rir.blocks.iter().flat_map(|b| &b.insts)
+            .filter(|i| matches!(i, Inst::IBinI(relax_backend::rir::IOp::Rotl, ..)))
+            .count();
+        assert!(rotls >= 6, "expected >= 6 Rotl instructions in sha256_compress (got {rotls}):\n{}", rir.dump());
+        #[cfg(target_arch = "aarch64")]
+        {
+            let env = relax_backend::arm64::Env::standalone(true);
+            let c = relax_backend::arm64::compile_freq(&relax_session::Options::default(), &rir, &env, None).unwrap();
+            let words: Vec<u32> = c.code[..c.text_len as usize]
+                .chunks_exact(4)
+                .map(|ch| u32::from_le_bytes(ch.try_into().unwrap()))
+                .collect();
+            let has_eor_ror = words.iter().any(|&w| (w & 0x7FE0_0000) == 0x4AC0_0000);
+            let has_bic_w = words.iter().any(|&w| (w & 0xFFE0_FC00) == 0x0A20_0000);
+            assert!(has_eor_ror, "expected ARM64 `eor .., ror #k` in sha256_compress");
+            assert!(has_bic_w, "expected ARM64 `bic w` for `!e & g` in sha256_compress:\n{}", rir.dump());
+        }
+    }
+
+    #[test]
+    fn lz4_decompress_block_zero_err_const_reloads() {
+        isolated_test!(lz4_decompress_block_zero_err_const_reloads);
+        let src = r#"
+            #[inline(always)]
+            fn read_extra_len(src: &[u8], in_pos: &mut usize, initial: usize, max_len: usize) -> Result<usize, ()> {
+                let mut len = initial;
+                loop {
+                    let b = *src.get(*in_pos).ok_or(())? as usize;
+                    *in_pos += 1;
+                    len = len.checked_add(b).ok_or(())?;
+                    if len > max_len {
+                        return Err(());
+                    }
+                    if b != 255 {
+                        return Ok(len);
+                    }
+                }
+            }
+
+            #[inline(never)]
+            pub fn decompress_lz4_block(src: &[u8], dst: &mut [u8]) -> Result<usize, ()> {
+                let src_len = src.len();
+                let dst_len = dst.len();
+                if src_len == 0 {
+                    return Ok(0);
+                }
+                let mut in_pos = 0usize;
+                let mut out_pos = 0usize;
+                loop {
+                    if in_pos >= src_len {
+                        return Err(());
+                    }
+                    let token = src[in_pos];
+                    in_pos += 1;
+                    let lit_token = (token >> 4) as usize;
+                    let match_token = (token & 0x0F) as usize;
+                    if lit_token < 15 && in_pos + 16 <= src_len && out_pos + 16 <= dst_len {
+                        let chunk: [u8; 16] = src[in_pos..in_pos + 16].try_into().map_err(|_| ())?;
+                        dst[out_pos..out_pos + 16].copy_from_slice(&chunk);
+                        in_pos += lit_token;
+                        out_pos += lit_token;
+                    } else {
+                        let lit_len = if lit_token == 15 {
+                            read_extra_len(src, &mut in_pos, 15, dst_len - out_pos)?
+                        } else {
+                            lit_token
+                        };
+                        let next_in = in_pos.checked_add(lit_len).ok_or(())?;
+                        let next_out = out_pos.checked_add(lit_len).ok_or(())?;
+                        if next_in > src_len || next_out > dst_len {
+                            return Err(());
+                        }
+                        if lit_len != 0 {
+                            dst[out_pos..next_out].copy_from_slice(&src[in_pos..next_in]);
+                        }
+                        in_pos = next_in;
+                        out_pos = next_out;
+                        if in_pos == src_len {
+                            return if match_token == 0 { Ok(out_pos) } else { Err(()) };
+                        }
+                    }
+                    if in_pos + 2 > src_len {
+                        return Err(());
+                    }
+                    let offset = u16::from_le_bytes([src[in_pos], src[in_pos + 1]]) as usize;
+                    in_pos += 2;
+                    if offset == 0 || offset > out_pos {
+                        return Err(());
+                    }
+                    let match_start = out_pos - offset;
+                    if match_token < 15 && offset >= 8 && out_pos + 18 <= dst_len {
+                        let match_len = match_token + 4;
+                        if offset >= 16 {
+                            let m: [u8; 16] = dst[match_start..match_start + 16].try_into().map_err(|_| ())?;
+                            dst[out_pos..out_pos + 16].copy_from_slice(&m);
+                        } else {
+                            let a: [u8; 8] = dst[match_start..match_start + 8].try_into().map_err(|_| ())?;
+                            dst[out_pos..out_pos + 8].copy_from_slice(&a);
+                            let b: [u8; 8] = dst[match_start + 8..match_start + 16].try_into().map_err(|_| ())?;
+                            dst[out_pos + 8..out_pos + 16].copy_from_slice(&b);
+                        }
+                        if match_len > 16 {
+                            dst[out_pos + 16] = dst[match_start + 16];
+                            dst[out_pos + 17] = dst[match_start + 17];
+                        }
+                        out_pos += match_len;
+                        continue;
+                    }
+                    let match_len = if match_token == 15 {
+                        read_extra_len(src, &mut in_pos, 19, dst_len - out_pos)?
+                    } else {
+                        match_token + 4
+                    };
+                    let next_out = out_pos.checked_add(match_len).ok_or(())?;
+                    if next_out > dst_len {
+                        return Err(());
+                    }
+                    if offset >= match_len {
+                        dst.copy_within(match_start..match_start + match_len, out_pos);
+                    } else if offset == 1 {
+                        let byte = dst[match_start];
+                        dst[out_pos..next_out].fill(byte);
+                    } else {
+                        dst.copy_within(match_start..match_start + offset, out_pos);
+                        let mut copied = offset;
+                        while copied < match_len {
+                            let step = copied.min(match_len - copied);
+                            dst.copy_within(out_pos..out_pos + step, out_pos + copied);
+                            copied += step;
+                        }
+                    }
+                    out_pos = next_out;
+                }
+            }
+
+            pub fn run_into(out: &mut u64) {
+                // Seq 1: 4 literals "ABCD", match offset 4, match_len 8 -> "ABCDABCDABCD" (12B)
+                // Seq 2: 1 literal "Z", match offset 1, match_len 5 -> "ZZZZZZ" (6B)
+                // Seq 3 (final): 3 literals "end", match_token 0 -> "end" (3B)
+                let comp: &[u8] = &[
+                    0x44, b'A', b'B', b'C', b'D', 0x04, 0x00,
+                    0x11, b'Z', 0x01, 0x00,
+                    0x30, b'e', b'n', b'd',
+                ];
+                let mut dst = [0u8; 64];
+                let n = decompress_lz4_block(comp, &mut dst).unwrap();
+                assert_eq!(&dst[..n], b"ABCDABCDABCDZZZZZZend");
+                let mut h = 0u64;
+                for &b in &dst[..n] { h = h.wrapping_mul(31).wrapping_add(b as u64); }
+                let mut err_dst = [0u8; 64];
+                assert!(decompress_lz4_block(&[0x10, b'a', 0x00, 0x00], &mut err_dst).is_err());
+                *out = h;
+            }
+        "#;
+        let (mut u, [dec, entry]) = unit(src, ["decompress_lz4_block", "run_into"]);
+        let got = run_into(&mut u, entry);
+        let want: u64 = b"ABCDABCDABCDZZZZZZend".iter().fold(0u64, |h, &b| h.wrapping_mul(31).wrapping_add(b as u64));
+        assert_eq!(got, want);
+        let _rir = unsafe { export_o3_rir(&mut *u, dec) }.expect("decompress_lz4_block O3 RIR");
+        #[cfg(target_arch = "aarch64")]
+        {
+            let env = relax_backend::arm64::Env::standalone(true);
+            let c = relax_backend::arm64::compile_freq(&relax_session::Options::default(), &_rir, &env, None).unwrap();
+            let words: Vec<u32> = c.code[..c.text_len as usize]
+                .chunks_exact(4)
+                .map(|ch| u32::from_le_bytes(ch.try_into().unwrap()))
+                .collect();
+            // Count unsigned-offset `ldr x/w, [sp, #imm]` stack reloads across the whole function.
+            let sp_loads = words.iter().filter(|&&w| (w & 0xBFC0_03E0) == 0xB940_03E0).count();
+            assert!(sp_loads <= 24, "expected <= 24 stack reloads in decompress_lz4_block (got {sp_loads})");
+        }
     }
 }
 

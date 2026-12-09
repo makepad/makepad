@@ -13,7 +13,7 @@ use makepad_hal::ledger::Kind;
 use makepad_hal::session::{BufferObj, Session, TextureObj, World, HOST};
 use makepad_hal::types::*;
 use makepad_hal::{Backend, BackendCtx, FastMap, Pixels, SessionNotify};
-use makepad_os_nv::eng3d::{Blend, Compare, Cull, Push3d, RasterState, Stage, StageCode, VertexAttr, VertexStream};
+use makepad_os_nv::eng3d::{Blend, BlendFactor, BlendOp, Compare, Cull, Push3d, RasterState, Stage, StageCode, VertexAttr, VertexStream};
 use makepad_os_nv::gfx_bin::{block, checked_runs, texture_rect_bytes, BankCopy, DrawBounds, DrawBoundsCause, NvDrawBinary};
 use makepad_os_nv::pushbuf::{split_methods, PushBuf};
 use makepad_os_nv::surface::{Surface3d, SurfaceFormat, MAX_SURFACE_DIM};
@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::{poll_fn, Future};
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -64,6 +64,50 @@ static JOBS_SENT: AtomicU64 = AtomicU64::new(0);
 static JOBS_DONE: AtomicU64 = AtomicU64::new(0);
 static DEFERRED: AtomicU64 = AtomicU64::new(0);
 static INFO: Mutex<BTreeMap<u32, SessionInfo>> = Mutex::new(BTreeMap::new());
+static BOOT_SPLASH_SESSION: AtomicU32 = AtomicU32::new(0);
+static ON_APP_FIRST_FRAME: Mutex<Option<fn(u64)>> = Mutex::new(None);
+static ON_APP_FIRST_FRAME_ARMED: AtomicBool = AtomicBool::new(false);
+const DEFAULT_BEAT_NS: u64 = 16_666_667;
+
+/// Register `sid` as the active bare-metal boot splash session (`0` clears boot handoff mode).
+pub fn set_boot_splash_session(sid: u32) {
+    BOOT_SPLASH_SESSION.store(sid, Ordering::Release);
+}
+
+/// Register a callback invoked with the monotonic timestamp (`ns`) when the first application
+/// session completes frame #1 and atomically takes direct scanout from the boot splash session.
+///
+/// Called on the HAL pump thread outside `GPU_BRIDGE`; the callback must be lock-free and
+/// non-reentrant (for example `BootProgressChannel::notify_app_first_frame`).
+pub fn on_app_first_frame_callback(cb: fn(u64)) {
+    *lock(&ON_APP_FIRST_FRAME) = Some(cb);
+    ON_APP_FIRST_FRAME_ARMED.store(true, Ordering::Release);
+}
+
+/// Clear the registered first-frame handoff callback.
+#[allow(dead_code)]
+pub fn clear_app_first_frame_callback() {
+    ON_APP_FIRST_FRAME_ARMED.store(false, Ordering::Release);
+    *lock(&ON_APP_FIRST_FRAME) = None;
+}
+
+/// Map HAL `Draw::BLEND` + `PipelineDesc::blend` bitflags (`RAW`, `ADD`, `MAX`) to NVCE97
+/// `RasterState::blend`, matching the Vulkan, Metal, and GL HAL backends identically.
+fn resolve_blend(draw_flags: u32, pipe_blend: u32) -> Option<Blend> {
+    if draw_flags & Draw::BLEND == 0 || pipe_blend & pipeline_blend::RAW != 0 {
+        return None;
+    }
+    let op = if pipe_blend & pipeline_blend::MAX != 0 { BlendOp::Max } else { BlendOp::Add };
+    let dst = if pipe_blend & pipeline_blend::ADD != 0 { BlendFactor::One } else { BlendFactor::OneMinusSrcAlpha };
+    Some(Blend {
+        color_op: op,
+        src_color: BlendFactor::One,
+        dst_color: dst,
+        alpha_op: op,
+        src_alpha: BlendFactor::One,
+        dst_alpha: dst,
+    })
+}
 
 /// What the backend counted since the image started.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -278,6 +322,7 @@ struct Buf {
 struct Pipe {
     bin: NvDrawBinary,
     label: makepad_hal::types::StrId,
+    blend: u32,
     refused_linear_float: bool,
     copies: Vec<BankCopy>,
     attrs: Vec<VertexAttr>,
@@ -290,6 +335,8 @@ struct Win {
     h: u32,
     /// Its swap chain (the handle; no address).
     swap: Store,
+    /// Pre-allocated, pre-zeroed direct-scanout fallback scratch (only while `BOOT_SPLASH_SESSION != 0`).
+    screen_scratch: Option<Store>,
     /// Chains of earlier sizes, freed when the new one is there.
     old: Vec<u32>,
     /// A snapshot belongs to this swap chain's most recent presented frame.
@@ -446,6 +493,8 @@ enum Key {
     Buf(Id),
     /// The buffer of a frame's constant banks, of this many bytes.
     Consts(u64),
+    /// Pre-zeroed direct-scanout scratch for window `(id, w, h)` during boot splash handoff.
+    ScreenScratch(Id, u32, u32),
 }
 
 struct TicEntry {
@@ -581,6 +630,9 @@ struct Sess {
     said_deferred: bool,
     said_display_error: bool,
     next_display_tick: Option<u64>,
+    /// Window whose first completed frame is waiting to transfer direct scanout from `BOOT_SPLASH_SESSION`.
+    pending_handoff: Option<Id>,
+    direct_first_frame_ns: Option<u64>,
     /// The causes of skipped out-of-bounds draws already logged (`DrawBoundsCause` bits).
     said_bounds: u8,
 }
@@ -624,6 +676,8 @@ impl Sess {
             said_deferred: false,
             said_display_error: false,
             next_display_tick: None,
+            pending_handoff: None,
+            direct_first_frame_ns: None,
             said_bounds: 0,
         }
     }
@@ -708,13 +762,138 @@ impl Sess {
         while self.in_flight.front().is_some_and(|f| stopped || f.fence <= self.completed) {
             if let Some(f) = self.in_flight.pop_front() {
                 self.answer(world, &f, !stopped, now);
+                if !stopped && f.window && self.tag.0 != HOST {
+                    let boot_sid = BOOT_SPLASH_SESSION.load(Ordering::Acquire);
+                    if boot_sid != 0 && self.tag.0 != boot_sid {
+                        self.pending_handoff.get_or_insert(f.target);
+                    } else if boot_sid == 0 && ON_APP_FIRST_FRAME_ARMED.swap(false, Ordering::AcqRel) {
+                        self.direct_first_frame_ns = Some(now);
+                    }
+                }
             }
         }
     }
 
-    /// One look at the session's GPU and as much of its queue as goes without waiting. True
-    /// when it wants another look once the GPU has moved.
-    fn advance(&mut self, st: &mut GpuBridgeState, world: &mut World, now: u64) -> bool {
+    fn ensure_screen_scratches(&mut self, st: &GpuBridgeState) {
+        if BOOT_SPLASH_SESSION.load(Ordering::Acquire) == 0
+            || self.tag.0 == HOST
+            || self.dead.is_some()
+            || self.fault.is_some()
+        {
+            return;
+        }
+        let Some((mw, mh, fmt)) = st.screen_mode() else { return };
+        if st.screen_window_owner() == Some(self.owner) {
+            return;
+        }
+        let bytes = Surface3d::color_bytes(mw, mh, fmt);
+        let mut to_alloc = Vec::new();
+        for (&win_id, w) in &mut self.win {
+            if (w.w, w.h) == (mw, mh) && w.screen_scratch.is_none() {
+                w.screen_scratch = Some(Store::Queued);
+                to_alloc.push(win_id);
+            }
+        }
+        let (tag, owner) = (self.tag, self.owner);
+        for win_id in to_alloc {
+            self.issue(Job::Store {
+                tag,
+                owner,
+                key: Key::ScreenScratch(win_id, mw, mh),
+                bytes,
+                tic: None,
+            });
+        }
+    }
+
+    fn try_screen_handoff(&mut self, st: &mut GpuBridgeState, now: u64) -> Option<(u32, u64)> {
+        let boot_sid = BOOT_SPLASH_SESSION.load(Ordering::Acquire);
+        if boot_sid == 0 || self.tag.0 == HOST || self.fault.is_some() || self.dead.is_some() {
+            return None;
+        }
+        let Some((mw, mh, _)) = st.screen_mode() else { return None };
+        if self.tag.0 == boot_sid {
+            if st.screen_window_owner().is_none() {
+                let candidate = self.win.iter().find_map(|(&win_id, w)| {
+                    if (w.w, w.h) == (mw, mh) {
+                        let swap_h = w.swap.handle()?;
+                        let scratch_h = w.screen_scratch.and_then(|s| s.handle())?;
+                        Some((win_id, (w.presented > 0).then_some(swap_h), scratch_h))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((win_id, initial_swap, scratch_h)) = candidate {
+                    if st
+                        .select_screen_window_with_scratch(
+                            self.owner,
+                            win_id,
+                            initial_swap,
+                            scratch_h,
+                            DEFAULT_BEAT_NS,
+                        )
+                        .is_ok()
+                    {
+                        if let Some(w) = self.win.get_mut(&win_id) {
+                            // Ownership of `scratch_handle` transferred to `DirectWindow`.
+                            w.screen_scratch = None;
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+        let win_id = self.pending_handoff?;
+        let Some(w) = self.win.get(&win_id) else {
+            self.pending_handoff = None;
+            return None;
+        };
+        if (w.w, w.h) != (mw, mh) {
+            self.pending_handoff = None;
+            return None;
+        }
+        let (Some(swap_h), Some(scratch_h)) = (w.swap.handle(), w.screen_scratch.and_then(|s| s.handle())) else {
+            return None;
+        };
+        let boot_owner = owner_of(boot_sid);
+        let transferred = match st.screen_window_owner() {
+            Some(cur) if cur == boot_owner => st.transfer_screen_window_with_scratch(
+                boot_owner,
+                self.owner,
+                win_id,
+                Some(swap_h),
+                scratch_h,
+                DEFAULT_BEAT_NS,
+            ),
+            None => st.select_screen_window_with_scratch(
+                self.owner,
+                win_id,
+                Some(swap_h),
+                scratch_h,
+                DEFAULT_BEAT_NS,
+            ),
+            Some(_) => return None,
+        };
+        if transferred.is_ok() {
+            if let Some(w) = self.win.get_mut(&win_id) {
+                // Ownership of `scratch_handle` transferred to `DirectWindow`.
+                w.screen_scratch = None;
+            }
+            self.pending_handoff = None;
+            if BOOT_SPLASH_SESSION
+                .compare_exchange(boot_sid, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some((boot_sid, now));
+            }
+        }
+        None
+    }
+
+    /// One look at the session's GPU and as much of its queue as goes without waiting. Returns
+    /// `(want_again, handoff_completed)` where `handoff_completed` is `Some((boot_sid, now))`
+    /// when this turn atomically transferred direct scanout from `boot_sid` to this session.
+    fn advance(&mut self, st: &mut GpuBridgeState, world: &mut World, now: u64) -> (bool, Option<(u32, u64)>) {
         // Release a latched surface before retrying a queued frame. The display's
         // release semaphore may be the last event until that frame reaches the GPU.
         if let Err(error) = st.advance_window_scanout(self.owner) {
@@ -738,7 +917,9 @@ impl Sess {
                 lock(&tex.source.state).store = Store::Failed;
             }
         }
+        self.ensure_screen_scratches(st);
         self.answer_completed(world, now);
+        let mut handoff = self.try_screen_handoff(st, now).or_else(|| self.direct_first_frame_ns.take().map(|ns| (0, ns)));
         let mut busy = None;
         while let Some((needs, op)) = self.queue.pop_front() {
             if needs > self.settled {
@@ -825,8 +1006,12 @@ impl Sess {
                         }
                         Dst::Win(id) => {
                             if let Some(w) = self.win.remove(&id) {
+                                handles.extend(w.screen_scratch.and_then(|s| s.handle()));
                                 swaps.extend(w.swap.handle());
                                 swaps.extend(w.old);
+                            }
+                            if self.pending_handoff == Some(id) {
+                                self.pending_handoff = None;
                             }
                         }
                     }
@@ -856,6 +1041,9 @@ impl Sess {
             self.completed = done;
         }
         self.answer_completed(world, now);
+        if handoff.is_none() {
+            handoff = self.try_screen_handoff(st, now).or_else(|| self.direct_first_frame_ns.take().map(|ns| (0, ns)));
+        }
         self.flips = st.hal_flips(self.owner);
         if let Some(why) = busy {
             DEFERRED.fetch_add(1, Ordering::Relaxed);
@@ -867,7 +1055,12 @@ impl Sess {
         // The polling display does not request GSP semaphore interrupts. A Cx blocked
         // inside its GPU pump must still see the display release the previous back buffer.
         self.next_display_tick = st.window_scanout_interval(self.owner).map(|beat| now.saturating_add(beat));
-        self.next_display_tick.is_some() || busy.is_some() || !self.in_flight.is_empty() || !self.retired.is_empty()
+        let want = self.next_display_tick.is_some()
+            || self.pending_handoff.is_some()
+            || busy.is_some()
+            || !self.in_flight.is_empty()
+            || !self.retired.is_empty();
+        (want, handoff)
     }
 
     fn unshare(&mut self, key: (u32, Id)) {
@@ -1212,7 +1405,7 @@ impl Sess {
                     depth_test: depth.is_some(),
                     depth_write: depth.is_some() && d.flags & Draw::DEPTH_WRITE != 0,
                     depth_func: if d.flags & Draw::DEPTH_GREATER != 0 { Compare::Greater } else { Compare::LessEqual },
-                    blend: (d.flags & Draw::BLEND != 0).then_some(Blend::PREMUL_OVER),
+                    blend: resolve_blend(d.flags, pipe.blend),
                     ..base
                 });
                 p.set_streams(&streams, &pipe.attrs);
@@ -1773,6 +1966,15 @@ impl Direct3dChannel {
                             }
                             Err(_) => sess.consts_asked = sess.consts_next.or(sess.consts).map_or(0, |c| c.2),
                         },
+                        Key::ScreenScratch(id, sw, sh) => {
+                            if let Some(w) = sess.win.get_mut(&id).filter(|w| {
+                                (w.w, w.h) == (sw, sh) && matches!(w.screen_scratch, Some(Store::Queued))
+                            }) {
+                                w.screen_scratch = Some(Store::of(result));
+                            } else if let Ok((handle, _)) = result {
+                                sess.free(vec![handle], Vec::new(), None);
+                            }
+                        }
                     }
                 }
                 Done::Share { key, result, pool, .. } => {
@@ -1838,17 +2040,32 @@ impl Direct3dChannel {
         let now = world.now();
         let mut want = sess.send_jobs(&self.worker);
         let advanced = section(|st| sess.advance(st, world, now));
-        match advanced {
-            Some(again) => want |= again,
+        let handoff = match advanced {
+            Some((again, handoff)) => {
+                want |= again;
+                handoff
+            }
             // The worker has the bridge: it tells the session when its job is done.
             None => {
                 want = true;
                 DEFERRED.fetch_add(1, Ordering::Relaxed);
+                None
             }
-        }
+        };
         want |= sess.send_jobs(&self.worker);
         sess.publish();
         self.worker.want(sid, want, advanced.is_none());
+        // Wake boot_sid and invoke the first-frame callback outside GPU_BRIDGE.
+        if let Some((boot_sid, handoff_ns)) = handoff {
+            if boot_sid != 0 {
+                (self.ctx.sessions)(boot_sid, true);
+            }
+            ON_APP_FIRST_FRAME_ARMED.store(false, Ordering::Release);
+            let cb = lock(&ON_APP_FIRST_FRAME).take();
+            if let Some(cb) = cb {
+                cb(handoff_ns);
+            }
+        }
     }
 }
 
@@ -1957,6 +2174,7 @@ impl Backend for Direct3dChannel {
     }
 
     fn session_closed(&mut self, world: &mut World, sid: u32) {
+        let _ = BOOT_SPLASH_SESSION.compare_exchange(sid, 0, Ordering::AcqRel, Ordering::Acquire);
         exec::free_session(world, sid);
         self.worker.want(sid, false, false);
         lock(&INFO).remove(&sid);
@@ -2141,7 +2359,7 @@ impl Gpu for Direct3dChannel {
         let (tag, owner) = (sess.tag, sess.owner);
         sess.issue(Job::Code { tag, owner, id, images: [bin.vertex.image(), bin.fragment.image()] });
         let (copies, attrs) = (bin.bank_copies(), bin.vertex_attrs());
-        sess.pipe.insert(id, Pipe { bin, copies, attrs, label: attr.label, refused_linear_float: false, code: [Store::Queued, Store::Queued] });
+        sess.pipe.insert(id, Pipe { bin, copies, attrs, label: attr.label, blend: blob.desc.blend, refused_linear_float: false, code: [Store::Queued, Store::Queued] });
         PipeStatus::Ready
     }
 
@@ -2361,10 +2579,39 @@ impl Gpu for Direct3dChannel {
         // The window's swap chain, made at its first frame and again when its size changed.
         if let (true, Some((w, h))) = (rec.window, size) {
             if !sess.win.get(&target).is_some_and(|win| (win.w, win.h) == (w, h)) {
-                let mut old = sess.win.remove(&target).map_or(Vec::new(), |win| win.old.into_iter().chain(win.swap.handle()).collect());
+                let prev = sess.win.remove(&target);
+                let mut old = Vec::new();
+                let mut old_scratches = Vec::new();
+                if let Some(win) = prev {
+                    old.extend(win.old);
+                    old.extend(win.swap.handle());
+                    old_scratches.extend(win.screen_scratch.and_then(|s| s.handle()));
+                }
                 old.dedup();
+                if !old_scratches.is_empty() {
+                    sess.free(old_scratches, Vec::new(), None);
+                }
                 sess.issue(Job::Swap { tag, owner, window: target, w, h });
-                sess.win.insert(target, Win { w, h, swap: Store::Queued, old, presented: 0, readback: None });
+                let screen_scratch = if BOOT_SPLASH_SESSION.load(Ordering::Acquire) != 0 && sid != HOST {
+                    if let Some(Some((mw, mh, fmt))) = section(|st| {
+                        st.screen_mode()
+                            .filter(|&(mw, mh, _)| (mw, mh) == (w, h) && st.screen_window_owner() != Some(owner))
+                    }) {
+                        sess.issue(Job::Store {
+                            tag,
+                            owner,
+                            key: Key::ScreenScratch(target, mw, mh),
+                            bytes: Surface3d::color_bytes(mw, mh, fmt),
+                            tic: None,
+                        });
+                        Some(Store::Queued)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                sess.win.insert(target, Win { w, h, swap: Store::Queued, screen_scratch, old, presented: 0, readback: None });
             }
         }
         let need = rec.consts.len() as u64;
@@ -2389,7 +2636,7 @@ impl Gpu for Direct3dChannel {
 }
 
 // These gates run in the image with the same bridge, IRQ and owner scheduler as the backend.
-fn checked_op(name: &str, op: HalOp) -> Result<HalOut, String> {
+pub(crate) fn checked_op(name: &str, op: HalOp) -> Result<HalOut, String> {
     let tx = nv_bridge::transport().ok_or("gate has no GPU transport")?;
     let mut task = HalTask::new(op);
     loop {
@@ -2461,7 +2708,7 @@ fn failed_borrow_skips_only_its_draw(st: &mut GpuBridgeState, owner: u64, source
     sess.borrowed.insert(key, Borrow { source: atlas.clone(), store: Store::Failed, tic: Some(1), attempt: Some((1, room)) });
     // Only the method stream is inspected. No placeholder address reaches the GPU.
     let store = Store::Ready { handle: 1, ptr: GpuPtr(4096) };
-    sess.pipe.insert(id, Pipe { copies: bin.bank_copies(), attrs: bin.vertex_attrs(), bin, label: 0, refused_linear_float: false, code: [store; 2] });
+    sess.pipe.insert(id, Pipe { copies: bin.bank_copies(), attrs: bin.vertex_attrs(), bin, label: 0, blend: 0, refused_linear_float: false, code: [store; 2] });
     sess.buf.insert(id, Buf { size: 4096, store, cpu: None });
     let draw = |first, pending_samples| DrawRec { pending_samples, pipeline: id, vb: id, ib: Id::NONE,
         index: [first, 3], inst: Inst::none(1), ranges: (0, 0), bank: (0, 0), scissor: [f32::NAN; 4], flags: 0 };
@@ -2589,7 +2836,269 @@ fn stalled_owner_does_not_delay_another(a: u64, b: u64) -> Result<(), String> {
     crate::ensure(st.hal_budget(a).is_none() && st.hal_budget(b).is_some(), || "fence expiry did not retire the held owner in isolation".into())
 }
 
+fn check_resolve_blend_matrix() -> Result<(), String> {
+    use makepad_os_nv::eng3d::{
+        nvce97_set_blend, NVCE97_SET_BLEND_ALPHA_DEST_COEFF, NVCE97_SET_BLEND_ALPHA_OP,
+        NVCE97_SET_BLEND_ALPHA_SOURCE_COEFF, NVCE97_SET_BLEND_COLOR_DEST_COEFF,
+        NVCE97_SET_BLEND_COLOR_OP, NVCE97_SET_BLEND_COLOR_SOURCE_COEFF,
+    };
+
+    crate::ensure(resolve_blend(0, 0).is_none(), || "NONE (Draw::BLEND == 0) must disable blend".into())?;
+    crate::ensure(resolve_blend(0, pipeline_blend::ADD).is_none(), || "Draw::BLEND == 0 must override ADD".into())?;
+    crate::ensure(resolve_blend(Draw::BLEND, pipeline_blend::RAW).is_none(), || "RAW must disable blend".into())?;
+    crate::ensure(resolve_blend(Draw::BLEND, pipeline_blend::RAW | pipeline_blend::ADD).is_none(), || "RAW|ADD must disable blend".into())?;
+    crate::ensure(resolve_blend(Draw::BLEND, pipeline_blend::RAW | pipeline_blend::MAX).is_none(), || "RAW|MAX must disable blend".into())?;
+    crate::ensure(resolve_blend(Draw::BLEND, 0) == Some(Blend::PREMUL_OVER), || "default Draw::BLEND must map to PREMUL_OVER".into())?;
+    crate::ensure(resolve_blend(Draw::BLEND, pipeline_blend::ADD) == Some(Blend::ADD), || "ADD must map to Blend::ADD".into())?;
+    crate::ensure(
+        resolve_blend(Draw::BLEND, pipeline_blend::MAX)
+            == Some(Blend {
+                color_op: BlendOp::Max,
+                src_color: BlendFactor::One,
+                dst_color: BlendFactor::OneMinusSrcAlpha,
+                alpha_op: BlendOp::Max,
+                src_alpha: BlendFactor::One,
+                dst_alpha: BlendFactor::OneMinusSrcAlpha,
+            }),
+        || "MAX must map to BlendOp::Max".into(),
+    )?;
+    crate::ensure(resolve_blend(Draw::BLEND, pipeline_blend::MAX | pipeline_blend::ADD) == Some(Blend::MAX), || "MAX|ADD must map to Blend::MAX".into())?;
+
+    // Verify Push3d::set_raster encodes the exact NVCE97 blend register values for NONE, PREMUL, ADD, MAX.
+    let check_encoded = |blend: Option<Blend>, expect_enable: u32, expect_op: Option<(u32, u32, u32)>| -> Result<(), String> {
+        let mut pb = PushBuf::new();
+        let mut p = Push3d::new(&mut pb);
+        p.set_raster(&RasterState {
+            viewport: [0.0, 0.0, 64.0, 64.0],
+            scissor: None,
+            cull: Cull::None,
+            depth_test: false,
+            depth_write: false,
+            depth_func: Compare::Always,
+            blend,
+            color_mask: 0xF,
+        });
+        let methods = makepad_os_nv::pushbuf::decode_methods(&pb.words)?;
+        let find = |m: u32| methods.iter().rev().find(|&&(_, mm, _)| mm == m).map(|&(_, _, v)| v);
+        crate::ensure(find(nvce97_set_blend(0)) == Some(expect_enable), || format!("SET_BLEND(0) mismatch for {blend:?}"))?;
+        if let Some((op, src, dst)) = expect_op {
+            crate::ensure(find(NVCE97_SET_BLEND_COLOR_OP) == Some(op), || format!("COLOR_OP mismatch for {blend:?}"))?;
+            crate::ensure(find(NVCE97_SET_BLEND_COLOR_SOURCE_COEFF) == Some(src), || format!("COLOR_SRC mismatch for {blend:?}"))?;
+            crate::ensure(find(NVCE97_SET_BLEND_COLOR_DEST_COEFF) == Some(dst), || format!("COLOR_DST mismatch for {blend:?}"))?;
+            crate::ensure(find(NVCE97_SET_BLEND_ALPHA_OP) == Some(op), || format!("ALPHA_OP mismatch for {blend:?}"))?;
+            crate::ensure(find(NVCE97_SET_BLEND_ALPHA_SOURCE_COEFF) == Some(src), || format!("ALPHA_SRC mismatch for {blend:?}"))?;
+            crate::ensure(find(NVCE97_SET_BLEND_ALPHA_DEST_COEFF) == Some(dst), || format!("ALPHA_DST mismatch for {blend:?}"))?;
+        }
+        Ok(())
+    };
+    check_encoded(resolve_blend(0, 0), 0, None)?;
+    check_encoded(resolve_blend(Draw::BLEND, pipeline_blend::RAW), 0, None)?;
+    check_encoded(resolve_blend(Draw::BLEND, 0), 1, Some((BlendOp::Add as u32, BlendFactor::One as u32, BlendFactor::OneMinusSrcAlpha as u32)))?;
+    check_encoded(resolve_blend(Draw::BLEND, pipeline_blend::ADD), 1, Some((BlendOp::Add as u32, BlendFactor::One as u32, BlendFactor::One as u32)))?;
+    check_encoded(resolve_blend(Draw::BLEND, pipeline_blend::MAX), 1, Some((BlendOp::Max as u32, BlendFactor::One as u32, BlendFactor::OneMinusSrcAlpha as u32)))?;
+    Ok(())
+}
+
+/// Gate #7 (`hal_nv_resolve_blend_matrix_and_additive_boot_handoff`):
+/// verifies the full `resolve_blend` matrix, renders additive `GalaxyBootScreen` frames on
+/// `boot_sid` via `Direct3dChannel`, hands off atomically to `app_sid` frame #1 with zero
+/// intermediate black/compositor frames, verifies `WAITS_UNDER_LOCK == 0 && WAITS_UNDER_BRIDGE == 0`,
+/// and checks zero VRAM/resource leak on teardown.
+pub(crate) fn hal_nv_resolve_blend_matrix_and_additive_boot_handoff(
+    pal: &'static makepad_os_core::abi::KernelPalTable,
+) -> Result<(), String> {
+    use makepad_hal::buffers::{CmdWriter, EventStore};
+    use makepad_hal::events::HalEvent;
+    use makepad_hal::Hal;
+    use relax_boot::baremetal::{BootProgressChannel, BootStage, GalaxyBootConfig, GalaxyBootScreen};
+    use std::time::{Duration, Instant};
+
+    check_resolve_blend_matrix()?;
+
+    static CALLBACK_CALLS: AtomicU32 = AtomicU32::new(0);
+    static CALLBACK_TS: AtomicU64 = AtomicU64::new(0);
+    fn on_first_frame(ts: u64) {
+        CALLBACK_TS.store(ts, Ordering::Release);
+        CALLBACK_CALLS.fetch_add(1, Ordering::AcqRel);
+    }
+
+    CALLBACK_CALLS.store(0, Ordering::Release);
+    CALLBACK_TS.store(0, Ordering::Release);
+    clear_app_first_frame_callback();
+    set_boot_splash_session(0);
+
+    makepad_platform::makepad_script::shader_compile::register_global_draw_dialect(
+        dialect::SASS,
+        NvDrawBinary::compile_dialect,
+    );
+
+    let baseline = nv_bridge::s6c_live()?;
+    let stats_before = stats();
+    crate::ensure(nv_bridge::open_screen()?.is_none(), || "expected GPU screen presenter for boot handoff gate".into())?;
+
+    let result = (|| -> Result<(), String> {
+        let hal = Hal::new();
+        Direct3dChannel::register(&hal);
+        let progress = Arc::new(BootProgressChannel::new());
+        progress.set_stage(BootStage::CompileCrates, 12, 40, "Compiling makepad-wm");
+
+        let config = GalaxyBootConfig {
+            app_name: "Makepad WM".to_string(),
+            backend: backend_id::NVCHANNEL,
+            app_key: 0xB007_6A1A,
+            width: pal.fb.width,
+            height: pal.fb.height,
+            dpi: 1.0,
+            star_count: 128,
+        };
+        let mut boot = GalaxyBootScreen::open(&hal, config, progress.clone())?;
+        let boot_sid = boot.session_id();
+        set_boot_splash_session(boot_sid);
+        on_app_first_frame_callback(on_first_frame);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !boot.pipelines_ready() {
+            crate::ensure(Instant::now() < deadline, || "GalaxyBootScreen SASS pipelines timed out".into())?;
+            boot.pump_events(&hal, 2_000_000);
+        }
+
+        // Render additive Galaxy frames on boot_sid until one completes & scans out on VRAM.
+        let mut boot_pixels = None;
+        for _ in 0..30 {
+            crate::ensure(boot.render_frame(&hal), || "GalaxyBootScreen stopped before app opened".into())?;
+            let frame_deadline = Instant::now() + Duration::from_secs(5);
+            while boot.frames_submitted() > session_info(boot_sid).map_or(0, |i| i.frames_done) {
+                crate::ensure(Instant::now() < frame_deadline, || "boot_sid frame timed out".into())?;
+                boot.pump_events(&hal, 2_000_000);
+            }
+            if boot_pixels.is_none() {
+                let read_deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < read_deadline {
+                    if let Some(px) = hal.window_pixels(boot_sid, Some(boot.window_id())) {
+                        boot_pixels = Some(px);
+                        break;
+                    }
+                    boot.pump_events(&hal, 1_000_000);
+                }
+            }
+            if boot_pixels.is_some() {
+                break;
+            }
+        }
+        let px_boot = boot_pixels.ok_or("could not read back GalaxyBootScreen pixels")?;
+        let bright = px_boot.rgba.chunks_exact(4).any(|p| p[0] > 32 || p[1] > 32 || p[2] > 32);
+        crate::ensure(bright, || "additive GalaxyBootScreen frame produced all-dark pixels".into())?;
+        let boot_hash = nv_bridge::display_gate::check_window_scan(px_boot)?;
+        crate::ensure(CALLBACK_CALLS.load(Ordering::Acquire) == 0, || "callback fired before app opened".into())?;
+
+        // Record scan log cursor before app_sid renders frame #1.
+        let start_scan = nv_bridge::display_gate::scan_count();
+
+        // Open app_sid and render a distinct solid green frame #1 at native display size.
+        let app_info = hal.open(&OpenReq {
+            backend: backend_id::NVCHANNEL,
+            app_key: 0xA990_0001,
+            dpi_hint: 1.0,
+            ..Default::default()
+        });
+        let app_sid = app_info.session;
+        crate::ensure(app_sid != 0 && app_sid != boot_sid, || "failed to open app_sid".into())?;
+        let app_win = Id::new(0, 1);
+        let mut cw = CmdWriter::new(app_sid);
+        cw.window_create(app_win, window_kind::NORMAL, Id::NONE, [0.0, 0.0, pal.fb.width as f32, pal.fb.height as f32], false);
+        cw.frame_begin(1, FrameMeta::default());
+        let mut load = [pass_load::DONT_CARE; 5];
+        load[0] = pass_load::CLEAR;
+        cw.pass(Pass {
+            kind: pass_kind::DRAW,
+            color: [Id::NONE; 4],
+            depth: Id::NONE,
+            load,
+            clear: [[0.1, 0.85, 0.25, 1.0]; 4],
+            samples: 1,
+            dpi: 1.0,
+            ..Default::default()
+        });
+        cw.frame_end(app_win, target::WINDOW);
+        hal.submit(&cw.buf());
+
+        let mut app_events = EventStore::new(app_sid, 64, 4096);
+        let mut app_done = false;
+        let handoff_deadline = Instant::now() + Duration::from_secs(10);
+        while !app_done || CALLBACK_CALLS.load(Ordering::Acquire) == 0 {
+            crate::ensure(Instant::now() < handoff_deadline, || "timed out waiting for app_sid frame #1 handoff".into())?;
+            let mut buf = app_events.buf();
+            let n = hal.pump(2_000_000, &mut buf);
+            for (_, ev) in app_events.reader(n, buf.arena_len) {
+                if matches!(ev, HalEvent::FrameDone { frame: 1, .. }) {
+                    app_done = true;
+                }
+            }
+            boot.pump_events(&hal, 0);
+        }
+        crate::ensure(CALLBACK_CALLS.load(Ordering::Acquire) == 1, || "app_first_frame callback did not fire once".into())?;
+        crate::ensure(CALLBACK_TS.load(Ordering::Acquire) > 0, || "handoff timestamp was zero".into())?;
+
+        // Close boot_sid immediately after handoff; app_sid must stay scanning cleanly.
+        boot.close(&hal);
+
+        let mut app_pixels = None;
+        let px_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < px_deadline {
+            if let Some(px) = hal.window_pixels(app_sid, Some(app_win)) {
+                app_pixels = Some(px);
+                break;
+            }
+            let mut buf = app_events.buf();
+            let _ = hal.pump(1_000_000, &mut buf);
+        }
+        let app_hash = nv_bridge::display_gate::check_window_scan(app_pixels.ok_or("could not read app_sid frame #1")?)?;
+        crate::ensure(app_hash != boot_hash, || "app_sid frame hash matched boot_sid".into())?;
+
+        // Every scan since start_scan must be strictly in {boot_hash, app_hash} with monotonic transition.
+        let end_scan = nv_bridge::display_gate::scan_count();
+        let mut saw_app = false;
+        for idx in start_scan..end_scan {
+            let (from_vram, hash) = nv_bridge::display_gate::scan_at(idx);
+            crate::ensure(from_vram, || format!("scan {idx} reverted to firmware GOP during handoff"))?;
+            if hash == app_hash {
+                saw_app = true;
+            } else if hash == boot_hash {
+                crate::ensure(!saw_app, || format!("scan {idx} regressed from app_hash back to boot_hash"))?;
+            } else {
+                return Err(format!("scan {idx} showed unexpected intermediate/black hash {hash:#x} (boot={boot_hash:#x}, app={app_hash:#x})"));
+            }
+        }
+        crate::ensure(saw_app, || "never observed app_hash on scanout".into())?;
+
+        // Pump app_sid until handoff buffer retirement settles, then tear down cleanly.
+        let settle_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < settle_deadline {
+            let drained = section(|st| st.window_scanout_interval(owner_of(app_sid)).is_none()).unwrap_or(false);
+            if drained { break; }
+            let mut buf = app_events.buf();
+            let _ = hal.pump(2_000_000, &mut buf);
+        }
+        hal.close(app_sid);
+        hal.before_exit();
+
+        let stats_after = stats();
+        crate::ensure(stats_after.waits_under_lock == stats_before.waits_under_lock, || "waits_under_lock increased during boot handoff".into())?;
+        crate::ensure(stats_after.waits_under_bridge == stats_before.waits_under_bridge, || "waits_under_bridge increased during boot handoff".into())?;
+        Ok(())
+    })();
+
+    clear_app_first_frame_callback();
+    set_boot_splash_session(0);
+    let closed = nv_bridge::close_screen();
+    result.and(closed)?;
+    let live_after = nv_bridge::s6c_live()?;
+    crate::ensure(live_after == baseline, || format!("boot handoff gate leaked resources: baseline={baseline:?}, after={live_after:?}"))?;
+    Ok(())
+}
+
 pub(crate) fn check_worker() -> Result<(), String> {
+    check_resolve_blend_matrix()?;
     let (a, b) = (0x6e02_0000_0000_0001, 0x6e02_0000_0000_0002);
     let checked = hal_step_never_waits_for_any_op(a, b)
         .and_then(|()| share_expiry_keeps_host_and_peer(a, b))
@@ -2603,6 +3112,7 @@ pub(crate) fn check_worker() -> Result<(), String> {
     let close_a = checked_op("Close A", HalOp::Close { owner: a });
     let close_b = checked_op("Close B", HalOp::Close { owner: b });
     checked.and(close_a.map(|_| ())).and(close_b.map(|_| ()))?;
+    println!("[PASS] check_resolve_blend_matrix");
     println!("[PASS] share_expiry_keeps_host_and_peer");
     println!("[PASS] failed_borrow_skips_only_its_draw");
     println!("[PASS] expired_header_write_stops_consumer");

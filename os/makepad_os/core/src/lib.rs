@@ -1,9 +1,7 @@
 //! MakepadOS micro-HAL core.
 //!
-//! Everything here is `no_std`, allocation-free and architecture-neutral, so the same code runs in
-//! the UEFI loader, the kernel, the KVM VMM and the host unit tests. The one exception is
-//! `driver` (source-driver manifests and their trust gate), which allocates: it is there with
-//! the `alloc` feature, which only the resident JIT image turns on.
+//! The core is `no_std`, allocation-free and architecture-neutral, so the same code runs in
+//! the UEFI loader, the kernel, the KVM VMM and the host unit tests. Optional modules such as the block cache and driver manifests use the `alloc` feature.
 #![no_std]
 
 #[cfg(test)]
@@ -13,17 +11,48 @@ extern crate alloc;
 
 pub mod abi;
 pub mod acpi;
+pub mod acpi_aml;
+pub mod aead;
+pub mod apple_adt;
+pub mod apple_boot_args;
+pub mod apple_dart;
+pub mod apple_dwc3;
+pub mod apple_macho;
+pub mod apple_magic;
+pub mod apple_pcie_adt;
 pub mod apple_silicon;
 pub mod arm64;
+#[cfg(any(test, feature = "alloc"))]
+pub mod block_cache;
+pub mod boot_splash;
 pub mod buddy;
+pub mod console_ring;
+pub mod cpu_power_math;
+pub mod crash_report;
+pub mod crc32;
+pub mod ddc_ci;
+pub mod display_layout;
 #[cfg(any(test, feature = "alloc"))]
 pub mod driver;
 pub mod drv;
 pub mod dtb;
+pub mod edid;
 pub mod elf;
+pub mod font8x16;
 pub mod gpt;
 pub mod gpu_types;
 pub mod hal;
+pub mod hv;
+pub mod hv_decode;
+pub mod jit_hud;
+#[cfg(any(test, feature = "alloc"))]
+pub mod jit_manifest;
+pub mod kdf;
+pub mod kernel_verify;
+pub mod keymap;
+pub mod keymap_tables;
+pub mod lockdep;
+pub mod lz4_boot;
 pub mod net_proto;
 pub mod nvme;
 pub mod ota;
@@ -37,10 +66,14 @@ pub mod safe_hw;
 pub mod self_update;
 pub mod slab;
 pub mod store;
+pub mod store_crypto;
 pub mod sync;
+pub mod touchpad_gesture;
+pub mod tpm2;
 pub mod uefi_map;
 pub mod usb;
 pub mod virtio;
+pub mod wall_clock;
 pub mod xhci;
 
 /// Allocation and initialization shared by AArch64 regular and hard-RT threads.

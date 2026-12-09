@@ -1,0 +1,9 @@
+[driver]
+name = "usb_msc"
+version = "0.1.0"
+root = "src/lib.rs"
+probe = "usb_msc_probe"
+stage = "both"
+allow_unsafe = false
+usb_class = "08:06:50"
+caps = ["usb", "storage"]

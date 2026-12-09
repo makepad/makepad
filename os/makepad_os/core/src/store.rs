@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! makepad-store: pure block storage, no POSIX file system.
 //!
 //! A key/value directory and a table of contiguous extents over any `BlockDevice`, committed
@@ -28,8 +29,22 @@
 //! * `commit`: the whole bitmap (1 block per 128 MiB of disk) and 1 superblock, 2 flushes.
 //! * RAM: two bitmaps and one block, supplied by the caller (`workspace_len`).
 
-use crate::abi::{crc32_ieee, BootSlotConfig, STORE_MAGIC};
+use crate::abi::{crc32_ieee, Crc32, BootSlotConfig, STORE_MAGIC};
 use crate::hal::HalError;
+
+#[cfg(any(test, feature = "alloc"))]
+mod index;
+pub mod inflight;
+pub mod mmap_plan;
+#[cfg(any(test, feature = "alloc"))]
+mod pins;
+mod snapshot;
+#[cfg(any(test, feature = "alloc"))]
+pub use index::{StoreIndex, StoreIndexStats};
+pub use mmap_plan::{file_offset_for_va, plan_cluster, zero_tail_slice, ClusterPlan};
+#[cfg(any(test, feature = "alloc"))]
+pub use pins::{Pin, PinStats, PinTable};
+pub use snapshot::KvSnapshot;
 
 pub const STORE_BLOCK_SIZE: usize = 4096; // 1 block = 4 KiB (8 x 512 B sectors)
 pub const STORE_EXTENT_2M_BLOCKS: u64 = 512; // 2 MiB = 512 x 4 KiB blocks
@@ -52,6 +67,18 @@ pub const EXTENT_KIND_KERNEL_SLOT: u8 = 4;
 pub const EXTENT_KIND_STD_BUNDLE: u8 = 5;
 /// The extent that holds the standard-library bundle ("MKPSTD01").
 pub const STORE_EXTENT_ID_STD_BUNDLE: u64 = 0x4D4B_5053_5444_3031;
+/// A read-only or overlay Git packfile v2 + `.idx` v2 extent ("MKPGIT01").
+pub const EXTENT_KIND_GIT_PACK: u8 = 6;
+/// A VM disk image extent (`/vm/*.img`) backed by `virtio-blk`.
+pub const EXTENT_KIND_VM_DISK: u8 = 7;
+/// Fixed extent id (`"MKPGIT01"`) for the read-only base sparse git pack shipped in `store.img`.
+pub const STORE_EXTENT_ID_GIT_PACK: u64 = 0x4D4B_5047_4954_3031;
+/// Fixed extent id (`"MKPGIT02"`) for the optional second read-only sparse git pack, the
+/// commercial repository's (`apps/commercial`), in the same `GitPackExtentHeader` format and
+/// mounted at `/src/apps/commercial` beside the base pack.
+pub const STORE_EXTENT_ID_GIT_PACK_COMMERCIAL: u64 = u64::from_be_bytes(*b"MKPGIT02");
+/// Base id range (`"MKPG"` + u32 seq >= 1) for fetched overlay packs persisted on NVMe/SD.
+pub const STORE_EXTENT_ID_GIT_DELTA_BASE: u64 = 0x4D4B_5047_0000_0000;
 
 const B: usize = STORE_BLOCK_SIZE;
 const BITS_PER_BLOCK: u64 = (B * 8) as u64;
@@ -122,6 +149,20 @@ pub struct StoreSuperblock {
 const SUPERBLOCK_CRC_AT: usize = core::mem::offset_of!(StoreSuperblock, crc32);
 const _: () = assert!(SUPERBLOCK_CRC_AT == 80 && core::mem::size_of::<StoreSuperblock>() == 88);
 
+/// Accept a nonempty read wholly within the superblock pair or current bitmap.
+pub fn is_allowed_meta_read(sb: &StoreSuperblock, start_lba: u64, blocks: u64) -> bool {
+    let Some(end) = start_lba.checked_add(blocks) else { return false };
+    blocks != 0 && (end <= 2 || (start_lba >= sb.bitmap_block
+        && end <= sb.bitmap_block.saturating_add(u64::from(sb.bitmap_blocks))))
+}
+
+/// Extent reads additionally permit a span wholly inside one registered extent.
+pub fn is_allowed_ext_read(sb: &StoreSuperblock, start_lba: u64, blocks: u64, extents: &[(u64, u64)]) -> bool {
+    let Some(end) = start_lba.checked_add(blocks) else { return false };
+    is_allowed_meta_read(sb, start_lba, blocks) || (blocks != 0
+        && extents.iter().any(|&(first, count)| start_lba >= first && end <= first.saturating_add(count)))
+}
+
 impl StoreSuperblock {
     /// Writes the superblock into a zeroed block, CRC in place.
     fn encode(&self, block: &mut [u8]) {
@@ -167,7 +208,7 @@ impl StoreSuperblock {
             && sb.total_blocks <= device_blocks
             && u64::from(sb.bitmap_blocks) == sb.total_blocks.div_ceil(BITS_PER_BLOCK)
             && sb.bitmap_block >= STORE_FIRST_DATA_BLOCK
-            && sb.bitmap_block + u64::from(sb.bitmap_blocks) <= sb.total_blocks;
+            && sb.bitmap_block.checked_add(u64::from(sb.bitmap_blocks)).is_some_and(|end| end <= sb.total_blocks);
         (sb.version == STORE_VERSION && sb.block_size == B as u32 && sb.generation & 1 == slot && geometry_ok).then_some(sb)
     }
 }
@@ -242,6 +283,26 @@ impl KvRecord {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct KvReadCursor {
+    rec: KvRecord,
+    generation: u64,
+    off: usize,
+    crc: Crc32,
+}
+
+impl KvReadCursor {
+    pub fn len(&self) -> usize { self.rec.byte_len as usize }
+    pub fn is_empty(&self) -> bool { self.rec.byte_len == 0 }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvChunk {
+    Data { off: usize, n: usize },
+    Done,
+    Changed,
+}
+
 // A table block (KV directory or extent table): `next: u64`, `crc32: u32` over the block with
 // this field 0, 4 reserved bytes, then fixed-size records. A chain of them hangs off the
 // superblock.
@@ -274,6 +335,9 @@ pub const fn workspace_len(total_blocks: u64) -> usize {
 
 pub struct Store<'a, D: BlockDevice> {
     dev: D,
+    pins: Option<fn(u64, u64) -> Option<u64>>,
+    #[cfg(any(test, feature = "alloc"))]
+    index: index::IndexState,
     /// The committed generation, as on disk.
     sb: StoreSuperblock,
     // The open transaction's view of the four roots.
@@ -289,6 +353,9 @@ pub struct Store<'a, D: BlockDevice> {
     hint: u64,
     free: u64,
     dirty: bool,
+    /// Monotonic count of committed transactions (or extent writes) touching keys outside `/cache/`.
+    non_cache_commits: u64,
+    pending_non_cache: bool,
     /// A superblock write failed: which generation is on disk is unknown until a remount.
     failed: bool,
 }
@@ -367,7 +434,12 @@ impl<'a, D: BlockDevice> Store<'a, D> {
         let sb = StoreSuperblock { crc32: rd32(scratch, SUPERBLOCK_CRC_AT), ..sb };
         working.copy_from_slice(committed);
         let free = count_free(committed);
-        Ok(Self { dev, sb, kv_root: 0, kv_count: 0, extent_root: 0, extent_count: 0, committed, working, scratch, hint: STORE_FIRST_DATA_BLOCK, free, dirty: false, failed: false })
+        Ok(Self {
+            dev, pins: None, sb, kv_root: 0, kv_count: 0, extent_root: 0, extent_count: 0, committed, working, scratch,
+            hint: STORE_FIRST_DATA_BLOCK, free, dirty: false, non_cache_commits: 0, pending_non_cache: false, failed: false,
+            #[cfg(any(test, feature = "alloc"))]
+            index: Default::default(),
+        })
     }
 
     /// Opens the store on `dev`: the valid superblock with the higher generation, then its
@@ -406,17 +478,22 @@ impl<'a, D: BlockDevice> Store<'a, D> {
         let free = count_free(committed);
         Ok(Self {
             dev,
+            pins: None,
             sb,
             kv_root: sb.kv_root_block,
             kv_count: sb.kv_count,
             extent_root: sb.extent_root_block,
             extent_count: sb.extent_count,
+            #[cfg(any(test, feature = "alloc"))]
+            index: Default::default(),
             committed,
             working,
             scratch,
             hint: STORE_FIRST_DATA_BLOCK,
             free,
             dirty: false,
+            non_cache_commits: 0,
+            pending_non_cache: false,
             failed: false,
         })
     }
@@ -426,6 +503,12 @@ impl<'a, D: BlockDevice> Store<'a, D> {
         &self.sb
     }
 
+    /// Monotonic counter incremented only when a commit or extent write affects data outside `/cache/`.
+    pub fn source_generation(&self) -> u64 {
+        self.non_cache_commits
+    }
+
+    /// Writing table blocks through this handle is forbidden because it would desynchronize the index.
     pub fn device(&mut self) -> &mut D {
         &mut self.dev
     }
@@ -448,6 +531,11 @@ impl<'a, D: BlockDevice> Store<'a, D> {
     }
 
     // --- blocks ---------------------------------------------------------------------------
+
+    /// Skip free blocks that a live snapshot still owns, up to the oracle's exclusive end.
+    pub fn set_block_pins(&mut self, oracle: Option<fn(start: u64, count: u64) -> Option<u64>>) {
+        self.pins = oracle;
+    }
 
     fn used(&self, block: u64) -> bool {
         let (byte, mask) = ((block / 8) as usize, 1u8 << (block % 8));
@@ -478,6 +566,12 @@ impl<'a, D: BlockDevice> Store<'a, D> {
                         start = (block + 1).next_multiple_of(align);
                         continue 'candidate;
                     }
+                }
+                if let Some(end) = self.pins.and_then(|oracle| oracle(start, count)) {
+                    if end <= start { return Err(HalError::NoSpace); }
+                    if end >= hi { break 'candidate; }
+                    start = end.next_multiple_of(align);
+                    continue 'candidate;
                 }
                 set_bits(self.working, start, count, true);
                 self.free -= count;
@@ -632,24 +726,23 @@ impl<'a, D: BlockDevice> Store<'a, D> {
         Ok(hit.map(|hit| (hit, KvRecord::decode(self.record(&KV_TABLE, hit.slot)))))
     }
 
+    #[cfg(not(any(test, feature = "alloc")))]
+    fn lookup_kv(&mut self, key: &[u8]) -> Result<Option<KvRecord>, HalError> {
+        Ok(self.find_kv(key)?.map(|(_, rec)| rec))
+    }
+
     /// The record of `key`, if it exists.
     pub fn stat_kv(&mut self, key: &[u8]) -> Result<Option<KvRecord>, HalError> {
-        Ok(self.find_kv(key)?.map(|(_, rec)| rec))
+        self.lookup_kv(key)
     }
 
     /// Reads the value of `key` into `out` and returns its length. `NotFound` if there is no
     /// such key, `InvalidArg` if `out` is too short, `Corrupt` if the payload fails its CRC.
     pub fn get_kv(&mut self, key: &[u8], out: &mut [u8]) -> Result<usize, HalError> {
-        let (_, rec) = self.find_kv(key)?.ok_or(HalError::NotFound)?;
+        let rec = self.open_kv_read(key)?.rec;
         let len = rec.byte_len as usize;
         if out.len() < len {
             return Err(HalError::InvalidArg);
-        }
-        // A record that names blocks outside the data area (the superblocks, the boot-slot
-        // record, past the device) is damage, never a read.
-        let in_data_area = rec.start_block >= STORE_FIRST_DATA_BLOCK && rec.start_block.checked_add(u64::from(rec.block_count)).is_some_and(|end| end <= self.sb.total_blocks);
-        if u64::from(rec.block_count) != (len as u64).div_ceil(B as u64) || (len != 0 && !in_data_area) {
-            return Err(HalError::Corrupt);
         }
         let whole = len / B * B;
         if whole != 0 {
@@ -665,8 +758,50 @@ impl<'a, D: BlockDevice> Store<'a, D> {
         Ok(len)
     }
 
+    pub fn open_kv_read(&mut self, key: &[u8]) -> Result<KvReadCursor, HalError> {
+        let rec = self.lookup_kv(key)?.ok_or(HalError::NotFound)?;
+        let len = rec.byte_len as usize;
+        // A record that names blocks outside the data area (the superblocks, the boot-slot
+        // record, past the device) is damage, never a read.
+        let in_data_area = rec.start_block >= STORE_FIRST_DATA_BLOCK && rec.start_block.checked_add(u64::from(rec.block_count)).is_some_and(|end| end <= self.sb.total_blocks);
+        if u64::from(rec.block_count) != (len as u64).div_ceil(B as u64) || (len != 0 && !in_data_area) {
+            return Err(HalError::Corrupt);
+        }
+        Ok(KvReadCursor { rec, generation: self.sb.generation, off: 0, crc: Crc32::new() })
+    }
+
+    /// The caller can release the store between chunks. Restart if the key changed.
+    pub fn read_kv_chunk(&mut self, cur: &mut KvReadCursor, buf: &mut [u8]) -> Result<KvChunk, HalError> {
+        if buf.is_empty() || buf.len() % B != 0 { return Err(HalError::InvalidArg); }
+        if cur.off >= cur.len() { return Ok(KvChunk::Done); }
+        if self.sb.generation != cur.generation {
+            if !self.lookup_kv(cur.rec.key())?.is_some_and(|rec| rec == cur.rec) {
+                return Ok(KvChunk::Changed);
+            }
+            cur.generation = self.sb.generation;
+        }
+        let off = cur.off;
+        let n = (cur.len() - off).min(buf.len());
+        self.dev.read_blocks(cur.rec.start_block + (off / B) as u64, &mut buf[..n.next_multiple_of(B)])?;
+        cur.crc.update(&buf[..n]);
+        cur.off += n;
+        if cur.off == cur.len() && cur.crc.finish() != cur.rec.payload_crc32 {
+            return Err(HalError::Corrupt);
+        }
+        Ok(KvChunk::Data { off, n })
+    }
+
+    pub fn in_transaction(&self) -> bool { self.dirty }
+
     /// Calls `visit` with every key that starts with `prefix`, in directory order.
     pub fn for_each_kv(&mut self, prefix: &[u8], mut visit: impl FnMut(&KvRecord)) -> Result<(), HalError> {
+        #[cfg(any(test, feature = "alloc"))]
+        if self.index_ready() {
+            for rec in self.index.index.as_ref().unwrap().kv() {
+                if rec.key().starts_with(prefix) { visit(rec); }
+            }
+            return Ok(());
+        }
         let root = self.kv_root;
         self.table_find(&KV_TABLE, root, |rec| {
             let rec = KvRecord::decode(rec);
@@ -693,14 +828,11 @@ impl<'a, D: BlockDevice> Store<'a, D> {
     /// Adds `key` or replaces its value, in the open transaction. Nothing is visible on disk
     /// until `commit`; an error rolls the whole transaction back.
     pub fn stage_put_kv(&mut self, key: &[u8], data: &[u8]) -> Result<(), HalError> {
-        check_key(key)?;
-        if data.len() > u32::MAX as usize {
-            return Err(HalError::InvalidArg);
-        }
-        self.staged(|s| {
-            let old = s.find_kv(key)?;
-            let blocks = (data.len() as u64).div_ceil(B as u64);
-            let start = if blocks == 0 { 0 } else { s.alloc_run(blocks, 1)? };
+        self.stage_put_ident(key, data).map(|_| ())
+    }
+
+    fn stage_put_ident(&mut self, key: &[u8], data: &[u8]) -> Result<u64, HalError> {
+        self.stage_put_with(key, data.len(), |s, start| {
             let whole = data.len() / B * B;
             if whole != 0 {
                 s.dev.write_blocks(start, &data[..whole])?;
@@ -710,14 +842,65 @@ impl<'a, D: BlockDevice> Store<'a, D> {
                 s.scratch[..data.len() - whole].copy_from_slice(&data[whole..]);
                 s.dev.write_blocks(start + (whole / B) as u64, s.scratch)?;
             }
+            Ok(crc32_ieee(data))
+        })
+    }
+
+    pub fn stage_put_kv_stream(&mut self, key: &[u8], len: usize, bounce: &mut [u8],
+        fill: impl FnMut(usize, &mut [u8]) -> Result<(), HalError>) -> Result<(), HalError> {
+        self.stage_put_stream_ident(key, len, bounce, fill).map(|_| ())
+    }
+
+    fn stage_put_stream_ident(&mut self, key: &[u8], len: usize, bounce: &mut [u8],
+        mut fill: impl FnMut(usize, &mut [u8]) -> Result<(), HalError>) -> Result<u64, HalError> {
+        if bounce.is_empty() || bounce.len() % B != 0 { return Err(HalError::InvalidArg); }
+        self.stage_put_with(key, len, |s, start| {
+            let mut crc = Crc32::new();
+            let mut off = 0;
+            while off < len {
+                let n = (len - off).min(bounce.len());
+                let padded = n.next_multiple_of(B);
+                fill(off, &mut bounce[..n])?;
+                crc.update(&bounce[..n]);
+                bounce[n..padded].fill(0);
+                s.dev.write_blocks(start + (off / B) as u64, &bounce[..padded])?;
+                off += n;
+            }
+            Ok(crc.finish())
+        })
+    }
+
+    pub fn put_kv_stream(&mut self, key: &[u8], len: usize, bounce: &mut [u8],
+        fill: impl FnMut(usize, &mut [u8]) -> Result<(), HalError>) -> Result<(), HalError> {
+        self.put_kv_stream_ident(key, len, bounce, fill).map(|_| ())
+    }
+
+    pub fn put_kv_stream_ident(&mut self, key: &[u8], len: usize, bounce: &mut [u8],
+        fill: impl FnMut(usize, &mut [u8]) -> Result<(), HalError>) -> Result<u64, HalError> {
+        let ident = self.stage_put_stream_ident(key, len, bounce, fill)?;
+        self.commit()?;
+        Ok(ident)
+    }
+
+    fn stage_put_with(&mut self, key: &[u8], len: usize,
+        write: impl FnOnce(&mut Self, u64) -> Result<u32, HalError>) -> Result<u64, HalError> {
+        check_key(key)?;
+        if len > u32::MAX as usize { return Err(HalError::InvalidArg); }
+        self.staged(|s| {
+            let old = s.find_kv(key)?;
+            let blocks = (len as u64).div_ceil(B as u64);
+            let (start, crc) = if blocks == 0 { (0, 0) } else {
+                let start = s.alloc_run(blocks, 1)?;
+                (start, write(s, start)?)
+            };
             let mut rec = KvRecord {
                 key_hash: fnv1a64(key),
                 key_len: key.len() as u16,
                 flags: 0,
-                byte_len: data.len() as u32,
+                byte_len: len as u32,
                 start_block: start,
                 block_count: blocks as u32,
-                payload_crc32: crc32_ieee(data),
+                payload_crc32: crc,
                 key: [0; STORE_MAX_KEY_LEN],
             };
             rec.key[..key.len()].copy_from_slice(key);
@@ -732,7 +915,8 @@ impl<'a, D: BlockDevice> Store<'a, D> {
                     s.table_insert(&KV_TABLE, root, &rec.encode())?
                 }
             };
-            Ok(())
+            if !key.starts_with(b"/cache/") { s.pending_non_cache = true; }
+            Ok(KvSnapshot { start_block: start, block_count: rec.block_count, byte_len: rec.byte_len, payload_crc32: crc }.ident())
         })
     }
 
@@ -746,14 +930,21 @@ impl<'a, D: BlockDevice> Store<'a, D> {
             let root = s.kv_root;
             s.kv_root = s.table_rewrite(&KV_TABLE, root, hit, &tombstone.encode())?;
             s.kv_count -= 1;
+            if !key.starts_with(b"/cache/") { s.pending_non_cache = true; }
             Ok(())
         })
     }
 
     /// One transaction: `stage_put_kv` and `commit`.
     pub fn put_kv(&mut self, key: &[u8], data: &[u8]) -> Result<(), HalError> {
-        self.stage_put_kv(key, data)?;
-        self.commit()
+        self.put_kv_ident(key, data).map(|_| ())
+    }
+
+    /// Identity of the record constructed by this commit, without another store read.
+    pub fn put_kv_ident(&mut self, key: &[u8], data: &[u8]) -> Result<u64, HalError> {
+        let ident = self.stage_put_ident(key, data)?;
+        self.commit()?;
+        Ok(ident)
     }
 
     /// One transaction: `stage_delete_kv` and `commit`.
@@ -771,11 +962,39 @@ impl<'a, D: BlockDevice> Store<'a, D> {
     }
 
     pub fn find_extent(&mut self, id: u64) -> Result<Option<ExtentEntry>, HalError> {
+        #[cfg(any(test, feature = "alloc"))]
+        if self.index_ready() {
+            return Ok(self.index.index.as_ref().unwrap().extent_by_id(id).copied());
+        }
         Ok(self.find_extent_hit(id)?.map(|(_, e)| e))
+    }
+
+    #[cfg(not(any(test, feature = "alloc")))]
+    pub fn extent_containing(&mut self, block: u64) -> Result<Option<ExtentEntry>, HalError> {
+        self.walk_extent_containing(block)
+    }
+
+    fn walk_extent_containing(&mut self, block: u64) -> Result<Option<ExtentEntry>, HalError> {
+        let mut found = None;
+        self.walk_extents(|e| {
+            if block.checked_sub(e.start_block).is_some_and(|rel| rel < e.block_count) {
+                found = Some(*e);
+            }
+        })?;
+        Ok(found)
     }
 
     /// Calls `visit` with every extent, in table order.
     pub fn for_each_extent(&mut self, mut visit: impl FnMut(&ExtentEntry)) -> Result<(), HalError> {
+        #[cfg(any(test, feature = "alloc"))]
+        if self.index_ready() {
+            for e in self.index.index.as_ref().unwrap().extents() { visit(e); }
+            return Ok(());
+        }
+        self.walk_extents(&mut visit)
+    }
+
+    fn walk_extents(&mut self, mut visit: impl FnMut(&ExtentEntry)) -> Result<(), HalError> {
         let root = self.extent_root;
         self.table_find(&EXTENT_TABLE, root, |rec| {
             visit(&ExtentEntry::decode(rec));
@@ -801,6 +1020,7 @@ impl<'a, D: BlockDevice> Store<'a, D> {
             let root = s.extent_root;
             s.extent_root = s.table_insert(&EXTENT_TABLE, root, &entry.encode())?;
             s.extent_count += 1;
+            s.pending_non_cache = true;
             Ok(entry)
         })
     }
@@ -813,6 +1033,7 @@ impl<'a, D: BlockDevice> Store<'a, D> {
             let root = s.extent_root;
             s.extent_root = s.table_rewrite(&EXTENT_TABLE, root, hit, &[0; EXTENT_LEN])?;
             s.extent_count -= 1;
+            s.pending_non_cache = true;
             Ok(())
         })
     }
@@ -848,6 +1069,11 @@ impl<'a, D: BlockDevice> Store<'a, D> {
     /// `flush` makes them durable.
     pub fn write_extent(&mut self, extent: &ExtentEntry, block_offset: u64, data: &[u8]) -> Result<(), HalError> {
         let start = Self::extent_span(extent, block_offset, data.len())?;
+        // Advance before issuing a validated nonempty in-place write so a partial multi-chunk
+        // device failure still invalidates source fences.
+        if !data.is_empty() {
+            self.non_cache_commits = self.non_cache_commits.wrapping_add(1);
+        }
         self.dev.write_blocks(start, data)
     }
 
@@ -898,6 +1124,10 @@ impl<'a, D: BlockDevice> Store<'a, D> {
         self.sb = StoreSuperblock { crc32: rd32(self.scratch, SUPERBLOCK_CRC_AT), ..next };
         self.committed.copy_from_slice(self.working);
         self.dirty = false;
+        if self.pending_non_cache {
+            self.non_cache_commits = self.non_cache_commits.wrapping_add(1);
+            self.pending_non_cache = false;
+        }
         Ok(())
     }
 
@@ -908,6 +1138,7 @@ impl<'a, D: BlockDevice> Store<'a, D> {
         (self.extent_root, self.extent_count) = (self.sb.extent_root_block, self.sb.extent_count);
         self.free = count_free(self.committed);
         self.dirty = false;
+        self.pending_non_cache = false;
     }
 }
 
@@ -1120,6 +1351,351 @@ impl<'a> Bundle<'a> {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Sparse Git pack extents ("MKPGIT01") and overlay pack manifest ("MKPGM001")
+// ---------------------------------------------------------------------------------------------
+
+pub const GIT_EXTENT_MAGIC: [u8; 8] = *b"MKPGIT01";
+pub const GIT_EXTENT_VERSION: u32 = 1;
+pub const GIT_PACK_HEADER_LEN: usize = 192;
+pub const GIT_PACK_ALIGN: u64 = 64;
+pub const GIT_IDX_ALIGN: u64 = 8;
+/// Minimum length of a valid Git PACK v2 stream (12-byte header + 20-byte SHA-1 trailer).
+pub const GIT_PACK_MIN_LEN: u64 = 32;
+/// Minimum length of a valid Git `.idx` v2 file (8-byte header + 1024-byte fanout + 40-byte trailers).
+pub const GIT_IDX_MIN_LEN: u64 = 1072;
+
+pub const GIT_EXTENT_FLAG_SPARSE_TREE: u32 = 1 << 0;
+pub const GIT_EXTENT_FLAG_CONTAINS_STD: u32 = 1 << 1;
+pub const GIT_EXTENT_FLAG_THIN_OVERLAY: u32 = 1 << 2;
+
+/// Computes `(pack_offset, idx_offset, total_len)` for a `MKPGIT01` extent carrying a raw Git
+/// PACK v2 stream of `pack_len` bytes and `.idx` v2 table of `idx_len` bytes.
+pub fn git_pack_extent_layout(pack_len: u64, idx_len: u64) -> Result<(u64, u64, u64), HalError> {
+    if pack_len < GIT_PACK_MIN_LEN || idx_len < GIT_IDX_MIN_LEN {
+        return Err(HalError::InvalidArg);
+    }
+    let pack_offset = (GIT_PACK_HEADER_LEN as u64).next_multiple_of(GIT_PACK_ALIGN);
+    let pack_end = pack_offset.checked_add(pack_len).ok_or(HalError::InvalidArg)?;
+    let idx_offset = pack_end.checked_next_multiple_of(GIT_IDX_ALIGN).ok_or(HalError::InvalidArg)?;
+    let total_len = idx_offset.checked_add(idx_len).ok_or(HalError::InvalidArg)?;
+    Ok((pack_offset, idx_offset, total_len))
+}
+
+/// Builds the extent ID for fetched overlay pack sequence number `seq` (`seq >= 1`).
+pub fn git_delta_extent_id(seq: u32) -> Result<u64, HalError> {
+    if seq == 0 {
+        return Err(HalError::InvalidArg);
+    }
+    Ok(STORE_EXTENT_ID_GIT_DELTA_BASE | u64::from(seq))
+}
+
+/// Header at byte offset 0 of an `EXTENT_KIND_GIT_PACK` extent (192 bytes, 64-byte aligned).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GitPackExtentHeader {
+    pub magic: [u8; 8],            // b"MKPGIT01"
+    pub version: u32,              // 1
+    pub flags: u32,                // bit 0: SPARSE_TREE, bit 1: CONTAINS_STD, bit 2: THIN_OVERLAY
+    pub head_commit_oid: [u8; 20], // SHA-1 OID of the initial commit contained in this pack
+    pub root_tree_oid: [u8; 20],   // SHA-1 OID of head_commit's root tree (fast boot mount)
+    pub pack_offset: u64,          // byte offset from extent start (64-byte aligned, >= 192)
+    pub pack_len: u64,             // exact length of standard Git PACK v2 stream (ends with 20B SHA-1)
+    pub idx_offset: u64,           // byte offset from extent start (8-byte aligned)
+    pub idx_len: u64,              // exact length of standard Git .idx v2 file (ends with 40B SHA-1s)
+    pub branch_len: u16,           // length of initial branch name in `branch` (e.g. "refs/heads/main")
+    pub _pad: [u8; 6],
+    pub branch: [u8; 40],          // UTF-8 ref name, zero-padded
+    pub _pad2: [u8; 48],           // reserved zero padding to 192 bytes
+    pub header_crc32: u32,         // IEEE CRC-32 of bytes [0..184]
+    pub _reserved: u32,
+}
+const GIT_PACK_HEADER_CRC_AT: usize = core::mem::offset_of!(GitPackExtentHeader, header_crc32);
+const _: () = assert!(GIT_PACK_HEADER_CRC_AT == 184 && core::mem::size_of::<GitPackExtentHeader>() == GIT_PACK_HEADER_LEN);
+
+impl GitPackExtentHeader {
+    pub fn new(
+        head_commit_oid: [u8; 20],
+        root_tree_oid: [u8; 20],
+        flags: u32,
+        pack_len: u64,
+        idx_len: u64,
+        branch_ref: &str,
+    ) -> Result<Self, HalError> {
+        let branch_bytes = branch_ref.as_bytes();
+        if branch_bytes.len() > 40 {
+            return Err(HalError::InvalidArg);
+        }
+        let (pack_offset, idx_offset, _) = git_pack_extent_layout(pack_len, idx_len)?;
+        let mut branch = [0u8; 40];
+        branch[..branch_bytes.len()].copy_from_slice(branch_bytes);
+        Ok(Self {
+            magic: GIT_EXTENT_MAGIC,
+            version: GIT_EXTENT_VERSION,
+            flags,
+            head_commit_oid,
+            root_tree_oid,
+            pack_offset,
+            pack_len,
+            idx_offset,
+            idx_len,
+            branch_len: branch_bytes.len() as u16,
+            _pad: [0; 6],
+            branch,
+            _pad2: [0; 48],
+            header_crc32: 0,
+            _reserved: 0,
+        })
+    }
+
+    pub fn branch_str(&self) -> Option<&str> {
+        let len = usize::from(self.branch_len);
+        if len > self.branch.len() {
+            return None;
+        }
+        core::str::from_utf8(&self.branch[..len]).ok()
+    }
+
+    pub fn total_len(&self) -> Result<u64, HalError> {
+        let pack_end = self.pack_offset.checked_add(self.pack_len).ok_or(HalError::Corrupt)?;
+        let idx_end = self.idx_offset.checked_add(self.idx_len).ok_or(HalError::Corrupt)?;
+        Ok(pack_end.max(idx_end))
+    }
+
+    pub fn validate(&self, extent_byte_len: u64) -> Result<(), HalError> {
+        if self.magic != GIT_EXTENT_MAGIC || self.version != GIT_EXTENT_VERSION || self._reserved != 0 {
+            return Err(HalError::Corrupt);
+        }
+        if self._pad != [0; 6] || self._pad2 != [0; 48] {
+            return Err(HalError::Corrupt);
+        }
+        let branch_len = usize::from(self.branch_len);
+        if branch_len > self.branch.len() || core::str::from_utf8(&self.branch[..branch_len]).is_err() {
+            return Err(HalError::Corrupt);
+        }
+        if self.branch[branch_len..].iter().any(|&b| b != 0) {
+            return Err(HalError::Corrupt);
+        }
+        if self.pack_offset < GIT_PACK_HEADER_LEN as u64
+            || self.pack_offset % GIT_PACK_ALIGN != 0
+            || self.pack_len < GIT_PACK_MIN_LEN
+            || self.idx_offset < GIT_PACK_HEADER_LEN as u64
+            || self.idx_offset % GIT_IDX_ALIGN != 0
+            || self.idx_len < GIT_IDX_MIN_LEN
+        {
+            return Err(HalError::Corrupt);
+        }
+        let pack_end = self.pack_offset.checked_add(self.pack_len).ok_or(HalError::Corrupt)?;
+        let idx_end = self.idx_offset.checked_add(self.idx_len).ok_or(HalError::Corrupt)?;
+        if pack_end > extent_byte_len || idx_end > extent_byte_len {
+            return Err(HalError::Corrupt);
+        }
+        // Pack and index ranges must not overlap.
+        if self.pack_offset < idx_end && self.idx_offset < pack_end {
+            return Err(HalError::Corrupt);
+        }
+        Ok(())
+    }
+
+    /// Serializes the header into the first 192 bytes of `out` with its IEEE CRC-32 computed.
+    pub fn encode(&self, out: &mut [u8]) -> Result<u32, HalError> {
+        if out.len() < GIT_PACK_HEADER_LEN {
+            return Err(HalError::InvalidArg);
+        }
+        let total = self.total_len().map_err(|_| HalError::InvalidArg)?;
+        self.validate(total).map_err(|_| HalError::InvalidArg)?;
+        let dst = &mut out[..GIT_PACK_HEADER_LEN];
+        dst.fill(0);
+        dst[0..8].copy_from_slice(&self.magic);
+        wr32(dst, 8, self.version);
+        wr32(dst, 12, self.flags);
+        dst[16..36].copy_from_slice(&self.head_commit_oid);
+        dst[36..56].copy_from_slice(&self.root_tree_oid);
+        wr64(dst, 56, self.pack_offset);
+        wr64(dst, 64, self.pack_len);
+        wr64(dst, 72, self.idx_offset);
+        wr64(dst, 80, self.idx_len);
+        wr16(dst, 88, self.branch_len);
+        dst[90..96].copy_from_slice(&self._pad);
+        dst[96..136].copy_from_slice(&self.branch);
+        dst[136..184].copy_from_slice(&self._pad2);
+        let crc = crc32_ieee(&dst[..GIT_PACK_HEADER_CRC_AT]);
+        wr32(dst, GIT_PACK_HEADER_CRC_AT, crc);
+        wr32(dst, 188, self._reserved);
+        Ok(crc)
+    }
+
+    /// Decodes and validates a header from `bytes` (at least 192 bytes) against `extent_byte_len`.
+    pub fn decode(bytes: &[u8], extent_byte_len: u64) -> Result<Self, HalError> {
+        if bytes.len() < GIT_PACK_HEADER_LEN || extent_byte_len < GIT_PACK_HEADER_LEN as u64 {
+            return Err(HalError::Corrupt);
+        }
+        let hdr = &bytes[..GIT_PACK_HEADER_LEN];
+        if hdr[0..8] != GIT_EXTENT_MAGIC {
+            return Err(HalError::Corrupt);
+        }
+        let stored_crc = rd32(hdr, GIT_PACK_HEADER_CRC_AT);
+        if stored_crc != crc32_ieee(&hdr[..GIT_PACK_HEADER_CRC_AT]) {
+            return Err(HalError::Corrupt);
+        }
+        let mut head_commit_oid = [0u8; 20];
+        head_commit_oid.copy_from_slice(&hdr[16..36]);
+        let mut root_tree_oid = [0u8; 20];
+        root_tree_oid.copy_from_slice(&hdr[36..56]);
+        let mut _pad = [0u8; 6];
+        _pad.copy_from_slice(&hdr[90..96]);
+        let mut branch = [0u8; 40];
+        branch.copy_from_slice(&hdr[96..136]);
+        let mut _pad2 = [0u8; 48];
+        _pad2.copy_from_slice(&hdr[136..184]);
+        let parsed = Self {
+            magic: GIT_EXTENT_MAGIC,
+            version: rd32(hdr, 8),
+            flags: rd32(hdr, 12),
+            head_commit_oid,
+            root_tree_oid,
+            pack_offset: rd64(hdr, 56),
+            pack_len: rd64(hdr, 64),
+            idx_offset: rd64(hdr, 72),
+            idx_len: rd64(hdr, 80),
+            branch_len: rd16(hdr, 88),
+            _pad,
+            branch,
+            _pad2,
+            header_crc32: stored_crc,
+            _reserved: rd32(hdr, 188),
+        };
+        parsed.validate(extent_byte_len)?;
+        Ok(parsed)
+    }
+}
+
+pub const OVERLAY_PACK_ENTRY_LEN: usize = 64;
+pub const OVERLAY_MANIFEST_MAGIC: [u8; 8] = *b"MKPGM001";
+pub const OVERLAY_MANIFEST_VERSION: u32 = 1;
+pub const OVERLAY_MANIFEST_HEADER_LEN: usize = 24;
+
+/// Compact binary record in `/git/packs/manifest.bin` describing one persisted overlay pack extent.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OverlayPackEntry {
+    pub extent_id: u64,      // STORE_EXTENT_ID_GIT_DELTA_BASE + seq
+    pub pack_sha1: [u8; 20], // trailer SHA-1 of the pack
+    pub _pad0: [u8; 4],
+    pub pack_len: u64,
+    pub idx_offset: u64,
+    pub idx_len: u64,
+    pub obj_count: u32,
+    pub flags: u32,
+}
+const _: () = assert!(core::mem::size_of::<OverlayPackEntry>() == OVERLAY_PACK_ENTRY_LEN);
+
+impl OverlayPackEntry {
+    pub fn encode(&self) -> [u8; OVERLAY_PACK_ENTRY_LEN] {
+        let mut b = [0u8; OVERLAY_PACK_ENTRY_LEN];
+        wr64(&mut b, 0, self.extent_id);
+        b[8..28].copy_from_slice(&self.pack_sha1);
+        b[28..32].copy_from_slice(&self._pad0);
+        wr64(&mut b, 32, self.pack_len);
+        wr64(&mut b, 40, self.idx_offset);
+        wr64(&mut b, 48, self.idx_len);
+        wr32(&mut b, 56, self.obj_count);
+        wr32(&mut b, 60, self.flags);
+        b
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Self, HalError> {
+        if b.len() < OVERLAY_PACK_ENTRY_LEN {
+            return Err(HalError::Corrupt);
+        }
+        let mut pack_sha1 = [0u8; 20];
+        pack_sha1.copy_from_slice(&b[8..28]);
+        let mut _pad0 = [0u8; 4];
+        _pad0.copy_from_slice(&b[28..32]);
+        let entry = Self {
+            extent_id: rd64(b, 0),
+            pack_sha1,
+            _pad0,
+            pack_len: rd64(b, 32),
+            idx_offset: rd64(b, 40),
+            idx_len: rd64(b, 48),
+            obj_count: rd32(b, 56),
+            flags: rd32(b, 60),
+        };
+        if entry.extent_id <= STORE_EXTENT_ID_GIT_DELTA_BASE
+            || (entry.extent_id >> 32) != (STORE_EXTENT_ID_GIT_DELTA_BASE >> 32)
+            || entry.pack_len < GIT_PACK_MIN_LEN
+            || entry.idx_len < GIT_IDX_MIN_LEN
+            || entry.idx_offset < GIT_PACK_HEADER_LEN as u64
+            || entry.idx_offset % GIT_IDX_ALIGN != 0
+            || entry._pad0 != [0; 4]
+        {
+            return Err(HalError::Corrupt);
+        }
+        Ok(entry)
+    }
+}
+
+pub const fn overlay_manifest_len(count: usize) -> usize {
+    OVERLAY_MANIFEST_HEADER_LEN + count * OVERLAY_PACK_ENTRY_LEN
+}
+
+/// Encodes `/git/packs/manifest.bin` (`MKPGM001` header with IEEE CRC-32 + `entries`).
+pub fn encode_overlay_manifest(entries: &[OverlayPackEntry], out: &mut [u8]) -> Result<usize, HalError> {
+    let total = overlay_manifest_len(entries.len());
+    if out.len() < total || entries.len() > u32::MAX as usize {
+        return Err(HalError::InvalidArg);
+    }
+    for (i, entry) in entries.iter().enumerate() {
+        let encoded = entry.encode();
+        // Validate invariants before writing.
+        OverlayPackEntry::decode(&encoded).map_err(|_| HalError::InvalidArg)?;
+        let at = OVERLAY_MANIFEST_HEADER_LEN + i * OVERLAY_PACK_ENTRY_LEN;
+        out[at..at + OVERLAY_PACK_ENTRY_LEN].copy_from_slice(&encoded);
+    }
+    let crc = crc32_ieee(&out[OVERLAY_MANIFEST_HEADER_LEN..total]);
+    out[0..8].copy_from_slice(&OVERLAY_MANIFEST_MAGIC);
+    wr32(out, 8, OVERLAY_MANIFEST_VERSION);
+    wr32(out, 12, entries.len() as u32);
+    wr32(out, 16, crc);
+    wr32(out, 20, 0);
+    Ok(total)
+}
+
+/// Verifies `/git/packs/manifest.bin` magic, version, length, and CRC-32; returns entry count.
+pub fn decode_overlay_manifest_count(bytes: &[u8]) -> Result<usize, HalError> {
+    if bytes.len() < OVERLAY_MANIFEST_HEADER_LEN
+        || bytes[0..8] != OVERLAY_MANIFEST_MAGIC
+        || rd32(bytes, 8) != OVERLAY_MANIFEST_VERSION
+        || rd32(bytes, 20) != 0
+    {
+        return Err(HalError::Corrupt);
+    }
+    let count = rd32(bytes, 12) as usize;
+    let expected_len = count
+        .checked_mul(OVERLAY_PACK_ENTRY_LEN)
+        .and_then(|n| n.checked_add(OVERLAY_MANIFEST_HEADER_LEN))
+        .ok_or(HalError::Corrupt)?;
+    if bytes.len() != expected_len {
+        return Err(HalError::Corrupt);
+    }
+    let stored_crc = rd32(bytes, 16);
+    if stored_crc != crc32_ieee(&bytes[OVERLAY_MANIFEST_HEADER_LEN..expected_len]) {
+        return Err(HalError::Corrupt);
+    }
+    Ok(count)
+}
+
+/// Decodes entry `index` from a verified `/git/packs/manifest.bin` buffer.
+pub fn decode_overlay_manifest_entry(bytes: &[u8], index: usize) -> Result<OverlayPackEntry, HalError> {
+    let count = decode_overlay_manifest_count(bytes)?;
+    if index >= count {
+        return Err(HalError::InvalidArg);
+    }
+    let at = OVERLAY_MANIFEST_HEADER_LEN + index * OVERLAY_PACK_ENTRY_LEN;
+    OverlayPackEntry::decode(&bytes[at..at + OVERLAY_PACK_ENTRY_LEN])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1137,6 +1713,64 @@ mod tests {
         dead: bool,
         rng: u64,
         writes: usize,
+    }
+
+    #[test]
+    fn store_seq_bumps_on_every_commit() {
+        let mut ws = vec![0; workspace_len(64)];
+        let mut store = Store::format(Disk::new(64), &mut ws).unwrap();
+        let mut generation = store.superblock().generation;
+        for value in [b"first".as_slice(), b"replacement"] {
+            store.put_kv(b"/key", value).unwrap();
+            assert!(store.superblock().generation > generation);
+            generation = store.superblock().generation;
+        }
+        store.delete_kv(b"/key").unwrap();
+        assert!(store.superblock().generation > generation);
+    }
+
+    #[test]
+    fn source_generation_ignores_cache_and_tracks_source_and_extents() {
+        let mut ws = vec![0; workspace_len(64)];
+        let mut store = Store::format(Disk::new(64), &mut ws).unwrap();
+        assert_eq!(store.source_generation(), 0);
+        store.put_kv(b"/cache/a", b"1").unwrap();
+        store.delete_kv(b"/cache/a").unwrap();
+        assert_eq!(store.source_generation(), 0, "/cache commits must not advance source_generation");
+        store.put_kv(b"/overlay/src/foo.rs", b"v2").unwrap();
+        assert_eq!(store.source_generation(), 1);
+        store.put_kv(b"/overlay/src/foo.rs", b"v1").unwrap();
+        assert_eq!(store.source_generation(), 2, "reverting to prior bytes must still advance source_generation");
+        store.stage_put_kv(b"/overlay/src/aborted.rs", b"x").unwrap();
+        store.abort();
+        assert_eq!(store.source_generation(), 2, "aborted staging must not advance source_generation");
+        let ext = store.alloc_extent(STORE_EXTENT_ID_GIT_PACK, B as u64, false, EXTENT_KIND_GIT_PACK).unwrap();
+        assert_eq!(store.source_generation(), 3);
+        store.write_extent(&ext, 0, &[0u8; B]).unwrap();
+        assert_eq!(store.source_generation(), 4);
+        // Even a failing in-place extent write (which may have written earlier chunks) must bump source_generation.
+        store.device().dead = true;
+        assert!(store.write_extent(&ext, 0, &[1u8; B]).is_err());
+        assert_eq!(store.source_generation(), 5);
+    }
+
+    #[test]
+    fn store_read_ext_permits_sb_bitmap_extents_blocks_kv() {
+        let mut ws = vec![0; workspace_len(64)];
+        let mut s = Store::format(Disk::new(64), &mut ws).unwrap();
+        s.put_kv(b"/value", b"private").unwrap();
+        let ext = s.alloc_extent(42, (2 * B) as u64, false, 1).unwrap();
+        let value_block = s.stat_kv(b"/value").unwrap().unwrap().start_block;
+        let sb = s.superblock();
+        let allowed = |start, blocks| is_allowed_ext_read(sb, start, blocks, &[(ext.start_block, ext.block_count)]);
+        assert!(allowed(0, 1) && allowed(1, 1) && allowed(0, 2));
+        assert!(!allowed(1, 2));
+        assert!(allowed(sb.bitmap_block, sb.bitmap_blocks.into()));
+        assert!(!allowed(sb.bitmap_block, u64::from(sb.bitmap_blocks) + 1));
+        assert!(allowed(ext.start_block, 2));
+        assert!(!allowed(ext.start_block + 1, 2));
+        assert!(!allowed(sb.kv_root_block, 1) && !allowed(value_block, 1));
+        assert!(!allowed(0, 0) && !allowed(u64::MAX, 1));
     }
 
     impl Disk {
@@ -1243,6 +1877,160 @@ mod tests {
 
     fn value(seed: usize, len: usize) -> Vec<u8> {
         (0..len).map(|i| (i * 131 + seed * 17 + (i >> 8)) as u8).collect()
+    }
+
+    #[test]
+    fn put_kv_stream_roundtrips_and_matches_put_kv() {
+        for len in [0, 1, B - 1, B, B + 1, (256 << 10) - 1, 256 << 10, (256 << 10) + 1, (1 << 20) + 13] {
+            let input = value(7, len);
+            let blocks = len.div_ceil(B) + 32;
+            let make = || vec![0; workspace_len(blocks as u64)];
+            let mut ws = make();
+            let mut direct = Store::format(Disk::new(blocks), &mut ws).unwrap();
+            let expected_ident = direct.put_kv_ident(b"/v", &input).unwrap();
+            assert_eq!(expected_ident, direct.snapshot_kv(b"/v").unwrap().ident());
+            let expected = direct.into_device().bytes;
+            for chunk in [B, 256 << 10] {
+                let mut ws = make();
+                let mut s = Store::format(Disk::new(blocks), &mut ws).unwrap();
+                let mut bounce = vec![0xff; chunk];
+                let id = s.put_kv_stream_ident(b"/v", len, &mut bounce, |off, dst| {
+                    assert!(!dst.is_empty() && dst.len() <= chunk);
+                    dst.copy_from_slice(&input[off..off + dst.len()]);
+                    Ok(())
+                }).unwrap();
+                assert_eq!(id, expected_ident);
+                let disk = s.into_device();
+                assert_eq!(disk.bytes, expected, "on-disk record, CRC and padding at {len}/{chunk}");
+                let mut s = Store::mount(disk, &mut ws).unwrap();
+                let mut result = vec![0; len];
+                assert_eq!(s.get_kv(b"/v", &mut result), Ok(len));
+                assert_eq!(result, input);
+            }
+        }
+    }
+
+    #[test]
+    fn put_kv_stream_fill_error_aborts_without_trace() {
+        let mut ws = vec![0; workspace_len(32)];
+        let mut s = Store::format(Disk::new(32), &mut ws).unwrap();
+        s.put_kv(b"/key", b"old").unwrap();
+        let free = s.free_blocks();
+        s.stage_put_kv(b"/staged", b"abort this too").unwrap();
+        let result = s.put_kv_stream(b"/key", 2 * B, &mut [0; B], |off, _| {
+            if off == B { Err(HalError::InvalidArg) } else { Ok(()) }
+        });
+        assert_eq!(result, Err(HalError::InvalidArg));
+        assert_eq!(s.free_blocks(), free);
+        assert!(s.stat_kv(b"/staged").unwrap().is_none());
+        let mut out = [0; 3];
+        s.get_kv(b"/key", &mut out).unwrap();
+        assert_eq!(&out, b"old");
+    }
+
+    #[test]
+    fn put_kv_stream_device_error_mid_payload_rolls_back() {
+        let mut ws = vec![0; workspace_len(32)];
+        let mut s = Store::format(Disk::new(32), &mut ws).unwrap();
+        s.put_kv(b"/key", b"old").unwrap();
+        let generation = s.superblock().generation;
+        let free = s.free_blocks();
+        s.dev.writes_until_cut = Some(1);
+        assert_eq!(s.put_kv_stream(b"/key", 3 * B, &mut [1; B], |_, _| Ok(())), Err(HalError::Io));
+        assert!(!s.in_transaction());
+        let mut disk = s.into_device();
+        disk.power_on();
+        let mut s = Store::mount(disk, &mut ws).unwrap();
+        assert_eq!((s.superblock().generation, s.free_blocks()), (generation, free));
+        let mut out = [0; 3];
+        s.get_kv(b"/key", &mut out).unwrap();
+        assert_eq!(&out, b"old");
+    }
+
+    #[test]
+    fn put_kv_stream_rejects_bad_bounce() {
+        let mut ws = vec![0; workspace_len(32)];
+        let mut s = Store::format(Disk::new(32), &mut ws).unwrap();
+        for len in [0, 1] {
+            for n in [0, 1, B + 1] {
+                assert_eq!(s.put_kv_stream(b"/v", len, &mut vec![0; n], |_, _| unreachable!()), Err(HalError::InvalidArg));
+            }
+        }
+        if let Some(len) = (u32::MAX as usize).checked_add(1) {
+            assert_eq!(s.put_kv_stream(b"/v", len, &mut [0; B], |_, _| unreachable!()), Err(HalError::InvalidArg));
+        }
+    }
+
+    #[test]
+    fn read_kv_chunk_roundtrip_and_crc() {
+        let mut ws = vec![0; workspace_len(32)];
+        let mut s = Store::format(Disk::new(32), &mut ws).unwrap();
+        let input = value(19, B + 9);
+        s.put_kv(b"/v", &input).unwrap();
+        let mut cur = s.open_kv_read(b"/v").unwrap();
+        let mut buf = [0; B];
+        assert_eq!(s.read_kv_chunk(&mut cur, &mut buf[..1]), Err(HalError::InvalidArg));
+        assert_eq!(s.read_kv_chunk(&mut cur, &mut buf), Ok(KvChunk::Data { off: 0, n: B }));
+        assert_eq!(buf, input[..B]);
+        let mut damaged = cur;
+        assert_eq!(s.read_kv_chunk(&mut cur, &mut buf), Ok(KvChunk::Data { off: B, n: 9 }));
+        assert_eq!(&buf[..9], &input[B..]);
+        assert_eq!(s.read_kv_chunk(&mut cur, &mut buf), Ok(KvChunk::Done));
+        s.dev.bytes[(cur.rec.start_block as usize + 1) * B] ^= 1;
+        assert_eq!(s.read_kv_chunk(&mut damaged, &mut buf), Err(HalError::Corrupt));
+    }
+
+    #[test]
+    fn read_kv_chunk_survives_unrelated_commit() {
+        let mut ws = vec![0; workspace_len(32)];
+        let mut s = Store::format(Disk::new(32), &mut ws).unwrap();
+        s.put_kv(b"/v", &[3; B + 1]).unwrap();
+        let mut cur = s.open_kv_read(b"/v").unwrap();
+        let mut buf = [0; B];
+        s.read_kv_chunk(&mut cur, &mut buf).unwrap();
+        s.put_kv(b"/other", b"unrelated").unwrap();
+        assert_eq!(s.read_kv_chunk(&mut cur, &mut buf), Ok(KvChunk::Data { off: B, n: 1 }));
+        assert_eq!(buf[0], 3);
+    }
+
+    #[test]
+    fn read_kv_chunk_reports_changed_on_replace_and_delete() {
+        let mut ws = vec![0; workspace_len(32)];
+        let mut s = Store::format(Disk::new(32), &mut ws).unwrap();
+        s.put_kv(b"/v", &[3; B + 1]).unwrap();
+        let mut buf = [0; B];
+        for delete in [false, true] {
+            let mut cur = s.open_kv_read(b"/v").unwrap();
+            s.read_kv_chunk(&mut cur, &mut buf).unwrap();
+            if delete { s.delete_kv(b"/v").unwrap(); } else { s.put_kv(b"/v", &[4; B + 1]).unwrap(); }
+            assert_eq!(s.read_kv_chunk(&mut cur, &mut buf), Ok(KvChunk::Changed));
+        }
+    }
+
+    #[test]
+    fn read_kv_chunk_empty_value_done() {
+        let mut ws = vec![0; workspace_len(32)];
+        let mut s = Store::format(Disk::new(32), &mut ws).unwrap();
+        s.put_kv(b"/v", &[]).unwrap();
+        let mut cur = s.open_kv_read(b"/v").unwrap();
+        assert!(cur.is_empty());
+        assert_eq!(s.read_kv_chunk(&mut cur, &mut []), Err(HalError::InvalidArg));
+        assert_eq!(s.read_kv_chunk(&mut cur, &mut [0; B]), Ok(KvChunk::Done));
+    }
+
+    #[test]
+    fn in_transaction_tracks_stage_commit_and_error() {
+        let mut ws = vec![0; workspace_len(32)];
+        let mut s = Store::format(Disk::new(32), &mut ws).unwrap();
+        assert!(!s.in_transaction());
+        s.stage_put_kv(b"/v", b"data").unwrap();
+        assert!(s.in_transaction());
+        s.commit().unwrap();
+        assert!(!s.in_transaction());
+        s.stage_delete_kv(b"/v").unwrap();
+        assert_eq!(s.stage_delete_kv(b"/v"), Err(HalError::NotFound));
+        assert!(!s.in_transaction());
+        assert!(s.stat_kv(b"/v").unwrap().is_some());
     }
 
     #[test]
@@ -1549,5 +2337,114 @@ mod tests {
         let none: [(&[u8], &[u8]); 0] = [];
         assert_eq!(bundle_encode(&none, &mut image), Ok(BUNDLE_HEADER_LEN));
         assert_eq!(Bundle::parse(&image[..BUNDLE_HEADER_LEN]).map(|b| b.is_empty()), Ok(true), "an empty bundle is valid");
+    }
+
+    #[test]
+    fn git_pack_extent_header_roundtrip_and_crc() {
+        assert_eq!(&STORE_EXTENT_ID_GIT_PACK.to_be_bytes(), b"MKPGIT01");
+        assert_eq!(&STORE_EXTENT_ID_GIT_PACK_COMMERCIAL.to_be_bytes(), b"MKPGIT02");
+        assert_eq!(&(STORE_EXTENT_ID_GIT_DELTA_BASE >> 32).to_be_bytes()[4..], b"MKPG");
+        assert_eq!(git_delta_extent_id(0), Err(HalError::InvalidArg));
+        assert_eq!(git_delta_extent_id(1), Ok(STORE_EXTENT_ID_GIT_DELTA_BASE + 1));
+
+        let head_oid = [0x11u8; 20];
+        let tree_oid = [0x22u8; 20];
+        let pack_len = 13_337u64;
+        let idx_len = 2_048u64;
+        let (pack_off, idx_off, total_len) = git_pack_extent_layout(pack_len, idx_len).unwrap();
+        assert_eq!(pack_off, GIT_PACK_HEADER_LEN as u64);
+        assert_eq!(pack_off % GIT_PACK_ALIGN, 0);
+        assert_eq!(idx_off % GIT_IDX_ALIGN, 0);
+        assert_eq!(total_len, idx_off + idx_len);
+
+        let hdr = GitPackExtentHeader::new(
+            head_oid,
+            tree_oid,
+            GIT_EXTENT_FLAG_SPARSE_TREE | GIT_EXTENT_FLAG_CONTAINS_STD,
+            pack_len,
+            idx_len,
+            "refs/heads/main",
+        )
+        .unwrap();
+        let mut buf = vec![0u8; (total_len as usize).next_multiple_of(B)];
+        let crc = hdr.encode(&mut buf).unwrap();
+        assert_ne!(crc, 0);
+
+        // Round-trip through a real in-memory Store extent.
+        let mut disk = Disk::new(64);
+        let mut ws = vec![0u8; workspace_len(64)];
+        let mut store = Store::format(&mut disk, &mut ws).unwrap();
+        let ext = store.alloc_extent(STORE_EXTENT_ID_GIT_PACK, total_len, false, EXTENT_KIND_GIT_PACK).unwrap();
+        store.write_extent(&ext, 0, &buf).unwrap();
+        store.flush().unwrap();
+        drop(store);
+
+        let mut store = Store::mount(&mut disk, &mut ws).unwrap();
+        let found = store.find_extent(STORE_EXTENT_ID_GIT_PACK).unwrap().expect("git pack extent exists");
+        assert_eq!((found.kind, found.byte_len), (EXTENT_KIND_GIT_PACK, total_len));
+        let mut first_block = vec![0u8; B];
+        store.read_extent(&found, 0, &mut first_block).unwrap();
+        let decoded = GitPackExtentHeader::decode(&first_block, found.byte_len).unwrap();
+        assert_eq!(decoded.magic, GIT_EXTENT_MAGIC);
+        assert_eq!(decoded.version, GIT_EXTENT_VERSION);
+        assert_eq!(decoded.flags, GIT_EXTENT_FLAG_SPARSE_TREE | GIT_EXTENT_FLAG_CONTAINS_STD);
+        assert_eq!(decoded.head_commit_oid, head_oid);
+        assert_eq!(decoded.root_tree_oid, tree_oid);
+        assert_eq!((decoded.pack_offset, decoded.pack_len, decoded.idx_offset, decoded.idx_len), (pack_off, pack_len, idx_off, idx_len));
+        assert_eq!(decoded.branch_str(), Some("refs/heads/main"));
+        assert_eq!(decoded.header_crc32, crc);
+
+        // Corruption rejection across every critical field and CRC.
+        for flip_at in [0usize, 8, 16, 36, 56, 64, 72, 80, 88, 96, 150, 184, 188] {
+            let mut bad = first_block[..GIT_PACK_HEADER_LEN].to_vec();
+            bad[flip_at] ^= 0x01;
+            assert_eq!(GitPackExtentHeader::decode(&bad, total_len), Err(HalError::Corrupt), "bit flip at {flip_at} must fail");
+        }
+        // Truncated extent length must fail bounds check.
+        assert_eq!(GitPackExtentHeader::decode(&first_block, total_len - 1), Err(HalError::Corrupt));
+        assert_eq!(GitPackExtentHeader::decode(&first_block[..GIT_PACK_HEADER_LEN - 1], total_len), Err(HalError::Corrupt));
+        // Overlapping pack and idx ranges must fail validation even with valid CRC.
+        let mut overlap = decoded;
+        overlap.idx_offset = overlap.pack_offset;
+        assert_eq!(overlap.validate(total_len), Err(HalError::Corrupt));
+        // Overlong branch name rejected by constructor.
+        assert_eq!(
+            GitPackExtentHeader::new(head_oid, tree_oid, 0, pack_len, idx_len, "refs/heads/this-branch-name-exceeds-forty-bytes-easily"),
+            Err(HalError::InvalidArg)
+        );
+
+        // OverlayPackEntry & overlay manifest round-trip and tamper rejection.
+        let entries = [
+            OverlayPackEntry {
+                extent_id: git_delta_extent_id(1).unwrap(),
+                pack_sha1: [0xAA; 20],
+                _pad0: [0; 4],
+                pack_len: 512,
+                idx_offset: 704,
+                idx_len: 1200,
+                obj_count: 3,
+                flags: GIT_EXTENT_FLAG_THIN_OVERLAY,
+            },
+            OverlayPackEntry {
+                extent_id: git_delta_extent_id(2).unwrap(),
+                pack_sha1: [0xBB; 20],
+                _pad0: [0; 4],
+                pack_len: 1024,
+                idx_offset: 1216,
+                idx_len: 1400,
+                obj_count: 7,
+                flags: GIT_EXTENT_FLAG_THIN_OVERLAY,
+            },
+        ];
+        let mut manifest = vec![0u8; overlay_manifest_len(entries.len())];
+        assert_eq!(encode_overlay_manifest(&entries, &mut manifest), Ok(manifest.len()));
+        assert_eq!(decode_overlay_manifest_count(&manifest), Ok(2));
+        assert_eq!(decode_overlay_manifest_entry(&manifest, 0), Ok(entries[0]));
+        assert_eq!(decode_overlay_manifest_entry(&manifest, 1), Ok(entries[1]));
+        assert_eq!(decode_overlay_manifest_entry(&manifest, 2), Err(HalError::InvalidArg));
+
+        let mut bad_manifest = manifest.clone();
+        bad_manifest[OVERLAY_MANIFEST_HEADER_LEN + 10] ^= 0x80;
+        assert_eq!(decode_overlay_manifest_count(&bad_manifest), Err(HalError::Corrupt));
     }
 }

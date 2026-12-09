@@ -14,6 +14,14 @@ path = "src/lib.rs"
 
 [dependencies]
 makepad-mp4-index = { path = "../../libs/mp4_index", version = "0.1.0" }
+makepad-os-video-codec = { path = "../../os/makepad_os/video_codec", optional = true }
+
+[features]
+default = []
+makepados-sw-codec = ["dep:makepad-os-video-codec"]
+
+[target.'cfg(makepad_os)'.dependencies]
+makepad-os-video-codec = { path = "../../os/makepad_os/video_codec" }
 
 [dev-dependencies]
 # tests/fuzz.rs: the video parameter-set fuzz targets. Path only, so publishing drops it.

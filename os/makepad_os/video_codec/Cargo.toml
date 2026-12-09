@@ -1,0 +1,9 @@
+[package]
+name = "makepad-os-video-codec"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Pure-Rust #![forbid(unsafe_code)] H.264/VP9/AV1 software video codecs and HW accel seams for MakepadOS"
+
+[dependencies]
+# Zero external dependencies. Pure Rust std + #![forbid(unsafe_code)].

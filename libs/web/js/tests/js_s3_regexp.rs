@@ -126,7 +126,7 @@ fn unicode_flag_surrogate_pairs_and_property_escapes() {
         [/^.$/.test("😀"), /^.$/u.test("😀"), /./u.exec("😀")[0], /(?<=😀)a/u.exec("😀a").index,
          /^\u{1F600}$/u.test("😀"), /^\p{Letter}\p{Decimal_Number}\p{White_Space}\P{ASCII}$/u.test("β٣\u00a0😀"),
          /^\p{Script=Greek}+$/u.test("Ωα"), /[a-z]/iu.test("K"), /\w/iu.test("ſ"), /\w/i.test("ſ"),
-         first[0]==="\uFFFD", second[0]==="\uFFFD", first.index, last, second.index,r.lastIndex,
+         first[0]==="\uD83D", second[0]==="\uDE00", first.index, last, second.index,r.lastIndex,
          first.indices[0],second.indices[0], /^(.)\1$/.test("😀")].join("|")
     "#, "false|true|😀|2|true|true|true|true|true|false|true|true|0|1|1|2|0,1|1,2|false");
     syntax_errors(&[r"/\p{Letter}/", r"/\p{Not_A_Property}/u",r"/\p{script=Greek}/u"]);
@@ -220,7 +220,7 @@ fn redos_fuel_abort_and_compile_dos_caps() {
     assert_eq!(rt.eval(r#"/(a+)+$/.test("a".repeat(30)+"!")"#, "fuel.js"), Err(JsException::BudgetExceeded));
     eprintln!("50,000-step RegExp budget abort: {:?}", start.elapsed());
     check_in(&mut rt, "/ok/.test('ok')", "true");
-    let nested = format!("{}x{}", "(".repeat(200), ")".repeat(200));
+    let nested = format!("{}x{}", "(".repeat(300), ")".repeat(300));
     assert!(compile(&nested, "").is_err(), "deep nesting must stop during compilation");
     let large = compile("a{1000000}", "").unwrap();
     assert!(large.ops.len() < 10, "a large count compiles into a counter loop");

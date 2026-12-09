@@ -159,7 +159,8 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
             PropFlags(PropFlags::ENUMERABLE),
         );
     }
-    crate::js_host::field(vm, vm.global, "NodeFilter", JsValue::from_obj(obj));
+    let nf_key = vm.atoms.intern("NodeFilter");
+    vm.define_value(vm.global, nf_key, JsValue::from_obj(obj), PropFlags::HIDDEN);
 }
 fn new(cx: &mut JsContext, t: JsValue, a: &[JsValue], iterator: bool) -> JsResult<JsValue> {
     let root = with_host(cx, |vm, h| {
@@ -269,6 +270,14 @@ fn accept(cx: &mut JsContext, id: u64, n: NodeId) -> JsResult<u16> {
         } else {
             (cx.get_named(filter, "acceptNode")?, filter)
         };
+        let inactive = with_host(cx, |vm, h| {
+            let realm = f.as_obj().and_then(|o| crate::frames_nav::callback_realm(vm, h, o))
+                .or_else(|| filter.as_obj().and_then(|o| crate::frames_nav::callback_realm(vm, h, o)));
+            Ok(realm.is_some_and(|(doc, _)| !h.is_active_doc(doc)))
+        })?;
+        if inactive {
+            return Err(cx.vm.type_error("NodeFilter callback realm is not active"));
+        }
         let value = cx.call(f, receiver, &[node])?;
         Ok(cx.to_uint32(value)? as u16)
     })();

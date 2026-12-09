@@ -18,14 +18,48 @@ use crate::virtio::{VirtioInputEvent, EV_KEY, EV_REL, EV_SYN};
 
 pub const DESC_DEVICE: u8 = 1;
 pub const DESC_CONFIG: u8 = 2;
+pub const DESC_STRING: u8 = 0x03;
 pub const DESC_INTERFACE: u8 = 4;
 pub const DESC_ENDPOINT: u8 = 5;
+pub const DESC_IAD: u8 = 0x0B;
+pub const DESC_HID: u8 = 0x21;
+pub const DESC_HID_REPORT: u8 = 0x22;
+pub const DESC_CS_INTERFACE: u8 = 0x24;
+pub const DESC_CS_ENDPOINT: u8 = 0x25;
 /// The hub descriptor of a USB 2 hub, and of a USB 3 hub.
 pub const DESC_HUB: u8 = 0x29;
 pub const DESC_SS_HUB: u8 = 0x2A;
+pub const DESC_SS_EP_COMPANION: u8 = 0x30;
 
+// Standard USB class codes
+pub const CLASS_AUDIO: u8 = 0x01;
+pub const CLASS_CDC: u8 = 0x02;
 pub const CLASS_HID: u8 = 3;
+pub const CLASS_MSC: u8 = 0x08;
 pub const CLASS_HUB: u8 = 9;
+pub const CLASS_CDC_DATA: u8 = 0x0A;
+pub const CLASS_VIDEO: u8 = 0x0E;
+pub const CLASS_WIRELESS: u8 = 0xE0;
+pub const CLASS_MISC: u8 = 0xEF;
+
+pub const SUBCLASS_RF: u8 = 0x01;
+pub const PROTO_BT: u8 = 0x01;
+
+// Subclasses / protocols
+pub const AUDIO_SUBCLASS_CONTROL: u8 = 0x01;
+pub const AUDIO_SUBCLASS_STREAMING: u8 = 0x02;
+pub const AUDIO_SUBCLASS_MIDI: u8 = 0x03;
+pub const AUDIO_PROTO_UAC1: u8 = 0x00;
+pub const AUDIO_PROTO_UAC2: u8 = 0x20;
+pub const CDC_SUBCLASS_ACM: u8 = 0x02;
+pub const CDC_SUBCLASS_ECM: u8 = 0x06;
+pub const CDC_SUBCLASS_NCM: u8 = 0x0D;
+pub const MSC_SUBCLASS_SCSI: u8 = 0x06;
+pub const MSC_PROTO_BOT: u8 = 0x50;
+pub const VIDEO_SUBCLASS_CONTROL: u8 = 0x01;
+pub const VIDEO_SUBCLASS_STREAMING: u8 = 0x02;
+pub const VIDEO_SUBCLASS_COLLECTION: u8 = 0x03;
+
 pub const HID_SUBCLASS_BOOT: u8 = 1;
 pub const HID_PROTOCOL_KEYBOARD: u8 = 1;
 pub const HID_PROTOCOL_MOUSE: u8 = 2;
@@ -126,6 +160,38 @@ impl SetupPacket {
     pub const fn hub_set_depth(depth: u8) -> Self {
         Self::new(0x20, 12, depth as u16, 0, 0)
     }
+
+    pub const fn set_interface(interface: u8, alt: u8) -> Self {
+        Self::new(0x01, 11, alt as u16, interface as u16, 0)
+    }
+
+    pub const fn get_string_descriptor(index: u8, lang_id: u16, length: u16) -> Self {
+        Self::new(0x80, 6, (DESC_STRING as u16) << 8 | index as u16, lang_id, length)
+    }
+
+    pub const fn hid_get_report_descriptor(interface: u8, length: u16) -> Self {
+        Self::new(0x81, 6, (DESC_HID_REPORT as u16) << 8, interface as u16, length)
+    }
+
+    pub const fn hid_set_report(interface: u8, report_type: u8, report_id: u8, length: u16) -> Self {
+        Self::new(0x21, 0x09, (report_type as u16) << 8 | report_id as u16, interface as u16, length)
+    }
+
+    pub const fn class_interface_out(req: u8, value: u16, index: u16, length: u16) -> Self {
+        Self::new(0x21, req, value, index, length)
+    }
+
+    pub const fn class_interface_in(req: u8, value: u16, index: u16, length: u16) -> Self {
+        Self::new(0xA1, req, value, index, length)
+    }
+
+    pub const fn class_endpoint_out(req: u8, value: u16, ep: u16, length: u16) -> Self {
+        Self::new(0x22, req, value, ep, length)
+    }
+
+    pub const fn class_endpoint_in(req: u8, value: u16, ep: u16, length: u16) -> Self {
+        Self::new(0xA2, req, value, ep, length)
+    }
 }
 
 // --- speeds --------------------------------------------------------------------------------------
@@ -181,6 +247,32 @@ pub struct DeviceDesc {
     pub configs: u8,
 }
 
+/// Transfer type bits `EndpointDesc::attributes & 0x03`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferType {
+    Control = 0,
+    Isochronous = 1,
+    Bulk = 2,
+    Interrupt = 3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SsEpCompanionDesc {
+    pub max_burst: u8,
+    pub attributes: u8,
+    pub bytes_per_interval: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IadDesc {
+    pub first_interface: u8,
+    pub interface_count: u8,
+    pub function_class: u8,
+    pub function_subclass: u8,
+    pub function_protocol: u8,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EndpointDesc {
     pub address: u8,
@@ -190,8 +282,73 @@ pub struct EndpointDesc {
 }
 
 impl EndpointDesc {
+    pub const fn transfer_type(&self) -> TransferType {
+        match self.attributes & 0x03 {
+            0 => TransferType::Control,
+            1 => TransferType::Isochronous,
+            2 => TransferType::Bulk,
+            _ => TransferType::Interrupt,
+        }
+    }
+
+    pub const fn is_in(&self) -> bool {
+        self.address & 0x80 != 0
+    }
+
+    pub const fn is_out(&self) -> bool {
+        self.address & 0x80 == 0
+    }
+
+    pub const fn ep_num(&self) -> u8 {
+        self.address & 0x0F
+    }
+
+    /// xHCI Device Context Index (2..=31 for non-EP0).
+    pub const fn dci(&self) -> u8 {
+        (self.address & 0x0F) * 2 + (self.address >> 7)
+    }
+
+    pub const fn max_packet_size(&self) -> u16 {
+        self.max_packet & 0x07FF
+    }
+
+    /// Additional transactions per microframe (USB 2.0 HS Isoch/Int: 0, 1, or 2).
+    pub const fn hs_additional_tx(&self) -> u8 {
+        ((self.max_packet >> 11) & 0x03) as u8
+    }
+
     pub const fn is_interrupt_in(&self) -> bool {
         self.address & 0x80 != 0 && self.attributes & 3 == 3
+    }
+
+    pub const fn is_interrupt_out(&self) -> bool {
+        self.address & 0x80 == 0 && self.attributes & 3 == 3
+    }
+
+    pub const fn is_bulk_in(&self) -> bool {
+        self.address & 0x80 != 0 && self.attributes & 3 == 2
+    }
+
+    pub const fn is_bulk_out(&self) -> bool {
+        self.address & 0x80 == 0 && self.attributes & 3 == 2
+    }
+
+    pub const fn is_isoch_in(&self) -> bool {
+        self.address & 0x80 != 0 && self.attributes & 3 == 1
+    }
+
+    pub const fn is_isoch_out(&self) -> bool {
+        self.address & 0x80 == 0 && self.attributes & 3 == 1
+    }
+
+    /// Isoch synchronization type (`(attributes >> 2) & 0x03`): 0=None, 1=Async, 2=Adaptive, 3=Sync.
+    pub const fn isoch_sync_type(&self) -> u8 {
+        (self.attributes >> 2) & 0x03
+    }
+
+    /// Isoch usage type (`(attributes >> 4) & 0x03`): 0=Data, 1=Feedback, 2=ImplicitFeedback.
+    pub const fn isoch_usage_type(&self) -> u8 {
+        (self.attributes >> 4) & 0x03
     }
 }
 
@@ -221,6 +378,53 @@ pub fn parse_device(b: &[u8]) -> Option<DeviceDesc> {
         return None;
     }
     Some(DeviceDesc { usb_bcd: le16(b, 2), class: b[4], max_packet0: b[7], vendor: le16(b, 8), product: le16(b, 10), configs: b[17] })
+}
+
+/// Parses a 6-byte SuperSpeed Endpoint Companion descriptor (`0x30`).
+pub fn parse_ss_ep_companion(b: &[u8]) -> Option<SsEpCompanionDesc> {
+    if b.len() < 6 || b[0] < 6 || usize::from(b[0]) > b.len() || b[1] != DESC_SS_EP_COMPANION {
+        return None;
+    }
+    Some(SsEpCompanionDesc {
+        max_burst: b[2],
+        attributes: b[3],
+        bytes_per_interval: le16(b, 4),
+    })
+}
+
+/// Parses an 8-byte Interface Association Descriptor (`0x0B`).
+pub fn parse_iad(b: &[u8]) -> Option<IadDesc> {
+    if b.len() < 8 || b[0] < 8 || usize::from(b[0]) > b.len() || b[1] != DESC_IAD {
+        return None;
+    }
+    Some(IadDesc {
+        first_interface: b[2],
+        interface_count: b[3],
+        function_class: b[4],
+        function_subclass: b[5],
+        function_protocol: b[6],
+    })
+}
+
+/// Decodes a USB UTF-16LE string descriptor (type `0x03`) into ASCII (`out`), replacing
+/// non-ASCII code units with `b'?'`. Returns bytes written or `None` if malformed.
+pub fn decode_string_desc_ascii(b: &[u8], out: &mut [u8]) -> Option<usize> {
+    if b.len() < 2 || b[1] != DESC_STRING {
+        return None;
+    }
+    let len = usize::from(b[0]);
+    if len < 2 || len > b.len() || (len & 1) != 0 {
+        return None;
+    }
+    let mut written = 0usize;
+    let mut at = 2usize;
+    while at + 2 <= len && written < out.len() {
+        let cu = le16(b, at);
+        out[written] = if cu <= 0x7F { cu as u8 } else { b'?' };
+        written += 1;
+        at += 2;
+    }
+    Some(written)
 }
 
 /// Endpoint 0's packet size from the first 8 bytes of the device descriptor. `None` for a value
@@ -800,5 +1004,82 @@ mod tests {
         assert_eq!(SetupPacket::from_u64(get.to_u64()), get);
         assert!(get.device_to_host() && !SetupPacket::set_configuration(1).device_to_host());
         assert_eq!(core::mem::size_of::<SetupPacket>(), 8);
+    }
+
+    #[test]
+    fn usb_extended_descriptors_and_utf16_string_bounds() {
+        // IAD parsing & rejection of malformed/truncated descriptors.
+        let iad_raw = [8, DESC_IAD, 0, 2, CLASS_VIDEO, VIDEO_SUBCLASS_COLLECTION, 0x00, 0];
+        assert_eq!(
+            parse_iad(&iad_raw),
+            Some(IadDesc {
+                first_interface: 0,
+                interface_count: 2,
+                function_class: CLASS_VIDEO,
+                function_subclass: VIDEO_SUBCLASS_COLLECTION,
+                function_protocol: 0,
+            })
+        );
+        assert_eq!(parse_iad(&iad_raw[..7]), None, "truncated IAD rejected");
+        assert_eq!(parse_iad(&[0, DESC_IAD, 0, 2, 0x0E, 3, 0, 0]), None, "zero-length IAD rejected");
+        assert_eq!(parse_iad(&[10, DESC_IAD, 0, 2, 0x0E, 3, 0, 0]), None, "bLength > buf.len() rejected");
+        assert_eq!(parse_iad(&[8, DESC_INTERFACE, 0, 2, 0x0E, 3, 0, 0]), None, "wrong descriptor type rejected");
+
+        // SuperSpeed Endpoint Companion parsing & rejection.
+        let ss_raw = [6, DESC_SS_EP_COMPANION, 15, 0x02, 0x00, 0x30];
+        assert_eq!(
+            parse_ss_ep_companion(&ss_raw),
+            Some(SsEpCompanionDesc { max_burst: 15, attributes: 0x02, bytes_per_interval: 0x3000 })
+        );
+        assert_eq!(parse_ss_ep_companion(&ss_raw[..5]), None, "truncated SS companion rejected");
+        assert_eq!(parse_ss_ep_companion(&[0, DESC_SS_EP_COMPANION, 0, 0, 0, 0]), None, "zero-length SS companion rejected");
+        assert_eq!(parse_ss_ep_companion(&[8, DESC_SS_EP_COMPANION, 0, 0, 0, 0]), None, "bLength > buf.len() rejected");
+        assert_eq!(parse_ss_ep_companion(&[6, DESC_ENDPOINT, 0, 0, 0, 0]), None, "wrong type rejected");
+
+        // EndpointDesc helpers (transfer type, direction, DCI, HS additional tx, isoch sync/usage).
+        let isoch_in = EndpointDesc { address: 0x83, attributes: 0x15, max_packet: (2 << 11) | 1024, interval: 1 };
+        assert_eq!(isoch_in.transfer_type(), TransferType::Isochronous);
+        assert!(isoch_in.is_in() && !isoch_in.is_out() && isoch_in.is_isoch_in() && !isoch_in.is_isoch_out());
+        assert_eq!((isoch_in.ep_num(), isoch_in.dci(), isoch_in.max_packet_size(), isoch_in.hs_additional_tx()), (3, 7, 1024, 2));
+        assert_eq!((isoch_in.isoch_sync_type(), isoch_in.isoch_usage_type()), (1, 1), "async feedback isoch");
+
+        let bulk_out = EndpointDesc { address: 0x02, attributes: 0x02, max_packet: 512, interval: 0 };
+        assert_eq!(bulk_out.transfer_type(), TransferType::Bulk);
+        assert!(bulk_out.is_out() && bulk_out.is_bulk_out() && !bulk_out.is_bulk_in());
+        assert_eq!((bulk_out.ep_num(), bulk_out.dci(), bulk_out.max_packet_size()), (2, 4, 512));
+
+        let int_out = EndpointDesc { address: 0x04, attributes: 0x03, max_packet: 64, interval: 4 };
+        assert_eq!(int_out.transfer_type(), TransferType::Interrupt);
+        assert!(int_out.is_interrupt_out() && !int_out.is_interrupt_in());
+        assert_eq!(int_out.dci(), 8);
+
+        // UTF-16LE string descriptor decoding: valid ASCII, non-ASCII replacement, output clamping.
+        let str_desc = [14, DESC_STRING, b'M', 0, b'k', 0, b'p', 0, 0xE9, 0x00, 0x3D, 0xD8, b'!', 0];
+        let mut out = [0u8; 16];
+        assert_eq!(decode_string_desc_ascii(&str_desc, &mut out), Some(6));
+        assert_eq!(&out[..6], b"Mkp??!", "non-ASCII code units replaced with '?'");
+        let mut small = [0u8; 3];
+        assert_eq!(decode_string_desc_ascii(&str_desc, &mut small), Some(3));
+        assert_eq!(&small, b"Mkp", "clamped cleanly to destination length");
+        assert_eq!(decode_string_desc_ascii(&[2, DESC_STRING], &mut out), Some(0), "empty string descriptor");
+
+        // Malformed / hostile string descriptors return None without panic.
+        assert_eq!(decode_string_desc_ascii(&[], &mut out), None, "empty slice");
+        assert_eq!(decode_string_desc_ascii(&[2], &mut out), None, "1-byte slice");
+        assert_eq!(decode_string_desc_ascii(&[0, DESC_STRING, 0, 0], &mut out), None, "zero bLength");
+        assert_eq!(decode_string_desc_ascii(&[1, DESC_STRING], &mut out), None, "bLength=1");
+        assert_eq!(decode_string_desc_ascii(&[5, DESC_STRING, b'A', 0, b'B'], &mut out), None, "odd bLength");
+        assert_eq!(decode_string_desc_ascii(&[10, DESC_STRING, b'A', 0, b'B', 0], &mut out), None, "truncated (bLength > slice.len)");
+        assert_eq!(decode_string_desc_ascii(&[4, DESC_DEVICE, b'A', 0], &mut out), None, "wrong descriptor type");
+
+        // New SetupPacket builders wire verification.
+        assert_eq!(SetupPacket::set_interface(2, 3), SetupPacket::new(0x01, 11, 3, 2, 0));
+        assert_eq!(SetupPacket::get_string_descriptor(4, 0x0409, 64), SetupPacket::new(0x80, 6, 0x0304, 0x0409, 64));
+        assert_eq!(SetupPacket::hid_get_report_descriptor(1, 128), SetupPacket::new(0x81, 6, 0x2200, 1, 128));
+        assert_eq!(SetupPacket::hid_set_report(0, 2, 1, 1), SetupPacket::new(0x21, 0x09, 0x0201, 0, 1));
+        assert_eq!(SetupPacket::class_interface_out(0x01, 0x0100, 1, 34), SetupPacket::new(0x21, 0x01, 0x0100, 1, 34));
+        assert_eq!(SetupPacket::class_interface_in(0x81, 0x0100, 1, 34), SetupPacket::new(0xA1, 0x81, 0x0100, 1, 34));
+        assert_eq!(SetupPacket::class_endpoint_out(0x01, 0x0100, 0x81, 3), SetupPacket::new(0x22, 0x01, 0x0100, 0x81, 3));
+        assert_eq!(SetupPacket::class_endpoint_in(0x81, 0x0100, 0x81, 3), SetupPacket::new(0xA2, 0x81, 0x0100, 0x81, 3));
     }
 }

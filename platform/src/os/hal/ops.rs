@@ -15,6 +15,66 @@ use crate::{
 use super::{DialogKind, PendingDialog};
 use makepad_hal::{buffers::Wire, cursor, menu_kind as menu, mobile_ui, pointer_lock as pointer, selection_handles, window_kind, window_state, Id, MenuItem};
 
+/// The largest side of the application icon sent to the HAL: the Dock draws it at most 128
+/// points, 256 pixels on a 2x screen. A 1024 px icon would cost 4 MB here and, drawn at its
+/// size, a 16 MB backing store per copy in AppKit.
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
+const APP_ICON_MAX: u32 = 256;
+
+/// The application icon as sent to the HAL (`width`, `height`, RGBA8 rows): the smallest of
+/// `buffers` at least [`APP_ICON_MAX`] wide (else the largest), box-filtered down to fit in
+/// `APP_ICON_MAX` square with its aspect kept. Each source pixel counts by the area of it an
+/// output pixel covers, so a fractional ratio (257 to 256) keeps 1 px edges. Pixels are straight
+/// alpha (as PNGs decode), so colour is averaged weighted by alpha too: a transparent pixel's
+/// colour does not darken the edge. A buffer whose data is short of its size is never read.
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
+fn app_icon_buffer(buffers: &[crate::window::WindowIconBuffer]) -> Option<(u32, u32, std::borrow::Cow<'_, [u8]>)> {
+    let valid = buffers.iter().filter_map(|b| {
+        let len = (b.width as usize).checked_mul(b.height as usize)?.checked_mul(4)?;
+        Some((b, b.data.get(..len).filter(|rgba| !rgba.is_empty())?))
+    });
+    let (buf, rgba) = valid.clone().filter(|(b, _)| b.width >= APP_ICON_MAX).min_by_key(|(b, _)| b.width)
+        .or_else(|| valid.max_by_key(|(b, _)| b.width))?;
+    if buf.width <= APP_ICON_MAX && buf.height <= APP_ICON_MAX {
+        return Some((buf.width, buf.height, std::borrow::Cow::Borrowed(rgba)));
+    }
+    let (sw, sh) = (buf.width as usize, buf.height as usize);
+    let long = sw.max(sh);
+    let max = APP_ICON_MAX as usize;
+    // every product below (a side times an output side) is at most this
+    long.checked_mul(max)?;
+    let fit = |side: usize| ((side * max + long / 2) / long).clamp(1, max);
+    let (dw, dh) = (fit(sw), fit(sh));
+    // In units of 1/dw source column (1/sw output column) and 1/dh source row (1/sh output row),
+    // source column sx spans [sx * dw, (sx + 1) * dw) and output column dx [dx * sw, (dx + 1) * sw):
+    // the overlaps of an output pixel's source pixels add up to its area, sw * sh.
+    let area = (sw * sh) as u128;
+    let mut out = Vec::with_capacity(dw * dh * 4);
+    for dy in 0..dh {
+        let (y_from, y_to) = (dy * sh, (dy + 1) * sh);
+        for dx in 0..dw {
+            let (x_from, x_to) = (dx * sw, (dx + 1) * sw);
+            let (mut rgb, mut alpha) = ([0u128; 3], 0u128);
+            for sy in y_from / dh..y_to.div_ceil(dh) {
+                let wy = ((sy + 1) * dh).min(y_to) - (sy * dh).max(y_from);
+                let row = &rgba[sy * sw * 4..][..sw * 4];
+                for sx in x_from / dw..x_to.div_ceil(dw) {
+                    let wx = ((sx + 1) * dw).min(x_to) - (sx * dw).max(x_from);
+                    let p = &row[sx * 4..][..4];
+                    let a = (p[3] as usize * wx * wy) as u128;
+                    for c in 0..3 {
+                        rgb[c] += p[c] as u128 * a;
+                    }
+                    alpha += a;
+                }
+            }
+            let colour = |c: usize| if alpha == 0 { 0 } else { ((rgb[c] + alpha / 2) / alpha) as u8 };
+            out.extend_from_slice(&[colour(0), colour(1), colour(2), ((alpha + area / 2) / area) as u8]);
+        }
+    }
+    Some((dw as u32, dh as u32, std::borrow::Cow::Owned(out)))
+}
+
 /// `ImeShow::config`: the field's flags and its soft keyboard (each enum as its variant's index).
 fn ime_config(c: &crate::ime::TextInputConfig) -> u32 {
     use makepad_hal::input::ime_config as k;
@@ -202,8 +262,14 @@ impl Cx {
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if !self.hal.icon_sent {
             self.hal.icon_sent = true;
-            if let Some(buf) = crate::app_icon::window_icon().buffers.first() {
-                self.hal.frames.w.app_icon(buf.width as u32, buf.height as u32, &buf.data);
+            let icon = crate::app_icon::window_icon();
+            // Windows takes the smallest of its sizes, as the title bar shows it
+            #[cfg(target_os = "windows")]
+            let buf = icon.buffers.first().map(|b| (b.width, b.height, std::borrow::Cow::Borrowed(&b.data[..])));
+            #[cfg(not(target_os = "windows"))]
+            let buf = app_icon_buffer(&icon.buffers);
+            if let Some((w, h, rgba)) = buf {
+                self.hal.frames.w.app_icon(w, h, &rgba);
             }
         }
     }
@@ -917,6 +983,72 @@ fn cursor_index(c: MouseCursor) -> u32 {
 mod tests {
     use crate::{cx::Cx, event::Event, makepad_math::dvec2, restart::RestartState, window::WindowHandle};
     use makepad_hal::{window_state, HalCmd};
+
+    fn icon(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) -> crate::window::WindowIconBuffer {
+        let mut data = Vec::with_capacity(width as usize * height as usize * 4);
+        for y in 0..height {
+            for x in 0..width {
+                data.extend_from_slice(&pixel(x, y));
+            }
+        }
+        crate::window::WindowIconBuffer { width, height, scale: 1, data }
+    }
+
+    /// The Dock icon: the smallest buffer at least 256 wide (else the largest) goes as it is
+    /// when it fits in 256 square, and is box-filtered down to fit, its aspect kept, when not.
+    #[test]
+    fn the_app_icon_is_at_most_256_and_box_filtered() {
+        use super::app_icon_buffer;
+        let flat = |w, h| icon(w, h, |x, y| [x as u8, y as u8, 7, 255]);
+        let size = |buffers: &[_]| app_icon_buffer(buffers).map(|(w, h, rgba)| {
+            assert_eq!(rgba.len(), w as usize * h as usize * 4, "{w}x{h}: RGBA8 rows");
+            (w, h)
+        });
+        assert_eq!(size(&[flat(32, 32), flat(64, 64), flat(256, 256), flat(1024, 1024)]), Some((256, 256)), "the smallest at least 256 wide");
+        assert_eq!(size(&[flat(1024, 1024), flat(512, 512)]), Some((256, 256)), "512 is picked and halved");
+        assert_eq!(size(&[flat(32, 32), flat(128, 128)]), Some((128, 128)), "small icons: the largest, as it is");
+        assert_eq!(size(&[flat(64, 64)]), Some((64, 64)), "a small icon goes as it is");
+        assert_eq!(size(&[flat(1024, 512)]), Some((256, 128)), "wide: aspect kept");
+        assert_eq!(size(&[flat(300, 1000)]), Some((77, 256)), "tall, uneven ratio: aspect kept");
+        assert_eq!(size(&[flat(256, 2048)]), Some((32, 256)), "wide enough, but too tall");
+        assert_eq!(size(&[]), None, "no icon");
+        assert_eq!(size(&[crate::window::WindowIconBuffer { width: 512, height: 512, scale: 1, data: vec![0; 16] }]), None, "short data is never read");
+        assert_eq!(size(&[crate::window::WindowIconBuffer { width: u32::MAX, height: u32::MAX, scale: 1, data: vec![0; 16] }]), None, "a size whose byte count overflows is never read");
+
+        let small = flat(64, 64);
+        let (_, _, rgba) = app_icon_buffer(std::slice::from_ref(&small)).unwrap();
+        assert!(matches!(rgba, std::borrow::Cow::Borrowed(_)) && rgba[..] == small.data[..], "a fitting icon is not copied or changed");
+
+        // 1024 -> 256 averages each 4x4 block: uniform blocks keep their colour exactly
+        let blocks = icon(1024, 1024, |x, y| [(x / 4) as u8, (y / 4) as u8, ((x / 4 + y / 4) % 256) as u8, 255]);
+        let (w, h, rgba) = app_icon_buffer(std::slice::from_ref(&blocks)).unwrap();
+        assert_eq!((w, h), (256, 256));
+        for (dy, dx) in [(0, 0), (1, 2), (100, 37), (255, 255)] {
+            let i = (dy * 256 + dx) * 4;
+            assert_eq!(rgba[i..i + 4], [dx as u8, dy as u8, ((dx + dy) % 256) as u8, 255], "block ({dx}, {dy})");
+        }
+        // half white, half black opaque: grey; half opaque red, half transparent black: red at half alpha
+        let mixed = icon(512, 512, |x, y| match (y < 256, x % 2 == 0) {
+            (true, true) => [255, 255, 255, 255],
+            (true, false) => [0, 0, 0, 255],
+            (false, true) => [255, 0, 0, 255],
+            (false, false) => [0, 0, 0, 0],
+        });
+        let (_, _, rgba) = app_icon_buffer(std::slice::from_ref(&mixed)).unwrap();
+        assert_eq!(rgba[..4], [128, 128, 128, 255], "opaque pixels average plainly");
+        let i = (200 * 256 + 10) * 4;
+        assert_eq!(rgba[i..i + 4], [255, 0, 0, 128], "a transparent pixel's colour does not darken the edge");
+        // 257 -> 256: an output pixel covers 256/257 of one source pixel and 1/257 of the next,
+        // so a 1 px opaque red border beside black stays red (equal weights would give 128)
+        let border = icon(257, 257, |x, y| if x == 0 || y == 0 || x == 256 || y == 256 { [255, 0, 0, 255] } else { [0, 0, 0, 255] });
+        let (w, h, rgba) = app_icon_buffer(std::slice::from_ref(&border)).unwrap();
+        assert_eq!((w, h), (256, 256));
+        let px = |x: usize, y: usize| <[u8; 4]>::try_from(&rgba[(y * 256 + x) * 4..][..4]).unwrap();
+        assert_eq!(px(0, 100), [254, 0, 0, 255], "left border: 256/257 red");
+        assert_eq!(px(255, 100), [254, 0, 0, 255], "right border: 256/257 red");
+        assert_eq!(px(0, 0), [255, 0, 0, 255], "corner: all but 1/257 squared red");
+        assert_eq!(px(100, 100), [0, 0, 0, 255], "inside: black");
+    }
 
     #[test]
     fn notice_kind_reaches_the_hal() {

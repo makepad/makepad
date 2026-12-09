@@ -787,7 +787,7 @@ fn unroll_conditional_loops(f: &mut Func, original: usize, body_limit: usize, x6
 pub(crate) const U64_TY: IntTy = IntTy { bits: 64, signed: false };
 
 fn vectorize_on(options: &relax_session::Options) -> bool {
-    !options.no_vectorize
+    !options.no_vectorize && options.target != "x86_64-unknown-none"
 }
 
 /// A loop head's source position (makepad inspect remarks): its first instruction's, else its
@@ -1639,6 +1639,29 @@ pub fn merge_stores(options: &relax_session::Options, f: &mut Func) -> bool {
     changed
 }
 
+/// Post-unroll counterpart to `merge_stores`: combines contiguous narrow loads
+/// (`1/2/4` bytes) assembled via shifts/ORs into single `2/4/8`-byte wide loads.
+/// Gated by `!options.no_store_merge && !relax_backend::stats::opt_off(options, "-loadmerge")`.
+pub fn merge_loads(options: &relax_session::Options, f: &mut Func) -> bool {
+    if options.no_store_merge || relax_backend::stats::opt_off(options, "-loadmerge") {
+        return false;
+    }
+    let mut nd = vec![0u32; f.vregs.len()];
+    for p in &f.params {
+        nd[p.0 as usize] += 1;
+    }
+    for b in &f.blocks {
+        for i in &b.insts {
+            for_defs(i, |d| nd[d.0 as usize] += 1);
+        }
+    }
+    if relax_backend::passes::combine_loads(f, &nd) {
+        relax_backend::passes::dce(f);
+        return true;
+    }
+    false
+}
+
 fn full_unroll_on(options: &relax_session::Options) -> bool {
     !options.no_full_unroll
 }
@@ -1914,25 +1937,10 @@ pub fn unroll_const_loops(options: &relax_session::Options, f: &mut Func) -> boo
             continue;
         }
         let doms = sb != l || step_in_latches;
-        let idom = if doms { relax_backend::dom::idoms(f) } else { Vec::new() };
-        let dominated = |b: u32| -> bool {
-            if !doms {
-                return false;
-            }
-            let mut x = b;
-            for _ in 0..100_000 {
-                if x == sb {
-                    return true;
-                }
-                let p = idom[x as usize];
-                if p == u32::MAX || p == x {
-                    return false;
-                }
-                x = p;
-            }
-            false
-        };
-        if doms && (sb == h || !latches.iter().all(|&x| dominated(x))) {
+        let dom = relax_backend::passes::DomTree::build(f);
+        let dom_by = |a: u32, b: u32| dom.pre[a as usize] <= dom.pre[b as usize]
+            && dom.post[b as usize] <= dom.post[a as usize];
+        if doms && (sb == h || !latches.iter().all(|&x| dom_by(sb, x))) {
             if tr {
                 eprintln!("  step in b{} does not dominate the latches {:?}", sb, latches);
             }
@@ -1944,54 +1952,70 @@ pub fn unroll_const_loops(options: &relax_session::Options, f: &mut Func) -> boo
         // where the counter starts: a constant, or (an iterator's cursor) an address plus a
         // constant -- a slot's, a parameter's or one made in front of the loop -- with its end
         // the same address plus a constant (`[T; N].iter()`: the trip count is N)
-        let mut start: Option<(Base, i64)> = None;
-        let mut starts = 0;
+        // Find all outside definitions and uses once. A secondary IV must meet the
+        // same unique-init and live-out requirements as the deciding counter.
+        let mut initial = FxHashMap::default();
+        let mut used_outside = vec![false; f.vregs.len()];
+        let mut term_reads = Vec::new();
         for (bi, b) in f.blocks.iter().enumerate() {
-            if m.get(bi).copied().unwrap_or(false) {
-                continue;
-            }
+            if m.get(bi) == Some(&true) { continue; }
             for i in &b.insts {
-                let s0 = match *i {
-                    Inst::Iconst(d, v) if d == c => Some((Base::Const, v)),
-                    Inst::Mov(d, x) if d == c => affine(&def1, &ndef, x),
-                    Inst::IBinI(IOp::Add, _, d, x, k) if d == c => affine(&def1, &ndef, x).map(|(b, o)| (b, o.wrapping_add(k))),
-                    _ => {
-                        let mut redef = false;
-                        for_defs(i, |d| redef |= d == c);
-                        if redef {
-                            starts += 1;
-                        }
-                        continue;
+                i.for_uses(|v| used_outside[v.0 as usize] = true);
+                i.for_defs(|v| {
+                    if ndef.get(v.0 as usize) == Some(&2) {
+                        initial.entry(v).and_modify(|site| *site = None).or_insert(Some((bi as u32, i)));
                     }
-                };
-                starts += 1;
-                start = s0;
+                });
+            }
+            term_reads.clear();
+            relax_backend::regalloc::term_uses(&b.term, &mut term_reads);
+            for v in &term_reads { used_outside[v.0 as usize] = true; }
+        }
+        let start_of = |v: VReg, ty: IntTy| -> Option<(Base, i64)> {
+            let (init_blk, inst) = initial.get(&v).copied().flatten()?;
+            if !dom_by(init_blk, h) || used_outside[v.0 as usize] { return None; }
+            let (base, offset) = match *inst {
+                Inst::Iconst(_, k) => (Base::Const, k),
+                Inst::Mov(_, x) => affine(&def1, &ndef, x)?,
+                Inst::IBinI(IOp::Add, t, _, x, k) => {
+                    let (base, off) = affine(&def1, &ndef, x)?;
+                    if base != Base::Const && t.bits != 64 { return None; }
+                    (base, extend_const(off.wrapping_add(k), t))
+                }
+                _ => return None,
+            };
+            if base != Base::Const && ty.bits != 64 { return None; }
+            if let Base::Reg(x) = base {
+                if !f.params.contains(&x) && !def1.get(&x.0).is_some_and(|(b, _)|
+                    m.get(*b as usize) != Some(&true) && dom_by(*b, h)) { return None; }
+            }
+            Some((base, offset))
+        };
+        let Some((cbase, c0)) = start_of(c, it) else { continue };
+        let slot_cursor = matches!(cbase, Base::Slot(_)) && !relax_backend::stats::opt_off(options, "-unrollcursor");
+        let lockstep_on = !relax_backend::stats::opt_off(options, "-unrolllockstep");
+        let mut counters = vec![UnrollIv { reg: c, block: sb, at: ak, ty: it, step,
+            step_const, base: cbase, value: c0 }];
+        if lockstep_on {
+            for &(block, at, ty, reg, step, step_const) in &cands {
+                if reg == c || block == h || f.vregs[reg.0 as usize] != Cls::I ||
+                    !latches.iter().all(|&l| dom_by(block, l)) { continue; }
+                // A move of the direct add still represents one fixed step. A
+                // truncation before the add can change the delta between copies.
+                if step_const {
+                    let Inst::Mov(_, tmp) = f.blocks[block as usize].insts[at] else { continue };
+                    if !matches!(def1.get(&tmp.0), Some((b, Inst::IBinI(IOp::Add, t, _, src, k)))
+                        if *b == block && *src == reg && *k == step && *t == ty) { continue; }
+                }
+                if let Some((base, value)) = start_of(reg, ty) {
+                    counters.push(UnrollIv { reg, block, at, ty, step, step_const, base, value });
+                    if counters.len() == 5 { break; }
+                }
             }
         }
-        let start = if starts == 1 { start } else { None };
-        let start = start.filter(|(b, _)| *b == Base::Const || it.bits == 64);
-        // an address base must hold at the header: a slot (made afresh in each copy), a parameter,
-        // or a definition in a block that dominates the loop
-        let start = start.filter(|(b, _)| match *b {
-            Base::Const | Base::Slot(_) => true,
-            Base::Reg(x) => f.params.contains(&x) || def1.get(&x.0).is_some_and(|(db, _)| {
-                let id = relax_backend::dom::idoms(f);
-                let mut y = h;
-                for _ in 0..100_000 {
-                    if y == *db {
-                        return !m.get(*db as usize).copied().unwrap_or(false);
-                    }
-                    let p = id[y as usize];
-                    if p == u32::MAX || p == y {
-                        return false;
-                    }
-                    y = p;
-                }
-                false
-            }),
-        });
-        // a cursor over a local array: the copies read it at constant offsets (sroa takes it)
-        let slot_cursor = matches!(start, Some((Base::Slot(_), _))) && !relax_backend::stats::opt_off(options, "-unrollcursor");
+        let general = multi || split_used;
+        let indexes_local = (general || early_ok) && counters.iter().any(|iv|
+            counter_indexes_local_values(f, &members, iv.reg, tr));
         // The two generalisations (several latches, an exit split over two blocks) pay only where
         // the copies remove an escape: reconcile's `[(&mut entry.a, ..), (..)]` array read by its
         // IntoIter (`data + start * stride`) becomes constant-offset loads that forward the
@@ -2001,20 +2025,19 @@ pub fn unroll_const_loops(options: &relax_session::Options, f: &mut Func) -> boo
         // solve_contacts_convex) only saves an index add per access: unrolled, it cost +277
         // static insts and +1.8..11% instructions on box3d_physics (GAPB2). The copies of such
         // loops also stay within a tighter budget.
-        if early_ok && !counter_indexes_local_values(f, &members, c, tr) {
+        if early_ok && !indexes_local {
             if tr {
                 eprintln!("  early exits from the body and no local array indexed by the counter (header b{})", h);
             }
             continue;
         }
-        let general = multi || split_used;
         // a loop whose latches leave too (`continue 'outer` from the test that ends an iteration):
         // its copies pay where the counter indexes a local array of plain values (camera_path_limit's
         // slab test over `[f32; 3]`s), as for early exits; short trips only (checked below)
         let mut local_gain = early_ok;
         if general {
             let gain = counter_indexes_fixed_memory(f, &members, c);
-            local_gain = local_gain || slot_cursor || (!gain && !relax_backend::stats::opt_off(options, "-unrollearly") && counter_indexes_local_values(f, &members, c, tr));
+            local_gain = local_gain || slot_cursor || (!gain && !relax_backend::stats::opt_off(options, "-unrollearly") && indexes_local);
             if tr {
                 eprintln!("  several latches {} / split exit {}: fixed-address gain {} local-values gain {}", multi, split_used, gain, local_gain);
             }
@@ -2025,12 +2048,6 @@ pub fn unroll_const_loops(options: &relax_session::Options, f: &mut Func) -> boo
         // the decision: in the latch after the step (`Branch(c' cmp k, h, exit)`: iteration j
         // runs again iff cmp(c0 + (j+1)s)), or in the header before anything redefines c
         // (`Branch(c cmp k, body, exit)`: the header's test of iteration j sees c0 + j*s)
-        let Some((cbase, c0)) = start else {
-            if tr {
-                eprintln!("  counter v{} has no constant or address-plus-constant start outside", c.0);
-            }
-            continue;
-        };
         // the end of a base-relative counter: the same base plus a constant, made outside the
         // loop; only (in)equality (exact however the addresses wrap)
         let end_of = |e: VReg| -> Option<i64> {
@@ -2093,24 +2110,6 @@ pub fn unroll_const_loops(options: &relax_session::Options, f: &mut Func) -> boo
             Term::Branch(_, a, b) => (*a, *b),
             _ => continue,
         };
-        // c is read nowhere outside the loop
-        for (bi, b) in f.blocks.iter().enumerate() {
-            if m.get(bi).copied().unwrap_or(false) {
-                continue;
-            }
-            let mut used = false;
-            for i in &b.insts {
-                for_uses(i, |u| used |= u == c);
-            }
-            let mut tu = Vec::new();
-            relax_backend::regalloc::term_uses(&b.term, &mut tu);
-            if used || tu.contains(&c) {
-                if tr {
-                    eprintln!("  counter v{} read outside the loop (b{})", c.0, bi);
-                }
-                continue 'next;
-            }
-        }
         // trip count (copies): a latch test runs iteration j again iff cmp(c0 + (j+1)s) holds the
         // way back to the header; a header test enters the body of iteration j iff cmp(c0 + j*s)
         // holds toward the loop (one more copy: the header that exits)
@@ -2140,7 +2139,7 @@ pub fn unroll_const_loops(options: &relax_session::Options, f: &mut Func) -> boo
             }
         }
         let trips = if in_latch { t } else { t - 1 };
-        if local_gain && trips > 4 {
+        if local_gain && trips > 4 && !(lockstep_on && indexes_local && trips <= 8 && size * t <= 320) {
             if tr {
                 eprintln!("  early exits: {} copies, over 4", t);
             }
@@ -2160,25 +2159,24 @@ pub fn unroll_const_loops(options: &relax_session::Options, f: &mut Func) -> boo
         // in the loop, in a block the definition's block dominates (after it, in its own block).
         // Each copy gets its own: as clones of one definition they would be defined T+1 times,
         // and constant folding (the copy's counter is a constant) follows single definitions only
-        let local = iteration_locals(f, &members, m, &ndef, c);
+        let local = iteration_locals(f, &members, m, &ndef, c, &dom_by);
         // T copies
         let base = f.blocks.len() as u32;
         let idx: Vec<u32> = members.clone();
         let pos_of = |b: u32| -> usize { idx.iter().position(|x| *x == b).unwrap() };
         let n = idx.len() as u32;
-        let mut v = c0;
-        // the block and index of the deciding compare: a base-relative counter's copies get its
-        // value (the constant folding a constant counter gets from simplify)
         let cmp_blk = if in_latch { l } else { h };
         for j in 0..t as u32 {
-            let rj = f.vreg(Cls::I);
-            let rj2 = f.vreg(Cls::I);
-            // this copy's base: a slot's address afresh (in the header copy), else the register
-            let bj = match cbase {
-                Base::Slot(_) => f.vreg(Cls::I),
-                Base::Reg(x) => x,
-                Base::Const => rj,
-            };
+            let copies: Vec<_> = counters.iter().map(|iv| {
+                let current = f.vreg(Cls::I);
+                let next = f.vreg(Cls::I);
+                let base = match iv.base {
+                    Base::Slot(_) => f.vreg(Cls::I),
+                    Base::Reg(x) => x,
+                    Base::Const => current,
+                };
+                (current, next, base)
+            }).collect();
             let mut fresh: FxHashMap<u32, VReg> = FxHashMap::default();
             for &lv in &local {
                 let cls = f.vregs[lv as usize];
@@ -2189,44 +2187,35 @@ pub fn unroll_const_loops(options: &relax_session::Options, f: &mut Func) -> boo
                 let latch = latches.contains(&b);
                 // the block holding the step: after it, the copy's next counter; blocks the step
                 // dominates: the next counter throughout
-                let step_blk = b == sb;
-                let past = b != sb && dominated(b);
+                let rename = |r: &mut VReg, ii: usize| {
+                    if let Some((iv, &(current, next, _))) = counters.iter().zip(&copies).find(|(iv, _)| iv.reg == *r) {
+                        let after = if b == iv.block { ii > iv.at } else { dom_by(iv.block, b) };
+                        *r = if after { next } else { current };
+                    } else if let Some(x) = fresh.get(&r.0) { *r = *x; }
+                };
                 for (ii, ins) in blk.insts.iter_mut().enumerate() {
-                    let after = past || (step_blk && ii > ak);
-                    if step_blk && ii == ak {
-                        // the normalizing chain's value is this copy's next counter: a constant
-                        *ins = if !step_const {
-                            Inst::IBinI(IOp::Add, it, rj2, rj, step)
-                        } else if cbase == Base::Const {
-                            Inst::Iconst(rj2, extend_const(v.wrapping_add(step), it))
+                    if let Some((iv, &(current, next, base))) = counters.iter().zip(&copies)
+                        .find(|(iv, _)| (b, ii) == (iv.block, iv.at)) {
+                        *ins = if !iv.step_const {
+                            Inst::IBinI(IOp::Add, iv.ty, next, current, iv.step)
+                        } else if iv.base == Base::Const {
+                            Inst::Iconst(next, iv.next())
                         } else {
-                            Inst::IBinI(IOp::Add, it, rj2, bj, v.wrapping_add(step))
+                            Inst::IBinI(IOp::Add, iv.ty, next, base, iv.next())
                         };
                         continue;
                     }
                     if cbase != Base::Const && b == cmp_blk && ii == cmp_at {
                         if let Inst::ICmp(_, _, d, ..) = *ins {
                             let cv = fresh.get(&d.0).copied().unwrap_or(d);
-                            let at = if in_latch { extend_const(v.wrapping_add(step), it) } else { v };
+                            let at = if in_latch { counters[0].next() } else { counters[0].value };
                             *ins = Inst::Iconst(cv, cmp_holds(cond, signed, at, k) as i64);
                             continue;
                         }
                     }
-                    ins.vregs_mut(|r| {
-                        if *r == c {
-                            *r = if after { rj2 } else { rj };
-                        } else if let Some(x) = fresh.get(&r.0) {
-                            *r = *x;
-                        }
-                    });
+                    ins.vregs_mut(|r| rename(r, ii));
                 }
-                relax_backend::regalloc::term_vregs_mut(&mut blk.term, |r| {
-                    if *r == c {
-                        *r = if step_blk || past { rj2 } else { rj };
-                    } else if let Some(x) = fresh.get(&r.0) {
-                        *r = *x;
-                    }
-                });
+                relax_backend::regalloc::term_vregs_mut(&mut blk.term, |r| rename(r, usize::MAX));
                 let last = j + 1 == t as u32;
                 retarget(&mut blk.term, |s| {
                     if latch && s == h {
@@ -2242,24 +2231,20 @@ pub fn unroll_const_loops(options: &relax_session::Options, f: &mut Func) -> boo
                     // an invoke's call, which ends its block; nothing in the copy reads c)
                     let p = blk.term_pos;
                     let at = blk.insts.len() - usize::from(matches!(blk.term, Term::Invoke(..)) && !blk.insts.is_empty());
-                    blk.insts.insert(at, Inst::Mov(c, rj2));
-                    if blk.pos.len() >= at { blk.pos.insert(at, p); }
+                    for (iv, &(_, next, _)) in counters.iter().zip(&copies) {
+                        blk.insts.insert(at, Inst::Mov(iv.reg, next));
+                        if blk.pos.len() >= at { blk.pos.insert(at, p); }
+                    }
                 }
                 if b == h {
                     let p = blk.pos.first().copied().unwrap_or(blk.term_pos);
-                    match cbase {
-                        Base::Const => {
-                            blk.insts.insert(0, Inst::Iconst(rj, v));
-                            blk.pos.insert(0, p);
-                        }
-                        Base::Slot(sl) => {
-                            blk.insts.insert(0, Inst::IBinI(IOp::Add, it, rj, bj, v));
-                            blk.insts.insert(0, Inst::SlotAddr(bj, sl));
-                            blk.pos.insert(0, p);
-                            blk.pos.insert(0, p);
-                        }
-                        Base::Reg(_) => {
-                            blk.insts.insert(0, Inst::IBinI(IOp::Add, it, rj, bj, v));
+                    for (iv, &(current, _, base)) in counters.iter().zip(&copies) {
+                        let init = if iv.base == Base::Const { Inst::Iconst(current, iv.value) }
+                            else { Inst::IBinI(IOp::Add, iv.ty, current, base, iv.value) };
+                        blk.insts.insert(0, init);
+                        blk.pos.insert(0, p);
+                        if let Base::Slot(sl) = iv.base {
+                            blk.insts.insert(0, Inst::SlotAddr(base, sl));
                             blk.pos.insert(0, p);
                         }
                     }
@@ -2267,7 +2252,7 @@ pub fn unroll_const_loops(options: &relax_session::Options, f: &mut Func) -> boo
                 debug_assert_eq!(f.blocks.len() as u32, base + j * n + q as u32);
                 f.blocks.push(blk);
             }
-            v = extend_const(v.wrapping_add(step), it);
+            for iv in &mut counters { iv.value = iv.next(); }
         }
         // the loop's entries enter the first copy
         let first_h = base + pos_of(h) as u32;
@@ -2280,6 +2265,21 @@ pub fn unroll_const_loops(options: &relax_session::Options, f: &mut Func) -> boo
         changed = true;
     }
     changed
+}
+
+struct UnrollIv {
+    reg: VReg,
+    block: u32,
+    at: usize,
+    ty: IntTy,
+    step: i64,
+    step_const: bool,
+    base: Base,
+    value: i64,
+}
+
+impl UnrollIv {
+    fn next(&self) -> i64 { extend_const(self.value.wrapping_add(self.step), self.ty) }
 }
 
 /// What a counter's start and end are relative to: nothing (constants), a stack slot's address, or
@@ -2574,22 +2574,8 @@ fn narrow_step(b: &Block, k: usize, c: VReg, x: VReg, ndef: &[u32]) -> Option<(I
 /// Vregs defined once (`ndef`), inside the loop (`m`), whose every use is inside the loop and
 /// dominated by the definition (a later instruction of its block, or a block it dominates): the
 /// value of one iteration, never read by another or after the loop. The counter `c` is excluded.
-fn iteration_locals(f: &Func, members: &[u32], m: &[bool], ndef: &[u32], c: VReg) -> Vec<u32> {
-    let idom = relax_backend::dom::idoms(f);
-    let dominates = |a: u32, b: u32| -> bool {
-        let mut x = b;
-        for _ in 0..100_000 {
-            if x == a {
-                return true;
-            }
-            let p = idom[x as usize];
-            if p == u32::MAX || p == x {
-                return false;
-            }
-            x = p;
-        }
-        false
-    };
+fn iteration_locals(f: &Func, members: &[u32], m: &[bool], ndef: &[u32], c: VReg,
+                    dominates: &impl Fn(u32, u32) -> bool) -> Vec<u32> {
     let nv = f.vregs.len();
     const NONE: u32 = u32::MAX;
     // definition site in the loop: (block, inst)
@@ -3286,5 +3272,672 @@ mod cond_store_tests {
         let mut on = bounce(true, Arm::Bounce);
         assert!(vectorize_reductions(&Options::default(), &mut on));
         assert_eq!(selects(&on), 2);
+    }
+}
+
+/// Eliminate overwritten writes to private stack slots after address-mode selection.
+pub fn dead_slot_init(options: &relax_session::Options, f: &mut Func) -> bool {
+    if f.slots.is_empty() || relax_backend::stats::opt_off(options, "-deadinit") {
+        return false;
+    }
+    slot_init::eliminate(f, MEMSET.get().copied())
+}
+
+mod slot_init {
+    use super::*;
+    use relax_backend::passes::{mem_size, slot_scan, SlotScan};
+    use relax_backend::regalloc::{natural_loops, preds_of, reachable, term_uses};
+
+    fn fill_args(i: &Inst, memset: Option<Sym>) -> Option<(VReg, VReg)> {
+        if let Inst::Call(Callee::Host(s), args, rets) = i {
+            if Some(*s) == memset && rets.is_empty() {
+                if let [p, _, len] = args[..] { return Some((p, len)); }
+            }
+        }
+        None
+    }
+
+    /// May-alias follows all definitions, including mutable cursors. Conflicting
+    /// roots disqualify both slots, so a single representative per vreg suffices.
+    fn slot_taint(f: &Func, reach: &[bool], memset: Option<Sym>) -> (Vec<Option<u32>>, Vec<bool>) {
+        let mut taint = vec![None; f.vregs.len()];
+        let mut escaped: Vec<bool> = f.slots.iter().map(|s| s.arg).collect();
+        let live = || f.blocks.iter().zip(reach).filter_map(|(b, r)| r.then_some(b));
+        let mut derives = vec![Vec::new(); f.vregs.len()];
+        let mut pending = Vec::new();
+        for i in live().flat_map(|b| &b.insts) {
+            match *i {
+                Inst::SlotAddr(d, s) => pending.push((d, s)),
+                Inst::Mov(d, a) => derives[a.0 as usize].push(d),
+                Inst::IBinI(IOp::Add | IOp::Sub, t, d, a, _) |
+                Inst::IBin(IOp::Sub, t, d, a, _) if t.bits == 64 => derives[a.0 as usize].push(d),
+                Inst::IBin(IOp::Add, IntTy { bits: 64, .. }, d, a, b) | Inst::Sel(d, _, a, b) => {
+                    derives[a.0 as usize].push(d);
+                    derives[b.0 as usize].push(d);
+                }
+                _ => {}
+            }
+        }
+        // Each vreg forwards its first root once, including around a cursor cycle.
+        while let Some((v, s)) = pending.pop() {
+            let at = v.0 as usize;
+            if let Some(old) = taint[at] {
+                if old != s {
+                    escaped[old as usize] = true;
+                    escaped[s as usize] = true;
+                }
+            } else {
+                taint[at] = Some(s);
+                pending.extend(derives[at].iter().map(|&d| (d, s)));
+            }
+        }
+        let mut escape = |v: VReg| {
+            if let Some(s) = taint[v.0 as usize] { escaped[s as usize] = true; }
+        };
+        let mut uses = Vec::new();
+        for b in live() {
+            for i in &b.insts {
+                match *i {
+                    Inst::Load(..) | Inst::VLoad(..) | Inst::Copy(..) | Inst::Mov(..) |
+                    Inst::ICmp(..) | Inst::ICmpI(..) => {}
+                    Inst::Store(_, _, _, v) | Inst::VStore(_, _, v) |
+                    Inst::LoadX(_, _, _, v, ..) | Inst::VLoadX(_, _, v, ..) |
+                    Inst::VGather(_, _, v) | Inst::Sel(_, v, _, _) => escape(v),
+                    Inst::StoreX(_, _, idx, _, _, v) | Inst::VStoreX(_, idx, _, _, v) => {
+                        escape(idx);
+                        escape(v);
+                    }
+                    Inst::IBinI(IOp::Add | IOp::Sub, t, ..) | Inst::IBin(IOp::Add, t, ..)
+                        if t.bits == 64 => {}
+                    Inst::IBin(IOp::Sub, t, _, _, sub) if t.bits == 64 => escape(sub),
+                    Inst::Call(_, ref args, _) if fill_args(i, memset).is_some() => {
+                        escape(args[1]);
+                        escape(args[2]);
+                    }
+                    _ => i.for_uses(&mut escape),
+                }
+            }
+            uses.clear();
+            term_uses(&b.term, &mut uses);
+            uses.iter().copied().for_each(&mut escape);
+        }
+        (taint, escaped)
+    }
+
+    type Span = (i64, i64);
+    type Site = (usize, usize);
+
+    struct Slots {
+        exact: SlotScan,
+        taint: Vec<Option<u32>>,
+        escaped: Vec<bool>,
+    }
+
+    impl Slots {
+        fn may(&self, v: VReg) -> Option<u32> { self.taint[v.0 as usize] }
+
+        fn span(&self, base: VReg, offset: i32, bytes: i64) -> Option<(u32, Span)> {
+            let (s, k) = self.exact.vs[base.0 as usize];
+            if self.may(base) != Some(s) || self.escaped[s as usize] || bytes <= 0 { return None; }
+            let lo = k.checked_add(i64::from(offset))?;
+            (lo >= 0).then_some((s, (lo, lo.checked_add(bytes)?)))
+        }
+    }
+
+    fn subtract(spans: &mut Vec<Span>, (lo, hi): Span) {
+        let mut right = None;
+        spans.retain_mut(|(a, b)| {
+            if *b <= lo || *a >= hi { return true; }
+            if *a < lo {
+                if *b > hi { right = Some((hi, *b)); }
+                *b = lo;
+            } else {
+                *a = hi;
+            }
+            *a < *b
+        });
+        if let Some(r) = right {
+            let at = spans.partition_point(|p| p.0 < r.0);
+            spans.insert(at, r);
+        }
+    }
+
+    /// Union the write into the sorted disjoint intervals. Return whether all its
+    /// bytes already had a later write with no intervening read.
+    fn overwrite(spans: &mut Vec<Span>, (lo, hi): Span) -> bool {
+        let at = spans.partition_point(|p| p.1 < lo);
+        let end = at + spans[at..].partition_point(|p| p.0 <= hi);
+        if at == end {
+            spans.insert(at, (lo, hi));
+        } else {
+            if spans[at].0 <= lo && hi <= spans[at].1 { return true; }
+            spans[at] = (lo.min(spans[at].0), hi.max(spans[end - 1].1));
+            spans.drain(at + 1..end);
+        }
+        false
+    }
+
+    fn load(i: &Inst) -> Option<(VReg, i32, i64)> {
+        match *i {
+            Inst::Load(m, _, p, k) => Some((p, k, mem_size(m).into())),
+            Inst::VLoad(_, p, k) => Some((p, k, 16)),
+            _ => None,
+        }
+    }
+
+    fn store(i: &Inst) -> Option<(VReg, i32, i64)> {
+        match *i {
+            Inst::Store(m, p, k, _) => Some((p, k, mem_size(m).into())),
+            Inst::VStore(p, k, _) => Some((p, k, 16)),
+            _ => None,
+        }
+    }
+
+    fn indexed_read(i: &Inst) -> Option<VReg> {
+        match *i {
+            Inst::LoadX(_, _, p, ..) | Inst::VLoadX(_, p, ..) | Inst::VGather(_, p, _) => Some(p),
+            _ => None,
+        }
+    }
+
+    struct Defs {
+        count: Vec<usize>,
+        site: Vec<Option<Site>>,
+        constant: Vec<Option<i64>>,
+    }
+
+    impl Defs {
+        fn new(f: &Func, reach: &[bool]) -> Self {
+            let n = f.vregs.len();
+            let mut d = Self { count: vec![0; n], site: vec![None; n], constant: vec![None; n] };
+            for p in &f.params { d.count[p.0 as usize] += 1; }
+            for (bi, b) in f.blocks.iter().enumerate().filter(|(b, _)| reach[*b]) {
+                for (ii, i) in b.insts.iter().enumerate() {
+                    i.for_defs(|v| {
+                        let j = v.0 as usize;
+                        d.count[j] += 1;
+                        d.site[j] = Some((bi, ii));
+                        d.constant[j] = match *i {
+                            Inst::Iconst(_, k) if d.count[j] == 1 => Some(k),
+                            _ => None,
+                        };
+                    });
+                }
+            }
+            d
+        }
+
+        fn value(&self, path: &FxHashMap<VReg, i64>, v: VReg) -> Option<i64> {
+            path.get(&v).copied().or(self.constant[v.0 as usize])
+        }
+
+        fn transfer(&self, path: &mut FxHashMap<VReg, i64>, i: &Inst) {
+            let val = |v| self.value(path, v);
+            let fact = match *i {
+                Inst::Iconst(d, k) => Some((d, k)),
+                Inst::Mov(d, a) => val(a).map(|k| (d, k)),
+                Inst::IBinI(op @ (IOp::Add | IOp::Sub), t, d, a, k) => val(a).map(|v| {
+                    (d, extend_const(if op == IOp::Add { v.wrapping_add(k) } else { v.wrapping_sub(k) }, t))
+                }),
+                Inst::ICmpI(cc, sg, d, a, k) => val(a).map(|v| (d, cmp_holds(cc, sg, v, k) as i64)),
+                Inst::ICmp(cc, sg, d, a, b) => val(a).zip(val(b)).map(|(x, y)| (d, cmp_holds(cc, sg, x, y) as i64)),
+                _ => None,
+            };
+            i.for_defs(|v| { path.remove(&v); });
+            if let Some((v, k)) = fact { path.insert(v, k); }
+        }
+    }
+
+    /// First pass within a block. Record exact fill sizes at the call's position:
+    /// a later assignment to a mutable length cannot change an earlier call.
+    fn local_writes(b: &Block, slots: &Slots, defs: &Defs, memset: Option<Sym>,
+                    mut dead: impl FnMut(usize), mut candidate: impl FnMut(usize, u32, i64)) {
+        let mut fills = FxHashMap::default();
+        if b.insts.iter().any(|i| fill_args(i, memset).is_some()) {
+            let mut path = FxHashMap::default();
+            for (ii, i) in b.insts.iter().enumerate() {
+                if let Some((p, len)) = fill_args(i, memset) {
+                    if let Some(span) = defs.value(&path, len).and_then(|n| slots.span(p, 0, n)) {
+                        fills.insert(ii, span);
+                    }
+                }
+                defs.transfer(&mut path, i);
+            }
+        }
+        let mut killed: FxHashMap<u32, Vec<Span>> = FxHashMap::default();
+        for (ii, i) in b.insts.iter().enumerate().rev() {
+            if let Some(&(s, span)) = fills.get(&ii) {
+                if overwrite(killed.entry(s).or_default(), span) { dead(ii); }
+                else if span.0 == 0 { candidate(ii, s, span.1); }
+            } else if let Some((p, k, n)) = store(i) {
+                if let Some((s, span)) = slots.span(p, k, n) {
+                    if overwrite(killed.entry(s).or_default(), span) { dead(ii); }
+                }
+            } else if let Some((p, k, n)) = load(i) {
+                if let Some(spans) = slots.may(p).and_then(|s| killed.get_mut(&s)) {
+                    if let Some((_, span)) = slots.span(p, k, n) { subtract(spans, span); }
+                    else { spans.clear(); }
+                }
+            } else if let Some(p) = indexed_read(i) {
+                if let Some(s) = slots.may(p) { killed.remove(&s); }
+            } else if let Inst::Copy(dst, src, n) = *i {
+                let read = slots.may(src);
+                if let Some(s) = read { killed.remove(&s); }
+                if let Some((s, span)) = slots.span(dst, 0, i64::from(n)) {
+                    if Some(s) != read { overwrite(killed.entry(s).or_default(), span); }
+                }
+            } else if let Inst::Call(_, args, _) = i {
+                for s in args.iter().filter_map(|v| slots.may(*v)) { killed.remove(&s); }
+            }
+        }
+    }
+
+    fn defines(i: &Inst, v: VReg) -> bool {
+        let mut yes = false;
+        i.for_defs(|d| yes |= d == v);
+        yes
+    }
+
+    struct Iteration<'a> {
+        f: &'a Func,
+        member: &'a [bool],
+        blocks: Vec<usize>,
+        header: usize,
+        latch: usize,
+        exit: usize,
+        test: usize,
+        stay: bool,
+        rotated: bool,
+    }
+
+    impl<'a> Iteration<'a> {
+        fn new(f: &'a Func, member: &'a [bool], header: usize, slots: &Slots, s: u32) -> Option<Self> {
+            let blocks: Vec<_> = (0..member.len()).filter(|&b| member[b]).collect();
+            let mut latches = blocks.iter().copied().filter(|&b| f.blocks[b].term.succs().any(|t| t as usize == header));
+            let latch = latches.next()?;
+            if latches.next().is_some() { return None; }
+            let rotated = !matches!(f.blocks[latch].term, Term::Jump(_));
+            let test = if rotated { latch } else { header };
+            let Term::Branch(_, t, e) = f.blocks[test].term else { return None };
+            let stay = member[t as usize];
+            let (inside, exit) = if stay { (t, e) } else { (e, t) };
+            if !member[inside as usize] || member[exit as usize] || rotated && inside as usize != header {
+                return None;
+            }
+
+            // Cutting the back edge must leave a DAG. An irreducible inner cycle
+            // could otherwise execute a mandatory write or IV step more than once.
+            let mut indegree = vec![0; member.len()];
+            for &b in &blocks {
+                let term = &f.blocks[b].term;
+                if matches!(term, Term::Invoke(..) | Term::Switch(..) | Term::Resume) { return None; }
+                for n in term.succs() {
+                    if member[n as usize] {
+                        if n as usize != header { indegree[n as usize] += 1; }
+                    } else if b != test || n != exit {
+                        let tail = &f.blocks[n as usize];
+                        if !matches!(tail.term, Term::Unreachable) { return None; }
+                        for i in &tail.insts {
+                            let mut observes = false;
+                            i.for_uses(|v| observes |= slots.may(v) == Some(s));
+                            if observes { return None; }
+                        }
+                    }
+                }
+            }
+            let mut ready = vec![header];
+            let mut count = 0;
+            while let Some(b) = ready.pop() {
+                count += 1;
+                for n in f.blocks[b].term.succs().map(|n| n as usize) {
+                    if member[n] && n != header {
+                        indegree[n] -= 1;
+                        if indegree[n] == 0 { ready.push(n); }
+                    }
+                }
+            }
+            if count != blocks.len() { return None; }
+            Some(Self { f, member, blocks, header, latch, test, exit: exit as usize, stay, rotated })
+        }
+
+        // Reachability within ONE iteration, optionally skipping one block.
+        fn reaches(&self, from: usize, to: usize, skip: Option<usize>) -> bool {
+            let mut seen = vec![false; self.member.len()];
+            let mut stack = vec![from];
+            while let Some(b) = stack.pop() {
+                if Some(b) == skip || seen[b] { continue; }
+                if b == to { return true; }
+                seen[b] = true;
+                stack.extend(self.f.blocks[b].term.succs().map(|t| t as usize)
+                    .filter(|&n| n != self.header && self.member[n]));
+            }
+            false
+        }
+
+        fn must_exec(&self, b: usize) -> bool { !self.reaches(self.header, self.latch, Some(b)) }
+
+        // a has executed at b, even if b lies on an arm which never returns.
+        fn dominates_site(&self, a: Site, b: Site) -> bool {
+            if a.0 == b.0 { a.1 < b.1 } else { !self.reaches(self.header, b.0, Some(a.0)) }
+        }
+
+        fn before_step(&self, use_at: Site, step: Site) -> bool {
+            if use_at.0 == step.0 { use_at.1 < step.1 } else { !self.reaches(step.0, use_at.0, None) }
+        }
+
+        fn iv_step(&self, iv: VReg) -> Option<(Site, IntTy, i64)> {
+            let mut found = None;
+            for &b in &self.blocks {
+                let insts = &self.f.blocks[b].insts;
+                for (ii, i) in insts.iter().enumerate().filter(|(_, i)| defines(i, iv)) {
+                    if found.is_some() || !self.must_exec(b) { return None; }
+                    let op = match *i {
+                        Inst::Mov(_, tmp) => insts[..ii].iter().rev().find(|i| defines(i, tmp))?,
+                        _ => i,
+                    };
+                    let Inst::IBinI(kind @ (IOp::Add | IOp::Sub), ty, _, src, k) = *op else { return None };
+                    if src != iv || ty.bits != 64 || k == 0 { return None; }
+                    let step = if kind == IOp::Add { k } else { k.checked_neg()? };
+                    found = Some(((b, ii), ty, step));
+                }
+            }
+            found
+        }
+
+        fn trips(&self, defs: &Defs, path: &FxHashMap<VReg, i64>) -> Option<u64> {
+            let block = &self.f.blocks[self.test];
+            let Term::Branch(cond, _, _) = block.term else { return None };
+            let (ii, cmp) = block.insts.iter().enumerate().rev().find(|(_, i)| defines(i, cond))?;
+            let (cc, sg, iv, bound) = match *cmp {
+                Inst::ICmpI(cc, sg, _, iv, k) => (cc, sg, iv, k),
+                Inst::ICmp(cc, sg, _, iv, bv) => {
+                    // A path constant at entry is only a loop bound if it stays constant.
+                    if defs.constant[bv.0 as usize].is_none() && self.blocks.iter()
+                        .any(|&b| self.f.blocks[b].insts.iter().any(|i| defines(i, bv))) { return None; }
+                    (cc, sg, iv, defs.value(path, bv)?)
+                }
+                _ => return None,
+            };
+            let ((b, step_at), ty, delta) = self.iv_step(iv)?;
+            if self.rotated && b == self.test && step_at >= ii || !self.rotated && b == self.header {
+                return None;
+            }
+            let mut v = defs.value(path, iv)?;
+            let mut n = 0;
+            loop {
+                if (n > 0 || !self.rotated) && cmp_holds(cc, sg, v, bound) != self.stay {
+                    return (n != 0).then_some(n);
+                }
+                if n == 4096 { return None; }
+                v = extend_const(v.wrapping_add(delta), ty);
+                n += 1;
+            }
+        }
+
+        fn prefix(&self, slots: &Slots, s: u32, hi: i64, defs: &Defs,
+                  path: &FxHashMap<VReg, i64>) -> Option<i64> {
+            let trips = self.trips(defs, path)? as i64;
+            for &b in &self.blocks {
+                for (ii, i) in self.f.blocks[b].insts.iter().enumerate() {
+                    let Inst::StoreX(mem, p, idx, shift, 0, _) = *i else { continue };
+                    let width = i64::from(mem_size(mem));
+                    if slots.exact.vs[p.0 as usize] != (s, 0) || 1i64.checked_shl(shift.into()) != Some(width)
+                        || !self.must_exec(b) { continue; }
+                    let snapshot = defs.site[idx.0 as usize].filter(|&(sb, _)|
+                        defs.count[idx.0 as usize] == 1 && self.member[sb])
+                        .and_then(|at| match self.f.blocks[at.0].insts[at.1] {
+                            Inst::Mov(_, v) => Some((at, v)), _ => None,
+                        });
+                    let iv = snapshot.map_or(idx, |(_, v)| v);
+                    let Some((step, _, 1)) = self.iv_step(iv) else { continue };
+                    let Some(start) = defs.value(path, iv).filter(|k| *k >= 0) else { continue };
+                    let first = start.checked_mul(width)?;
+                    if first > hi { continue; }
+                    if let Some((snap, _)) = snapshot {
+                        if !self.must_exec(snap.0) || !self.before_step(snap, step) { continue; }
+                    }
+                    let pre_index = |at| match snapshot {
+                        Some((snap, _)) => self.dominates_site(snap, at),
+                        None => self.before_step(at, step),
+                    };
+                    if !pre_index((b, ii)) { continue; }
+                    let reads_safe = self.blocks.iter().all(|&lb| self.f.blocks[lb].insts.iter()
+                        .enumerate().all(|(li, ins)| {
+                            if let Inst::LoadX(m, _, base, index, sh, disp) = *ins {
+                                if slots.may(base) == Some(s) {
+                                    return slots.exact.vs[base.0 as usize] == (s, 0) && index == idx && sh == shift
+                                        && disp < 0 && i64::from(disp) + i64::from(mem_size(m)) <= 0
+                                        && first + i64::from(disp) >= 0 && pre_index((lb, li));
+                                }
+                            }
+                            reads_prefix(ins, slots, s, hi)
+                        }));
+                    if reads_safe { return Some(hi.max(start.checked_add(trips)?.checked_mul(width)?)); }
+                }
+            }
+            None
+        }
+    }
+
+    fn reads_prefix(i: &Inst, slots: &Slots, s: u32, hi: i64) -> bool {
+        if let Some((p, k, n)) = load(i) {
+            return slots.may(p) != Some(s) || slots.span(p, k, n).is_some_and(|(_, (_, end))| end <= hi);
+        }
+        if indexed_read(i).is_some_and(|p| slots.may(p) == Some(s)) { return false; }
+        match i {
+            Inst::Copy(_, src, _) => slots.may(*src) != Some(s),
+            Inst::Call(_, args, _) => args.iter().all(|v| slots.may(*v) != Some(s)),
+            _ => true,
+        }
+    }
+
+    fn full_prefix(f: &Func, slots: &Slots, defs: &Defs, loops: &[(u32, Vec<bool>)],
+                   (b0, i0): Site, s: u32, size: i64) -> Option<()> {
+        let mut visited = vec![false; f.blocks.len()];
+        let mut path = FxHashMap::default();
+        for i in &f.blocks[b0].insts[..=i0] { defs.transfer(&mut path, i); }
+        let (mut b, mut start, mut hi) = (b0, i0 + 1, 0);
+        for _ in 0..16 {
+            if visited[b] { return None; }
+            visited[b] = true;
+            if start == 0 {
+                if let Some((h, m)) = loops.iter().find(|(h, _)| *h as usize == b) {
+                    if m[b0] || loops.iter().any(|(h2, _)| h2 != h && m[*h2 as usize]) { return None; }
+                    let iter = Iteration::new(f, m, b, slots, s)?;
+                    hi = iter.prefix(slots, s, hi, defs, &path)?;
+                    if hi >= size { return Some(()); }
+                    for &lb in &iter.blocks {
+                        for i in &f.blocks[lb].insts { i.for_defs(|d| { path.remove(&d); }); }
+                    }
+                    b = iter.exit;
+                    continue;
+                }
+            }
+            let block = &f.blocks[b];
+            for i in &block.insts[start..] {
+                if !reads_prefix(i, slots, s, hi) { return None; }
+                let write = match *i {
+                    Inst::Copy(dst, _, bytes) => Some((dst, 0, i64::from(bytes))),
+                    _ => store(i),
+                };
+                if let Some((sl, (lo, end))) = write.and_then(|(p, k, n)| slots.span(p, k, n)) {
+                    if sl == s && lo <= hi {
+                        hi = hi.max(end);
+                        if hi >= size { return Some(()); }
+                    }
+                }
+                defs.transfer(&mut path, i);
+            }
+            b = match block.term {
+                Term::Jump(n) => n,
+                Term::Branch(c, t, e) => if defs.value(&path, c)? != 0 { t } else { e },
+                _ => return None,
+            } as usize;
+            start = 0;
+        }
+        None
+    }
+
+    pub(super) fn eliminate(f: &mut Func, memset: Option<Sym>) -> bool {
+        let reach = reachable(f);
+        // A block needs two fixed writes for the backwards proof, or a fill
+        // for the prefix proof. Most functions with a spill slot have neither.
+        if !f.blocks.iter().zip(&reach).any(|(b, &r)| {
+            let mut writes = 0;
+            r && b.insts.iter().any(|i| {
+                if fill_args(i, memset).is_some() { return true; }
+                if matches!(i, Inst::Store(..) | Inst::VStore(..) | Inst::Copy(..)) { writes += 1; }
+                writes >= 2
+            })
+        }) { return false; }
+        let (taint, escaped) = slot_taint(f, &reach, memset);
+        if escaped.iter().all(|e| *e) { return false; }
+        let slots = Slots { exact: slot_scan(f), taint, escaped };
+        let defs = Defs::new(f, &reach);
+        let mut dead = vec![Vec::new(); f.blocks.len()];
+        let mut candidates = Vec::new();
+        for (bi, b) in f.blocks.iter().enumerate().filter(|(b, _)| reach[*b]) {
+            local_writes(b, &slots, &defs, memset, |i| dead[bi].push(i), |ii, s, n| {
+                if n == i64::from(f.slots[s as usize].size) && n <= 4096 {
+                    candidates.push(((bi, ii), s, n));
+                }
+            });
+        }
+        if !candidates.is_empty() {
+            let loops = natural_loops(f, &reach, &preds_of(f, &reach), false);
+            for (at, s, n) in candidates {
+                if full_prefix(f, &slots, &defs, &loops, at, s, n).is_some() { dead[at.0].push(at.1); }
+            }
+        }
+        let mut changed = false;
+        for (b, indices) in f.blocks.iter_mut().zip(dead).filter(|(_, idx)| !idx.is_empty()) {
+            let mut keep = vec![true; b.insts.len()];
+            for i in indices { keep[i] = false; }
+            let mut bits = keep.iter();
+            b.insts.retain(|_| *bits.next().unwrap());
+            let mut bits = keep.iter();
+            b.pos.retain(|_| *bits.next().unwrap());
+            changed = true;
+        }
+        changed
+    }
+}
+
+#[cfg(test)]
+mod slot_init_tests {
+    use super::*;
+    const WORD: Mem = Mem::Int(4, false);
+
+    fn block(f: &mut Func, insts: Vec<Inst>, term: Term) -> u32 {
+        let n = f.block();
+        let b = &mut f.blocks[n as usize];
+        b.pos = vec![n as u64; insts.len()];
+        b.insts = insts;
+        b.term = term;
+        n
+    }
+
+    #[test]
+    fn dead_slot_init_removes_zero_stores_before_full_copy() {
+        let mut f = Func::new("zero_before_copy".into(), 0);
+        let [src, p, cursor, z, value] = std::array::from_fn(|_| f.vreg(Cls::I));
+        f.params.push(src);
+        f.rets.push(Cls::I);
+        let s = f.slot(64, 8);
+        let mut insts = vec![Inst::SlotAddr(p, s), Inst::Iconst(z, 0), Inst::Mov(cursor, p)];
+        for k in 0..8 { insts.push(Inst::Store(Mem::Int(8, false), p, 8*k, z)); }
+        insts.extend([Inst::Copy(p, src, 64), Inst::IBinI(IOp::Add, U64_TY, cursor, cursor, 8),
+                      Inst::Load(Mem::Int(8, false), value, cursor, 0)]);
+        block(&mut f, insts, Term::Ret(vec![value]));
+        let original = f.clone();
+        let options = relax_session::Options::default();
+        assert!(dead_slot_init(&options, &mut f));
+        f.verify().unwrap();
+        assert!(!f.blocks[0].insts.iter().any(|i| matches!(i, Inst::Store(..))));
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        for body in [&original, &f] {
+            use relax_backend::standalone::{emit, Alloc};
+            let code = emit(&options, body, Alloc::Thorough, &|_| None).unwrap();
+            let entry: relax_backend::host_fn_ptr!(fn(*const u64) -> u64) =
+                unsafe { std::mem::transmute(code.code.ptr()) };
+            let data = [1u64, 0xabcd12345678, 3, 4, 5, 6, 7, 8];
+            assert_eq!(unsafe { entry(data.as_ptr()) }, data[1]);
+        }
+        // A read through that same multi-definition cursor before the copy
+        // prevents any earlier store from using it as a definite overwrite.
+        let mut read = original;
+        read.blocks[0].insts.insert(11, Inst::Load(WORD, value, cursor, 0));
+        read.blocks[0].pos.insert(11, 0);
+        assert!(!dead_slot_init(&options, &mut read));
+    }
+
+    fn schedule(bytes: i64, disp: i32) -> Func {
+        let mut f = Func::new("schedule".into(), 0);
+        let [p, z, size, remaining, next_len, index, snap, next_index, small, ok,
+             j, old_j, next_j, below, word] = std::array::from_fn(|_| f.vreg(Cls::I));
+        let s = f.slot(256, 4);
+        f.rets.push(Cls::I);
+        block(&mut f, vec![Inst::SlotAddr(p, s), Inst::Iconst(z, 0), Inst::Iconst(size, 256),
+            Inst::Call(Callee::Host(Sym::new(17)), vec![p, z, size], vec![]),
+            Inst::Iconst(remaining, bytes), Inst::Iconst(index, 0)], Term::Jump(1));
+        block(&mut f, vec![Inst::ICmpI(Cond::Lt, false, small, remaining, 4)], Term::Branch(small, 6, 2));
+        block(&mut f, vec![Inst::IBinI(IOp::Sub, U64_TY, next_len, remaining, 4),
+            Inst::Mov(remaining, next_len)], Term::Jump(3));
+        block(&mut f, vec![Inst::Mov(snap, index), Inst::IBinI(IOp::Add, U64_TY, next_index, index, 1),
+            Inst::Mov(index, next_index), Inst::ICmpI(Cond::Lt, false, ok, snap, 64)],
+            Term::Branch(ok, 4, 10));
+        block(&mut f, vec![Inst::StoreX(WORD, p, snap, 2, 0, index)], Term::Jump(5));
+        block(&mut f, vec![Inst::ICmpI(Cond::Lt, false, small, remaining, 4)], Term::Branch(small, 6, 2));
+        block(&mut f, vec![Inst::Iconst(j, 16)], Term::Jump(7));
+        block(&mut f, vec![Inst::ICmpI(Cond::Lt, false, below, j, 64)], Term::Branch(below, 8, 9));
+        let mut body = vec![Inst::Mov(old_j, j), Inst::IBinI(IOp::Add, U64_TY, next_j, j, 1), Inst::Mov(j, next_j)];
+        for k in [disp, -60, -28, -8] { body.push(Inst::LoadX(WORD, word, p, old_j, 2, k)); }
+        body.extend([Inst::StoreX(WORD, p, old_j, 2, 0, word), Inst::ICmpI(Cond::Lt, false, below, j, 64)]);
+        block(&mut f, body, Term::Branch(below, 8, 9));
+        block(&mut f, vec![Inst::Load(WORD, word, p, 252)], Term::Ret(vec![word]));
+        block(&mut f, vec![Inst::Call(Callee::Fn(1), vec![], vec![])], Term::Unreachable);
+        f.verify().unwrap();
+        f
+    }
+
+    fn removes_fill(f: &mut Func) -> bool {
+        slot_init::eliminate(f, Some(Sym::new(17)));
+        f.verify().unwrap();
+        !f.blocks[0].insts.iter().any(|i| matches!(i, Inst::Call(..)))
+    }
+
+    #[test]
+    fn dead_slot_init_removes_memset_sha256_two_loop_shape() {
+        assert!(removes_fill(&mut schedule(64, -64)));
+    }
+
+    #[test]
+    fn dead_slot_init_removes_memset_before_monotone_prefix_loops() {
+        let mut f = schedule(64, -64);
+        // Unrotate both loops: test before entry and jump back after the write.
+        f.blocks[5].term = Term::Jump(1);
+        f.blocks[8].term = Term::Jump(7);
+        assert!(removes_fill(&mut f));
+    }
+
+    #[test]
+    fn dead_slot_init_negative_guards() {
+        let mut early = schedule(64, -64);
+        let bypass = early.vreg(Cls::I);
+        early.params.push(bypass);
+        early.blocks[3].term = Term::Branch(bypass, 4, 10);
+        early.blocks[10].insts.clear();
+        early.blocks[10].pos.clear();
+        early.blocks[10].term = Term::Jump(6);
+        assert!(!removes_fill(&mut early), "ordinary early exit");
+        let mut conditional = schedule(64, -64);
+        let bypass = conditional.vreg(Cls::I);
+        conditional.params.push(bypass);
+        conditional.blocks[3].term = Term::Branch(bypass, 4, 5);
+        assert!(!removes_fill(&mut conditional), "store bypassed");
+        assert!(!removes_fill(&mut schedule(60, -64)), "gap before word 16");
+        for disp in [0, 4, -68] {
+            assert!(!removes_fill(&mut schedule(64, disp)), "uninitialized read at displacement {disp}");
+        }
     }
 }

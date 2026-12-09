@@ -41,9 +41,14 @@ pub use diff::{
 pub use error::GitError;
 pub use http_sync::{
     apply_pack_and_checkout, build_info_refs_request, build_ls_refs_head_request,
-    build_upload_pack_request, extract_pack_from_response, parse_info_refs_response,
+    build_upload_pack_request, build_upload_pack_request_with_options, build_v2_fetch_request,
+    extract_pack_from_response, import_thin_pack_as_overlay, parse_info_refs_response,
     parse_ls_refs_head_response, GitHttpMethod, GitHttpRequest, GitHttpResponse, HttpSyncHooks,
-    HttpSyncReport, NoopHttpSyncHooks, RemoteHead,
+    HttpSyncReport, NoopHttpSyncHooks, RemoteHead, UploadPackOptions,
+};
+pub use pack::{
+    apply_delta_bytes, build_pack_and_index, build_pack_index_v2, make_delta_bytes,
+    verify_and_index_thin_pack, BuiltPack, PackBuildOptions, PackInputObject, VerifiedOverlayPack,
 };
 pub use index::{Index, IndexEntry};
 pub use merge::{find_merge_base, merge3_text, merge_trees, MergeResult, TreeMergeEntry};

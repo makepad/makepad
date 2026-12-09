@@ -1114,8 +1114,11 @@ fn preferred_on_disk(model: &ModelInfoJson, score: u32) -> bool {
 /// filter.
 pub(crate) fn is_explicit_only(model: &ModelInfoJson) -> bool {
     // claude-cli runs on someone's own Claude account: only a client that
-    // names it gets it (crate::claude_cli).
-    model.backend.ends_with("-oracle") || model.backend == crate::claude_cli::BACKEND
+    // names it gets it (crate::claude_cli). MRT3 accompanies live input: an
+    // unnamed music request (a song from a prompt) must never land on it.
+    model.backend.ends_with("-oracle")
+        || model.backend == crate::claude_cli::BACKEND
+        || matches!(model.backend.as_str(), "mrt3" | "mrt3-test")
 }
 
 #[derive(Clone, Copy)]
@@ -1584,8 +1587,13 @@ pub fn retain_installed_for_domain(mut snapshots: Vec<BoxSnapshot>, domain: &str
 pub fn installed_model(snapshots: &[BoxSnapshot], domain: &str, wanted: &str) -> Option<(String, Vec<String>)> {
     let offers: Vec<(&str, Vec<(&str, bool)>)> = snapshots.iter().map(|snapshot| {
         (snapshot.base_url.as_str(), snapshot.models.iter()
-            .filter(|info| info.available && (info.domain == domain || (!wanted.is_empty() && info.id == wanted))
-                && matches!(info.state.as_str(), "ready" | "loaded"))
+            .filter(|info| info.available && matches!(info.state.as_str(), "ready" | "loaded")
+                && if wanted.is_empty() {
+                    // Unnamed: only the domain's automatically routable models.
+                    info.domain == domain && !is_synthetic_fallback(info) && !is_explicit_only(info)
+                } else {
+                    info.domain == domain || info.id == wanted
+                })
             .map(|info| (info.id.as_str(), info.state == "loaded")).collect())
     }).collect();
     let model = if wanted.is_empty() {
@@ -2746,6 +2754,39 @@ mod tests {
         );
         // A user/tool can still explicitly pin the oracle by its exact id.
         assert_eq!(pick_box(&snaps, "hy-motion-oracle"), Some(0));
+    }
+
+    /// MRT3 accompanies live input: a resident `mrt3-base` must never take
+    /// an unnamed music request (a song from a prompt), on any routing path,
+    /// while a client that names it still gets it.
+    #[test]
+    fn explicit_only_excludes_mrt3_from_unnamed_music_routing() {
+        let mut mrt3 = model("mrt3-base", "music", MODEL_STATE_LOADED, true);
+        mrt3.backend = "mrt3".to_string();
+        let mut synthetic = model("mrt3-test", "music", MODEL_STATE_LOADED, true);
+        synthetic.backend = "mrt3-test".to_string();
+        let mut music3 = model("minimax-music3", "music", MODEL_STATE_READY, true);
+        music3.backend = "music3".to_string();
+        assert!(is_explicit_only(&mrt3) && is_explicit_only(&synthetic) && !is_explicit_only(&music3));
+        let models = vec![mrt3, synthetic, music3];
+        let snaps = vec![snapshot("http://gpu", 0, models.clone())];
+
+        assert_eq!(crate::job::ordinary_model(&models, "music").map(|m| m.id.as_str()), Some("minimax-music3"), "ordinary_model");
+        assert_eq!(pick_for_domain(&snaps, "music"), Some((0, "minimax-music3".to_string())), "pick_for_domain");
+        assert_eq!(installed_model(&snaps, "music", ""), Some(("minimax-music3".to_string(), Vec::new())), "installed_model");
+        let kept = retain_installed_for_domain(snaps.clone(), "music", "");
+        let kept_ids: Vec<&str> = kept.iter().flat_map(|s| s.models.iter().map(|m| m.id.as_str())).collect();
+        assert_eq!(kept_ids, ["minimax-music3"], "retain_installed_for_domain");
+
+        // Named explicitly, it is routed like any model.
+        assert_eq!(installed_model(&snaps, "music", "mrt3-base"), Some(("mrt3-base".to_string(), Vec::new())));
+        let kept = retain_installed_for_domain(snaps.clone(), "music", "mrt3-base");
+        assert_eq!(kept[0].models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["mrt3-base"]);
+        assert_eq!(pick_box(&snaps, "mrt3-base"), Some(0));
+        // With MRT3 alone on the box an unnamed music request finds nothing.
+        let alone = vec![snapshot("http://gpu", 0, models[..2].to_vec())];
+        assert_eq!(installed_model(&alone, "music", ""), None);
+        assert_eq!(pick_for_domain(&alone, "music"), None);
     }
 
     #[test]

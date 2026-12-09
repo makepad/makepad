@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Display-list and display-item wire encoding and decoding.
 
 use crate::domain_ipc::{
@@ -6,7 +7,7 @@ use crate::domain_ipc::{
 };
 use crate::wt::{
     BlendMode, BorderStyle, CanvasHandle, ClipShape, DecorationStyle, DisplayItem, DisplayList, FilterOp, FormControlKind,
-    GradientFill, GradientKind, GradientStop, ImageHandle, PictureRef, ScrollId, SvgHandle, TextDecoration,
+    GradientFill, GradientKind, GradientStop, ImageHandle, PictureRef, ScrollId, SvgHandle, TextDecoration, VideoHandle,
 };
 
 fn put_border_style(out: &mut Vec<u8>, s: BorderStyle) {
@@ -132,6 +133,12 @@ fn put_form_control(out: &mut Vec<u8>, kind: &FormControlKind) {
     }
 }
 
+fn put_svg_ref(out: &mut Vec<u8>, bbox: makepad_web_types::Rect, svg: SvgHandle, id: &str) {
+    put_rect(out, bbox);
+    put_u64(out, svg.0);
+    put_str(out, id);
+}
+
 fn put_item(out: &mut Vec<u8>, item: &DisplayItem) {
     match item {
         DisplayItem::PushClip { rect, radii } => {
@@ -152,6 +159,25 @@ fn put_item(out: &mut Vec<u8>, item: &DisplayItem) {
             }
         }
         DisplayItem::PopTransform => put_u8(out, 5),
+        DisplayItem::PushTransform3D { matrix, backface_hidden } => {
+            put_u8(out, 32);
+            matrix.iter().for_each(|v| put_f32(out, *v));
+            put_bool(out, *backface_hidden);
+        }
+        DisplayItem::PopTransform3D => put_u8(out, 33),
+        DisplayItem::PushScene3D => put_u8(out, 34),
+        DisplayItem::BeginPlane3D { matrix, bounds, backface_hidden } => {
+            put_u8(out, 35);
+            matrix.iter().for_each(|v| put_f32(out, *v));
+            put_rect(out, *bounds);
+            put_bool(out, *backface_hidden);
+        }
+        DisplayItem::EndPlane3D => put_u8(out, 36),
+        DisplayItem::PopScene3D => put_u8(out, 37),
+        DisplayItem::SetImageRendering { pixelated } => {
+            put_u8(out, 38);
+            put_bool(out, *pixelated);
+        }
         DisplayItem::PushScroll { id, offset } => {
             put_u8(out, 6);
             put_u64(out, id.0);
@@ -204,6 +230,22 @@ fn put_item(out: &mut Vec<u8>, item: &DisplayItem) {
             put_filter_ops(out, ops);
         }
         DisplayItem::PopFilter => put_u8(out, 20),
+        DisplayItem::PushSvgFilter { bounds, bbox, svg, filter, current_color } => {
+            put_u8(out, 29);
+            put_rect(out, *bounds);
+            put_svg_ref(out, *bbox, *svg, filter);
+            put_color(out, *current_color);
+        }
+        DisplayItem::PushSvgClipPath { bbox, svg, clip_id } => {
+            put_u8(out, 30);
+            put_svg_ref(out, *bbox, *svg, clip_id);
+        }
+        DisplayItem::PushSvgMask { bounds, bbox, svg, mask_id, luminance } => {
+            put_u8(out, 31);
+            put_rect(out, *bounds);
+            put_svg_ref(out, *bbox, *svg, mask_id);
+            put_u8(out, luminance.map_or(2, u8::from));
+        }
         DisplayItem::PushMask { bounds } => {
             put_u8(out, 23);
             put_rect(out, *bounds);
@@ -271,6 +313,11 @@ fn put_item(out: &mut Vec<u8>, item: &DisplayItem) {
             put_rect(out, *rect);
             put_u64(out, canvas.0);
         }
+        DisplayItem::DrawVideo { rect, video } => {
+            put_u8(out, 28);
+            put_rect(out, *rect);
+            put_u64(out, video.0);
+        }
         DisplayItem::FormControl { rect, kind, font_size, disabled, face, accent, ink } => {
             put_u8(out, 16);
             put_rect(out, *rect);
@@ -286,6 +333,7 @@ fn put_item(out: &mut Vec<u8>, item: &DisplayItem) {
 }
 
 pub(crate) fn put_display_list(out: &mut Vec<u8>, list: &DisplayList) {
+    out.reserve(24 + list.items.len().saturating_mul(32));
     put_size(out, list.viewport);
     put_size(out, list.content_size);
     put_color(out, list.background);
@@ -404,6 +452,25 @@ fn get_item(r: &mut Reader) -> Result<DisplayItem, IpcError> {
             DisplayItem::PushTransform(m)
         }
         5 => DisplayItem::PopTransform,
+        32 => {
+            let mut matrix = [0.0f32; 16];
+            for v in &mut matrix {
+                *v = r.f32()?;
+            }
+            DisplayItem::PushTransform3D { matrix, backface_hidden: r.bool()? }
+        }
+        33 => DisplayItem::PopTransform3D,
+        34 => DisplayItem::PushScene3D,
+        35 => {
+            let mut matrix = [0.0f32; 16];
+            for v in &mut matrix {
+                *v = r.f32()?;
+            }
+            DisplayItem::BeginPlane3D { matrix, bounds: r.rect()?, backface_hidden: r.bool()? }
+        }
+        36 => DisplayItem::EndPlane3D,
+        37 => DisplayItem::PopScene3D,
+        38 => DisplayItem::SetImageRendering { pixelated: r.bool()? },
         6 => DisplayItem::PushScroll { id: ScrollId(r.u64()?), offset: r.point()? },
         7 => DisplayItem::PopScroll,
         8 => DisplayItem::FillRect { rect: r.rect()?, color: r.color()?, radii: r.radii()? },
@@ -462,6 +529,10 @@ fn get_item(r: &mut Reader) -> Result<DisplayItem, IpcError> {
         }
         19 => DisplayItem::PushFilter { bounds: r.rect()?, ops: r.filter_ops()? },
         20 => DisplayItem::PopFilter,
+        29 => DisplayItem::PushSvgFilter { bounds: r.rect()?, bbox: r.rect()?, svg: SvgHandle(r.u64()?), filter: r.string()?, current_color: r.color()? },
+        30 => DisplayItem::PushSvgClipPath { bbox: r.rect()?, svg: SvgHandle(r.u64()?), clip_id: r.string()? },
+        31 => DisplayItem::PushSvgMask { bounds: r.rect()?, bbox: r.rect()?, svg: SvgHandle(r.u64()?), mask_id: r.string()?,
+            luminance: match r.u8()? { 2 => None, v => Some(v != 0) } },
         23 => DisplayItem::PushMask { bounds: r.rect()? },
         24 => DisplayItem::MaskSource { luminance: r.bool()? },
         25 => DisplayItem::PopMask,
@@ -471,6 +542,7 @@ fn get_item(r: &mut Reader) -> Result<DisplayItem, IpcError> {
             DisplayItem::PushGroup { blend, isolate: r.bool()? }
         }
         27 => DisplayItem::PopGroup,
+        28 => DisplayItem::DrawVideo { rect: r.rect()?, video: VideoHandle(r.u64()?) },
         21 => DisplayItem::BackdropFilter { rect: r.rect()?, radii: r.radii()?, ops: r.filter_ops()? },
         22 => DisplayItem::FillImage {
             rect: r.rect()?,

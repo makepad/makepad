@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Finds the tests of a WPT checkout and reads their metadata.
 //!
 //! A test is an HTML file that links a reference (`<link rel=match>` or
@@ -16,6 +18,8 @@ pub struct PageMetadata {
     /// `(relation, href)` of every reference link, in order.
     pub links: Vec<(RefRelation, String)>,
     pub fuzzy: Vec<FuzzyRule>,
+    /// Query or fragment suffixes in declaration order, including the empty variant.
+    pub variants: Vec<String>,
     /// `<meta name=flags>` tokens.
     pub flags: Vec<String>,
     /// `src` of every `<script>`.
@@ -128,6 +132,7 @@ pub fn parse_metadata(html: &str) -> PageMetadata {
                 let a = attrs();
                 let content = get(&a, "content").unwrap_or_default();
                 match get(&a, "name").unwrap_or_default().to_ascii_lowercase().as_str() {
+                    "variant" if a.iter().any(|(k, _)| k == "content") && (content.is_empty() || content.starts_with(['?', '#'])) => m.variants.push(content),
                     "fuzzy" => m.fuzzy.extend(parse_fuzzy_meta(&content)),
                     "flags" => m.flags.extend(content.split_ascii_whitespace().map(str::to_owned)),
                     _ => {}
@@ -139,6 +144,15 @@ pub fn parse_metadata(html: &str) -> PageMetadata {
                 // Skip the script body: it may contain `<` characters.
                 at = lower[end..].find("</script").map_or(lower.len(), |e| end + e + 1);
                 continue;
+            }
+            "iframe" if !m.has_script => {
+                let a = attrs();
+                m.has_script = ["onload", "src", "srcdoc"].iter().any(|key| get(&a, key).is_some());
+            }
+            "body" | "svg" | "img" => {
+                if !m.has_script && get(&attrs(), "onload").is_some() {
+                    m.has_script = true;
+                }
             }
             _ => {}
         }
@@ -158,17 +172,31 @@ pub fn module_key(rel_path: &str) -> String {
     }
 }
 
-/// Resolves `href` against the page at `base` (both under the served root).
+/// Resolves `href` against the page at `base` (both under the served root),
+/// preserving any `?query` string while stripping `#fragment`.
 pub(crate) fn resolve_href(base: &str, href: &str) -> String {
-    let href = href.split(['?', '#']).next().unwrap_or("");
-    let mut parts: Vec<&str> = if let Some(abs) = href.strip_prefix('/') {
-        return normalize(abs.split('/').collect());
-    } else {
-        base.split('/').collect()
+    let href = href.trim();
+    if href.eq_ignore_ascii_case("about:blank") {
+        return "about:blank".to_owned();
+    }
+    let href = href.split('#').next().unwrap_or("").trim();
+    let (path_part, query) = match href.split_once('?') {
+        Some((p, q)) => (p.trim(), Some(q)),
+        None => (href, None),
     };
-    parts.pop();
-    parts.extend(href.split('/'));
-    normalize(parts)
+    let resolved = if let Some(abs) = path_part.strip_prefix('/') {
+        normalize(abs.split('/').collect())
+    } else {
+        let base_path = base.split(['?', '#']).next().unwrap_or(base);
+        let mut parts: Vec<&str> = base_path.split('/').collect();
+        parts.pop();
+        parts.extend(path_part.split('/'));
+        normalize(parts)
+    };
+    match query {
+        Some(q) => format!("{resolved}?{q}"),
+        None => resolved,
+    }
 }
 
 fn normalize(parts: Vec<&str>) -> String {
@@ -232,7 +260,7 @@ pub fn case_for(rel: &str, meta: &PageMetadata) -> Option<WptCase> {
         .map(|f| format!("flags: {f}"));
     let id = rel.strip_prefix("css/").or_else(|| rel.strip_prefix("corpus/")).unwrap_or(rel);
     let id = id.rsplit_once('.').map_or(id, |(s, _)| s).to_owned();
-    Some(WptCase { id, module: module_key(rel), rel_path: rel.to_owned(), kind, refs, has_script: meta.has_script, skip_reason })
+    Some(WptCase { id, module: module_key(rel), rel_path: rel.to_owned(), kind, refs, variants: meta.variants.clone(), has_script: meta.has_script, skip_reason })
 }
 
 /// The tests under `wpt_root/subdir` (default `css`), sorted by path.
@@ -249,7 +277,8 @@ pub fn discover_wpt_dir(wpt_root: &Path, subdir: Option<&str>) -> std::io::Resul
         let html = String::from_utf8_lossy(&std::fs::read(&path)?).into_owned();
         let meta = parse_metadata(&html);
         for (_, href) in &meta.links {
-            referenced.insert(resolve_href(&rel, href));
+            let resolved = resolve_href(&rel, href);
+            referenced.insert(resolved.split('?').next().unwrap_or(&resolved).to_owned());
         }
         pages.push((rel, meta));
     }
@@ -272,12 +301,15 @@ mod tests {
             "<link rel=match href='a-ref.html'><LINK REL=\"mismatch\" href=b.html><meta name=fuzzy content=\"a-ref.html:0-2;0-10\">\
              <meta name=flags content='ahem interact'><script>if (a<b) {}</script><script src=/resources/testharness.js></script>",
         );
+        assert!(parse_metadata("<iframe src=child.html>").has_script);
+        assert!(parse_metadata("<iframe srcdoc=hello>").has_script);
         assert_eq!(m.links, vec![(RefRelation::Match, "a-ref.html".into()), (RefRelation::Mismatch, "b.html".into())]);
         assert_eq!(m.fuzzy_for("a-ref.html").total_pixels.max, 10);
         assert_eq!(m.fuzzy_for("b.html"), FuzzySpec::EXACT);
         assert_eq!(m.flags, vec!["ahem", "interact"]);
         assert_eq!(m.scripts, vec!["/resources/testharness.js"]);
         assert_eq!(resolve_href("css/a/b/t.html", "../ref/r.html#x"), "css/a/ref/r.html");
+        assert_eq!(resolve_href("css/a/b/t.html", "../ref/r.html?rotate#x"), "css/a/ref/r.html?rotate");
         assert_eq!(resolve_href("css/a/t.html", "/css/r.html"), "css/r.html");
         assert_eq!(module_key("css/CSS2/floats/f.xht"), "CSS2/floats");
         assert_eq!(module_key("css/css-grid/alignment/x.html"), "css-grid");

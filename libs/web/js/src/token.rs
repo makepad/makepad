@@ -147,18 +147,20 @@ pub enum P {
     AmpAssign,
     PipeAssign,
     CaretAssign,
+    At,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Tok {
     PrivateIdent(Atom),
-    Template { raw: Rc<str>, cooked: Option<Rc<str>>, tail: bool },
+    Template { raw: Rc<str>, cooked: Option<crate::wtf16::LiteralStr>, tail: bool },
     Ident(Atom),
     Keyword(Kw, Atom),
     Num(f64),
     /// A BigInt literal without its separators and its `n`.
     BigInt(Rc<str>),
     Str(Rc<str>),
+    StrUtf16(Rc<[u16]>),
     Punct(P),
     Eof,
 }

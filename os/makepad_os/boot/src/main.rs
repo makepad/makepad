@@ -34,6 +34,8 @@ use makepad_os_core::abi::{
     PHYS_AP_TRAMPOLINE, PHYS_LOW_RESERVED_END, PSTORE_LEN, SLOT_A, SLOT_B, SLOT_FLAG_LAST_ROLLED_BACK, VA_BSP_STACK_TOP, VA_HHDM_BASE, VA_KERNEL_BASE,
 };
 use makepad_os_core::elf::{load_elf64, ParsedElf64, EM_X86_64};
+use makepad_os_core::lz4_boot;
+use makepad_os_core::ota::Sha256;
 use makepad_os_core::uefi_map::{self, EfiDesc};
 use uefi::{BootServices, File, Guid, Handle, MemoryDescriptor, Status, SystemTable};
 
@@ -58,15 +60,161 @@ const fn ucs2<const N: usize>(s: &str) -> [u16; N] {
     out
 }
 
-static CFG_NAME: [u16; 15] = ucs2("\\makepados.cfg");
-static SLOT_A_NAME: [u16; 17] = ucs2("\\makepados_a.elf");
-static SLOT_B_NAME: [u16; 17] = ucs2("\\makepados_b.elf");
-static PLAIN_NAME: [u16; 15] = ucs2("\\makepados.elf");
-static JIT_NAME: [u16; 13] = ucs2("\\makepad-jit");
-static STORE_NAME: [u16; 11] = ucs2("\\store.img");
-static NET_NAME: [u16; 15] = ucs2("\\makepados.net");
+static CFG_NAME: [u16; 14] = ucs2("makepados.cfg");
+static SLOT_A_LZ4_NAME: [u16; 20] = ucs2("makepados_a.elf.lz4");
+static SLOT_B_LZ4_NAME: [u16; 20] = ucs2("makepados_b.elf.lz4");
+static PLAIN_LZ4_NAME: [u16; 18] = ucs2("makepados.elf.lz4");
+static SLOT_A_NAME: [u16; 16] = ucs2("makepados_a.elf");
+static SLOT_B_NAME: [u16; 16] = ucs2("makepados_b.elf");
+static PLAIN_NAME: [u16; 14] = ucs2("makepados.elf");
+static JIT_LZ4_NAME: [u16; 16] = ucs2("makepad-jit.lz4");
+static JIT_NAME: [u16; 12] = ucs2("makepad-jit");
+static STORE_LZ4_NAME: [u16; 14] = ucs2("store.img.lz4");
+static STORE_NAME: [u16; 10] = ucs2("store.img");
+static NET_NAME: [u16; 14] = ucs2("makepados.net");
+static DEFAULT_SUBDIR: [u16; 15] = ucs2("\\EFI\\makepados");
+const MAX_KERNEL_BYTES: u64 = 64 << 20;
+const MAX_PAYLOAD_BYTES: u64 = 256 << 20;
 /// The most one `File::Read` is asked for: some FAT drivers fail a single very large read.
 const READ_CHUNK: usize = 4 << 20;
+const DIR_PREFIX_CAP: usize = 96;
+const FULL_PATH_CAP: usize = 128;
+
+/// Directory prefixes searched before the ESP root `\`:
+/// 1. the directory `BOOTX64.EFI` itself was loaded from (e.g. `\EFI\makepados`),
+/// 2. `\EFI\makepados`,
+/// 3. `\` (volume root fallback).
+struct BootDirs {
+    loaded: [u16; DIR_PREFIX_CAP],
+    loaded_len: usize,
+}
+
+impl BootDirs {
+    const EMPTY: Self = Self { loaded: [0; DIR_PREFIX_CAP], loaded_len: 0 };
+
+    fn loaded_slice(&self) -> &[u16] {
+        &self.loaded[..self.loaded_len]
+    }
+}
+
+/// Extracts the parent directory of `LoadedImage::file_path` (normalized with leading `\` and no
+/// trailing `\`). Returns `BootDirs::EMPTY` when the image lives at `\` or has no Media FilePath.
+unsafe fn extract_loaded_dir(dp: *const uefi::DevicePathHeader) -> BootDirs {
+    let mut out = BootDirs::EMPTY;
+    if dp.is_null() {
+        return out;
+    }
+    let mut raw = [0u16; DIR_PREFIX_CAP];
+    let mut len = 0usize;
+    let mut cur = dp as *const u8;
+    for _ in 0..32 {
+        let hdr = (cur as *const uefi::DevicePathHeader).read_unaligned();
+        let node_len = hdr.byte_len();
+        if hdr.kind == uefi::DP_TYPE_END || node_len < 4 || node_len > 512 {
+            break;
+        }
+        if hdr.kind == uefi::DP_TYPE_MEDIA && hdr.sub_type == uefi::DP_SUBTYPE_FILEPATH {
+            let units = (node_len - 4) / 2;
+            let chars = cur.add(4);
+            let mut seg_start = true;
+            for i in 0..units {
+                let lo = *chars.add(i * 2);
+                let hi = *chars.add(i * 2 + 1);
+                let mut ch = u16::from_le_bytes([lo, hi]);
+                if ch == 0 {
+                    break;
+                }
+                if ch == b'/' as u16 {
+                    ch = b'\\' as u16;
+                }
+                if seg_start && len > 0 && raw[len - 1] != b'\\' as u16 && ch != b'\\' as u16 {
+                    if len >= DIR_PREFIX_CAP {
+                        return BootDirs::EMPTY;
+                    }
+                    raw[len] = b'\\' as u16;
+                    len += 1;
+                }
+                seg_start = false;
+                if ch == b'\\' as u16 && len > 0 && raw[len - 1] == b'\\' as u16 {
+                    continue;
+                }
+                if len >= DIR_PREFIX_CAP {
+                    return BootDirs::EMPTY;
+                }
+                raw[len] = ch;
+                len += 1;
+            }
+        }
+        cur = cur.add(node_len);
+    }
+    while len > 0 && raw[len - 1] == b'\\' as u16 {
+        len -= 1;
+    }
+    // Strip the loader's own filename (e.g. `\EFI\makepados\BOOTX64.EFI` -> `\EFI\makepados`).
+    let last_sep = (0..len).rev().find(|&i| raw[i] == b'\\' as u16);
+    let dir_len = match last_sep {
+        Some(pos) if pos > 0 => pos,
+        _ => return BootDirs::EMPTY,
+    };
+    if raw[0] != b'\\' as u16 {
+        if dir_len + 1 > DIR_PREFIX_CAP {
+            return BootDirs::EMPTY;
+        }
+        out.loaded[0] = b'\\' as u16;
+        out.loaded[1..1 + dir_len].copy_from_slice(&raw[..dir_len]);
+        out.loaded_len = dir_len + 1;
+    } else {
+        out.loaded[..dir_len].copy_from_slice(&raw[..dir_len]);
+        out.loaded_len = dir_len;
+    }
+    out
+}
+
+fn ucs2_eq_ignore_ascii_case(a: &[u16], b: &[u16]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let lower = |c: u16| if (b'A' as u16..=b'Z' as u16).contains(&c) { c + 32 } else { c };
+    a.iter().zip(b.iter()).all(|(&x, &y)| lower(x) == lower(y))
+}
+
+/// Builds `<prefix>\<name>\0` in `buf`, where `name` is NUL-terminated without a leading `\`.
+fn join_path(buf: &mut [u16; FULL_PATH_CAP], prefix: &[u16], name: &[u16]) -> Option<usize> {
+    let name_len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    let total = prefix.len() + 1 + name_len + 1;
+    if total > buf.len() {
+        return None;
+    }
+    buf[..prefix.len()].copy_from_slice(prefix);
+    buf[prefix.len()] = b'\\' as u16;
+    buf[prefix.len() + 1..prefix.len() + 1 + name_len].copy_from_slice(&name[..name_len]);
+    buf[prefix.len() + 1 + name_len] = 0;
+    Some(total)
+}
+
+/// Opens `name` (relative NUL-terminated UCS-2 filename) from the loaded image's own directory
+/// first, then `\EFI\makepados\`, then the volume root `\`.
+fn open_boot_file(root: *mut File, dirs: &BootDirs, name: &[u16], mode: u64) -> Option<*mut File> {
+    let mut path = [0u16; FULL_PATH_CAP];
+    let loaded = dirs.loaded_slice();
+    let default_dir = &DEFAULT_SUBDIR[..DEFAULT_SUBDIR.len() - 1];
+    if !loaded.is_empty() {
+        if let Some(n) = join_path(&mut path, loaded, name) {
+            if let Some(f) = open(root, &path[..n], mode) {
+                return Some(f);
+            }
+        }
+    }
+    if !ucs2_eq_ignore_ascii_case(loaded, default_dir) {
+        if let Some(n) = join_path(&mut path, default_dir, name) {
+            if let Some(f) = open(root, &path[..n], mode) {
+                return Some(f);
+            }
+        }
+    }
+    let n = join_path(&mut path, &[], name)?;
+    open(root, &path[..n], mode)
+}
 
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
@@ -149,17 +297,18 @@ impl Loader {
         (!uefi::is_error(status) && !interface.is_null()).then_some(interface as *mut T)
     }
 
-    /// The boot volume's root directory: the volume this loader was started from.
-    fn open_root(&self) -> Result<*mut File, &'static str> {
+    /// The boot volume's root directory and the loader's own directory on that volume.
+    fn open_root(&self) -> Result<(*mut File, BootDirs), &'static str> {
         let loaded: *mut uefi::LoadedImage = self.protocol(self.image, &uefi::LOADED_IMAGE_GUID).ok_or("no loaded-image protocol")?;
         let device = unsafe { (*loaded).device_handle };
+        let dirs = unsafe { extract_loaded_dir((*loaded).file_path) };
         let fs: *mut uefi::SimpleFileSystem = self.protocol(device, &uefi::SIMPLE_FILE_SYSTEM_GUID).ok_or("the boot device has no file system")?;
         let mut root: *mut File = null_mut();
         let status = unsafe { ((*fs).open_volume)(fs, &mut root) };
         if uefi::is_error(status) || root.is_null() {
             return Err("cannot open the boot volume");
         }
-        Ok(root)
+        Ok((root, dirs))
     }
 
     /// The linear 32-bit framebuffer of the current graphics mode, if it has one.
@@ -317,18 +466,18 @@ fn phys_addr_bits() -> u32 {
     }
 }
 
-/// The machine's network identity from `\makepados.net`, when the volume has a valid one. A
+/// The machine's network identity from `makepados.net`, when the volume has a valid one. A
 /// file that is there and wrong is said so and ignored: the machine still boots, on the test
 /// network's address.
-fn read_net_cfg(l: &Loader, root: *mut File) -> NetBootCfg {
-    let Some(file) = open(root, &NET_NAME, uefi::FILE_MODE_READ) else { return NetBootCfg::ABSENT };
+fn read_net_cfg(l: &Loader, root: *mut File, dirs: &BootDirs) -> NetBootCfg {
+    let Some(file) = open_boot_file(root, dirs, &NET_NAME, uefi::FILE_MODE_READ) else { return NetBootCfg::ABSENT };
     let mut text = [0u8; NetBootCfg::MAX_FILE_LEN];
     let len = file_len(file).filter(|&len| len <= text.len() && read_exact(file, text.as_mut_ptr(), len));
     close(file);
     match len.and_then(|len| NetBootCfg::parse(&text[..len])) {
         Some(cfg) => cfg,
         None => {
-            l.print("MakepadOS loader: \\makepados.net is not `ip=a.b.c.d/prefix [gw=a.b.c.d]`; ignored\n");
+            l.print("MakepadOS loader: makepados.net is not `ip=a.b.c.d/prefix [gw=a.b.c.d] [watchdog_secs=N]`; ignored\n");
             NetBootCfg::ABSENT
         }
     }
@@ -368,27 +517,10 @@ fn file_len(file: *mut File) -> Option<usize> {
     sized.then_some(len as usize)
 }
 
-/// Reads a whole file into fresh pages. `None` when it is missing, empty or unreadable.
-fn read_file(l: &Loader, root: *mut File, name: &[u16]) -> Option<(Block, usize)> {
-    let file = open(root, name, uefi::FILE_MODE_READ)?;
-    let mut out = None;
-    if let Some(len) = file_len(file).filter(|&len| len != 0) {
-        if let Ok(block) = l.alloc(len.div_ceil(PAGE as usize), None) {
-            if read_exact(file, block.base as *mut u8, len) {
-                out = Some((block, len));
-            } else {
-                l.free(block);
-            }
-        }
-    }
-    close(file);
-    out
-}
-
 /// Reads a whole optional file into fresh pages: `None` when it is missing or empty. A file
 /// that is there but cannot be read whole is an error, never a boot without it.
-fn read_optional_file(l: &Loader, root: *mut File, name: &[u16]) -> Result<Option<(Block, usize)>, &'static str> {
-    let Some(file) = open(root, name, uefi::FILE_MODE_READ) else {
+fn read_optional_file(l: &Loader, root: *mut File, dirs: &BootDirs, name: &[u16]) -> Result<Option<(Block, usize)>, &'static str> {
+    let Some(file) = open_boot_file(root, dirs, name, uefi::FILE_MODE_READ) else {
         return Ok(None);
     };
     let read = || -> Result<Option<(Block, usize)>, &'static str> {
@@ -408,10 +540,191 @@ fn read_optional_file(l: &Loader, root: *mut File, name: &[u16]) -> Result<Optio
     result
 }
 
-/// What `\makepados.cfg` decided.
+#[inline]
+fn rdtsc() -> u64 {
+    let (lo, hi): (u32, u32);
+    unsafe {
+        core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
+    }
+    (u64::from(hi) << 32) | u64::from(lo)
+}
+
+/// Best-effort TSC ticks per millisecond from CPUID without stalling boot.
+fn tsc_ticks_per_ms() -> u64 {
+    use core::arch::x86_64::__cpuid;
+    let max_basic = __cpuid(0).eax;
+    if max_basic >= 0x15 {
+        let l15 = __cpuid(0x15);
+        if l15.eax != 0 && l15.ebx != 0 && l15.ecx != 0 {
+            let hz = u64::from(l15.ecx).saturating_mul(u64::from(l15.ebx)) / u64::from(l15.eax);
+            if hz >= 1_000_000 {
+                return hz / 1000;
+            }
+        }
+    }
+    if max_basic >= 0x16 {
+        let base_mhz = __cpuid(0x16).eax & 0xFFFF;
+        if base_mhz != 0 {
+            return u64::from(base_mhz) * 1000;
+        }
+    }
+    if __cpuid(1).ecx & (1 << 31) != 0 && __cpuid(0x4000_0000).eax >= 0x4000_0010 {
+        let tsc_khz = __cpuid(0x4000_0010).eax;
+        if tsc_khz != 0 {
+            return u64::from(tsc_khz);
+        }
+    }
+    2_500_000
+}
+
+fn push_bytes(buf: &mut [u8], pos: &mut usize, s: &[u8]) {
+    let avail = buf.len().saturating_sub(*pos);
+    let n = avail.min(s.len());
+    buf[*pos..*pos + n].copy_from_slice(&s[..n]);
+    *pos += n;
+}
+
+fn push_u64(buf: &mut [u8], pos: &mut usize, mut v: u64) {
+    let mut digits = [0u8; 20];
+    let mut n = 0usize;
+    if v == 0 {
+        digits[0] = b'0';
+        n = 1;
+    } else {
+        while v != 0 {
+            digits[n] = b'0' + (v % 10) as u8;
+            v /= 10;
+            n += 1;
+        }
+    }
+    while n > 0 {
+        n -= 1;
+        push_bytes(buf, pos, &digits[n..n + 1]);
+    }
+}
+
+fn log_lz4_decompress(l: &Loader, label: &str, comp_bytes: usize, raw_bytes: usize, dt_ms: u64) {
+    let mut line = [0u8; 128];
+    let mut pos = 0usize;
+    push_bytes(&mut line, &mut pos, b"[boot] ");
+    push_bytes(&mut line, &mut pos, label.as_bytes());
+    push_bytes(&mut line, &mut pos, b": ");
+    push_u64(&mut line, &mut pos, (comp_bytes >> 10) as u64);
+    push_bytes(&mut line, &mut pos, b" KiB -> ");
+    push_u64(&mut line, &mut pos, (raw_bytes >> 10) as u64);
+    push_bytes(&mut line, &mut pos, b" KiB in ");
+    push_u64(&mut line, &mut pos, dt_ms);
+    push_bytes(&mut line, &mut pos, b" ms\n");
+    if let Ok(text) = core::str::from_utf8(&line[..pos]) {
+        l.print(text);
+    }
+}
+
+/// Transparently decompresses `blk` if it starts with `MKPLZ401`, otherwise checks any pinned
+/// `expected_digest16` on the raw bytes.
+///
+/// Frees the compressed `blk` immediately after decompression (and on every error path) so
+/// compressed UEFI pages are never kept across `ExitBootServices`.
+fn maybe_decompress_block(
+    l: &Loader,
+    blk: Block,
+    len: usize,
+    label: &str,
+    max_bytes: u64,
+    verify_sha256: bool,
+    expected_digest16: Option<[u8; 16]>,
+) -> Result<(Block, usize), &'static str> {
+    let expected = expected_digest16.filter(|d| *d != [0u8; 16]);
+    let src = unsafe { core::slice::from_raw_parts(blk.base as *const u8, len) };
+    if !lz4_boot::is_mkplz4(src) {
+        if let Some(exp) = expected {
+            let digest = Sha256::digest(src);
+            if digest[..16] != exp {
+                l.free(blk);
+                return Err("kernel digest mismatch");
+            }
+        }
+        return Ok((blk, len));
+    }
+
+    let t0 = rdtsc();
+    let hdr = match lz4_boot::parse_header(src, max_bytes) {
+        Ok(hdr) => hdr,
+        Err(_) => {
+            l.free(blk);
+            return Err("invalid LZ4 boot image header");
+        }
+    };
+    let raw_len = match usize::try_from(hdr.uncompressed_len) {
+        Ok(n) if n > 0 => n,
+        _ => {
+            l.free(blk);
+            return Err("invalid LZ4 boot image size");
+        }
+    };
+    let out_blk = match l.alloc(raw_len.div_ceil(PAGE as usize), None) {
+        Ok(b) => b,
+        Err(e) => {
+            l.free(blk);
+            return Err(e);
+        }
+    };
+    let need_sha = verify_sha256 || expected.is_some();
+    let dst = unsafe { core::slice::from_raw_parts_mut(out_blk.base as *mut u8, raw_len) };
+    let res = lz4_boot::decompress_image_with_options(src, dst, max_bytes, need_sha);
+    l.free(blk);
+    let (hdr, written) = match res {
+        Ok(ok) if ok.1 == raw_len => ok,
+        _ => {
+            l.free(out_blk);
+            return Err("corrupt LZ4 boot image");
+        }
+    };
+    if let Some(exp) = expected {
+        if hdr.payload_sha256[..16] != exp {
+            l.free(out_blk);
+            return Err("kernel digest mismatch");
+        }
+    }
+    let dt_ms = rdtsc().saturating_sub(t0) / tsc_ticks_per_ms().max(1);
+    log_lz4_decompress(l, label, len, written, dt_ms);
+    Ok((out_blk, written))
+}
+
+/// Probes `lz4_name` first and falls back to `raw_name` when absent, transparently decompressing
+/// `MKPLZ401` containers on either filename.
+fn read_optional_file_prefer_lz4(
+    l: &Loader,
+    root: *mut File,
+    dirs: &BootDirs,
+    lz4_name: &[u16],
+    raw_name: &[u16],
+    label: &str,
+    max_bytes: u64,
+    verify_sha256: bool,
+) -> Result<Option<(Block, usize)>, &'static str> {
+    if let Some((blk, len)) = read_optional_file(l, root, dirs, lz4_name)? {
+        return maybe_decompress_block(l, blk, len, label, max_bytes, verify_sha256, None).map(Some);
+    }
+    if let Some((blk, len)) = read_optional_file(l, root, dirs, raw_name)? {
+        return maybe_decompress_block(l, blk, len, label, max_bytes, verify_sha256, None).map(Some);
+    }
+    Ok(None)
+}
+
+#[derive(Clone, Copy)]
+struct SlotCandidate {
+    lz4_name: &'static [u16],
+    raw_name: &'static [u16],
+    label: &'static str,
+    slot: u8,
+    expected_digest16: Option<[u8; 16]>,
+}
+
+/// What `makepados.cfg` decided.
 struct SlotChoice {
-    /// Kernel files to try, in order, with the slot each one counts as.
-    order: [(&'static [u16], u8); 3],
+    /// Kernel candidates to try, in order, with the slot and optional digest each counts as.
+    order: [SlotCandidate; 3],
     count: usize,
     flags: u32,
     /// The slot a trial boot is for, so a fallback to another file does not count as the trial.
@@ -426,14 +739,42 @@ const fn slot_name(slot: u8) -> &'static [u16] {
     }
 }
 
+const fn slot_lz4_name(slot: u8) -> &'static [u16] {
+    if slot == SLOT_B {
+        &SLOT_B_LZ4_NAME
+    } else {
+        &SLOT_A_LZ4_NAME
+    }
+}
+
+const fn slot_lz4_label(slot: u8) -> &'static str {
+    if slot == SLOT_B {
+        "makepados_b.elf.lz4"
+    } else {
+        "makepados_a.elf.lz4"
+    }
+}
+
+fn slot_digest(cfg: &BootSlotConfig, slot: u8) -> Option<[u8; 16]> {
+    let d = if slot == SLOT_B { cfg.slot_b_digest } else { cfg.slot_a_digest };
+    (d != [0u8; 16]).then_some(d)
+}
+
 /// Runs the A/B state machine. A changed record is written and flushed here, before any kernel
 /// is loaded, so a kernel that dies at its first instruction has still used up a trial and the
-/// slot rolls back by itself. Without a valid record the plain `\makepados.elf` boots.
-fn choose_slot(root: *mut File) -> SlotChoice {
-    let plain = SlotChoice { order: [(&PLAIN_NAME, SLOT_A); 3], count: 1, flags: 0, trial_slot: None };
-    let (file, writable) = match open(root, &CFG_NAME, uefi::FILE_MODE_READ | uefi::FILE_MODE_WRITE) {
+/// slot rolls back by itself. Without a valid record the plain `makepados.elf(.lz4)` boots.
+fn choose_slot(root: *mut File, dirs: &BootDirs) -> SlotChoice {
+    let plain_cand = SlotCandidate {
+        lz4_name: &PLAIN_LZ4_NAME,
+        raw_name: &PLAIN_NAME,
+        label: "makepados.elf.lz4",
+        slot: SLOT_A,
+        expected_digest16: None,
+    };
+    let plain = SlotChoice { order: [plain_cand; 3], count: 1, flags: 0, trial_slot: None };
+    let (file, writable) = match open_boot_file(root, dirs, &CFG_NAME, uefi::FILE_MODE_READ | uefi::FILE_MODE_WRITE) {
         Some(f) => (f, true),
-        None => match open(root, &CFG_NAME, uefi::FILE_MODE_READ) {
+        None => match open_boot_file(root, dirs, &CFG_NAME, uefi::FILE_MODE_READ) {
             Some(f) => (f, false),
             None => return plain,
         },
@@ -473,23 +814,53 @@ fn choose_slot(root: *mut File) -> SlotChoice {
         flags |= BOOT_FLAG_ROLLED_BACK;
     }
     SlotChoice {
-        order: [(slot_name(slot), slot), (slot_name(other), other), (&PLAIN_NAME, SLOT_A)],
+        order: [
+            SlotCandidate {
+                lz4_name: slot_lz4_name(slot),
+                raw_name: slot_name(slot),
+                label: slot_lz4_label(slot),
+                slot,
+                expected_digest16: slot_digest(&cfg, slot),
+            },
+            SlotCandidate {
+                lz4_name: slot_lz4_name(other),
+                raw_name: slot_name(other),
+                label: slot_lz4_label(other),
+                slot: other,
+                expected_digest16: slot_digest(&cfg, other),
+            },
+            plain_cand,
+        ],
         count: 3,
         flags,
         trial_slot: trial.then_some(slot),
     }
 }
 
-/// The first kernel file of the choice that exists and is a loadable x86_64 ELF.
-fn load_kernel_file(l: &Loader, root: *mut File, choice: &SlotChoice) -> Option<(Block, usize, u8)> {
-    for &(name, slot) in &choice.order[..choice.count] {
-        if let Some((block, len)) = read_file(l, root, name) {
-            let bytes = unsafe { core::slice::from_raw_parts(block.base as *const u8, len) };
-            if ParsedElf64::parse(bytes, EM_X86_64).is_ok_and(|p| p.entry_va >= VA_KERNEL_BASE) {
-                return Some((block, len, slot));
-            }
-            l.free(block);
+/// The first kernel file of the choice that exists, passes CRC/SHA-256/digest verification
+/// (decompressing `.lz4` transparently), and is a loadable x86_64 ELF.
+fn load_kernel_file(l: &Loader, root: *mut File, dirs: &BootDirs, choice: &SlotChoice) -> Option<(Block, usize, u8)> {
+    for cand in &choice.order[..choice.count] {
+        let file_res = match read_optional_file(l, root, dirs, cand.lz4_name) {
+            Ok(Some(pair)) => Some(pair),
+            Ok(None) => match read_optional_file(l, root, dirs, cand.raw_name) {
+                Ok(pair) => pair,
+                Err(_) => None,
+            },
+            Err(_) => None,
+        };
+        let Some((block, len)) = file_res else { continue };
+        let Ok((elf_blk, elf_len)) =
+            maybe_decompress_block(l, block, len, cand.label, MAX_KERNEL_BYTES, true, cand.expected_digest16)
+        else {
+            l.print("[boot] kernel candidate failed integrity check; trying fallback\n");
+            continue;
+        };
+        let bytes = unsafe { core::slice::from_raw_parts(elf_blk.base as *const u8, elf_len) };
+        if ParsedElf64::parse(bytes, EM_X86_64).is_ok_and(|p| p.entry_va >= VA_KERNEL_BASE) {
+            return Some((elf_blk, elf_len, cand.slot));
         }
+        l.free(elf_blk);
     }
     None
 }
@@ -506,17 +877,35 @@ fn boot(l: &Loader) -> Result<core::convert::Infallible, &'static str> {
     // kexec trampolines run from. A firmware that keeps them is not an error (see below).
     let low_pages = l.alloc_at(PHYS_AP_TRAMPOLINE, ((PHYS_LOW_RESERVED_END - PHYS_AP_TRAMPOLINE) / PAGE) as usize);
     let fb = l.framebuffer();
-    let wall_secs = l.wall_clock_secs();
     let acpi_rsdp = l.config_table(&uefi::ACPI_20_TABLE_GUID);
     let dtb = l.config_table(&uefi::DTB_TABLE_GUID);
 
-    let root = l.open_root()?;
-    let choice = choose_slot(root);
+    let (root, dirs) = l.open_root()?;
+    let choice = choose_slot(root, &dirs);
     let files = (|| {
-        let (elf, elf_len, slot) = load_kernel_file(l, root, &choice).ok_or("no loadable kernel (\\makepados_a.elf, \\makepados_b.elf, \\makepados.elf)")?;
-        let jit = read_optional_file(l, root, &JIT_NAME)?;
-        let store_img = read_optional_file(l, root, &STORE_NAME)?;
-        Ok::<_, &'static str>((elf, elf_len, slot, jit, store_img, read_net_cfg(l, root)))
+        let (elf, elf_len, slot) =
+            load_kernel_file(l, root, &dirs, &choice).ok_or("no loadable kernel (makepados_a.elf, makepados_b.elf, makepados.elf)")?;
+        let jit = read_optional_file_prefer_lz4(
+            l,
+            root,
+            &dirs,
+            &JIT_LZ4_NAME,
+            &JIT_NAME,
+            "makepad-jit.lz4",
+            MAX_PAYLOAD_BYTES,
+            false,
+        )?;
+        let store_img = read_optional_file_prefer_lz4(
+            l,
+            root,
+            &dirs,
+            &STORE_LZ4_NAME,
+            &STORE_NAME,
+            "store.img.lz4",
+            MAX_PAYLOAD_BYTES,
+            false,
+        )?;
+        Ok::<_, &'static str>((elf, elf_len, slot, jit, store_img, read_net_cfg(l, root, &dirs)))
     })();
     // The volume is closed on every path, the failed ones too.
     close(root);
@@ -594,7 +983,6 @@ fn boot(l: &Loader) -> Result<core::convert::Infallible, &'static str> {
     bi.boot_reserved = reserved;
     bi.pstore_phys = pstore_phys;
     bi.pstore_len = PSTORE_LEN;
-    bi.boot_wall_secs = wall_secs;
     bi.net = net;
 
     l.print("MakepadOS loader: starting the kernel\n");
@@ -603,6 +991,7 @@ fn boot(l: &Loader) -> Result<core::convert::Infallible, &'static str> {
     // allocates and nothing prints, so the map key stays valid; when the firmware changes the
     // map anyway, it is read again, a bounded number of times.
     let scratch = l.alloc_map_scratch()?;
+    bi.boot_wall_secs = l.wall_clock_secs();
     let mut exited = None;
     for _ in 0..EXIT_ROUNDS {
         let Ok((size, desc_size, key)) = l.memory_map(scratch) else { continue };

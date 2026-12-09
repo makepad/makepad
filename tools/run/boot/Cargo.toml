@@ -9,11 +9,21 @@ license = "MIT OR Apache-2.0"
 [package.metadata.commercial]
 include = ["../../../widgets/resources/IBMPlexSans-Text.ttf"]
 
+[features]
+default = ["desktop"]
+desktop = [
+    "dep:makepad-zune-png",
+    "makepad-hal/host-shims",
+    "makepad-shader/host-shims",
+    "makepad-script/host-shims",
+]
+baremetal = []
+
 [dependencies]
-# The exact same provided crate instances/features as the Relax host.
-makepad-hal = { path = "../../../platform/hal", features = ["host-shims"] }
+# The exact same provided crate instances/features as the Relax host (when `desktop` is enabled).
+makepad-hal = { path = "../../../platform/hal" }
 makepad-font-core = { path = "../../../libs/font_core" }
-makepad-zune-png = { path = "../../../libs/zune/zune-png" }
-makepad-shader = { path = "../../../platform/shader", features = ["host-shims"] }
-makepad-script = { path = "../../../platform/script", features = ["host-shims"] }
+makepad-zune-png = { path = "../../../libs/zune/zune-png", optional = true }
+makepad-shader = { path = "../../../platform/shader" }
+makepad-script = { path = "../../../platform/script" }
 relax-base = { workspace = true }

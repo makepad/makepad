@@ -35,6 +35,10 @@ pub enum StreamVideoCodec {
     H264,
     /// H.265: Linux's encoder (Main, or Format range extensions 4:4:4), Apple's decoder.
     Hevc,
+    /// VP9 (Profile 0 software / NVDEC & RK3399 RKVDEC hardware on MakepadOS).
+    Vp9,
+    /// AV1 (Main 8-bit software / NVDEC hardware on MakepadOS).
+    Av1,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -146,11 +150,11 @@ pub struct EncoderCaps {
 // What the encoder is known to do before its probe: two tiles at once (Apple's media engine
 // overlaps their work; Windows uses two sessions). Apple always has HEVC and measures full chroma
 // by one small encode; Windows enumerates its hardware HEVC encoders (about 30 ms cold).
-#[cfg(any(target_vendor = "apple", windows))]
+#[cfg(all(any(target_vendor = "apple", windows), not(makepad_os)))]
 pub(crate) const UNPROBED_CAPS: EncoderCaps = EncoderCaps {
     engines: 2, tiles: true, full_chroma: false, hevc: cfg!(target_vendor = "apple"),
 };
-#[cfg(any(target_vendor = "apple", windows))]
+#[cfg(all(any(target_vendor = "apple", windows), not(makepad_os)))]
 static PROBED_CAPS: std::sync::OnceLock<EncoderCaps> = std::sync::OnceLock::new();
 
 /// The last surface picture's stages in µs, where the platform splits them: copy out of the
@@ -196,20 +200,22 @@ pub(crate) trait StreamEncoderOs: Sized + Send {
     fn description(&self) -> String;
 }
 
-#[cfg(target_vendor = "apple")]
+#[cfg(makepad_os)]
+use crate::makepados_stream_encoder::MakepadOsStreamEncoder as OsStreamEncoder;
+#[cfg(all(target_vendor = "apple", not(makepad_os)))]
 use crate::apple_stream_encoder::AppleStreamEncoder as OsStreamEncoder;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", not(makepad_os)))]
 use crate::windows_stream_encoder::WindowsStreamEncoder as OsStreamEncoder;
-#[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
+#[cfg(any(all(target_os = "linux", not(makepad_os)), all(target_os = "android", not(makepad_os))))]
 use crate::hal_stream_encoder::HalStreamEncoder as OsStreamEncoder;
-#[cfg(not(any(target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(makepad_os)), target_os = "android")))]
+#[cfg(not(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "linux", target_os = "android")))]
 use NoStreamEncoder as OsStreamEncoder;
 
 /// No stream encoder on this platform.
-#[cfg(not(any(target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(makepad_os)), target_os = "android")))]
+#[cfg(not(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "linux", target_os = "android")))]
 pub(crate) enum NoStreamEncoder {}
 
-#[cfg(not(any(target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(makepad_os)), target_os = "android")))]
+#[cfg(not(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "linux", target_os = "android")))]
 impl StreamEncoderOs for NoStreamEncoder {
     fn caps() -> EncoderCaps {
         EncoderCaps { engines: 1, tiles: false, full_chroma: false, hevc: false }
@@ -253,9 +259,9 @@ impl VideoStreamEncoder {
     /// Known encoder capabilities, cheap enough for a UI thread: this never probes or waits for a
     /// probe. Until `probe_caps` has run, Apple reports no full chroma and Windows no HEVC.
     pub fn caps() -> EncoderCaps {
-        #[cfg(any(target_vendor = "apple", windows))]
+        #[cfg(all(any(target_vendor = "apple", windows), not(makepad_os)))]
         return PROBED_CAPS.get().copied().unwrap_or(UNPROBED_CAPS);
-        #[cfg(not(any(target_vendor = "apple", windows)))]
+        #[cfg(any(makepad_os, not(any(target_vendor = "apple", windows))))]
         return OsStreamEncoder::caps();
     }
 
@@ -263,9 +269,9 @@ impl VideoStreamEncoder {
     /// a small HEVC picture, 60–120 ms; Windows enumerates hardware HEVC, about 30 ms), later
     /// calls reuse the answer, which `caps` then reports too.
     pub fn probe_caps() -> EncoderCaps {
-        #[cfg(any(target_vendor = "apple", windows))]
+        #[cfg(all(any(target_vendor = "apple", windows), not(makepad_os)))]
         return *PROBED_CAPS.get_or_init(OsStreamEncoder::caps);
-        #[cfg(not(any(target_vendor = "apple", windows)))]
+        #[cfg(any(makepad_os, not(any(target_vendor = "apple", windows))))]
         return OsStreamEncoder::caps();
     }
 

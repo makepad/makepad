@@ -58,8 +58,8 @@ fn options(cx: &mut JsContext<'_>, options: JsValue) -> JsResult<(f64, JsValue)>
     }
     let key = cx.vm.atoms.intern("mode");
     let mode = cx.get_v(options, key)?;
-    let name = mode.as_str_id().map(|s| cx.vm.heap.str(s).clone());
-    let mode = match name.as_deref() {
+    let name = mode.as_str_id().map(|s| cx.vm.str_of(s));
+    let mode = match name {
         None if mode.is_undefined() => SHORTEST,
         Some("shortest") => SHORTEST,
         Some("longest") => LONGEST,

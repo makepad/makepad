@@ -362,6 +362,8 @@ script_mod! {
                                 }
                             }
                             Rule{}
+                            camera_pane := RobotCameraView{width: Fill height: Fit}
+                            Rule{}
                             Row{
                                 save := Action{text: "Save study"}
                                 load := Action{text: "Open saved study"}

@@ -175,7 +175,9 @@ impl Fonts {
                 cx,
                 TextureFormat::VecRGBAf32 { width: 1, height: 1, data: None, updated: TextureUpdated::Empty },
             ),
-            slug_min_dpxs_per_em: 0.0,
+            // On embedded ARM Mali-T860 (MakepadOS aarch64), SDF atlas glyphs run ~20x faster than
+            // per-pixel multi-sample Slug Bezier ray-tracing while remaining crisp at native DPI.
+            slug_min_dpxs_per_em: if cfg!(all(makepad_os, target_arch = "aarch64")) { f32::INFINITY } else { 0.0 },
             glyph_rendering: GlyphRendering::PlatformDefault,
             default_outline_rasterization_mode,
             unavailable_fonts: FxHashSet::default(),
@@ -267,7 +269,10 @@ impl Fonts {
     fn apply_glyph_rendering(&mut self, glyph_rendering: GlyphRendering) {
         let mut rasterizer = self.layouter.rasterizer().borrow_mut();
         let (slug_min_dpxs_per_em, outline_rasterization_mode) = match glyph_rendering {
-            GlyphRendering::PlatformDefault => (0.0, self.default_outline_rasterization_mode),
+            GlyphRendering::PlatformDefault => (
+                if cfg!(all(makepad_os, target_arch = "aarch64")) { f32::INFINITY } else { 0.0 },
+                self.default_outline_rasterization_mode,
+            ),
             GlyphRendering::Slug => (0.0, OutlineRasterizationMode::Sdf),
             GlyphRendering::Atlas | GlyphRendering::Hybrid => (
                 rasterizer.msdf_resolution().max_dpxs_per_em,

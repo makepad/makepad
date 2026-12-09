@@ -6,6 +6,18 @@ use crate::table::Table;
 use makepad_web_types::{BorderStyle, Color, EdgeSizes, Rect};
 use std::ops::Range;
 
+/// In the separated model empty cells retain their slots, padding and border widths.
+pub(crate) fn suppress_empty_cell_decoration(cell: &mut crate::paintable::Frag<'_>) {
+    if cell.style.inherited.ext.as_ref().and_then(|e| e.extra(makepad_web_css::PropId::EmptyCells)) != Some("hide")
+        || !cell.lines.is_empty() || !cell.children.is_empty() {
+        return;
+    }
+    let style = &mut std::sync::Arc::make_mut(&mut cell.style).box_style;
+    style.background_color = Color::TRANSPARENT;
+    style.background_images.clear();
+    style.border_style = [BorderStyle::None; 4];
+}
+
 #[derive(Clone, Copy, Default, PartialEq)]
 struct Slot {
     width: f32,
@@ -49,9 +61,14 @@ impl EdgeGrid {
             horizontal: vec![vec![Slot::default(); cols]; rows + 1],
             vertical: vec![vec![Slot::default(); rows]; cols + 1],
         };
-        // Exact ties retain the first offer: cell > row > group > table,
-        // with earlier cells or rows first within each origin.
+        // Exact ties retain the first offer: cell > row > row-group > column > column-group > table,
+        // with earlier cells or rows first within each origin (CSS 2.1 §17.6.2.1).
         for cell in &table.cells {
+            if cell.rows.clone().all(|r| table.rows[r].collapsed)
+                || cell.cols.clone().all(|c| table.col_collapsed[c])
+            {
+                continue;
+            }
             grid.offer_box(cell.node, cell.rows.clone(), cell.cols.clone());
             // A row boundary underneath a rowspan isn't an edge of the grid.
             for line in &mut grid.horizontal[cell.rows.start + 1..cell.rows.end] {
@@ -59,12 +76,32 @@ impl EdgeGrid {
             }
         }
         for (r, row) in table.rows.iter().enumerate() {
-            if let Some(node) = row.node {
-                grid.offer_box(node, r..r + 1, 0..cols);
+            if !row.collapsed {
+                if let Some(node) = row.node {
+                    grid.offer_box(node, r..r + 1, 0..cols);
+                }
             }
         }
         for group in &table.groups {
-            grid.offer_box(group.node, group.rows.clone(), 0..cols);
+            if !group.collapsed {
+                grid.offer_box(group.node, group.rows.clone(), 0..cols);
+            }
+        }
+        for col in &table.cols {
+            if !col.collapsed {
+                let c1 = col.cols.end.min(cols);
+                if col.cols.start < c1 {
+                    grid.offer_box(col.node, 0..rows, col.cols.start..c1);
+                }
+            }
+        }
+        for cg in &table.col_groups {
+            if !cg.collapsed {
+                let c1 = cg.cols.end.min(cols);
+                if cg.cols.start < c1 {
+                    grid.offer_box(cg.node, 0..rows, cg.cols.start..c1);
+                }
+            }
         }
         grid.offer_box(node, 0..rows, 0..cols);
         grid
@@ -125,9 +162,38 @@ impl EdgeGrid {
                 }
             }
         }
+        // Fill collapsed-border corner intersections where horizontal and vertical
+        // edges meet so outer corners and 4-way vertices have no notch or bleed.
+        let nrows = self.horizontal.len().saturating_sub(1);
+        let ncols = self.vertical.len().saturating_sub(1);
+        for r in 0..=nrows {
+            for c in 0..=ncols {
+                let h_l = (c > 0 && x[c] > x[c - 1]).then(|| self.horizontal[r][c - 1]);
+                let h_r = (c < ncols && x[c + 1] > x[c]).then(|| self.horizontal[r][c]);
+                let v_u = (r > 0 && y[r] > y[r - 1]).then(|| self.vertical[c][r - 1]);
+                let v_d = (r < nrows && y[r + 1] > y[r]).then(|| self.vertical[c][r]);
+                let hw = h_l.map_or(0.0, |s| s.width).max(h_r.map_or(0.0, |s| s.width));
+                let vw = v_u.map_or(0.0, |s| s.width).max(v_d.map_or(0.0, |s| s.width));
+                if hw <= 0.0 || vw <= 0.0 {
+                    continue;
+                }
+                let mut win = Slot::default();
+                for cand in [h_l, v_u, h_r, v_d].into_iter().flatten() {
+                    if cand.width > 0.0 {
+                        win.offer(cand);
+                    }
+                }
+                if win.width > 0.0 && win.style == BorderStyle::Solid {
+                    let rect = Rect::new(x[c] - vw * 0.5, caption_height + y[r] - hw * 0.5, vw, hw);
+                    runs.push(CollapsedSeg { rect, horizontal: false, style: win.style, color: win.color });
+                }
+            }
+        }
         runs
     }
 }
+
+pub(crate) use crate::table::caption::finalize_table_frag;
 
 #[cfg(test)]
 mod tests {

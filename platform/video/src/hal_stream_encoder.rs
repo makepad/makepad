@@ -49,6 +49,9 @@ impl HalStreamEncoder {
         if options.constrained_baseline {
             return Err(VideoFileError::new("this platform's stream encoder has no constrained baseline H.264 profile"));
         }
+        if matches!(options.codec, StreamVideoCodec::Vp9 | StreamVideoCodec::Av1) {
+            return Err(VideoFileError::new(format!("HAL stream encoder does not support {:?}", options.codec)));
+        }
         let flags = if options.full_chroma { hal::FULL_CHROMA } else { 0 } | if options.codec == StreamVideoCodec::Hevc { hal::HEVC } else { 0 } | if tuning.constant_rate { hal::CBR } else { 0 } | if tuning.sharp { hal::SHARP } else { 0 };
         let id = hal::hal_stream_encoder_open(options.width, options.height, options.fps, options.bitrate_kbps, engine, flags, tuning.quality, tuning.buffer_pictures);
         if id == 0 {

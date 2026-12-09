@@ -69,6 +69,65 @@ impl<'a> Lcx<'a> {
                 }
                 i => i,
             }
+        } else if self.u.aot_target {
+            match i {
+                Inst::Call(Callee::Host(s), mut args, rets) => {
+                    let name = match self.u.syms.kind(s.id) { Some(crate::syms::SymKind::Rt(n)) => n, _ => "" };
+                    match name {
+                        "divrem128" | "str_eq" => {
+                            let helper = if name == "divrem128" { "__relax_divrem128" } else { "__relax_str_eq" };
+                            if let Some(def) = self.u.aot_builtins_fn(helper) {
+                                Inst::Call(Callee::Fn(self.u.fn_id(FnKey::Inst(def, Vec::new()))), args, rets)
+                            } else {
+                                Inst::Call(Callee::Host(s), args, rets)
+                            }
+                        }
+                        "panic_site" | "panic_bounds" => {
+                            let site_reg = args.pop().expect("panic site argument");
+                            let mut site_id = None;
+                            for blk in &mut self.f.blocks {
+                                for inst in &mut blk.insts {
+                                    if let Inst::Addr(r, sym) = *inst {
+                                        if r == site_reg {
+                                            if let Some(crate::syms::SymKind::Site(n)) = self.u.syms.kind(sym.id) {
+                                                site_id = Some(n);
+                                                // Neutralize SymKind::Site so zero host panic-site symbols survive into RIR.
+                                                *inst = Inst::Iconst(r, 0);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if site_id.is_some() { break; }
+                            }
+                            let site_id = site_id.expect("AOT panic site must be a compile-time site");
+                            let (file, pos, msg) = {
+                                let sites = self.u.sites.lock().unwrap_or_else(|e| e.into_inner());
+                                let site = &sites[site_id as usize];
+                                (site.file, site.pos, site.msg.clone())
+                            };
+                            let (line, col) = self.u.prog.files[file as usize].location(pos);
+                            let file_path = self.u.prog.file_paths[file as usize].clone();
+                            let loc_sym = crate::lower::glue::location_const(self.u, &file_path, line as u32, col as u32);
+                            let loc_reg = self.sym_val(loc_sym);
+                            if name == "panic_site" {
+                                let msg_sym = self.u.lit_sym(msg.as_bytes());
+                                args.push(self.sym_val(msg_sym));
+                                args.push(self.iconst(msg.len() as i64));
+                                args.push(loc_reg);
+                                let def = self.u.core_path(&["panicking", "panic_str"]).expect("core::panicking::panic_str");
+                                Inst::Call(Callee::Fn(self.u.fn_id(FnKey::Inst(def, Vec::new()))), args, rets)
+                            } else {
+                                args.push(loc_reg);
+                                let def = self.u.core_path(&["panicking", "panic_bounds"]).expect("core::panicking::panic_bounds");
+                                Inst::Call(Callee::Fn(self.u.fn_id(FnKey::Inst(def, Vec::new()))), args, rets)
+                            }
+                        }
+                        _ => Inst::Call(Callee::Host(s), args, rets),
+                    }
+                }
+                i => i,
+            }
         } else { i };
         // a call that may unwind while something needs dropping: an Invoke whose unwind edge
         // runs the drops (rustc MIR: the call terminator's `unwind: Cleanup(bb)`)

@@ -306,6 +306,7 @@ script_mod! {
         depth_buffer: true
         show_caption_bar: true
         fullscreen_caption: true
+        touch_first: false
         // The window chrome the theme declares (`WindowChrome`): the host's (follow), traffic
         // lights, the Windows buttons, or the app's own drawn chrome. A theme sets it as
         // `mod.widgets.Window.chrome = mod.widgets.WindowChrome.Lights`.
@@ -560,6 +561,10 @@ pub struct Window {
     /// keeps its keyboard shortcuts as the way around.
     #[live]
     fullscreen_caption: bool,
+    /// Touch-first appliance display (e.g. embedded oscilloscope touchscreen): suppresses the
+    /// software direct-display mouse cursor overlay.
+    #[live]
+    touch_first: bool,
     /// The chrome the theme declares (`resolve_chrome`).
     #[live]
     chrome: WindowChrome,
@@ -2122,7 +2127,7 @@ impl Window {
     /// Route the display cursor before a WM's menus or drag handlers consume
     /// pointer events. Updating this overlay does not relayout the desktop.
     pub fn handle_direct_mouse_cursor(&mut self, cx: &mut Cx, event: &Event) {
-        if !matches!(cx.os_type(), OsType::LinuxDirect) { return; }
+        if self.touch_first || !matches!(cx.os_type(), OsType::LinuxDirect) { return; }
         if let Event::MouseMove(ev) = event {
             if ev.window_id != self.window.window_id() || ev.abs == self.last_mouse_pos { return; }
             self.last_mouse_pos = ev.abs;
@@ -2165,16 +2170,21 @@ impl Window {
         let safe_bottom = self.safe_bottom(cx);
         self.virtual_keyboard.draw_overlay(cx, overlay_size, safe_bottom);
 
-        // Only the direct display owner draws a cursor, above every child.
-        if let OsType::LinuxDirect = cx.os_type() {
-            let shape = cx.mouse_cursor();
-            crate::cursor::set_shape(&mut self.draw_cursor, cx, shape);
-            self.cursor_draw_list.begin_overlay_last(cx);
-            self.draw_cursor.draw_abs(cx, Rect {
-                pos: self.last_mouse_pos - crate::cursor::hotspot(shape, self.mouse_cursor_size),
-                size: self.mouse_cursor_size,
-            });
-            self.cursor_draw_list.end(cx);
+        // Only the direct display owner draws a cursor, above every child (suppressed on
+        // touch-first screens or when the cursor is explicitly hidden).
+        if !self.touch_first {
+            if let OsType::LinuxDirect = cx.os_type() {
+                let shape = cx.mouse_cursor();
+                if shape != MouseCursor::Hidden {
+                    crate::cursor::set_shape(&mut self.draw_cursor, cx, shape);
+                    self.cursor_draw_list.begin_overlay_last(cx);
+                    self.draw_cursor.draw_abs(cx, Rect {
+                        pos: self.last_mouse_pos - crate::cursor::hotspot(shape, self.mouse_cursor_size),
+                        size: self.mouse_cursor_size,
+                    });
+                    self.cursor_draw_list.end(cx);
+                }
+            }
         }
         // The remote bridge's synthetic cursor, above every child likewise.
         self.draw_synthetic_cursor(cx);

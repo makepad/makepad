@@ -18,7 +18,7 @@ type PResult<T> = Result<T, ParseError>;
 
 /// Nesting depth of statements and expressions the parser accepts; deeper
 /// source is a SyntaxError instead of a native stack overflow.
-const MAX_NESTING: u32 = 120;
+const MAX_NESTING: u32 = 300;
 
 #[derive(Default)]
 struct FnCtx {
@@ -59,7 +59,6 @@ pub struct Parser<'a> {
     depth: u32,
     /// Inside a `for (` head, where `in` is not a binary operator.
     no_in: bool,
-    parenthesized: std::collections::HashSet<u32>,
     /// Array and object literals with a comma after a spread element: no
     /// destructuring pattern.
     rest_comma: std::collections::HashSet<u32>,
@@ -67,20 +66,38 @@ pub struct Parser<'a> {
     escaped_ident: Option<ExprId>,
     /// Index in `Ast::sources` of the text the lexer is reading.
     source_index: u8,
+    /// Records `Ast::lazy_parse`: off for a text with lone surrogates, which
+    /// a deferred compile could not read again.
+    record_lazy: bool,
+    /// Set while parsing one function again (`parse_lazy`).
+    reparse: Option<lazy::Reparse<'a>>,
 }
 
 /// Parses a whole script; the returned function node is its top-level code.
 pub fn parse_script(src: &str, atoms: &mut AtomTable) -> PResult<(Ast, FuncNodeId)> {
-    parse_program(src, atoms, false, false)
+    parse_program(src, &[], atoms, false, false)
 }
 
-/// Parses eval code; `super_prop` says it may hold a `super` property.
-pub(crate) fn parse_eval(src: &str, atoms: &mut AtomTable, strict: bool, super_prop: bool) -> PResult<(Ast, FuncNodeId)> {
-    parse_program(src, atoms, strict, super_prop)
+/// Parses eval code; `super_prop` says it may hold a `super` property, and
+/// `surrogates` holds any lone-surrogate byte offsets from ill-formed UTF-16.
+pub(crate) fn parse_eval_utf16(
+    src: &str,
+    surrogates: &[(usize, u16)],
+    atoms: &mut AtomTable,
+    strict: bool,
+    super_prop: bool,
+) -> PResult<(Ast, FuncNodeId)> {
+    parse_program(src, surrogates, atoms, strict, super_prop)
 }
 
-fn parse_program(src: &str, atoms: &mut AtomTable, strict: bool, super_prop: bool) -> PResult<(Ast, FuncNodeId)> {
-    let mut p = Parser::new(src, atoms)?;
+fn parse_program(
+    src: &str,
+    surrogates: &[(usize, u16)],
+    atoms: &mut AtomTable,
+    strict: bool,
+    super_prop: bool,
+) -> PResult<(Ast, FuncNodeId)> {
+    let mut p = Parser::new_with_surrogates(src, surrogates, atoms, true, true)?;
     p.funcs.push(FnCtx { strict, super_prop, ..FnCtx::default() });
     let mut body = p.directives()?;
     while p.tok.tok != Tok::Eof {
@@ -120,7 +137,9 @@ pub(crate) fn parse_function_flags(
     is_async: bool,
     is_generator: bool,
 ) -> PResult<(Ast, FuncNodeId)> {
-    let mut p = Parser::new_with_mode(params, atoms, false, true)?;
+    // CreateDynamicFunction wraps `params` after `(` with no leading line
+    // terminator, so a leading `-->` is not an HTML close comment (Annex B).
+    let mut p = Parser::new_with_surrogates_at(params, &[], atoms, false, true, false)?;
     p.funcs.push(FnCtx::default());
     p.funcs.push(FnCtx { is_async, is_generator, in_params: true, ..FnCtx::default() });
     let names = p.params_to(true)?;
@@ -167,33 +186,59 @@ pub(crate) fn parse_function_flags(
 }
 
 impl<'a> Parser<'a> {
-    fn new(src: &'a str, atoms: &'a mut AtomTable) -> PResult<Self> {
-        Self::new_with_mode(src, atoms, true, true)
-    }
-
     fn new_with_mode(
         src: &'a str,
         atoms: &'a mut AtomTable,
         allow_hashbang: bool,
         allow_html_comments: bool,
     ) -> PResult<Self> {
-        let mut lx = Lexer::new_with_mode(src, allow_hashbang, allow_html_comments);
+        Self::new_with_surrogates(src, &[], atoms, allow_hashbang, allow_html_comments)
+    }
+
+    fn new_with_surrogates(
+        src: &'a str,
+        surrogates: &'a [(usize, u16)],
+        atoms: &'a mut AtomTable,
+        allow_hashbang: bool,
+        allow_html_comments: bool,
+    ) -> PResult<Self> {
+        Self::new_with_surrogates_at(src, surrogates, atoms, allow_hashbang, allow_html_comments, true)
+    }
+
+    fn new_with_surrogates_at(
+        src: &'a str,
+        surrogates: &'a [(usize, u16)],
+        atoms: &'a mut AtomTable,
+        allow_hashbang: bool,
+        allow_html_comments: bool,
+        at_line_start: bool,
+    ) -> PResult<Self> {
+        let mut lx = Lexer::new_with_surrogates(src, surrogates, allow_hashbang, allow_html_comments);
+        lx.set_at_line_start(at_line_start);
+        let mut p = Self::from_lexer(lx, atoms, Rc::from(src))?;
+        p.record_lazy = surrogates.is_empty();
+        Ok(p)
+    }
+
+    /// A parser over `lx`, whose text is `source`, at its first token.
+    fn from_lexer(mut lx: Lexer<'a>, atoms: &'a mut AtomTable, source: Rc<str>) -> PResult<Self> {
         let tok = lx.next_token(atoms)?;
         Ok(Self {
             lx,
             in_module: false,
             atoms,
-            ast: Ast { sources: vec![Rc::from(src)], ..Ast::default() },
+            ast: Ast { sources: vec![source], ..Ast::default() },
             tok,
             peeked: None,
             prev_end: 0,
             funcs: Vec::new(),
             depth: 0,
             no_in: false,
-            parenthesized: Default::default(),
             rest_comma: Default::default(),
             escaped_ident: None,
             source_index: 0,
+            record_lazy: true,
+            reparse: None,
         })
     }
 
@@ -208,7 +253,7 @@ impl<'a> Parser<'a> {
             Tok::PrivateIdent(a) | Tok::Ident(a) | Tok::Keyword(_, a) => format!("token '{}'", self.atoms.to_rc(*a)),
             Tok::Num(n) => format!("number {}", number_to_string(*n)),
             Tok::BigInt(s) => format!("number {s}n"),
-            Tok::Str(_) => "string".to_string(),
+            Tok::Str(_) | Tok::StrUtf16(_) => "string".to_string(),
             Tok::Punct(p) => format!("token {p:?}"),
         };
         self.err(format!("Unexpected {what}"))
@@ -387,6 +432,7 @@ impl<'a> Parser<'a> {
         let key = match &self.tok.tok {
             Tok::Ident(a) | Tok::Keyword(_, a) => *a,
             Tok::Str(s) => self.atoms.intern(s),
+            Tok::StrUtf16(u) => self.atoms.intern_utf16(u),
             Tok::Num(n) => self.atoms.intern(&number_to_string(*n)),
             Tok::BigInt(s) => {
                 let key = crate::bigint::JsBigInt::parse_literal(s).unwrap_or_default().to_string_radix(10);
@@ -504,11 +550,26 @@ impl<'a> Parser<'a> {
     ) -> PResult<FuncNodeId> {
         let strict = force_strict || self.ctx().strict;
         let super_prop = kind != FuncKind::Normal;
+        let (resume_at, resume_line) = (self.tok.start as u32, self.tok.line);
         self.funcs.push(FnCtx { strict, is_async, is_generator, in_params: true, super_prop, ..Default::default() });
-        self.expect_p(P::LParen)?;
-        let params = self.params_to(false)?;
+        // `in` is an operator in parameter defaults, also in a `for (` head.
+        let saved_no_in = std::mem::replace(&mut self.no_in, false);
+        let params = self.expect_p(P::LParen).and_then(|_| self.params_to(false));
+        self.no_in = saved_no_in;
+        let params = params?;
         let ctx = self.funcs.pop().unwrap();
-        self.function_body(name, params, kind, ctx, line, start)
+        let id = self.function_body(name, params, kind, ctx, line, start)?;
+        let flags = u8::from(strict) * crate::lazy::LP_STRICT | u8::from(name.is_some()) * crate::lazy::LP_OWN_NAME;
+        self.record_lazy_parse(id, resume_at, resume_line, line, flags);
+        Ok(id)
+    }
+
+    /// Records how function `id` is parsed again (`lazy.rs`).
+    fn record_lazy_parse(&mut self, id: FuncNodeId, resume_at: u32, resume_line: u32, line: u32, flags: u8) {
+        if self.record_lazy {
+            let flags = flags | u8::from(self.in_module) * crate::lazy::LP_MODULE;
+            self.ast.set_lazy_parse(id, crate::lazy::LazyParse { resume_at, resume_line, line, flags });
+        }
     }
 
     fn function_body(
@@ -520,26 +581,30 @@ impl<'a> Parser<'a> {
         line: u32,
         start: usize,
     ) -> PResult<FuncNodeId> {
+        if self.cancelled() {
+            return self.err("Deferred parse cancelled");
+        }
         ctx.in_params = false;
         let param_eval = std::mem::take(&mut ctx.has_direct_eval);
         self.funcs.push(ctx);
-        let saved_no_in = std::mem::replace(&mut self.no_in, false);
         let body = if kind == FuncKind::Arrow && !self.is_p(P::LBrace) {
             let line = self.tok.line;
             let value = self.assign()?;
             vec![self.ast.add_stmt(Stmt::Return(Some(value)), line)]
         } else {
+            let saved_no_in = std::mem::replace(&mut self.no_in, false);
             self.expect_p(P::LBrace)?;
             let mut body = self.directives()?;
             while !self.eat_p(P::RBrace)? {
                 if self.tok.tok == Tok::Eof {
+                    self.no_in = saved_no_in;
                     return self.unexpected();
                 }
                 body.push(self.statement_list_item()?);
             }
+            self.no_in = saved_no_in;
             body
         };
-        self.no_in = saved_no_in;
         let ctx = self.funcs.pop().expect("function context");
         self.check_params(name, &params, &ctx, kind)?;
         let mut uses_arguments = ctx.uses_arguments;
@@ -576,6 +641,8 @@ impl<'a> Parser<'a> {
 
 mod class;
 mod expr;
+mod lazy;
 mod module;
 mod stmt;
+pub(crate) use lazy::parse_lazy;
 pub use module::parse_module;

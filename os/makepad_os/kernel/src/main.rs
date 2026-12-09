@@ -41,6 +41,8 @@ mod sched;
 #[cfg(all(target_arch = "x86_64", feature = "selftest"))]
 mod selftest;
 #[cfg(target_arch = "x86_64")]
+mod self_update;
+#[cfg(target_arch = "x86_64")]
 mod store;
 
 #[cfg(target_arch = "x86_64")]
@@ -298,6 +300,17 @@ mod x64 {
             kprintln!("[serial] {} bytes not sent: the transmitter stopped draining", uart.dropped());
         }
         dev::init(bi);
+        if bi.net.present != 0 {
+            kprintln!(
+                "[boot] net cfg: ip={}.{}.{}.{}/{} gw={}.{}.{}.{} watchdog_secs={}",
+                bi.net.ip[0], bi.net.ip[1], bi.net.ip[2], bi.net.ip[3], bi.net.prefix,
+                bi.net.gateway[0], bi.net.gateway[1], bi.net.gateway[2], bi.net.gateway[3],
+                bi.net.watchdog_secs()
+            );
+        }
+        if bi.net.watchdog_secs() != 0 {
+            crate::arch::x86_64::watchdog::system_arm(bi.net.watchdog_secs());
+        }
         match store::mount() {
             Ok(()) => {
                 let _ = store::with(|s| {
@@ -316,6 +329,8 @@ mod x64 {
             Err(HalError::NotFound) => {}
             Err(e) => kprintln!("[store] not mounted: {:?}", e),
         }
+        // Before anything that could hang: is this the trial boot of a staged kernel?
+        crate::self_update::on_boot(bi);
         if let Some(tid) = net_safe::start() {
             kprintln!("[net-safe] thread {} answers on UDP port {}", tid, makepad_os_core::abi::NET_SAFE_UDP_PORT);
             if bi.net.present != 0 {
@@ -370,6 +385,9 @@ static KERNEL_HEAP: arch::arm64::mm_heap::KernelHeap = arch::arm64::mm_heap::Ker
 #[cfg(target_arch = "aarch64")]
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
+    if arch::arm64::apple_boot::is_active() {
+        arch::arm64::apple_boot::fatal_panic(info);
+    }
     arch::arm64::uart8250::fatal(|w| {
         use makepad_os_core::hal::Arch;
         let _ = writeln!(w, "[PANIC] core {}: {}", arch::CurrentArch::local_core_id(), info);

@@ -24,6 +24,7 @@
 
 use crate::arch::x86_64::hardware_reboot;
 use crate::arch::x86_64::time::monotonic_ns;
+use crate::arch::x86_64::watchdog;
 use crate::arch::x86_64::RacyCell;
 use crate::dev::{console, net};
 use crate::mm::{self, vmm, PAGE_SIZE};
@@ -36,8 +37,9 @@ use makepad_os_core::abi::{BootSlotConfig, NET_GUEST_IP, NET_SAFE_UDP_PORT, OTA_
 use makepad_os_core::elf::{ParsedElf64, EM_X86_64};
 use makepad_os_core::hal::PageFlags;
 use makepad_os_core::net_proto::{
-    auto_reply, build_chunk, build_udp, parse_chunk, parse_frame, ChunkAssembler, ChunkHeader, ChunkStep, Endpoint, Packet, ARP_OP_REPLY, CHUNK_HDR_LEN,
-    CHUNK_MAX_DATA, ETH_MAX_FRAME, ICMP_ECHO_REPLY,
+    auto_reply, build_arp, build_chunk, build_udp, next_hop_ip, parse_chunk, parse_frame, rewrite_ipv4_dst, rewrite_ipv4_src_and_dst_mac, ChunkAssembler,
+    ChunkHeader, ChunkStep, Endpoint, NeighborCache, Packet, ARP_OP_REPLY, ARP_OP_REQUEST, CHUNK_HDR_LEN, CHUNK_MAX_DATA, ETHERTYPE_IPV4, ETH_HDR_LEN,
+    ETH_MAX_FRAME, ICMP_ECHO_REPLY, IPV4_HDR_LEN, IP_PROTO_TCP, MAC_BROADCAST, TCP_HDR_LEN,
 };
 use makepad_os_core::ota::{split_patch_payload, verify_frame, OtaAck, OtaHeader, OtaPatchMeta, OtaStatus, PushKind, OTA_ACK_LEN, OTA_FLAG_DRY_RUN, OTA_FLAG_EXPECT_ACK, OTA_FLAG_SIGNED};
 use makepad_os_core::store::{read_boot_slot, write_boot_slot, BlockDevice, STORE_BLOCK_SIZE, STORE_BOOT_SLOT_B};
@@ -104,6 +106,11 @@ static NET_RX_SEQ: AtomicU32 = AtomicU32::new(0);
 static NET_RX_READER: KLock<()> = KLock::new(());
 /// Set by the thread that gives the ring its memory.
 static NET_RX_CLAIMED: AtomicBool = AtomicBool::new(false);
+/// Learned IPv4 -> Ethernet MAC neighbor table for bare-metal L2 egress when `BootInfo::net`
+/// configures a real LAN identity.
+static NEIGHBORS: KLock<NeighborCache<16>> = KLock::new(NeighborCache::new());
+/// Desklink TCP port: sustained outbound TLS payload frames feed the return-to-Linux watchdog.
+const DESKLINK_TCP_PORT: u16 = 8790;
 
 struct Scratch {
     tx: [u8; ETH_MAX_FRAME],
@@ -306,11 +313,13 @@ fn dispatch(header: &OtaHeader, payload: &[u8], peer: &Endpoint, scratch: &mut S
     }
     let ack = match header.push_kind() {
         Some(PushKind::Ping) => {
+            watchdog::system_feed();
             STATS.pings.fetch_add(1, Ordering::Relaxed);
             Some((OtaStatus::Ok, mm::free_frames() as u32))
         }
         Some(PushKind::ReadPstore) if payload == READ_CONSOLE => match console_snapshot() {
             Some(snapshot) => {
+                watchdog::system_feed();
                 let len = snapshot.len() as u32;
                 text = ReplyText::Console(snapshot);
                 Some((OtaStatus::Ok, len))
@@ -318,13 +327,21 @@ fn dispatch(header: &OtaHeader, payload: &[u8], peer: &Endpoint, scratch: &mut S
             None => Some((OtaStatus::OutOfMemory, 0)),
         },
         Some(PushKind::ReadPstore) => {
+            watchdog::system_feed();
             STATS.pstore_reads.fetch_add(1, Ordering::Relaxed);
             text = ReplyText::CrashLog;
             Some((OtaStatus::Ok, pstore_text_len()))
         }
-        Some(PushKind::CommitSlot) => Some(commit_slot(&mut scratch.block)),
-        Some(PushKind::KernelKexec) if header.flags & OTA_FLAG_DRY_RUN != 0 => Some((ParsedElf64::parse(payload, EM_X86_64).map_or_else(crate::kexec::status_of, |_| OtaStatus::Ok), 0)),
+        Some(PushKind::CommitSlot) => {
+            watchdog::system_feed();
+            Some(commit_slot(&mut scratch.block))
+        }
+        Some(PushKind::KernelKexec) if header.flags & OTA_FLAG_DRY_RUN != 0 => {
+            watchdog::system_feed();
+            Some((ParsedElf64::parse(payload, EM_X86_64).map_or_else(crate::kexec::status_of, |_| OtaStatus::Ok), 0))
+        }
         Some(PushKind::KernelKexec) => {
+            watchdog::system_feed();
             let mut ack = |status, seq, detail| {
                 send_ack(peer, status, seq, detail);
                 net::drain_tx(DRAIN_NS);
@@ -336,7 +353,10 @@ fn dispatch(header: &OtaHeader, payload: &[u8], peer: &Endpoint, scratch: &mut S
             net::drain_tx(DRAIN_NS);
             hardware_reboot()
         }
-        Some(PushKind::JitSourcePatch) => queue_patch(header, payload, peer),
+        Some(PushKind::JitSourcePatch) => {
+            watchdog::system_feed();
+            queue_patch(header, payload, peer)
+        }
         // Slot staging and framebuffer snapshots come with the slices that own them.
         _ => Some((OtaStatus::UnsupportedKind, 0)),
     };
@@ -462,6 +482,12 @@ fn on_frame(responder: &mut Responder, len: usize) {
             return;
         }
     };
+    // Learn peer IPv4 -> MAC bindings for bare-metal egress L2 framing.
+    match packet {
+        Packet::Arp { sender_mac, sender_ip, .. } => NEIGHBORS.lock().learn(sender_ip, sender_mac),
+        Packet::Icmp { src, .. } | Packet::Udp { src, .. } | Packet::Tcp { src, .. } => NEIGHBORS.lock().learn(src.ip, src.mac),
+        Packet::Other => {}
+    }
     // What every station answers: who has my address, and a ping.
     if let Some(reply_len) = auto_reply(&me, &packet, next_ident(), &mut scratch.tx) {
         send_frame(&scratch.tx[..reply_len]);
@@ -470,23 +496,30 @@ fn on_frame(responder: &mut Responder, len: usize) {
     match packet {
         Packet::Arp { op: ARP_OP_REPLY, .. } => {
             STATS.arp_replies.fetch_add(1, Ordering::Relaxed);
-            forward(&rx[..len]);
+            forward(&mut rx[..len]);
         }
         Packet::Icmp { dst, kind: ICMP_ECHO_REPLY, .. } if dst.ip == me.ip => {
             STATS.echo_replies.fetch_add(1, Ordering::Relaxed);
-            forward(&rx[..len]);
+            forward(&mut rx[..len]);
         }
         Packet::Udp { src, dst, payload } if dst.ip == me.ip && dst.port == NET_SAFE_UDP_PORT => on_datagram(streams, small, scratch, src, payload),
         // Everything else is the network domain's: TCP, other UDP ports, what nobody here speaks.
-        _ => forward(&rx[..len]),
+        _ => forward(&mut rx[..len]),
     }
 }
 
 /// Copies a frame into the network domain's ring and wakes its reader. Never waits: without
 /// a reader, or with the ring full, the frame is gone, and a transport above repeats it.
-fn forward(frame: &[u8]) {
+/// When `BootInfo::net` configures a bare-metal LAN IP distinct from `NET_GUEST_IP`, rewrites
+/// `dst_ip == bi.net.ip -> NET_GUEST_IP` (RFC 1624) so the guest network domain receives it
+/// without needing hardcoded IP changes, while preserving the peer's real `src_ip`.
+fn forward(frame: &mut [u8]) {
     if !NET_RX_RING.is_attached() {
         return;
+    }
+    let cfg = crate::boot_info().net;
+    if cfg.present != 0 && cfg.ip != NET_GUEST_IP {
+        let _ = rewrite_ipv4_dst(frame, cfg.ip, NET_GUEST_IP);
     }
     if NET_RX_RING.push(&[frame]) {
         STATS.forwarded.fetch_add(1, Ordering::Relaxed);
@@ -495,6 +528,62 @@ fn forward(frame: &[u8]) {
     } else {
         STATS.net_rx_dropped.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// Sends an Ethernet frame produced by the resident network domain.
+/// - Active Desklink outbound TLS payload segments (TCP src port 8790, payload >= 64 bytes)
+///   feed the return-to-Linux failsafe watchdog.
+/// - On bare metal (`BootInfo::net.present != 0` with `ip != NET_GUEST_IP`), translates
+///   `src_ip == NET_GUEST_IP -> bi.net.ip` (RFC 1624) and resolves the next-hop Ethernet MAC
+///   from the learned neighbor cache (sending an ARP request on cache miss).
+pub fn send_from_domain(frame: &[u8]) -> bool {
+    if frame.len() >= ETH_HDR_LEN + IPV4_HDR_LEN && u16::from_be_bytes([frame[12], frame[13]]) == ETHERTYPE_IPV4 {
+        let ip = &frame[ETH_HDR_LEN..];
+        let ihl = usize::from(ip[0] & 0x0F) * 4;
+        let total = usize::from(u16::from_be_bytes([ip[2], ip[3]]));
+        if ip[0] >> 4 == 4 && ihl >= IPV4_HDR_LEN && total >= ihl && total <= ip.len() && ip[9] == IP_PROTO_TCP {
+            let tcp = &ip[ihl..total];
+            if tcp.len() >= TCP_HDR_LEN {
+                let sport = u16::from_be_bytes([tcp[0], tcp[1]]);
+                let tcp_hdr_len = usize::from(tcp[12] >> 4) * 4;
+                if sport == DESKLINK_TCP_PORT && tcp_hdr_len >= TCP_HDR_LEN && tcp.len().saturating_sub(tcp_hdr_len) >= 64 {
+                    watchdog::system_feed();
+                }
+            }
+        }
+    }
+    let cfg = crate::boot_info().net;
+    if cfg.present == 0 || cfg.ip == NET_GUEST_IP || frame.len() > ETH_MAX_FRAME {
+        return net::send(frame);
+    }
+    // Pass ARP frames and pre-bind DHCP frames (`src_ip = 0.0.0.0`) untouched so DHCP/ARP work
+    // cleanly without clobbering `src_ip` or `dst_mac`.
+    let is_ipv4 = frame.len() >= ETH_HDR_LEN + IPV4_HDR_LEN && u16::from_be_bytes([frame[12], frame[13]]) == ETHERTYPE_IPV4;
+    if !is_ipv4 {
+        return net::send(frame);
+    }
+    let src_ip = [frame[ETH_HDR_LEN + 12], frame[ETH_HDR_LEN + 13], frame[ETH_HDR_LEN + 14], frame[ETH_HDR_LEN + 15]];
+    let dst_ip = [frame[ETH_HDR_LEN + 16], frame[ETH_HDR_LEN + 17], frame[ETH_HDR_LEN + 18], frame[ETH_HDR_LEN + 19]];
+    if src_ip == [0, 0, 0, 0] {
+        return net::send(frame);
+    }
+    let mut out = [0u8; ETH_MAX_FRAME];
+    out[..frame.len()].copy_from_slice(frame);
+    let is_broadcast_or_multicast = dst_ip == [255, 255, 255, 255] || (dst_ip[0] & 0xF0) == 0xE0;
+    let mut dst_mac = None;
+    if !is_broadcast_or_multicast {
+        let hop = next_hop_ip(dst_ip, cfg.ip, cfg.prefix, cfg.gateway);
+        dst_mac = NEIGHBORS.lock().lookup(hop);
+        if dst_mac.is_none() {
+            let mut arp = [0u8; 64];
+            let me = local();
+            if let Some(arp_len) = build_arp(&mut arp, ARP_OP_REQUEST, &me, &Endpoint::new(MAC_BROADCAST, hop, 0)) {
+                let _ = net::send(&arp[..arp_len]);
+            }
+        }
+    }
+    let _ = rewrite_ipv4_src_and_dst_mac(&mut out[..frame.len()], NET_GUEST_IP, cfg.ip, dst_mac);
+    net::send(&out[..frame.len()])
 }
 
 fn responder_thread(_: usize) {

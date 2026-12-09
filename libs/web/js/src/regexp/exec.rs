@@ -1,6 +1,7 @@
 //! Directional RegExp interpreter. Positions, including backtrack checkpoints,
 //! are UTF-16 offsets. The undo log is shared across nested assertions.
 use super::{pair, CharClass, CharClassBuiltin, ClassSetOp, CompiledRegExp, ReOp, RegExpFlags as F, MAX_REGEX_BACKTRACK_STACK};
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 #[derive(Clone, Debug)]
@@ -9,26 +10,43 @@ pub struct MatchResult { pub captures: Vec<Option<(usize, usize)>> }
 pub enum ExecError { BudgetExceeded }
 type Result<T> = std::result::Result<T, ExecError>;
 
-pub(crate) enum Input<'a> { Ascii(&'a [u8]), Utf16(Vec<u16>) }
+pub(crate) enum Input<'a> { Ascii(&'a str), Utf16(Cow<'a, [u16]>) }
 impl<'a> Input<'a> {
     pub(crate) fn new(s: &'a str) -> Self {
-        if s.is_ascii() { Self::Ascii(s.as_bytes()) } else { Self::Utf16(s.encode_utf16().collect()) }
+        if s.is_ascii() { Self::Ascii(s) } else { Self::Utf16(Cow::Owned(s.encode_utf16().collect())) }
     }
-    pub(crate) fn len(&self) -> usize {
-        match self { Self::Ascii(b) => b.len(), Self::Utf16(u) => u.len() }
+    pub(crate) fn from_utf8_hint(s: &'a str, is_ascii: bool) -> Self {
+        if is_ascii { Self::Ascii(s) } else { Self::Utf16(Cow::Owned(s.encode_utf16().collect())) }
     }
+    pub(crate) fn from_utf16(u: &'a [u16]) -> Self { Self::Utf16(Cow::Borrowed(u)) }
+    pub(crate) fn len(&self) -> usize { match self { Self::Ascii(s) => s.len(), Self::Utf16(u) => u.len() } }
     fn unit(&self, i: usize) -> Option<u32> {
-        match self { Self::Ascii(b) => b.get(i).copied().map(u32::from), Self::Utf16(u) => u.get(i).copied().map(u32::from) }
+        match self { Self::Ascii(s) => s.as_bytes().get(i).copied().map(u32::from), Self::Utf16(u) => u.get(i).copied().map(u32::from) }
     }
-    pub(crate) fn slice(&self, start: usize, end: usize) -> String {
+    pub(crate) fn slice_value(&self, vm: &mut crate::vm::Vm, start: usize, end: usize) -> crate::error::JsResult<crate::value::JsValue> {
         match self {
-            Self::Ascii(b) => std::str::from_utf8(&b[start..end]).unwrap().into(),
-            // NOTE(utf8-str): a capture ending between surrogate halves keeps its
-            // exact indices but its script-visible UTF-8 string uses U+FFFD.
-            Self::Utf16(u) => String::from_utf16_lossy(&u[start..end]),
+            Self::Ascii(s) => {
+                let piece = &s[start..end];
+                vm.check_string_len(piece.len())?;
+                if piece.len() <= 1 { Ok(vm.new_string(piece)) }
+                else { Ok(crate::value::JsValue::from_str_id(vm.heap.alloc_str_meta(piece, piece.len() as u32, true))) }
+            }
+            Self::Utf16(u) => { let s = &u[start..end]; vm.check_string_len(s.len().saturating_mul(2))?; Ok(vm.new_string_utf16(s)) }
         }
     }
-    fn read(&self, pos: usize, backward: bool, unicode: bool) -> Option<(u32,usize)> {
+    pub(crate) fn push_slice(&self, vm: &mut crate::vm::Vm, start: usize, end: usize, out: &mut crate::wtf16::Utf16Builder) -> crate::error::JsResult<()> {
+        match self {
+            Self::Ascii(s) => { let p = &s[start..end]; vm.check_string_len(out.approx_bytes().saturating_add(p.len()))?; out.push_str(p); }
+            Self::Utf16(u) => { let s = &u[start..end]; vm.check_string_len(out.approx_bytes().saturating_add(s.len().saturating_mul(2)))?; out.push_js_str(crate::wtf16::JsStr::Utf16(s)); }
+        }
+        Ok(())
+    }
+    pub(crate) fn read(&self, pos: usize, backward: bool, unicode: bool) -> Option<(u32,usize)> {
+        if let Self::Ascii(s) = self {
+            let b = s.as_bytes();
+            return if backward { let at = pos.checked_sub(1)?; Some((*b.get(at)? as u32, at)) }
+            else { Some((*b.get(pos)? as u32, pos + 1)) };
+        }
         if backward {
             let at = pos.checked_sub(1)?;
             let lo = self.unit(at)?;
@@ -81,7 +99,7 @@ fn equivalents(cp: u32, unicode: bool) -> &'static [u32] {
 fn word(cp: u32, ignore: bool, unicode: bool) -> bool {
     ascii_word(cp) || (unicode && ignore && (cp == 0x17f || cp == 0x212a))
 }
-fn equal(a: u32, b: u32, ignore: bool, unicode: bool) -> bool {
+pub(crate) fn equal(a: u32, b: u32, ignore: bool, unicode: bool) -> bool {
     if a==b { return true; }
     if !ignore { return false; }
     if a<128 && b<128 { return (a as u8).eq_ignore_ascii_case(&(b as u8)); }
@@ -90,7 +108,7 @@ fn equal(a: u32, b: u32, ignore: bool, unicode: bool) -> bool {
 impl CharClass {
     /// Whether the class matches `cp`; `classes` holds the classes a `v`
     /// flag class nests.
-    fn accepts(&self, cp: u32, classes: &[CharClass], ignore: bool, unicode: bool) -> bool {
+    pub(crate) fn accepts(&self, cp: u32, classes: &[CharClass], ignore: bool, unicode: bool) -> bool {
         let nested = |i: &u32| classes[*i as usize].accepts(cp, classes, ignore, unicode);
         let matched = match self.set_op {
             ClassSetOp::Union => self.own(cp, ignore, unicode) || self.nested.iter().any(nested),
@@ -117,14 +135,16 @@ impl CharClass {
 }
 
 /// `run`: the entry of a `Run`, which gives back one character per retry.
-struct Choice { pc: u32, run: bool, pos: usize, undo: usize }
-struct Machine<'a,'b,'s> {
+pub(crate) struct Choice { pc: u32, run: bool, pos: usize, undo: usize }
+#[derive(Default)]
+pub(crate) struct RegExpScratch { slots: Vec<usize>, undo: Vec<(usize,usize)>, choices: Vec<Choice> }
+struct Machine<'a,'b,'s,'m> {
     re: &'a CompiledRegExp, input: &'a Input<'s>, fuel: &'b mut u64,
-    slots: Vec<usize>, undo: Vec<(usize,usize)>, choices: Vec<Choice>,
+    slots: &'m mut Vec<usize>, undo: &'m mut Vec<(usize,usize)>, choices: &'m mut Vec<Choice>,
     unicode: bool, registers: usize,
 }
 const UNSET: usize = usize::MAX;
-impl Machine<'_,'_,'_> {
+impl Machine<'_,'_,'_,'_> {
     fn tick(&mut self) -> Result<()> {
         *self.fuel = self.fuel.checked_sub(1).ok_or(ExecError::BudgetExceeded)?;
         Ok(())
@@ -193,12 +213,10 @@ impl Machine<'_,'_,'_> {
                     let body = self.re.ops[pc as usize];
                     pc += 1;
                     let (mut count,mut floor) = (0,pos);
-                    while count < max {
-                        self.tick()?;
-                        let Some(next) = self.single(body,pos) else { break };
-                        pos = next;
-                        count += 1;
-                        if count == min { floor = pos; }
+                    if let Some((c, f, p)) = super::scan::try_run_single_prop(self.re, body, self.input, self.unicode, pos, min, max, self.fuel)? {
+                        count = c; floor = f; pos = p;
+                    } else {
+                        while count < max { self.tick()?; let Some(next) = self.single(body,pos) else { break }; pos = next; count += 1; if count == min { floor = pos; } }
                     }
                     if count >= min && pos != floor {
                         self.write(self.registers+reg as usize,floor,nested)?;
@@ -322,6 +340,10 @@ impl Machine<'_,'_,'_> {
         let ok = match op {
             Char { ch,icase,.. } => equal(cp,ch,icase,self.unicode),
             Any { dot_all,.. } => dot_all || !line(cp),
+            Class { idx,icase,.. } if cp < 128 => {
+                let bits = if icase { self.re.class_ascii[idx as usize].1 } else { self.re.class_ascii[idx as usize].0 };
+                (bits[(cp >> 6) as usize] & (1u64 << (cp & 63))) != 0
+            }
             Class { idx,icase,.. } => self.re.classes[idx as usize].accepts(cp,&self.re.classes,icase,self.unicode),
             _ => unreachable!(),
         };
@@ -337,29 +359,40 @@ impl Machine<'_,'_,'_> {
     }
 }
 
-pub(crate) fn exec_input(re: &CompiledRegExp, input: &Input<'_>, mut start: usize, fuel: &mut u64) -> Result<Option<MatchResult>> {
+pub(crate) fn exec_input(re: &CompiledRegExp, input: &Input<'_>, mut start: usize, fuel: &mut u64, scratch: &mut RegExpScratch) -> Result<Option<MatchResult>> {
     let registers = 2*(re.capture_count as usize+1);
     let unicode = re.flags.unicode_mode();
-    if unicode && matches!(input.unit(start), Some(0xdc00..=0xdfff)) && start>0
-        && matches!(input.unit(start-1),Some(0xd800..=0xdbff)) { start -= 1; }
-    let mut machine = Machine { re,input,fuel,registers,unicode,
-        slots:vec![UNSET; registers+re.register_count as usize],undo:Vec::new(),choices:Vec::new() };
-    while start<=input.len() {
-        machine.slots.fill(UNSET);
-        machine.undo.clear();
-        if let Some(end) = machine.run(0,start,false)? {
-            machine.slots[0] = start; machine.slots[1] = end;
-            let captures = machine.slots[..registers].chunks_exact(2)
-                .map(|s| (s[0]!=UNSET && s[1]!=UNSET).then_some((s[0],s[1]))).collect();
+    if unicode && matches!(input.unit(start), Some(0xdc00..=0xdfff)) && start>0 && matches!(input.unit(start-1),Some(0xd800..=0xdbff)) { start -= 1; }
+    if start > input.len() { return Ok(None); }
+    let (sticky, anchored) = (re.flags.has(F::STICKY), matches!(re.start_hint, super::scan::StartHint::AnchoredStart));
+    if anchored && start > 0 { return Ok(None); }
+    if let Input::Ascii(s) = input {
+        let bytes = s.as_bytes();
+        if sticky { if !super::scan::matches_at(&re.start_hint, bytes, start) { return Ok(None); } }
+        else { let Some(n) = super::scan::find_candidate(&re.start_hint, bytes, start) else { return Ok(None) }; start = n; }
+    }
+    let slot_count = registers + re.register_count as usize;
+    scratch.slots.resize(slot_count, UNSET); scratch.slots.truncate(slot_count);
+    let mut m = Machine { re, input, fuel, registers, unicode, slots: &mut scratch.slots, undo: &mut scratch.undo, choices: &mut scratch.choices };
+    loop {
+        m.slots.fill(UNSET); m.undo.clear(); m.choices.clear();
+        if let Some(end) = m.run(0,start,false)? {
+            m.slots[0] = start; m.slots[1] = end;
+            let captures = m.slots[..registers].chunks_exact(2).map(|s| (s[0]!=UNSET && s[1]!=UNSET).then_some((s[0],s[1]))).collect();
             return Ok(Some(MatchResult { captures }));
         }
-        if re.flags.has(F::STICKY) { break; }
-        start=input.advance(start,unicode);
+        if sticky || anchored { break; }
+        start = input.advance(start,unicode);
+        if start > input.len() { break; }
+        if let Input::Ascii(s) = input {
+            let Some(n) = super::scan::find_candidate(&re.start_hint, s.as_bytes(), start) else { break };
+            start = n;
+        }
     }
     Ok(None)
 }
 pub fn exec(re: &CompiledRegExp, input: &str, start_u16: usize, steps_remaining: &mut u64) -> Result<Option<MatchResult>> {
-    exec_input(re,&Input::new(input),start_u16,steps_remaining)
+    exec_input(re,&Input::new(input),start_u16,steps_remaining,&mut RegExpScratch::default())
 }
 
 // Unicode inversion lists use unsigned base-32 varints in the base64 alphabet.
@@ -379,9 +412,7 @@ pub(crate) fn numbers(data: &str) -> impl Iterator<Item=u32> + '_ {
 }
 struct Property { family: &'static str, names: &'static str, data: &'static str, boundaries: OnceLock<Vec<u32>> }
 impl Property {
-    const fn new(family: &'static str, names: &'static str, data: &'static str) -> Self {
-        Self { family, names, data, boundaries:OnceLock::new() }
-    }
+    const fn new(family: &'static str, names: &'static str, data: &'static str) -> Self { Self { family, names, data, boundaries:OnceLock::new() } }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -420,13 +451,22 @@ impl UnicodeProp {
             && p.names.split_ascii_whitespace().any(|n| n==name))?;
         Some(COMMON.get(idx).copied().unwrap_or(Self::Other(idx as u16)))
     }
-    pub(crate) fn contains(self, cp: u32) -> bool {
-        let idx = match self { Self::Other(i) => i as usize, _ => COMMON.iter().position(|p| *p==self).unwrap() };
+    #[inline]
+    pub(crate) fn bounds(self) -> &'static [u32] {
+        use UnicodeProp::*;
+        let idx = match self {
+            Letter => 0, UppercaseLetter => 1, LowercaseLetter => 2, TitlecaseLetter => 3, ModifierLetter => 4,
+            OtherLetter => 5, Number => 6, DecimalNumber => 7, LetterNumber => 8, OtherNumber => 9,
+            Punctuation => 10, Symbol => 11, Separator => 12, SpaceSeparator => 13, Mark => 14, Control => 15,
+            Ascii => 16, AsciiHexDigit => 17, WhiteSpace => 18, Alphabetic => 19, IdStart => 20, IdContinue => 21,
+            HexDigit => 22, Lowercase => 23, Uppercase => 24, ScriptLatin => 25, ScriptGreek => 26,
+            ScriptCyrillic => 27, ScriptHan => 28, ScriptHiragana => 29, ScriptKatakana => 30, Other(i) => i as usize,
+        };
         let prop = &PROPERTIES[idx];
-        let bounds = prop.boundaries.get_or_init(|| {
-            numbers(prop.data).scan(0, |sum, delta| { *sum += delta; Some(*sum) }).collect()
-        });
-        bounds.partition_point(|&b| b <= cp) % 2 == 1
+        prop.boundaries.get_or_init(|| numbers(prop.data).scan(0, |sum, delta| { *sum += delta; Some(*sum) }).collect())
+    }
+    pub(crate) fn contains(self, cp: u32) -> bool {
+        self.bounds().partition_point(|&b| b <= cp) % 2 == 1
     }
 }
 // Unicode 17.0.0 property aliases and inversion lists. Shared inversion lists use the same string literal.

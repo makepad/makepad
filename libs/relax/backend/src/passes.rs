@@ -1442,6 +1442,7 @@ impl FuncFeatureMask {
     pub const HAS_CALL: u32 = 1 << 5;
     pub const HAS_MULTI_DEF: u32 = 1 << 6;
     pub const HAS_BYTE_STORE: u32 = 1 << 7;
+    pub const HAS_NARROW_LOAD: u32 = 1 << 8;
 
     pub fn scan(f: &Func) -> Self {
         let mut bits = 0;
@@ -1469,6 +1470,7 @@ impl FuncFeatureMask {
                     | Inst::Load(Mem::F32 | Mem::F64, ..) | Inst::LoadX(Mem::F32 | Mem::F64, ..)
                     | Inst::Store(Mem::F32 | Mem::F64, ..) | Inst::StoreX(Mem::F32 | Mem::F64, ..) => Self::HAS_FLOAT,
                     Inst::Store(Mem::Int(1 | 2 | 4, _), ..) => Self::HAS_BYTE_STORE,
+                    Inst::Load(Mem::Int(1 | 2 | 4, false), ..) | Inst::LoadX(Mem::Int(1 | 2 | 4, false), ..) => Self::HAS_NARROW_LOAD,
                     _ => 0, // every vector operation has a vector-class operand or result
                 };
                 i.for_defs(&mut define);
@@ -2540,8 +2542,8 @@ pub fn simplify(options: &relax_session::Options, f: &mut Func, ro: Option<RoRea
     drop(scratch);
     // what the combiners below look for, one walk (again after one of them changed f)
     let mut seen = TailSeen::of(f);
-    // byte loads assembled into a wider value (after the rounds: it adds vregs; the next simplify folds around it)
-    if seen.byte_load {
+    // narrow loads (1/2/4 bytes) assembled into a wider value (after the rounds: it adds vregs; the next simplify folds around it)
+    if seen.narrow_load && seen.or {
         let mut nd = vec![0u32; f.vregs.len()];
         for p in &f.params {
             nd[p.0 as usize] += 1;
@@ -2611,7 +2613,7 @@ fn simplify_jump_targets(options: &relax_session::Options, f: &mut Func, ic_nn: 
 /// Which instructions `f` holds that the combiners after `simplify`'s rounds start from.
 #[derive(Default)]
 struct TailSeen {
-    byte_load: bool,
+    narrow_load: bool,
     vinsert: bool,
     or: bool,
     umulhi: bool,
@@ -2626,7 +2628,7 @@ impl TailSeen {
         for b in &f.blocks {
             for i in &b.insts {
                 match i {
-                    Inst::Load(Mem::Int(1, false), ..) | Inst::LoadX(Mem::Int(1, false), ..) => s.byte_load = true,
+                    Inst::Load(Mem::Int(1 | 2 | 4, false), ..) | Inst::LoadX(Mem::Int(1 | 2 | 4, false), ..) => s.narrow_load = true,
                     Inst::VInsert(..) => s.vinsert = true,
                     Inst::IBin(IOp::Or, ..) => s.or = true,
                     Inst::IBin(IOp::MulHi, IntTy { signed: false, .. }, ..) => s.umulhi = true,
@@ -2917,9 +2919,10 @@ pub fn recip_pow2_div(f: &mut Func) -> bool {
 }
 
 /// Rotates: `d = (x << k) | (x >> (w - k))` (either operand order) with both shifts by
-/// constants of the same unsigned 32-bit or 64-bit type, x, the shifts and d single-def, becomes
-/// `d = x rotl k` (the shifts stay for DCE when nothing else reads them). rustc's LLVM matches the
-/// same funnel shift; `rotate_left` lowers to the shift pair.
+/// `x << k | x >> (w - k)` (or in either operand order) for constant `k` in `1..w` on unsigned
+/// 32-bit or 64-bit types becomes `d = x rotl k` (the shifts stay for DCE when nothing else
+/// reads them). Supports loop-carried / multi-def `x` when both shifts are in the same block as
+/// the `Or` and no instruction between the earlier shift and the `Or` redefines `x`.
 pub fn combine_rotates(f: &mut Func) -> bool {
     let nv = f.vregs.len();
     let mut ndef = vec![0u32; nv];
@@ -2935,40 +2938,68 @@ pub fn combine_rotates(f: &mut Func) -> bool {
             });
         }
     }
-    let shift = |f: &Func, v: VReg| -> Option<(IOp, IntTy, VReg, i64)> {
-        if ndef[v.0 as usize] != 1 {
-            return None;
-        }
-        let (bi, k) = def_at[v.0 as usize];
-        if bi == u32::MAX {
-            return None;
-        }
-        match f.blocks[bi as usize].insts[k as usize] {
-            Inst::IBinI(op @ (IOp::Shl | IOp::Shr), it, _, x, c) if ndef[x.0 as usize] == 1 => Some((op, it, x, c)),
-            _ => None,
-        }
-    };
+    let mut local_def: Vec<(u32, u32)> = vec![(u32::MAX, 0); nv];
     let mut changed = false;
     for bi in 0..f.blocks.len() {
         for k in 0..f.blocks[bi].insts.len() {
-            let (it, d, p, q) = match f.blocks[bi].insts[k] {
-                Inst::IBin(IOp::Or, it, d, p, q) => (it, d, p, q),
-                _ => continue,
-            };
-            let w = it.bits as i64;
-            if !(w == 64 || (w == 32 && !it.signed)) {
-                continue;
+            if let Inst::IBin(IOp::Or, it, d, p, q) = f.blocks[bi].insts[k] {
+                let w = it.bits as i64;
+                if w == 64 || (w == 32 && !it.signed) {
+                    let find_shift = |v: VReg| -> Option<(IOp, IntTy, VReg, i64, u32, usize)> {
+                        let (sb, sk) = if local_def[v.0 as usize].0 == bi as u32 {
+                            (bi as u32, local_def[v.0 as usize].1 as usize)
+                        } else if ndef[v.0 as usize] == 1 && def_at[v.0 as usize].0 != u32::MAX {
+                            let (sb, sk) = def_at[v.0 as usize];
+                            if sb == bi as u32 && sk as usize >= k {
+                                return None;
+                            }
+                            (sb, sk as usize)
+                        } else {
+                            return None;
+                        };
+                        match f.blocks[sb as usize].insts[sk] {
+                            Inst::IBinI(op @ (IOp::Shl | IOp::Shr), sit, _, x, c) => Some((op, sit, x, c, sb, sk)),
+                            _ => None,
+                        }
+                    };
+                    if let (Some(a), Some(b)) = (find_shift(p), find_shift(q)) {
+                        let (l, r) = if a.0 == IOp::Shl { (a, b) } else { (b, a) };
+                        if l.0 == IOp::Shl
+                            && r.0 == IOp::Shr
+                            && l.2 == r.2
+                            && !r.1.signed
+                            && l.1.bits as i64 == w
+                            && r.1.bits as i64 == w
+                            && (1..w).contains(&l.3)
+                            && l.3 + r.3 == w
+                        {
+                            let x = l.2;
+                            let x_ok = if ndef[x.0 as usize] == 1 {
+                                true
+                            } else if l.4 == bi as u32 && r.4 == bi as u32 {
+                                let lo = l.5.min(r.5);
+                                let mut redef = false;
+                                for inst in &f.blocks[bi].insts[lo..k] {
+                                    for_defs(inst, |def| redef |= def == x);
+                                    if redef {
+                                        break;
+                                    }
+                                }
+                                !redef
+                            } else {
+                                false
+                            };
+                            if x_ok {
+                                f.blocks[bi].insts[k] = Inst::IBinI(IOp::Rotl, IntTy { bits: w as u8, signed: false }, d, x, l.3);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
             }
-            let (Some(a), Some(b)) = (shift(f, p), shift(f, q)) else { continue };
-            let (l, r) = if a.0 == IOp::Shl { (a, b) } else { (b, a) };
-            if l.0 != IOp::Shl || r.0 != IOp::Shr || l.2 != r.2 || r.1.signed || l.1.bits as i64 != w || r.1.bits as i64 != w {
-                continue;
-            }
-            if !(1..w).contains(&l.3) || l.3 + r.3 != w {
-                continue;
-            }
-            f.blocks[bi].insts[k] = Inst::IBinI(IOp::Rotl, IntTy { bits: w as u8, signed: false }, d, l.2, l.3);
-            changed = true;
+            for_defs(&f.blocks[bi].insts[k], |d| {
+                local_def[d.0 as usize] = (bi as u32, k as u32);
+            });
         }
     }
     changed
@@ -5197,9 +5228,34 @@ pub fn pair_word_copies(f: &mut Func) -> bool {
 /// `u16::from_be_bytes([p[0], p[1]])`) becomes one wide load (plus a byte swap for big
 /// endian), as LLVM's load combining does. The wide load replaces the root `Or`, so the
 /// bytes' loads must reach it with no memory write, call or block merge in between (the
-/// root's block, then single-predecessor blocks back up to the loads), and the address
-/// registers must have one definition.
+/// root's block, then single-predecessor blocks back up to the loads), and no memory effect
+/// or redefinition of any address register sits between the loads / address defs and the root.
 pub fn combine_loads(f: &mut Func, ndef: &[u32]) -> bool {
+    let mut any_changed = false;
+    let mut nd_owned: Vec<u32>;
+    let mut cur_ndef = ndef;
+    for round in 0..2 {
+        if round > 0 {
+            nd_owned = vec![0u32; f.vregs.len()];
+            for p in &f.params {
+                nd_owned[p.0 as usize] += 1;
+            }
+            for b in &f.blocks {
+                for i in &b.insts {
+                    for_defs(i, |d| nd_owned[d.0 as usize] += 1);
+                }
+            }
+            cur_ndef = &nd_owned;
+        }
+        if !combine_loads_round(f, cur_ndef) {
+            break;
+        }
+        any_changed = true;
+    }
+    any_changed
+}
+
+fn combine_loads_round(f: &mut Func, ndef: &[u32]) -> bool {
     let nv = f.vregs.len();
     // single-def defining instruction per vreg: (block, index)
     let mut def_at: Vec<(u32, u32)> = vec![(u32::MAX, 0); nv];
@@ -5229,52 +5285,137 @@ pub fn combine_loads(f: &mut Func, ndef: &[u32]) -> bool {
     // (byte index within the value, bytes (a 1-, 2- or 4-byte load: little endian), address
     // key: the sorted registers summed into the address, its displacement, the load's location)
     type Lane = (u32, u32, Vec<u32>, i64, (u32, u32));
+    struct Ctx<'a> {
+        f: &'a Func,
+        ndef: &'a [u32],
+        def_at: &'a [(u32, u32)],
+        local_def: &'a [(u32, u32)],
+        root_bi: u32,
+    }
+    impl<'a> Ctx<'a> {
+        fn resolve(&self, v: VReg, use_bi: u32, use_k: u32) -> Option<(u32, u32)> {
+            let idx = v.0 as usize;
+            if use_bi == self.root_bi {
+                if let Some(&(lb, lk)) = self.local_def.get(idx) {
+                    if lb == use_bi {
+                        if lk < use_k {
+                            return Some((use_bi, lk));
+                        }
+                        let insts = &self.f.blocks[use_bi as usize].insts;
+                        for j in (0..use_k as usize).rev() {
+                            let mut hit = false;
+                            for_defs(&insts[j], |d| hit |= d == v);
+                            if hit {
+                                return Some((use_bi, j as u32));
+                            }
+                        }
+                        return None;
+                    }
+                }
+            }
+            if self.ndef.get(idx).copied().unwrap_or(0) == 1 {
+                let (db, dk) = self.def_at[idx];
+                if db != u32::MAX && (db != use_bi || dk < use_k) {
+                    return Some((db, dk));
+                }
+            }
+            None
+        }
+    }
     // an address as a sum of registers plus a constant (`p + i + 1` == `(p + i) + 1`)
-    fn canon(f: &Func, def_at: &[(u32, u32)], v: VReg, regs: &mut Vec<u32>, depth: u32) -> Option<i64> {
+    fn canon(
+        ctx: &Ctx<'_>,
+        use_bi: u32,
+        use_k: u32,
+        v: VReg,
+        regs: &mut Vec<u32>,
+        canon_defs: &mut Vec<(u32, u32)>,
+        depth: u32,
+    ) -> Option<i64> {
         if depth > 6 || regs.len() > 4 {
             return None;
         }
-        let (bi, k) = def_at[v.0 as usize];
-        if bi != u32::MAX {
-            match f.blocks[bi as usize].insts[k as usize] {
-                Inst::IBinI(IOp::Add, it, _, x, c) if it.bits == 64 => return Some(canon(f, def_at, x, regs, depth + 1)? + c),
-                Inst::Mov(_, x) => return canon(f, def_at, x, regs, depth + 1),
-                Inst::IBin(IOp::Add, it, _, a, b) if it.bits == 64 => {
-                    let c1 = canon(f, def_at, a, regs, depth + 1)?;
-                    return Some(c1 + canon(f, def_at, b, regs, depth + 1)?);
+        if let Some((bi, k)) = ctx.resolve(v, use_bi, use_k) {
+            if bi == use_bi {
+                match ctx.f.blocks[bi as usize].insts[k as usize] {
+                    Inst::IBinI(IOp::Add, it, _, x, c) if it.bits == 64 => {
+                        canon_defs.push((bi, k));
+                        return Some(canon(ctx, bi, k, x, regs, canon_defs, depth + 1)? + c);
+                    }
+                    Inst::Mov(_, x) => {
+                        canon_defs.push((bi, k));
+                        return canon(ctx, bi, k, x, regs, canon_defs, depth + 1);
+                    }
+                    Inst::IBin(IOp::Add, it, _, a, b) if it.bits == 64 => {
+                        canon_defs.push((bi, k));
+                        let c1 = canon(ctx, bi, k, a, regs, canon_defs, depth + 1)?;
+                        return Some(c1 + canon(ctx, bi, k, b, regs, canon_defs, depth + 1)?);
+                    }
+                    _ => {}
                 }
-                _ => {}
+            } else {
+                // Cross-block single-def expansion: sound only when every resulting leaf
+                // register is single-def (immutable across the function).
+                let mut sub_regs = Vec::new();
+                let mut sub_defs = Vec::new();
+                let expanded = match ctx.f.blocks[bi as usize].insts[k as usize] {
+                    Inst::IBinI(IOp::Add, it, _, x, c) if it.bits == 64 => {
+                        canon(ctx, bi, k, x, &mut sub_regs, &mut sub_defs, depth + 1).map(|v| v + c)
+                    }
+                    Inst::Mov(_, x) => canon(ctx, bi, k, x, &mut sub_regs, &mut sub_defs, depth + 1),
+                    Inst::IBin(IOp::Add, it, _, a, b) if it.bits == 64 => {
+                        canon(ctx, bi, k, a, &mut sub_regs, &mut sub_defs, depth + 1)
+                            .and_then(|c1| canon(ctx, bi, k, b, &mut sub_regs, &mut sub_defs, depth + 1).map(|c2| c1 + c2))
+                    }
+                    _ => None,
+                };
+                if let Some(c) = expanded {
+                    if regs.len() + sub_regs.len() <= 4
+                        && sub_regs.iter().all(|&r| ctx.ndef.get(r as usize).copied().unwrap_or(0) == 1)
+                    {
+                        regs.extend(sub_regs);
+                        return Some(c);
+                    }
+                }
             }
         }
         regs.push(v.0);
         Some(0)
     }
-    fn lanes(f: &Func, def_at: &[(u32, u32)], ndef: &[u32], v: VReg, shift: u32, out: &mut Vec<Lane>, depth: u32) -> bool {
+    fn lanes(
+        ctx: &Ctx<'_>,
+        use_bi: u32,
+        use_k: u32,
+        v: VReg,
+        shift: u32,
+        out: &mut Vec<Lane>,
+        canon_defs: &mut Vec<(u32, u32)>,
+        depth: u32,
+    ) -> bool {
         if depth > 12 || out.len() > 8 {
             return false;
         }
-        let (bi, k) = def_at[v.0 as usize];
-        if bi == u32::MAX {
+        let Some((bi, k)) = ctx.resolve(v, use_bi, use_k) else {
             return false;
-        }
-        match f.blocks[bi as usize].insts[k as usize] {
-            Inst::Load(Mem::Int(w @ (1 | 2 | 4), false), _, base, off) if ndef[base.0 as usize] == 1 => {
+        };
+        match ctx.f.blocks[bi as usize].insts[k as usize] {
+            Inst::Load(Mem::Int(w @ (1 | 2 | 4), false), _, base, off) => {
                 let mut regs = Vec::new();
-                match canon(f, def_at, base, &mut regs, 0) {
-                    Some(c) if regs.iter().all(|r| ndef[*r as usize] == 1) => {
+                match canon(ctx, bi, k, base, &mut regs, canon_defs, 0) {
+                    Some(c) => {
                         regs.sort_unstable();
                         out.push((shift, w as u32, regs, off as i64 + c, (bi, k)));
                         true
                     }
-                    _ => false,
+                    None => false,
                 }
             }
-            Inst::LoadX(Mem::Int(w @ (1 | 2 | 4), false), _, base, idx, 0, off) if ndef[base.0 as usize] == 1 && ndef[idx.0 as usize] == 1 => {
+            Inst::LoadX(Mem::Int(w @ (1 | 2 | 4), false), _, base, idx, 0, off) => {
                 let mut regs = Vec::new();
-                let c1 = canon(f, def_at, base, &mut regs, 0);
-                let c2 = canon(f, def_at, idx, &mut regs, 0);
+                let c1 = canon(ctx, bi, k, base, &mut regs, canon_defs, 0);
+                let c2 = canon(ctx, bi, k, idx, &mut regs, canon_defs, 0);
                 match (c1, c2) {
-                    (Some(a), Some(b)) if regs.iter().all(|r| ndef[*r as usize] == 1) => {
+                    (Some(a), Some(b)) => {
                         regs.sort_unstable();
                         out.push((shift, w as u32, regs, off as i64 + a + b, (bi, k)));
                         true
@@ -5286,39 +5427,53 @@ pub fn combine_loads(f: &mut Func, ndef: &[u32]) -> bool {
             // drops the bytes above it); lane indices here are relative to `shift`
             Inst::Conv(Conv::IntToInt(t), _, x) if !t.signed && t.bits >= 8 => {
                 let at = out.len();
-                lanes(f, def_at, ndef, x, shift, out, depth + 1) && out[at..].iter().all(|l| l.0 - shift + l.1 <= t.bits as u32 / 8)
+                lanes(ctx, bi, k, x, shift, out, canon_defs, depth + 1)
+                    && out[at..].iter().all(|l| l.0 - shift + l.1 <= t.bits as u32 / 8)
             }
             Inst::IBinI(IOp::Shl, it, _, x, sh) if sh % 8 == 0 && sh >= 0 && sh < 64 => {
                 let at = out.len();
-                lanes(f, def_at, ndef, x, shift + sh as u32 / 8, out, depth + 1) && out[at..].iter().all(|l| l.0 - shift + l.1 <= it.bits as u32 / 8)
+                lanes(ctx, bi, k, x, shift + sh as u32 / 8, out, canon_defs, depth + 1)
+                    && out[at..].iter().all(|l| l.0 - shift + l.1 <= it.bits as u32 / 8)
             }
-            Inst::Mov(_, x) => lanes(f, def_at, ndef, x, shift, out, depth + 1),
+            Inst::Mov(_, x) => lanes(ctx, bi, k, x, shift, out, canon_defs, depth + 1),
             Inst::IBin(IOp::Or, it, _, x, y) => {
                 let at = out.len();
-                lanes(f, def_at, ndef, x, shift, out, depth + 1) && lanes(f, def_at, ndef, y, shift, out, depth + 1) && out[at..].iter().all(|l| l.0 - shift + l.1 <= it.bits as u32 / 8)
+                lanes(ctx, bi, k, x, shift, out, canon_defs, depth + 1)
+                    && lanes(ctx, bi, k, y, shift, out, canon_defs, depth + 1)
+                    && out[at..].iter().all(|l| l.0 - shift + l.1 <= it.bits as u32 / 8)
             }
             _ => false,
         }
     }
+    let mut local_def: Vec<(u32, u32)> = vec![(u32::MAX, 0); nv];
     let mut changed = false;
     for bi in 0..n {
         let mut k = 0;
+        let mut block_inserted = false;
         while k < f.blocks[bi].insts.len() {
-            let (it, d) = match f.blocks[bi].insts[k] {
-                Inst::IBin(IOp::Or, it, d, _, _) => (it, d),
+            let (it, d, root) = match f.blocks[bi].insts[k] {
+                Inst::IBin(IOp::Or, it, d, x, y) => (it, d, (x, y)),
                 _ => {
+                    for_defs(&f.blocks[bi].insts[k], |d| {
+                        let idx = d.0 as usize;
+                        if idx < local_def.len() {
+                            local_def[idx] = (bi as u32, k as u32);
+                        }
+                    });
                     k += 1;
                     continue;
                 }
             };
             let mut ls: Vec<Lane> = Vec::new();
-            let root = match f.blocks[bi].insts[k] {
-                Inst::IBin(IOp::Or, _, _, x, y) => (x, y),
-                _ => unreachable!(),
+            let mut canon_defs: Vec<(u32, u32)> = Vec::new();
+            let ok = {
+                let ctx = Ctx { f, ndef, def_at: &def_at, local_def: &local_def, root_bi: bi as u32 };
+                lanes(&ctx, bi as u32, k as u32, root.0, 0, &mut ls, &mut canon_defs, 0)
+                    && lanes(&ctx, bi as u32, k as u32, root.1, 0, &mut ls, &mut canon_defs, 0)
             };
-            let ok = lanes(f, &def_at, ndef, root.0, 0, &mut ls, 0) && lanes(f, &def_at, ndef, root.1, 0, &mut ls, 0);
             let nb: usize = ls.iter().map(|l| l.1 as usize).sum();
             if !ok || !(nb == 2 || nb == 4 || nb == 8) || (it.bits as usize) < nb * 8 {
+                local_def[d.0 as usize] = (bi as u32, k as u32);
                 k += 1;
                 continue;
             }
@@ -5343,13 +5498,44 @@ pub fn combine_loads(f: &mut Func, ndef: &[u32]) -> bool {
                     lanes_ok = false;
                 }
             }
+            // Result width/signedness soundness: Bswap + Shr always zero-extends.
+            if big && !((it.bits as usize) > nb * 8 || !it.signed) {
+                lanes_ok = false;
+            }
             if !lanes_ok {
+                local_def[d.0 as usize] = (bi as u32, k as u32);
                 k += 1;
                 continue;
             }
-            // the byte loads reach the root without a memory effect in between: walk back from
-            // the root through single-predecessor blocks
+            // the wide load uses the lowest byte's own address operands
+            let low = ls.iter().find(|l| l.3 == disp0).unwrap().4;
+            let (low_base, low_idx) = match f.blocks[low.0 as usize].insts[low.1 as usize] {
+                Inst::Load(_, _, base, _) => (base, None),
+                Inst::LoadX(_, _, base, idx, _, _) => (base, Some(idx)),
+                _ => unreachable!(),
+            };
+            // Reject if any lane load itself overwrites an address register in key or low_base/low_idx.
+            let mut load_clobbers_addr = false;
+            for l in &ls {
+                for_defs(&f.blocks[l.4 .0 as usize].insts[l.4 .1 as usize], |ld| {
+                    if key.contains(&ld.0) || ld == low_base || Some(ld) == low_idx {
+                        load_clobbers_addr = true;
+                    }
+                });
+            }
+            if load_clobbers_addr {
+                local_def[d.0 as usize] = (bi as u32, k as u32);
+                k += 1;
+                continue;
+            }
+            // the narrow loads and intra-block address defs reach the root without a memory effect
+            // or address register redefinition in between: walk back through single-predecessor blocks
             let mut need: Vec<(u32, u32)> = ls.iter().map(|l| l.4).collect();
+            for cd in canon_defs {
+                if !need.contains(&cd) {
+                    need.push(cd);
+                }
+            }
             let mut safe = true;
             let mut cb = bi as u32;
             let mut upto = k;
@@ -5362,7 +5548,18 @@ pub fn combine_loads(f: &mut Func, ndef: &[u32]) -> bool {
                             break 'walk;
                         }
                     }
-                    if is_mem_effect(&f.blocks[cb as usize].insts[j]) {
+                    let inst = &f.blocks[cb as usize].insts[j];
+                    if is_mem_effect(inst) {
+                        safe = false;
+                        break 'walk;
+                    }
+                    let mut clobbered = false;
+                    for_defs(inst, |def| {
+                        if key.contains(&def.0) || def == low_base || Some(def) == low_idx {
+                            clobbered = true;
+                        }
+                    });
+                    if clobbered {
                         safe = false;
                         break 'walk;
                     }
@@ -5375,34 +5572,58 @@ pub fn combine_loads(f: &mut Func, ndef: &[u32]) -> bool {
                 cb = pred1[cb as usize];
                 upto = f.blocks[cb as usize].insts.len();
             }
-            // the address registers are defined before the root (they reach the byte loads)
             if !safe {
+                local_def[d.0 as usize] = (bi as u32, k as u32);
                 k += 1;
                 continue;
             }
-            // the wide load uses the lowest byte's own address operands
-            let low = ls.iter().find(|l| l.3 == disp0).unwrap().4;
-            let mem = Mem::Int(nb as u8, false);
-            let t = f.vreg(Cls::I);
-            let load = match f.blocks[low.0 as usize].insts[low.1 as usize] {
-                Inst::Load(_, _, base, off) => Inst::Load(mem, if big { t } else { d }, base, off),
-                Inst::LoadX(_, _, base, x, sh, off) => Inst::LoadX(mem, if big { t } else { d }, base, x, sh, off),
-                _ => unreachable!(),
+            let mem = if !big && it.signed && (it.bits as usize) == nb * 8 {
+                Mem::Int(nb as u8, true)
+            } else {
+                Mem::Int(nb as u8, false)
             };
             let pos = f.blocks[bi].pos[k];
             if big {
+                let t = f.vreg(Cls::I);
                 let s2 = f.vreg(Cls::I);
+                let load = match f.blocks[low.0 as usize].insts[low.1 as usize] {
+                    Inst::Load(_, _, base, off) => Inst::Load(mem, t, base, off),
+                    Inst::LoadX(_, _, base, x, sh, off) => Inst::LoadX(mem, t, base, x, sh, off),
+                    _ => unreachable!(),
+                };
+                local_def.resize(f.vregs.len(), (u32::MAX, 0));
                 f.blocks[bi].insts[k] = Inst::IBinI(IOp::Shr, U64, d, s2, 64 - 8 * nb as i64);
                 f.blocks[bi].insts.insert(k, Inst::IBit(BitOp::Bswap, s2, t));
                 f.blocks[bi].pos.insert(k, pos);
                 f.blocks[bi].insts.insert(k, load);
                 f.blocks[bi].pos.insert(k, pos);
+                local_def[t.0 as usize] = (bi as u32, k as u32);
+                local_def[s2.0 as usize] = (bi as u32, (k + 1) as u32);
+                local_def[d.0 as usize] = (bi as u32, (k + 2) as u32);
+                block_inserted = true;
                 k += 3;
             } else {
+                let load = match f.blocks[low.0 as usize].insts[low.1 as usize] {
+                    Inst::Load(_, _, base, off) => Inst::Load(mem, d, base, off),
+                    Inst::LoadX(_, _, base, x, sh, off) => Inst::LoadX(mem, d, base, x, sh, off),
+                    _ => unreachable!(),
+                };
                 f.blocks[bi].insts[k] = load;
+                local_def[d.0 as usize] = (bi as u32, k as u32);
                 k += 1;
             }
             changed = true;
+        }
+        if block_inserted {
+            // Keep single-def `def_at` positions in `bi` accurate for later blocks.
+            for (j, inst) in f.blocks[bi].insts.iter().enumerate() {
+                for_defs(inst, |d| {
+                    let idx = d.0 as usize;
+                    if idx < def_at.len() && ndef[idx] == 1 {
+                        def_at[idx] = (bi as u32, j as u32);
+                    }
+                });
+            }
         }
     }
     changed
@@ -6295,6 +6516,72 @@ pub fn merge_blocks(f: &mut Func) -> bool {
     changed
 }
 
+/// Blocks belonging to any directed cycle (natural or irreducible loop):
+/// either an SCC of size >= 2 or a self-loop `b -> b`.
+fn in_scc_cycle(f: &Func, reach: &[bool]) -> Vec<bool> {
+    let nb = f.blocks.len();
+    let mut in_cyc = vec![false; nb];
+    let mut index = vec![u32::MAX; nb];
+    let mut low = vec![0u32; nb];
+    let mut on_stack = vec![false; nb];
+    let mut tarjan_stack: Vec<usize> = Vec::new();
+    let mut next_idx = 0u32;
+    let mut dfs: Vec<(usize, Vec<u32>, usize)> = Vec::new();
+    for start in 0..nb {
+        if !reach[start] || index[start] != u32::MAX {
+            continue;
+        }
+        index[start] = next_idx;
+        low[start] = next_idx;
+        next_idx += 1;
+        on_stack[start] = true;
+        tarjan_stack.push(start);
+        dfs.push((start, f.blocks[start].term.succs().collect(), 0));
+        while let Some((v, succs, si)) = dfs.last_mut() {
+            let v = *v;
+            if *si < succs.len() {
+                let w = succs[*si] as usize;
+                *si += 1;
+                if w == v {
+                    in_cyc[v] = true;
+                }
+                if !reach[w] {
+                    continue;
+                }
+                if index[w] == u32::MAX {
+                    index[w] = next_idx;
+                    low[w] = next_idx;
+                    next_idx += 1;
+                    on_stack[w] = true;
+                    tarjan_stack.push(w);
+                    dfs.push((w, f.blocks[w].term.succs().collect(), 0));
+                } else if on_stack[w] {
+                    low[v] = low[v].min(index[w]);
+                }
+            } else {
+                let lv = low[v];
+                let iv = index[v];
+                dfs.pop();
+                if let Some((parent, _, _)) = dfs.last() {
+                    low[*parent] = low[*parent].min(lv);
+                }
+                if lv == iv {
+                    let pos = tarjan_stack.iter().rposition(|&w| w == v).unwrap();
+                    let cyc = tarjan_stack.len() - pos >= 2;
+                    for &w in &tarjan_stack[pos..] {
+                        on_stack[w] = false;
+                        if cyc {
+                            in_cyc[w] = true;
+                        }
+                    }
+                    tarjan_stack.truncate(pos);
+                }
+            }
+        }
+    }
+    in_cyc
+}
+
 /// Moves single-use constant definitions next to their use in the same block, so
 /// constants do not occupy registers across long expressions.
 pub fn sink_consts(f: &mut Func) {
@@ -6323,13 +6610,23 @@ pub fn sink_consts(f: &mut Func) {
     // whether a constant or a slot address moved: the counts above no longer hold
     let mut moved = false;
     // constants used only on a cold path (a panic: a block ending in Unreachable, or the
-    // invoke of a panic call in a function with cleanups) move there
+    // invoke of a panic call in a function with cleanups) or in depth-0 exit blocks move there
     let nb = f.blocks.len();
-    // (nothing moves between blocks of a one-block function, or without a cold block)
-    let cold = if nb > 1 { crate::dom::cold_blocks(f, &reachable(f)) } else { Vec::new() };
+    let sink_exit = !crate::stats::opt_env_off("-sinkexit");
+    let reach = if nb > 1 { reachable(f) } else { Vec::new() };
+    let cold = if nb > 1 { crate::dom::cold_blocks(f, &reach) } else { Vec::new() };
     let any_cold = cold.contains(&true);
-    let mut use_block = vec![u32::MAX; if any_cold { nv } else { 0 }]; // u32::MAX-1: several blocks
-    for (bi, b) in f.blocks.iter().enumerate().take(if any_cold { nb } else { 0 }) {
+    let depth = if nb > 1 && sink_exit { crate::regalloc::loop_depths(f, &reach) } else { Vec::new() };
+    let has_back_edge = nb > 1 && sink_exit && f.blocks.iter().enumerate().any(|(bi, b)| reach[bi] && b.term.succs().any(|t| t as usize <= bi));
+    let in_cycle = if has_back_edge { in_scc_cycle(f, &reach) } else { Vec::new() };
+    let is_depth0 = |bi: usize| sink_exit && depth[bi] == 0 && (in_cycle.is_empty() || !in_cycle[bi]);
+    let has_loop_or_call = nb > 1
+        && sink_exit
+        && (depth.iter().any(|&d| d > 0)
+            || f.blocks.iter().enumerate().any(|(bi, b)| reach[bi] && !cold[bi] && b.insts.iter().any(|i| matches!(i, Inst::Call(..)))));
+    let do_cross = nb > 1 && (any_cold || has_loop_or_call);
+    let mut use_block = vec![u32::MAX; if do_cross { nv } else { 0 }]; // u32::MAX-1: several blocks
+    for (bi, b) in f.blocks.iter().enumerate().take(if do_cross { nb } else { 0 }) {
         for i in &b.insts {
             uses_defs(i, &mut uses, &mut defs);
             for u in &uses {
@@ -6351,18 +6648,19 @@ pub fn sink_consts(f: &mut Func) {
             }
         }
     }
-    for bi in 0..if any_cold { nb } else { 0 } {
+    // Rule 1: single-use-block sinking (move, zero duplication) into cold or depth-0 non-cycle blocks.
+    for bi in 0..if do_cross { nb } else { 0 } {
         let mut k = 0;
         while k < f.blocks[bi].insts.len() {
             let d = match &f.blocks[bi].insts[k] {
-                Inst::Fconst(d, _, _) | Inst::Iconst(d, _) | Inst::Addr(d, _) if ndef[d.0 as usize] == 1 => *d,
+                Inst::Fconst(d, _, _) | Inst::Iconst(d, _) | Inst::Addr(d, _) | Inst::FnAddr(d, _) if ndef[d.0 as usize] == 1 => *d,
                 _ => {
                     k += 1;
                     continue;
                 }
             };
             let ub = use_block[d.0 as usize];
-            if ub < nb as u32 && ub != bi as u32 && cold[ub as usize] {
+            if ub < nb as u32 && ub != bi as u32 && (cold[ub as usize] || (reach[ub as usize] && is_depth0(ub as usize))) {
                 moved = true;
                 let i = f.blocks[bi].insts.remove(k);
                 let p = f.blocks[bi].pos.remove(k);
@@ -6373,13 +6671,12 @@ pub fn sink_consts(f: &mut Func) {
             }
         }
     }
-    // used in several blocks, all on cold paths: a copy in each, under a vreg of its own (the
-    // panic location two bounds checks of a cell walk share: its address was loaded, and held
-    // in a register, in each step of the loop). (constant, its block, its index there)
+    // Rule 2: used in several blocks (2..=8), all cold or (when function has a loop/non-cold call)
+    // depth-0 return exits: clone into each under a fresh vreg.
     let mut several: Vec<(VReg, usize, usize)> = Vec::new();
-    for (bi, b) in f.blocks.iter().enumerate().take(if any_cold { nb } else { 0 }) {
+    for (bi, b) in f.blocks.iter().enumerate().take(if do_cross { nb } else { 0 }) {
         for (j, i) in b.insts.iter().enumerate() {
-            if let Inst::Fconst(d, _, _) | Inst::Iconst(d, _) | Inst::Addr(d, _) = i {
+            if let Inst::Fconst(d, _, _) | Inst::Iconst(d, _) | Inst::Addr(d, _) | Inst::FnAddr(d, _) = i {
                 if ndef[d.0 as usize] == 1 && use_block[d.0 as usize] == u32::MAX - 1 {
                     several.push((*d, bi, j));
                 }
@@ -6391,15 +6688,16 @@ pub fn sink_consts(f: &mut Func) {
         for (k, (d, _, _)) in several.iter().enumerate() {
             at[d.0 as usize] = k as u32;
         }
-        // per candidate: its use blocks (None once one is hot)
+        // per candidate: its use blocks (None once one is not eligible)
         let mut ubs: Vec<Option<Vec<u32>>> = vec![Some(Vec::new()); several.len()];
         for (bi, b) in f.blocks.iter().enumerate() {
+            let ok_block = cold[bi] || (has_loop_or_call && reach[bi] && is_depth0(bi) && matches!(b.term, Term::Ret(_)));
             let mut note = |u: VReg| {
                 let k = at[u.0 as usize];
                 if k != u32::MAX {
                     let e = &mut ubs[k as usize];
                     match e {
-                        Some(v) if cold[bi] => {
+                        Some(v) if ok_block => {
                             if v.last() != Some(&(bi as u32)) {
                                 v.push(bi as u32);
                             }
@@ -6424,7 +6722,7 @@ pub fn sink_consts(f: &mut Func) {
         }
         for (k, &(d, bi, j)) in several.iter().enumerate().rev() {
             let Some(blocks) = ubs[k].take() else { continue };
-            if blocks.len() > 8 || blocks.iter().any(|&ub| holds[ub as usize]) {
+            if blocks.len() < 2 || blocks.len() > 8 || blocks.iter().any(|&ub| holds[ub as usize]) {
                 continue;
             }
             moved = true;
@@ -6573,6 +6871,7 @@ pub fn sink_consts(f: &mut Func) {
     for b in &mut f.blocks {
         let movable = |i: &Inst| match i {
             Inst::Fconst(d, _, _) | Inst::Iconst(d, _) | Inst::Addr(d, _) | Inst::SlotAddr(d, _) => ndef[d.0 as usize] == 1 && nuse[d.0 as usize] == 1,
+            Inst::INot(it, d, a) if (it.bits == 64 || *it == U32) && *d != *a => ndef[d.0 as usize] == 1 && nuse[d.0 as usize] == 1,
             _ => false,
         };
         // (nothing to hold back: the block is rebuilt as it is)
@@ -6582,17 +6881,30 @@ pub fn sink_consts(f: &mut Func) {
         let n = b.insts.len();
         let mut out: Vec<Inst> = Vec::with_capacity(n);
         let mut out_pos: Vec<u64> = Vec::with_capacity(n);
-        // constants waiting for their use: (vreg, inst, pos)
-        let mut held: Vec<(u32, Inst, u64)> = Vec::new();
+        // constants / single-use INots waiting for their use: (def vreg, optional src vreg, inst, pos)
+        let mut held: Vec<(u32, Option<VReg>, Inst, u64)> = Vec::new();
         let mut old_pos = std::mem::take(&mut b.pos).into_iter();
         for i in std::mem::take(&mut b.insts) {
             let p = old_pos.next().unwrap();
             if movable(&i) {
-                let d = match &i {
-                    Inst::Fconst(d, _, _) | Inst::Iconst(d, _) | Inst::Addr(d, _) | Inst::SlotAddr(d, _) => d.0,
-                    _ => 0,
+                let (d, src) = match &i {
+                    Inst::Fconst(d, _, _) | Inst::Iconst(d, _) | Inst::Addr(d, _) | Inst::SlotAddr(d, _) => (d.0, None),
+                    Inst::INot(_, d, a) => (d.0, Some(*a)),
+                    _ => unreachable!(),
                 };
-                held.push((d, i, p));
+                if let Some(a) = src {
+                    let mut j = 0;
+                    while j < held.len() {
+                        if held[j].0 == a.0 {
+                            let (_, _, hi, hp) = held.remove(j);
+                            out.push(hi);
+                            out_pos.push(hp);
+                        } else {
+                            j += 1;
+                        }
+                    }
+                }
+                held.push((d, src, i, p));
                 continue;
             }
             uses_defs(&i, &mut uses, &mut defs);
@@ -6600,7 +6912,20 @@ pub fn sink_consts(f: &mut Func) {
                 let mut j = 0;
                 while j < held.len() {
                     if held[j].0 == u.0 {
-                        let (_, hi, hp) = held.remove(j);
+                        let (_, _, hi, hp) = held.remove(j);
+                        out.push(hi);
+                        out_pos.push(hp);
+                    } else {
+                        j += 1;
+                    }
+                }
+            }
+            // If `i` redefines the operand of a held `INot`, emit the `INot` before `i` overwrites it.
+            if !defs.is_empty() {
+                let mut j = 0;
+                while j < held.len() {
+                    if held[j].1.is_some_and(|a| defs.contains(&a)) {
+                        let (_, _, hi, hp) = held.remove(j);
                         out.push(hi);
                         out_pos.push(hp);
                     } else {
@@ -6614,7 +6939,7 @@ pub fn sink_consts(f: &mut Func) {
         // the rest are used by the terminator or in other blocks (before an invoked call,
         // which stays last)
         let at = if matches!(b.term, Term::Invoke(..)) && !out.is_empty() { out.len() - 1 } else { out.len() };
-        for (k, (_, hi, hp)) in held.into_iter().enumerate() {
+        for (k, (_, _, hi, hp)) in held.into_iter().enumerate() {
             out.insert(at + k, hi);
             out_pos.insert(at + k, hp);
         }
@@ -9308,8 +9633,83 @@ pub fn sroa_inner(f: &mut Func, mut stats: Option<&mut SroaStats>, tile: bool) -
         tmps.push(Cls::I);
         r
     };
+    #[derive(Clone, Copy)]
+    enum SubPackStep {
+        Start { acc: VReg },
+        Mid { acc_in: VReg, acc_out: VReg },
+        Finish { acc_in: VReg, acc_out: VReg },
+    }
+    let use_sroapack = !crate::stats::opt_env_off("-sroapack");
+    let any_sub = use_sroapack && gcells.iter().any(|g| g.iter().any(|c| c.sub && matches!(mem_size(c.mem), 2 | 4 | 8)));
     let mut gap_bytes = 0u64;
     for (bi, (b, _)) in f.blocks.iter_mut().zip(dirty.iter()).enumerate().filter(|x| *x.1 .1) {
+        // Identify runs of disjoint partial stores that cover all bytes [0..W) of a c.sub cell
+        // without any intervening read, flush, call, or trap.
+        let mut pack_steps: Vec<Option<SubPackStep>> = Vec::new();
+        if any_sub {
+            let mut trackers: Vec<(VReg, u8, Vec<usize>)> = Vec::new();
+            for (k, i) in b.insts.iter().enumerate() {
+                match i {
+                    Inst::Call(..) | Inst::Fence(..) => trackers.clear(),
+                    Inst::Copy(d, s2, _) if okat(*d).is_some() || okat(*s2).is_some() => trackers.clear(),
+                    Inst::Load(_, _, base, off) if okat(*base).is_some() => {
+                        let (sl, o) = okat(*base).unwrap();
+                        let (r, _) = cell_at(sl, o + *off as i64);
+                        trackers.retain(|t| t.0 != r);
+                    }
+                    Inst::VLoad(_, base, off) | Inst::VStore(base, off, _) if okat(*base).is_some() => {
+                        let (sl, o) = okat(*base).unwrap();
+                        let r = cell(sl, o + *off as i64);
+                        trackers.retain(|t| t.0 != r);
+                    }
+                    Inst::Store(m, base, off, _) if okat(*base).is_some() => {
+                        let (sl, o) = okat(*base).unwrap();
+                        let (r, c) = cell_at(sl, o + *off as i64);
+                        let cell_w = mem_size(c.mem) as u32;
+                        if !c.lanes && c.sub && matches!(cell_w, 2 | 4 | 8) && (o + *off as i64 != c.off || mem_size(*m) != mem_size(c.mem)) {
+                            let k_off = (o + *off as i64 - c.off) as u32;
+                            let n = mem_size(*m) as u32;
+                            let bm = (((1u16 << n) - 1) << k_off) as u8;
+                            let full = ((1u16 << cell_w) - 1) as u8;
+                            let idx = match trackers.iter().position(|t| t.0 == r) {
+                                Some(idx) => {
+                                    if trackers[idx].1 & bm != 0 {
+                                        trackers[idx].1 = 0;
+                                        trackers[idx].2.clear();
+                                    }
+                                    idx
+                                }
+                                None => {
+                                    trackers.push((r, 0, Vec::new()));
+                                    trackers.len() - 1
+                                }
+                            };
+                            trackers[idx].1 |= bm;
+                            trackers[idx].2.push(k);
+                            if trackers[idx].1 == full && trackers[idx].2.len() >= 2 {
+                                let (_, _, indices) = trackers.swap_remove(idx);
+                                if pack_steps.is_empty() {
+                                    pack_steps.resize(b.insts.len(), None);
+                                }
+                                let m = indices.len();
+                                let mut accs = Vec::with_capacity(m);
+                                for _ in 0..m {
+                                    accs.push(tmp());
+                                }
+                                pack_steps[indices[0]] = Some(SubPackStep::Start { acc: accs[0] });
+                                for j in 1..m - 1 {
+                                    pack_steps[indices[j]] = Some(SubPackStep::Mid { acc_in: accs[j - 1], acc_out: accs[j] });
+                                }
+                                pack_steps[indices[m - 1]] = Some(SubPackStep::Finish { acc_in: accs[m - 2], acc_out: accs[m - 1] });
+                            }
+                        } else {
+                            trackers.retain(|t| t.0 != r);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         let mut out: Vec<Inst> = Vec::with_capacity(b.insts.len());
         let mut pos: Vec<u64> = Vec::with_capacity(b.pos.len());
         for (k, i) in b.insts.iter().enumerate() {
@@ -9372,24 +9772,55 @@ pub fn sroa_inner(f: &mut Func, mut stats: Option<&mut SroaStats>, tile: bool) -
                         out.push(Inst::VInsert(r, r, ((o + *off as i64 - c.off) / 4) as u8, *v));
                     } else if c.sub && (o + *off as i64 != c.off || mem_size(*m) != mem_size(c.mem)) {
                         // a part: its bits merged into the cell, the rest of the cell kept
-                        let k = (o + *off as i64 - c.off) as u32;
+                        let k_off = (o + *off as i64 - c.off) as u32;
                         let n = mem_size(*m) as u32;
                         let bits = match m {
                             Mem::F32 | Mem::F64 => { let b = tmp(); out.push(Inst::Conv(Conv::FToBits(*m == Mem::F64), b, *v)); pos.push(p); b }
                             Mem::Int(..) => *v,
                         };
-                        let z = tmp();
-                        out.push(Inst::Conv(Conv::IntToInt(IntTy { bits: (n * 8) as u8, signed: false }), z, bits));
-                        pos.push(p);
-                        let sh = if k == 0 { z } else { let t = tmp(); out.push(Inst::IBinI(IOp::Shl, IntTy { bits: 64, signed: false }, t, z, 8 * k as i64)); pos.push(p); t };
-                        let mask = !((((1u128 << (8 * n)) - 1) << (8 * k)) as u64);
-                        let mk = tmp();
-                        out.push(Inst::Iconst(mk, mask as i64));
-                        pos.push(p);
-                        let kept = tmp();
-                        out.push(Inst::IBin(IOp::And, IntTy { bits: 64, signed: false }, kept, r, mk));
-                        pos.push(p);
-                        out.push(Inst::IBin(IOp::Or, IntTy { bits: 64, signed: false }, r, kept, sh));
+                        if let Some(step) = pack_steps.get(k).copied().flatten() {
+                            match step {
+                                SubPackStep::Start { acc } => {
+                                    if k_off == 0 {
+                                        out.push(Inst::Conv(Conv::IntToInt(IntTy { bits: (n * 8) as u8, signed: false }), acc, bits));
+                                    } else {
+                                        let z = tmp();
+                                        out.push(Inst::Conv(Conv::IntToInt(IntTy { bits: (n * 8) as u8, signed: false }), z, bits));
+                                        pos.push(p);
+                                        out.push(Inst::IBinI(IOp::Shl, IntTy { bits: 64, signed: false }, acc, z, 8 * k_off as i64));
+                                    }
+                                }
+                                SubPackStep::Mid { acc_in, acc_out } => {
+                                    let z = tmp();
+                                    out.push(Inst::Conv(Conv::IntToInt(IntTy { bits: (n * 8) as u8, signed: false }), z, bits));
+                                    pos.push(p);
+                                    let sh = if k_off == 0 { z } else { let t = tmp(); out.push(Inst::IBinI(IOp::Shl, IntTy { bits: 64, signed: false }, t, z, 8 * k_off as i64)); pos.push(p); t };
+                                    out.push(Inst::IBin(IOp::Or, IntTy { bits: 64, signed: false }, acc_out, acc_in, sh));
+                                }
+                                SubPackStep::Finish { acc_in, acc_out } => {
+                                    let z = tmp();
+                                    out.push(Inst::Conv(Conv::IntToInt(IntTy { bits: (n * 8) as u8, signed: false }), z, bits));
+                                    pos.push(p);
+                                    let sh = if k_off == 0 { z } else { let t = tmp(); out.push(Inst::IBinI(IOp::Shl, IntTy { bits: 64, signed: false }, t, z, 8 * k_off as i64)); pos.push(p); t };
+                                    out.push(Inst::IBin(IOp::Or, IntTy { bits: 64, signed: false }, acc_out, acc_in, sh));
+                                    pos.push(p);
+                                    out.push(Inst::Mov(r, acc_out));
+                                }
+                            }
+                        } else {
+                            let z = tmp();
+                            out.push(Inst::Conv(Conv::IntToInt(IntTy { bits: (n * 8) as u8, signed: false }), z, bits));
+                            pos.push(p);
+                            let sh = if k_off == 0 { z } else { let t = tmp(); out.push(Inst::IBinI(IOp::Shl, IntTy { bits: 64, signed: false }, t, z, 8 * k_off as i64)); pos.push(p); t };
+                            let mask = !((((1u128 << (8 * n)) - 1) << (8 * k_off)) as u64);
+                            let mk = tmp();
+                            out.push(Inst::Iconst(mk, mask as i64));
+                            pos.push(p);
+                            let kept = tmp();
+                            out.push(Inst::IBin(IOp::And, IntTy { bits: 64, signed: false }, kept, r, mk));
+                            pos.push(p);
+                            out.push(Inst::IBin(IOp::Or, IntTy { bits: 64, signed: false }, r, kept, sh));
+                        }
                     } else if c.widened {
                         out.push(match m {
                             Mem::F32 | Mem::F64 => Inst::Conv(Conv::FToBits(*m == Mem::F64), r, *v),

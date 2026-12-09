@@ -19,9 +19,22 @@ pub const REL_X: u16 = 0;
 pub const REL_Y: u16 = 1;
 pub const REL_HWHEEL: u16 = 6;
 pub const REL_WHEEL: u16 = 8;
+/// The wheels in 1/120 notches. A mouse that has them sends them beside the notch counts in the
+/// same report; the report then scrolls by these and its notch counts are not added again.
+pub const REL_WHEEL_HI_RES: u16 = 11;
+pub const REL_HWHEEL_HI_RES: u16 = 12;
 /// `BTN_LEFT` .. `BTN_EXTRA` are Desk Link's buttons 0 .. 4 (left, right, middle, back, forward).
 pub const BTN_LEFT: u16 = 0x110;
 pub const BTN_EXTRA: u16 = 0x114;
+/// A touchscreen's first contact down or up: the left button, pressed where the contact is.
+pub const BTN_TOUCH: u16 = 0x14a;
+/// Multi-touch (protocol B): the slot the following events are about, its contact's id (-1:
+/// lifted) and position. Positions are 0..=32767 over the screen, as a USB HID digitizer
+/// reports them; the first contact still down moves the pointer.
+pub const ABS_MT_SLOT: u16 = 0x2f;
+pub const ABS_MT_POSITION_X: u16 = 0x35;
+pub const ABS_MT_POSITION_Y: u16 = 0x36;
+pub const ABS_MT_TRACKING_ID: u16 = 0x39;
 /// Wheel units per notch.
 pub const SCROLL_UNITS_PER_NOTCH: i32 = 120;
 
@@ -29,7 +42,9 @@ pub const SCROLL_UNITS_PER_NOTCH: i32 = 120;
 pub mod evdev {
     pub const KEY_ESC: u16 = 1;
     pub const KEY_1: u16 = 2;
+    pub const KEY_BACKSPACE: u16 = 14;
     pub const KEY_TAB: u16 = 15;
+    pub const KEY_U: u16 = 22;
     pub const KEY_I: u16 = 23;
     pub const KEY_ENTER: u16 = 28;
     pub const KEY_LEFTCTRL: u16 = 29;
@@ -38,6 +53,9 @@ pub mod evdev {
     pub const KEY_RIGHTSHIFT: u16 = 54;
     pub const KEY_LEFTALT: u16 = 56;
     pub const KEY_SPACE: u16 = 57;
+    pub const KEY_CAPSLOCK: u16 = 58;
+    pub const KEY_NUMLOCK: u16 = 69;
+    pub const KEY_102ND: u16 = 86;
     pub const KEY_RIGHTCTRL: u16 = 97;
     pub const KEY_RIGHTALT: u16 = 100;
     pub const KEY_LEFTMETA: u16 = 125;
@@ -178,9 +196,10 @@ pub fn keycode_to_ascii(code: u32, mods: u32) -> Option<char> {
         return None;
     }
     let shift = mods & mods::SHIFT != 0;
+    let caps = mods & mods::CAPS_LOCK != 0;
     let letter = |row: &[u8], first: u32| {
         let ch = row[(code - first) as usize] as char;
-        Some(if shift { ch.to_ascii_uppercase() } else { ch })
+        Some(if shift ^ caps { ch.to_ascii_uppercase() } else { ch })
     };
     let pick = |plain: char, shifted: char| Some(if shift { shifted } else { plain });
     match code {
@@ -210,7 +229,9 @@ pub fn keycode_to_ascii(code: u32, mods: u32) -> Option<char> {
 /// The modifier keys held, one bit each (left and right apart): `mods` is their union.
 const HELD_SHIFT: u32 = 0b11;
 const HELD_CONTROL: u32 = 0b1100;
-const HELD_ALT: u32 = 0b11_0000;
+const HELD_LALT: u32 = 1 << 4;
+const HELD_RALT: u32 = 1 << 5;
+const HELD_ALT: u32 = HELD_LALT | HELD_RALT;
 const HELD_LOGO: u32 = 0b1100_0000;
 
 fn held_bit(code: u16) -> u32 {
@@ -219,8 +240,8 @@ fn held_bit(code: u16) -> u32 {
         evdev::KEY_RIGHTSHIFT => 1 << 1,
         evdev::KEY_LEFTCTRL => 1 << 2,
         evdev::KEY_RIGHTCTRL => 1 << 3,
-        evdev::KEY_LEFTALT => 1 << 4,
-        evdev::KEY_RIGHTALT => 1 << 5,
+        evdev::KEY_LEFTALT => HELD_LALT,
+        evdev::KEY_RIGHTALT => HELD_RALT,
         evdev::KEY_LEFTMETA => 1 << 6,
         evdev::KEY_RIGHTMETA => 1 << 7,
         _ => 0,
@@ -235,9 +256,23 @@ pub struct EvdevTranslator {
     pub x: i32,
     pub y: i32,
     held: u32,
+    caps_lock: bool,
+    num_lock: bool,
+    alt_gr_enabled: bool,
     moved: bool,
     scroll_x: i32,
     scroll_y: i32,
+    /// This report's wheels in 1/120 notches, and whether the device sent them.
+    fine_x: i32,
+    fine_y: i32,
+    fine: u8,
+    /// The multi-touch slot being described, the slot whose contact moves the pointer, and
+    /// whether this report had multi-touch events (its `ABS_X`/`ABS_Y` repeat the primary).
+    mt_slot: i32,
+    mt_primary: Option<i32>,
+    mt_report: bool,
+    /// A `BTN_TOUCH` of this report: sent at its end, after the contact's motion.
+    touch: Option<bool>,
 }
 
 impl EvdevTranslator {
@@ -245,7 +280,12 @@ impl EvdevTranslator {
         Self { x, y, ..Self::default() }
     }
 
-    /// Desk Link's modifier bits for what is held now.
+    /// Enable AltGr semantics for `KEY_RIGHTALT` on non-US international layouts (UK/DE/FR/NL).
+    pub fn set_alt_gr_enabled(&mut self, enabled: bool) {
+        self.alt_gr_enabled = enabled;
+    }
+
+    /// Desk Link's modifier bits plus international/lock bits for what is active now.
     pub fn mods(&self) -> u32 {
         let mut m = 0;
         if self.held & HELD_SHIFT != 0 {
@@ -254,11 +294,24 @@ impl EvdevTranslator {
         if self.held & HELD_CONTROL != 0 {
             m |= mods::CONTROL;
         }
-        if self.held & HELD_ALT != 0 {
+        if self.alt_gr_enabled {
+            if self.held & HELD_LALT != 0 {
+                m |= mods::ALT;
+            }
+            if self.held & HELD_RALT != 0 {
+                m |= mods::ALTGR;
+            }
+        } else if self.held & HELD_ALT != 0 {
             m |= mods::ALT;
         }
         if self.held & HELD_LOGO != 0 {
             m |= mods::LOGO;
+        }
+        if self.caps_lock {
+            m |= mods::CAPS_LOCK;
+        }
+        if self.num_lock {
+            m |= mods::NUM_LOCK;
         }
         m
     }
@@ -268,8 +321,30 @@ impl EvdevTranslator {
         let (max_x, max_y) = (screen_w.max(1) as i32 - 1, screen_h.max(1) as i32 - 1);
         match ev.event_type {
             EV_ABS => match ev.code {
-                ABS_X => self.move_to(abs_to_px(ev.value, screen_w), self.y),
-                ABS_Y => self.move_to(self.x, abs_to_px(ev.value, screen_h)),
+                ABS_X if !self.mt_report => self.move_to(abs_to_px(ev.value, screen_w), self.y),
+                ABS_Y if !self.mt_report => self.move_to(self.x, abs_to_px(ev.value, screen_h)),
+                ABS_MT_SLOT => {
+                    self.mt_report = true;
+                    self.mt_slot = ev.value;
+                }
+                ABS_MT_TRACKING_ID => {
+                    self.mt_report = true;
+                    if ev.value >= 0 && self.mt_primary.is_none() {
+                        self.mt_primary = Some(self.mt_slot);
+                    } else if ev.value < 0 && self.mt_primary == Some(self.mt_slot) {
+                        self.mt_primary = None;
+                    }
+                }
+                ABS_MT_POSITION_X | ABS_MT_POSITION_Y => {
+                    self.mt_report = true;
+                    if self.mt_primary == Some(self.mt_slot) {
+                        if ev.code == ABS_MT_POSITION_X {
+                            self.move_to(touch_to_px(ev.value, screen_w), self.y);
+                        } else {
+                            self.move_to(self.x, touch_to_px(ev.value, screen_h));
+                        }
+                    }
+                }
                 _ => {}
             },
             EV_REL => match ev.code {
@@ -277,8 +352,21 @@ impl EvdevTranslator {
                 REL_Y => self.move_to(self.x, self.y.saturating_add(ev.value).clamp(0, max_y)),
                 REL_WHEEL => self.scroll_y = self.scroll_y.saturating_add(ev.value.saturating_mul(SCROLL_UNITS_PER_NOTCH)),
                 REL_HWHEEL => self.scroll_x = self.scroll_x.saturating_add(ev.value.saturating_mul(SCROLL_UNITS_PER_NOTCH)),
+                REL_WHEEL_HI_RES => {
+                    self.fine_y = self.fine_y.saturating_add(ev.value);
+                    self.fine |= 2;
+                }
+                REL_HWHEEL_HI_RES => {
+                    self.fine_x = self.fine_x.saturating_add(ev.value);
+                    self.fine |= 1;
+                }
                 _ => {}
             },
+            EV_KEY if ev.code == BTN_TOUCH => {
+                if ev.value != 2 {
+                    self.touch = Some(ev.value != 0);
+                }
+            }
             EV_KEY => {
                 self.flush(out);
                 let down = i32::from(ev.value != 0);
@@ -287,16 +375,31 @@ impl EvdevTranslator {
                         out.push(WmInputEvent::new(WM_EV_POINTER_BUTTON, (ev.code - BTN_LEFT) as i32, down, self.mods()));
                     }
                 } else {
+                    let is_repeat = ev.value == 2;
                     let bit = held_bit(ev.code);
                     if ev.value != 0 {
                         self.held |= bit;
                     } else {
                         self.held &= !bit;
                     }
-                    out.push(WmInputEvent::new(WM_EV_KEY, evdev_to_keycode(ev.code) as i32, down, self.mods()));
+                    if ev.value == 1 {
+                        match ev.code {
+                            evdev::KEY_CAPSLOCK => self.caps_lock = !self.caps_lock,
+                            evdev::KEY_NUMLOCK => self.num_lock = !self.num_lock,
+                            _ => {}
+                        }
+                    }
+                    let m = if is_repeat { self.mods() | mods::REPEAT } else { self.mods() };
+                    out.push(WmInputEvent::new(WM_EV_KEY, evdev_to_keycode(ev.code) as i32, down, m));
                 }
             }
-            EV_SYN => self.flush(out),
+            EV_SYN => {
+                self.flush(out);
+                if let Some(down) = self.touch.take() {
+                    out.push(WmInputEvent::new(WM_EV_POINTER_BUTTON, 0, i32::from(down), self.mods()));
+                }
+                self.mt_report = false;
+            }
             _ => {}
         }
     }
@@ -315,12 +418,25 @@ impl EvdevTranslator {
             out.push(WmInputEvent::new(WM_EV_POINTER_MOVE, self.x, self.y, self.mods()));
             self.moved = false;
         }
+        // A wheel the device sent in fine units scrolls by those; its notch counts repeat them.
+        if self.fine & 1 != 0 {
+            self.scroll_x = self.fine_x;
+        }
+        if self.fine & 2 != 0 {
+            self.scroll_y = self.fine_y;
+        }
+        (self.fine_x, self.fine_y, self.fine) = (0, 0, 0);
         if self.scroll_x != 0 || self.scroll_y != 0 {
             out.push(WmInputEvent::new(WM_EV_SCROLL, self.scroll_x, self.scroll_y, self.mods()));
             self.scroll_x = 0;
             self.scroll_y = 0;
         }
     }
+}
+
+/// A multi-touch position (0..=32767) as a pixel of a dimension of `dim`.
+fn touch_to_px(v: i32, dim: u32) -> i32 {
+    ((v.clamp(0, 32767) as u64 * u64::from(dim)) >> 15).min(u64::from(dim.max(1) - 1)) as i32
 }
 
 /// The topmost window under `(px, y)` (`z` holds surface ids bottom to top) and where it was
@@ -463,6 +579,51 @@ mod tests {
         assert_eq!(out[0].kind, WM_EV_POINTER_MOVE);
         assert_eq!((out[0].a, out[0].b), (639, 260));
         assert_eq!((out[1].kind, out[1].a, out[1].b), (WM_EV_SCROLL, 0, -120));
+    }
+
+    #[test]
+    fn wm_evdev_hires_wheel_and_usb_touch_translation() {
+        let ev = EvdevEvent::new;
+        let syn = ev(EV_SYN, 0, 0);
+        let mut t = EvdevTranslator::new(100, 100);
+        // Notch counts alone still scroll 120 per notch.
+        let out = feed_all(&mut t, &[ev(EV_REL, REL_WHEEL, 2), syn]);
+        assert_eq!(out, vec![WmInputEvent::new(WM_EV_SCROLL, 0, 240, 0)], "low-res notches");
+        // A hi-res mouse sends a quarter notch: the report scrolls by exactly that.
+        let out = feed_all(&mut t, &[ev(EV_REL, REL_WHEEL_HI_RES, 30), syn]);
+        assert_eq!(out, vec![WmInputEvent::new(WM_EV_SCROLL, 0, 30, 0)], "sub-notch scrolling");
+        // The full notch arrives as both counts in one report: scrolled once, not twice.
+        let out = feed_all(&mut t, &[ev(EV_REL, REL_WHEEL, -1), ev(EV_REL, REL_WHEEL_HI_RES, -120), ev(EV_REL, REL_HWHEEL, 1), ev(EV_REL, REL_HWHEEL_HI_RES, 120), syn]);
+        assert_eq!(out, vec![WmInputEvent::new(WM_EV_SCROLL, 120, -120, 0)], "hi-res replaces the notch count of its report");
+        let out = feed_all(&mut t, &[ev(EV_REL, REL_HWHEEL, 1), syn]);
+        assert_eq!(out, vec![WmInputEvent::new(WM_EV_SCROLL, 120, 0, 0)], "the next report without hi-res counts notches again");
+
+        // A USB touchscreen (usb_hid's order): BTN_TOUCH first, then the contact, then the
+        // primary's ABS_X/Y on the 15-bit scale. One move to the touch, then the press there.
+        let down = [
+            ev(EV_KEY, BTN_TOUCH, 1),
+            ev(EV_ABS, ABS_MT_SLOT, 0),
+            ev(EV_ABS, ABS_MT_TRACKING_ID, 7),
+            ev(EV_ABS, ABS_MT_POSITION_X, 16384),
+            ev(EV_ABS, ABS_MT_POSITION_Y, 8192),
+            ev(EV_ABS, ABS_X, 16384),
+            ev(EV_ABS, ABS_Y, 8192),
+            syn,
+        ];
+        let out = feed_all(&mut t, &down);
+        assert_eq!(out, vec![WmInputEvent::new(WM_EV_POINTER_MOVE, 320, 120, 0), WmInputEvent::new(WM_EV_POINTER_BUTTON, button::LEFT, 1, 0)], "touch down clicks where it touches");
+        // A second finger does not move the pointer; the first one drags it.
+        let out = feed_all(&mut t, &[ev(EV_ABS, ABS_MT_SLOT, 1), ev(EV_ABS, ABS_MT_TRACKING_ID, 8), ev(EV_ABS, ABS_MT_POSITION_X, 0), ev(EV_ABS, ABS_MT_POSITION_Y, 0), syn]);
+        assert!(out.is_empty(), "second contact ignored: {out:?}");
+        let out = feed_all(&mut t, &[ev(EV_ABS, ABS_MT_SLOT, 0), ev(EV_ABS, ABS_MT_POSITION_X, 32767), ev(EV_ABS, ABS_X, 32767), syn]);
+        assert_eq!(out, vec![WmInputEvent::new(WM_EV_POINTER_MOVE, 639, 120, 0)], "primary drag, right edge clamps");
+        // Lifting both: one release, and no stray motion from the duplicate ABS_X/Y.
+        let up = [ev(EV_KEY, BTN_TOUCH, 0), ev(EV_ABS, ABS_MT_SLOT, 0), ev(EV_ABS, ABS_MT_TRACKING_ID, -1), ev(EV_ABS, ABS_MT_SLOT, 1), ev(EV_ABS, ABS_MT_TRACKING_ID, -1), syn];
+        let out = feed_all(&mut t, &up);
+        assert_eq!(out, vec![WmInputEvent::new(WM_EV_POINTER_BUTTON, button::LEFT, 0, 0)], "touch up releases");
+        // After the touch, a tablet's ABS_X/Y (0..65535) moves the pointer as before.
+        let out = feed_all(&mut t, &[ev(EV_ABS, ABS_X, 32768), syn]);
+        assert_eq!(out, vec![WmInputEvent::new(WM_EV_POINTER_MOVE, 320, 120, 0)], "absolute pointer unaffected");
     }
 
     #[test]

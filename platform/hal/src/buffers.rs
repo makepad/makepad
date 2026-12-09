@@ -275,7 +275,7 @@ impl Wire for Layer {
 }
 
 impl Wire for PipelineDesc {
-    const SIZE: usize = 92;
+    const SIZE: usize = 100;
     fn write(&self, out: &mut Vec<u8>) {
         for r in [self.code, self.bindings, self.vertex_layout] {
             w32(out, r.off);
@@ -289,6 +289,8 @@ impl Wire for PipelineDesc {
         }
         for r in [self.storage_buffers, self.compute] { w32(out, r.off); w32(out, r.len); }
         w32(out, self.storage_push_size);
+        w32(out, self.render_state.off);
+        w32(out, self.render_state.len);
     }
     fn read(b: &[u8]) -> Self {
         let rg = |at| Range { off: r32(b, at), len: r32(b, at + 4) };
@@ -308,8 +310,162 @@ impl Wire for PipelineDesc {
             storage_buffers: rg(72),
             compute: rg(80),
             storage_push_size: r32(b, 88),
+            render_state: rg(92),
         }
     }
+}
+
+impl Wire for RenderStateDesc {
+    const SIZE: usize = 72;
+    fn write(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&[
+            self.topology, self.front_face, self.cull, self.state_flags,
+            self.depth_compare, self.stencil_read_mask, self.stencil_write_mask, self._pad0,
+        ]);
+        out.extend_from_slice(&self.stencil_front);
+        out.extend_from_slice(&self.stencil_back);
+        w32(out, self.depth_bias as u32);
+        w32(out, self.depth_bias_slope_bits);
+        w32(out, self.depth_bias_clamp_bits);
+        out.extend_from_slice(&self.color_write_mask);
+        out.extend_from_slice(&self.blend_enable);
+        for p in &self.blend_params {
+            out.extend_from_slice(p);
+        }
+        w32(out, self.sample_mask);
+        w32(out, self._pad1[0]);
+        w32(out, self._pad1[1]);
+    }
+    fn read(b: &[u8]) -> Self {
+        let mut blend_params = [[0u8; 6]; 4];
+        for (i, slot) in blend_params.iter_mut().enumerate() {
+            slot.copy_from_slice(&b[36 + i * 6..42 + i * 6]);
+        }
+        Self {
+            topology: b[0],
+            front_face: b[1],
+            cull: b[2],
+            state_flags: b[3],
+            depth_compare: b[4],
+            stencil_read_mask: b[5],
+            stencil_write_mask: b[6],
+            _pad0: b[7],
+            stencil_front: [b[8], b[9], b[10], b[11]],
+            stencil_back: [b[12], b[13], b[14], b[15]],
+            depth_bias: r32(b, 16) as i32,
+            depth_bias_slope_bits: r32(b, 20),
+            depth_bias_clamp_bits: r32(b, 24),
+            color_write_mask: [b[28], b[29], b[30], b[31]],
+            blend_enable: [b[32], b[33], b[34], b[35]],
+            blend_params,
+            sample_mask: r32(b, 60),
+            _pad1: [r32(b, 64), r32(b, 68)],
+        }
+    }
+}
+
+impl Wire for HalSamplerDesc {
+    const SIZE: usize = 8;
+    fn write(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&[
+            self.address_u, self.address_v, self.address_w, self.filter_flags,
+            self.compare, self.max_anisotropy, self.lod_min_q4, self.lod_max_q2,
+        ]);
+    }
+    fn read(b: &[u8]) -> Self {
+        Self {
+            address_u: b[0],
+            address_v: b[1],
+            address_w: b[2],
+            filter_flags: b[3],
+            compare: b[4],
+            max_anisotropy: b[5],
+            lod_min_q4: b[6],
+            lod_max_q2: b[7],
+        }
+    }
+}
+
+impl Wire for DrawExt {
+    const SIZE: usize = 72;
+    fn write(&self, out: &mut Vec<u8>) {
+        w32(out, self.draw_index);
+        w32(out, self.flags);
+        w32(out, self.ubufs_extra.off);
+        w32(out, self.ubufs_extra.len);
+        w32(out, self.samplers.off);
+        w32(out, self.samplers.len);
+        for v in self.blend_color { w32(out, v.to_bits()); }
+        w32(out, self.stencil_ref);
+        for v in self.viewport_override { w32(out, v.to_bits()); }
+        for v in self.depth_range { w32(out, v.to_bits()); }
+        w32(out, self.base_vertex as u32);
+    }
+    fn read(b: &[u8]) -> Self {
+        Self {
+            draw_index: r32(b, 0),
+            flags: r32(b, 4),
+            ubufs_extra: Range { off: r32(b, 8), len: r32(b, 12) },
+            samplers: Range { off: r32(b, 16), len: r32(b, 20) },
+            blend_color: [
+                f32::from_bits(r32(b, 24)), f32::from_bits(r32(b, 28)),
+                f32::from_bits(r32(b, 32)), f32::from_bits(r32(b, 36)),
+            ],
+            stencil_ref: r32(b, 40),
+            viewport_override: [
+                f32::from_bits(r32(b, 44)), f32::from_bits(r32(b, 48)),
+                f32::from_bits(r32(b, 52)), f32::from_bits(r32(b, 56)),
+            ],
+            depth_range: [f32::from_bits(r32(b, 60)), f32::from_bits(r32(b, 64))],
+            base_vertex: r32(b, 68) as i32,
+        }
+    }
+}
+
+impl Wire for TextureCopyParams {
+    const SIZE: usize = 52;
+    fn write(&self, out: &mut Vec<u8>) {
+        w32(out, self.src_mip);
+        w32(out, self.src_layer);
+        for v in self.src_origin { w32(out, v); }
+        w32(out, self.dst_mip);
+        w32(out, self.dst_layer);
+        for v in self.dst_origin { w32(out, v); }
+        for v in self.extent { w32(out, v); }
+    }
+    fn read(b: &[u8]) -> Self {
+        Self {
+            src_mip: r32(b, 0),
+            src_layer: r32(b, 4),
+            src_origin: [r32(b, 8), r32(b, 12), r32(b, 16)],
+            dst_mip: r32(b, 20),
+            dst_layer: r32(b, 24),
+            dst_origin: [r32(b, 28), r32(b, 32), r32(b, 36)],
+            extent: [r32(b, 40), r32(b, 44), r32(b, 48)],
+        }
+    }
+}
+
+/// Reads the [`DrawExt`] wire records in `r` (byte range into `arena`).
+pub fn read_draw_exts(arena: &[u8], r: Range) -> impl Iterator<Item = DrawExt> + '_ {
+    let a = r.off as usize;
+    let bytes = a.checked_add(r.len as usize).and_then(|e| arena.get(a..e)).unwrap_or(&[]);
+    bytes.chunks_exact(DrawExt::SIZE).map(DrawExt::read)
+}
+
+/// Finds the [`DrawExt`] record for `draw_index` within a pass's `draw_exts` range.
+pub fn draw_ext_for(arena: &[u8], r: Range, draw_index: u32) -> Option<DrawExt> {
+    if r.is_empty() {
+        return None;
+    }
+    read_draw_exts(arena, r).find(|e| e.draw_index == draw_index)
+}
+
+/// Reads dynamic [`HalSamplerDesc`] records in `r` (byte range into `arena`).
+pub fn read_samplers(arena: &[u8], r: Range) -> impl Iterator<Item = HalSamplerDesc> + '_ {
+    let a = r.off as usize;
+    let bytes = a.checked_add(r.len as usize).and_then(|e| arena.get(a..e)).unwrap_or(&[]);
+    bytes.chunks_exact(HalSamplerDesc::SIZE).map(HalSamplerDesc::read)
 }
 
 /// The items a range of the arena holds (`count` records); a truncated range yields fewer.
@@ -490,6 +646,7 @@ pub struct PipelineBlob<'a> {
     pub code: &'a [u8],
     pub bindings: Vec<u32>,
     pub vertex_layout: Vec<u32>,
+    pub render_state: Option<RenderStateDesc>,
 }
 
 impl<'a> PipelineBlob<'a> {
@@ -504,7 +661,22 @@ impl<'a> PipelineBlob<'a> {
             blob.get(a..a.checked_add(r.len as usize)?)
         };
         let words = |r: Range| part(r).map(|b| b.chunks_exact(4).map(|c| r32(c, 0)).collect::<Vec<u32>>());
-        Some(PipelineBlob { raw: blob, desc, code: part(desc.code)?, bindings: words(desc.bindings)?, vertex_layout: words(desc.vertex_layout)? })
+        let render_state = if desc.flags & pipeline_flags::EXTENDED_STATE != 0 {
+            if desc.render_state.len as usize != RenderStateDesc::SIZE {
+                return None;
+            }
+            Some(RenderStateDesc::read(part(desc.render_state)?))
+        } else {
+            None
+        };
+        Some(PipelineBlob {
+            raw: blob,
+            desc,
+            code: part(desc.code)?,
+            bindings: words(desc.bindings)?,
+            vertex_layout: words(desc.vertex_layout)?,
+            render_state,
+        })
     }
 }
 
@@ -618,6 +790,7 @@ pub struct CmdWriter {
     frames: Vec<FramePacket>,
     passes: Vec<Pass>,
     draws: Vec<Draw>,
+    draw_exts: Vec<DrawExt>,
     layers: Vec<Layer>,
     // Optional precise input bounds, only for draws following a native slot. CPU-side
     // builder scratch: the wire contract still carries the resulting Layer.occluders.
@@ -634,6 +807,7 @@ struct OpenFrame {
     draw0: u32,
     layer0: u32,
     pass_draw0: Option<u32>,
+    pass_ext0: usize,
     split_pass: Option<usize>,
     segment_draw0: u32,
 }
@@ -812,10 +986,7 @@ impl CmdWriter {
         self.range_from(off)
     }
 
-    /// Builds the `PipelineCreate` blob (header, code, bindings, vertex layout) into the arena.
-    /// The ranges in `desc` are filled in; the returned range is what `pipeline_create` takes as
-    /// `desc` (use [`CmdWriter::pipeline_create`] with the blob's bytes instead of calling this
-    /// directly).
+    /// Builds the `PipelineCreate` blob (header, code, bindings, vertex layout) into a byte Vec.
     pub fn pipeline_blob(desc: PipelineDesc, code: &[u8], bindings: &[u32], vertex_layout: &[u32]) -> Vec<u8> {
         let mut d = desc;
         let mut at = PipelineDesc::SIZE as u32;
@@ -830,6 +1001,40 @@ impl CmdWriter {
         bindings.iter().for_each(|v| w32(&mut out, *v));
         vertex_layout.iter().for_each(|v| w32(&mut out, *v));
         out
+    }
+
+    /// Builds a `PipelineCreate` blob with an appended extended [`RenderStateDesc`] payload
+    /// and sets `pipeline_flags::EXTENDED_STATE`.
+    pub fn pipeline_blob_with_state(
+        mut desc: PipelineDesc,
+        code: &[u8],
+        bindings: &[u32],
+        vertex_layout: &[u32],
+        state: &RenderStateDesc,
+    ) -> Vec<u8> {
+        desc.flags |= pipeline_flags::EXTENDED_STATE;
+        let mut at = PipelineDesc::SIZE as u32;
+        desc.code = Range { off: at, len: code.len() as u32 };
+        at += code.len() as u32;
+        desc.bindings = Range { off: at, len: bindings.len() as u32 * 4 };
+        at += bindings.len() as u32 * 4;
+        desc.vertex_layout = Range { off: at, len: vertex_layout.len() as u32 * 4 };
+        at += vertex_layout.len() as u32 * 4;
+        desc.render_state = Range { off: at, len: RenderStateDesc::SIZE as u32 };
+        let mut out = Vec::with_capacity(at as usize + RenderStateDesc::SIZE);
+        desc.write(&mut out);
+        out.extend_from_slice(code);
+        bindings.iter().for_each(|v| w32(&mut out, *v));
+        vertex_layout.iter().for_each(|v| w32(&mut out, *v));
+        state.write(&mut out);
+        out
+    }
+
+    /// Encodes a `TextureCopy` command from a typed [`TextureCopyParams`].
+    pub fn texture_copy_params(&mut self, src: Id, dst: Id, params: TextureCopyParams) {
+        let mut bytes = Vec::with_capacity(TextureCopyParams::SIZE);
+        params.write(&mut bytes);
+        self.texture_copy(src, dst, &bytes);
     }
 
     fn range_from(&self, off: usize) -> Range {
@@ -910,7 +1115,8 @@ impl CmdWriter {
         self.open_frame = Some(OpenFrame {
             uniform_base: self.uniforms.len(),
             frame, meta, pass0: self.passes.len() as u32, draw0: self.draws.len() as u32,
-            layer0: self.layers.len() as u32, pass_draw0: None, split_pass: None, segment_draw0: 0,
+            layer0: self.layers.len() as u32, pass_draw0: None, pass_ext0: self.draw_exts.len(),
+            split_pass: None, segment_draw0: 0,
         });
     }
 
@@ -924,11 +1130,24 @@ impl CmdWriter {
     fn close_pass(&mut self) {
         let f = self.open_frame.as_mut().expect("CmdWriter: no open frame");
         if let Some(d0) = f.pass_draw0.take() {
+            let ext0 = f.pass_ext0;
             if f.split_pass == Some(self.passes.len() - 1) {
                 self.layers.push(Layer { draws: Range { off: f.segment_draw0, len: self.draws.len() as u32 - f.segment_draw0 }, ..Default::default() });
             }
+            let draw_exts = if self.draw_exts.len() > ext0 {
+                let off = self.arena.len();
+                for ext in &self.draw_exts[ext0..] {
+                    ext.write(&mut self.arena);
+                }
+                self.range_from(off)
+            } else {
+                Range::default()
+            };
             let last = self.passes.last_mut().expect("open pass");
             last.draws = Range { off: d0, len: self.draws.len() as u32 - d0 };
+            if last.draw_exts.is_empty() && !draw_exts.is_empty() {
+                last.draw_exts = draw_exts;
+            }
         }
     }
 
@@ -936,13 +1155,24 @@ impl CmdWriter {
     pub fn pass(&mut self, pass: Pass) {
         self.close_pass();
         let d0 = self.draws.len() as u32;
-        self.open_frame.as_mut().expect("CmdWriter: pass outside a frame").pass_draw0 = Some(d0);
+        let ext0 = self.draw_exts.len();
+        let f = self.open_frame.as_mut().expect("CmdWriter: pass outside a frame");
+        f.pass_draw0 = Some(d0);
+        f.pass_ext0 = ext0;
         self.passes.push(pass);
     }
 
     pub fn draw(&mut self, draw: Draw) {
         assert!(self.open_frame.as_ref().is_some_and(|f| f.pass_draw0.is_some()), "CmdWriter: draw outside a pass");
         self.draws.push(draw);
+    }
+
+    /// Appends a draw together with an extended 3D [`DrawExt`] record (fills `ext.draw_index`).
+    pub fn draw_ext(&mut self, draw: Draw, mut ext: DrawExt) {
+        let d0 = self.open_frame.as_ref().and_then(|f| f.pass_draw0).expect("CmdWriter: draw_ext outside a pass");
+        ext.draw_index = self.draws.len() as u32 - d0;
+        self.draws.push(draw);
+        self.draw_exts.push(ext);
     }
 
     pub fn pass_has_native_layers(&self) -> bool {
@@ -1073,6 +1303,7 @@ impl CmdWriter {
         self.frames.clear();
         self.passes.clear();
         self.draws.clear();
+        self.draw_exts.clear();
         self.layers.clear();
         self.input_draws.clear();
         self.input_rects.clear();
@@ -1380,6 +1611,91 @@ impl EventStore {
     /// The first `n` events `hal_pump` delivered, to decode.
     pub fn reader(&self, n: u32, arena_len: u32) -> EventReader<'_> {
         EventReader { events: &self.events[..(n as usize).min(self.events.len())], arena: &self.arena[..(arena_len as usize).min(self.arena.len())], at: 0 }
+    }
+
+    /// Pumps events from the process-wide HAL (`hal_pump`) and yields each decoded event with its
+    /// owned readback leases (`Readback` -> 0..=1 [`crate::lease::Held`], `BufferLeases` -> 0..=N
+    /// [`crate::lease::Held`]). Safe for `#![forbid(unsafe_code)]` callers and JIT-compiled code.
+    pub fn pump_hal_events(
+        &mut self,
+        timeout_ns: u64,
+        on_event: impl FnMut(u64, HalEvent<'_>, Vec<crate::lease::Held>),
+    ) -> u32 {
+        // SAFETY: `crate::hal_pump` writes only events and lease records minted by the HAL
+        // in this process for `self.session`.
+        unsafe { self.pump_with(|t, buf| crate::hal_pump(t, buf), timeout_ns, on_event) }
+    }
+
+    /// # Safety
+    /// `pump` must write into `EventBuf` only events and lease records minted by the HAL in this
+    /// process for `self.session`.
+    unsafe fn pump_with(
+        &mut self,
+        mut pump: impl FnMut(u64, &mut EventBuf) -> u32,
+        timeout_ns: u64,
+        mut on_event: impl FnMut(u64, HalEvent<'_>, Vec<crate::lease::Held>),
+    ) -> u32 {
+        let mut buf = self.buf();
+        let mut n = pump(timeout_ns, &mut buf);
+        let mut arena_len = buf.arena_len;
+        if n == 1 {
+            if let Some(HalEvent::PayloadSize { bytes }) = self.events[0].decode(&self.arena[..0]) {
+                let target = (bytes as usize).min(128 << 20);
+                if target > self.arena.len() {
+                    self.arena.resize(target, 0);
+                    let mut buf2 = self.buf();
+                    n = pump(0, &mut buf2);
+                    arena_len = buf2.arena_len;
+                }
+            }
+        }
+        let count = (n as usize).min(self.events.len());
+        let arena = &self.arena[..(arena_len as usize).min(self.arena.len())];
+        for raw in &self.events[..count] {
+            let Some(ev) = raw.decode(arena) else { continue };
+            let mut held = Vec::new();
+            match ev {
+                HalEvent::Readback { lease, .. } => {
+                    if lease.len() == crate::lease::Record::SIZE {
+                        // SAFETY: `raw` and `arena` were just written by `pump` for this session
+                        // and each record is taken exactly once here.
+                        if let Some(h) = unsafe { crate::lease::Held::from_payload(lease) } {
+                            held.push(h);
+                        }
+                    }
+                }
+                HalEvent::BufferLeases { records, .. } => {
+                    for chunk in records.chunks_exact(crate::lease::Record::SIZE) {
+                        // SAFETY: `raw` and `arena` were just written by `pump` for this session
+                        // and each record is taken exactly once here.
+                        if let Some(h) = unsafe { crate::lease::Held::from_payload(chunk) } {
+                            held.push(h);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            on_event(raw.time_ns, ev, held);
+        }
+        n
+    }
+}
+
+#[relax_api::relax_api]
+impl EventStore {
+    /// Pumps events from `hal` and yields each decoded event with its owned readback leases
+    /// (`Readback` -> 0..=1 [`crate::lease::Held`], `BufferLeases` -> 0..=N [`crate::lease::Held`]).
+    /// Leases are minted exclusively by `hal.pump` into this store's private arena and released
+    /// automatically when dropped, allowing `#![forbid(unsafe_code)]` callers to consume readbacks.
+    #[relax_api::relax_api(loader = "JIT code pumps with `makepad_hal::hal_pump`")]
+    pub fn pump_events(
+        &mut self,
+        hal: &crate::Hal,
+        timeout_ns: u64,
+        on_event: impl FnMut(u64, HalEvent<'_>, Vec<crate::lease::Held>),
+    ) -> u32 {
+        // SAFETY: `hal.pump` writes only events and lease records minted by this HAL for `self.session`.
+        unsafe { self.pump_with(|t, buf| hal.pump(t, buf), timeout_ns, on_event) }
     }
 }
 

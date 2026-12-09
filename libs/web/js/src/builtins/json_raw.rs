@@ -12,11 +12,11 @@ use super::arg;
 use super::json::parse_whole;
 use crate::atom::Atom;
 use crate::error::{ErrorKind, JsResult};
+use crate::js_string::StrBuf;
 use crate::object::{ObjectKind, PropFlags, SlotValue};
 use crate::value::{JsValue, ObjId};
 use crate::vm::JsContext;
 use std::ops::Range;
-use std::rc::Rc;
 
 /// What `JSON.parse` read a value from.
 pub(super) enum Source {
@@ -112,16 +112,16 @@ pub(super) fn raw_json(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> 
     let key = cx.vm.atoms.intern("rawJSON");
     let value = cx.vm.new_string(&text);
     cx.vm.define_value(raw, key, value, PropFlags(PropFlags::ENUMERABLE));
-    cx.vm.heap.obj_mut(raw).extensible = false;
+    cx.vm.heap.obj_mut(raw).set_extensible(false);
     Ok(JsValue::from_obj(raw))
 }
 
 /// The text of the raw JSON object `v`, and `None` for any other value.
-pub(super) fn raw_text(cx: &mut JsContext<'_>, v: JsValue) -> Option<Rc<str>> {
+pub(super) fn raw_text(cx: &mut JsContext<'_>, v: JsValue) -> Option<StrBuf> {
     let o = v.as_obj().filter(|o| matches!(cx.vm.heap.obj(*o).kind, ObjectKind::RawJson))?;
     let key = cx.vm.atoms.intern("rawJSON");
     match cx.vm.get_own(o, key) {
-        Some((SlotValue::Data(text), _)) => text.as_str_id().map(|id| cx.vm.str_of(id).clone()),
+        Some((SlotValue::Data(text), _)) => text.as_str_id().map(|id| cx.vm.heap.str_buf(id)),
         _ => None,
     }
 }

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! ARMv8-A encodings the arm64 kernel and its offline tools share: translation-table
 //! descriptors (4 KiB granule, 48-bit VA), `MAIR_EL1`/`TCR_EL1`, GICv3 affinity routing and SGI
 //! encoding, generic-timer conversions, PSCI function ids, and the arm64 Linux `Image` header.
@@ -5,6 +6,7 @@
 //! Pure values and arithmetic only, so all of it is host-tested here; the kernel does the
 //! system-register writes.
 
+use crate::abi::{CORE_PREF_ANY, CORE_PREF_LITTLE_ONLY, CORE_PREF_PREFER_BIG, SCHED_CLASS_BACKGROUND};
 use crate::hal::{CoreRole, HalError};
 use crate::ota::{OtaHeader, OtaStatus, PushKind, Sha256, OTA_FLAG_DRY_RUN, OTA_FLAG_EXPECT_ACK, OTA_FLAG_SIGNED};
 use core::fmt;
@@ -197,6 +199,24 @@ pub const fn ticks_to_ns(ticks: u64, hz: u64) -> u64 {
 pub const fn ns_to_ticks(ns: u64, hz: u64) -> u64 {
     ((ns as u128 * hz as u128).div_ceil(1_000_000_000)) as u64
 }
+pub const MIN_ONESHOT_NS: u64 = 50_000;
+pub const DEFAULT_TICK_NS: u64 = 4_000_000;
+
+pub const fn next_timer_interval_ns(now_ns: u64, tick_ns: u64, next_deadline_ns: u64) -> u64 {
+    let remaining = next_deadline_ns.saturating_sub(now_ns);
+    if next_deadline_ns == u64::MAX || remaining >= tick_ns {
+        tick_ns
+    } else if remaining < MIN_ONESHOT_NS {
+        MIN_ONESHOT_NS
+    } else {
+        remaining
+    }
+}
+
+pub const fn ns_tval(ns: u64, hz: u64) -> u32 {
+    let ticks = (ns as u128 * hz as u128).div_ceil(1_000_000_000);
+    if ticks == 0 { 1 } else if ticks > u32::MAX as u128 { u32::MAX } else { ticks as u32 }
+}
 /// The `CNTP_TVAL_EL0` count for a tick of `ms` (a 32-bit down-counter, so clamped).
 pub const fn tick_tval(ms: u64, hz: u64) -> u32 {
     let t = ns_to_ticks(ms * 1_000_000, hz);
@@ -268,6 +288,65 @@ pub const fn rk3399_role(mpidr: u64) -> CoreRole {
     }
 }
 
+/// The core an unpinned thread is queued on, from each eligible OS core's `(index, load, big)`:
+/// the least loaded; on a tie a big core; then any core but core 0. Core 0 runs the maintenance
+/// responder (Ethernet OTA and the watchdog), so a worker never queues ahead of it there while a
+/// sibling idles. `None` when no core is eligible.
+pub fn pick_os_core(cores: impl IntoIterator<Item = (usize, usize, bool)>) -> Option<usize> {
+    cores.into_iter().min_by_key(|&(c, load, big)| (load, !big, c == 0)).map(|(c, _, _)| c)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoreSnap {
+    pub index: usize,
+    pub big: bool,
+    pub runnable: usize,
+    pub top_prio: u8,
+    pub higher_or_eq_load: usize,
+}
+
+pub fn pick_os_core_v2(cores: impl IntoIterator<Item = CoreSnap>, prio: u8, pref: u8) -> Option<usize> {
+    use core::cmp::Reverse;
+    let cores = cores.into_iter();
+    let load_key = |c: &CoreSnap| (c.index == 0, c.higher_or_eq_load, !c.big, c.runnable, c.index);
+    let best = if pref == CORE_PREF_LITTLE_ONLY as u8 {
+        cores.filter(|c| !c.big).min_by_key(|c| (c.index == 0, c.higher_or_eq_load, c.runnable, c.index))
+    } else if pref == CORE_PREF_PREFER_BIG as u8 {
+        cores.min_by_key(|c| {
+            let available_big = c.big && c.higher_or_eq_load == 0;
+            if available_big {
+                (false, Reverse(c.top_prio), (false, 0, false, c.runnable, c.index))
+            } else {
+                (true, Reverse(0), load_key(c))
+            }
+        })
+    } else if prio >= SCHED_CLASS_BACKGROUND as u8 {
+        cores.min_by_key(|c| (c.index == 0, c.big, c.higher_or_eq_load, c.runnable, c.index))
+    } else {
+        cores.min_by_key(load_key)
+    };
+    best.map(|c| c.index)
+}
+
+/// Promote waiting runnable threads by one priority class per 16 ms (four ticks).
+/// IDLE reaches UI priority after 64 ms and BACKGROUND after 48 ms.
+pub const AGING_STEP_NS: u64 = 16_000_000;
+
+pub const fn effective_prio(base_prio: u8, waited_ns: u64) -> u8 {
+    let boost = waited_ns / AGING_STEP_NS;
+    if boost >= base_prio as u64 { 0 } else { base_prio - boost as u8 }
+}
+
+pub const fn may_steal_to_core(thief_big: bool, donor_big: bool, donor_higher_or_eq_load: usize,
+                              cand_prio: u8, cand_pref: u8) -> bool {
+    if thief_big {
+        cand_pref != CORE_PREF_LITTLE_ONLY as u8 &&
+            !(cand_pref == CORE_PREF_ANY as u8 && cand_prio >= SCHED_CLASS_BACKGROUND as u8)
+    } else {
+        !(donor_big && cand_pref == CORE_PREF_PREFER_BIG as u8 && donor_higher_or_eq_load < 2)
+    }
+}
+
 // --- arm64 Linux `Image` header ------------------------------------------------------------------
 
 pub const IMAGE_HEADER_LEN: usize = 64;
@@ -333,12 +412,14 @@ pub struct BootNetwork {
     pub ipv4: crate::abi::NetBootCfg,
     pub mac: [u8; 6],
     pub ota_key: Option<[u8; 32]>,
+    pub net_timeout_ns: u64,
 }
 
 impl fmt::Debug for BootNetwork {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BootNetwork")
             .field("ipv4", &self.ipv4)
+            .field("net_timeout_ns", &self.net_timeout_ns)
             .field("mac", &self.mac)
             .field("ota_key", &self.ota_key.as_ref().map(|_| "<redacted>"))
             .finish()
@@ -350,6 +431,7 @@ impl BootNetwork {
         ipv4: crate::abi::NetBootCfg { ip: crate::abi::NET_GUEST_IP, prefix: 24, ..crate::abi::NetBootCfg::ABSENT },
         mac: crate::abi::NET_GUEST_MAC,
         ota_key: None,
+        net_timeout_ns: 0,
     };
 
     pub fn parse(args: &str) -> Option<Self> {
@@ -368,6 +450,10 @@ impl BootNetwork {
                     return None;
                 }
                 network.ota_key = Some(parse_ota_key(value)?);
+            } else if let Some(value) = token.strip_prefix("net_timeout=") {
+                network.net_timeout_ns = if value.bytes().all(|b| b.is_ascii_digit()) {
+                    value.parse::<u64>().unwrap_or(0).saturating_mul(1_000_000_000)
+                } else { 0 };
             } else if let Some(value) = token.strip_prefix("mac=") {
                 if have_mac || value.len() != 17 {
                     return None;
@@ -493,7 +579,7 @@ pub fn authorize_ota_header(key: Option<&[u8; 32]>, header: &OtaHeader) -> Resul
     match header.push_kind() {
         Some(PushKind::Ping) => Ok(()),
         Some(PushKind::KernelKexec) if header.flags & OTA_FLAG_DRY_RUN != 0 => Ok(()),
-        Some(PushKind::KernelKexec | PushKind::Reboot | PushKind::ReadPstore) => Err(OtaStatus::BadSignature),
+        Some(PushKind::KernelKexec | PushKind::Reboot | PushKind::ReadPstore | PushKind::RebootStock) => Err(OtaStatus::BadSignature),
         _ => Err(OtaStatus::UnsupportedKind),
     }
 }
@@ -557,6 +643,39 @@ pub fn kexec_slot(size: u64, available: &[crate::dtb::DtbMemRegion], occupied: &
     })
 }
 
+/// The stable RAM store's size by installed RAM: 256 MiB from 1 GiB, 64 MiB from 512 MiB, else
+/// the smallest store. A carve-out the frame allocator never sees holds the whole size.
+pub const fn ram_store_bytes(ram_bytes: u64) -> u64 {
+    if ram_bytes >= 1 << 30 {
+        256 << 20
+    } else if ram_bytes >= 512 << 20 {
+        64 << 20
+    } else {
+        crate::store::STORE_MIN_BLOCKS * crate::store::STORE_BLOCK_SIZE as u64
+    }
+}
+
+/// The largest RAM store the kernel heap backs when no carve-out was made: one allocation of
+/// 64 MiB, buddy order 14 of 4 KiB pages, inside the heap's largest order (15, 128 MiB).
+pub const HEAP_RAM_STORE_MAX: u64 = 64 << 20;
+
+/// The size of a heap-backed RAM store: [`ram_store_bytes`] capped at [`HEAP_RAM_STORE_MAX`].
+pub const fn heap_ram_store_bytes(ram_bytes: u64) -> u64 {
+    let size = ram_store_bytes(ram_bytes);
+    if size > HEAP_RAM_STORE_MAX { HEAP_RAM_STORE_MAX } else { size }
+}
+
+/// Whether an initrd starting with `head` (its first two blocks) is a `makepad-store` image: a
+/// superblock's `MKPSTR01` magic in block 0 or 1. A Linux initramfs a stock device tree still
+/// names is not one, and the RAM store gets its own carve-out beside it.
+pub fn initrd_is_store(head: &[u8]) -> bool {
+    use crate::store::{STORE_BLOCK_SIZE, STORE_SUPERBLOCK_A, STORE_SUPERBLOCK_B};
+    [STORE_SUPERBLOCK_A, STORE_SUPERBLOCK_B].iter().any(|&slot| {
+        let at = slot as usize * STORE_BLOCK_SIZE;
+        head.get(at..at + 8) == Some(&crate::abi::STORE_MAGIC[..])
+    })
+}
+
 /// DWMAC1000 alternate descriptor size (ATDS). Ring termination belongs in RDES1/TDES0.
 #[repr(C, align(32))]
 pub struct GmacDesc(pub [u32; 8]);
@@ -583,7 +702,91 @@ impl GmacDesc {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bootargs_net_timeout_defaults_to_zero_and_parses_seconds() {
+        for (args, ns) in [("", 0), ("mkp_net_timeout=120", 120_000_000_000), ("mkp_net_timeout=0", 0),
+            ("mkp_net_timeout=abc", 0), ("mkp_net_timeout=", 0), ("mkp_net_timeout=-5", 0),
+            ("mkp_net_timeout=18446744073709551615", u64::MAX)] {
+            assert_eq!(BootNetwork::from_bootargs(args).map(|cfg| cfg.net_timeout_ns), Some(ns), "{args}");
+        }
+        let header = OtaHeader::for_payload(PushKind::RebootStock, 0, 1, crate::ota::REBOOT_STOCK_PAYLOAD);
+        assert_eq!(authorize_ota_header(None, &header), Err(OtaStatus::BadSignature));
+    }
+
     use super::*;
+
+    #[test]
+    fn pick_os_core_v2_isolates_little_only_and_preempts_big() {
+        use crate::abi::{SCHED_CLASS_IDLE, SCHED_CLASS_UI};
+        let ui = SCHED_CLASS_UI as u8;
+        let bg = SCHED_CLASS_BACKGROUND as u8;
+        let mut cores = core::array::from_fn::<_, 6, _>(|index| CoreSnap {
+            index, big: index >= 4, runnable: 1, top_prio: bg, higher_or_eq_load: 0,
+        });
+        cores[4].top_prio = SCHED_CLASS_IDLE as u8;
+        assert_eq!(pick_os_core_v2(cores, ui, CORE_PREF_PREFER_BIG as u8), Some(4));
+        cores[5].runnable = 0;
+        cores[5].top_prio = u8::MAX;
+        assert_eq!(pick_os_core_v2(cores, ui, CORE_PREF_PREFER_BIG as u8), Some(5));
+        assert_eq!(pick_os_core_v2(cores, ui, CORE_PREF_LITTLE_ONLY as u8), Some(1));
+        assert_eq!(pick_os_core_v2([cores[0]], ui, CORE_PREF_LITTLE_ONLY as u8), Some(0));
+        assert_eq!(pick_os_core_v2([cores[5]], ui, CORE_PREF_LITTLE_ONLY as u8), None);
+        for c in &mut cores[..4] { c.higher_or_eq_load = 1; }
+        assert_eq!(pick_os_core_v2(cores, bg, CORE_PREF_ANY as u8), Some(1));
+    }
+
+    #[test]
+    fn pick_os_core_v2_never_dumps_ui_or_bg_onto_core0_when_siblings_exist() {
+        let boot = CoreSnap { index: 0, big: false, runnable: 1, top_prio: 2, higher_or_eq_load: 0 };
+        let little = CoreSnap { index: 1, big: false, runnable: 4, top_prio: 0, higher_or_eq_load: 4 };
+        let big = CoreSnap { index: 4, big: true, ..little };
+        for prio in [0, 1, 3, 4] {
+            for pref in [CORE_PREF_ANY, CORE_PREF_PREFER_BIG, CORE_PREF_LITTLE_ONLY] {
+                assert_eq!(pick_os_core_v2([boot, little], prio, pref as u8), Some(1));
+                assert_eq!(pick_os_core_v2([boot], prio, pref as u8), Some(0));
+                if pref != CORE_PREF_LITTLE_ONLY {
+                    assert_eq!(pick_os_core_v2([boot, big], prio, pref as u8), Some(4));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn effective_prio_ages_monotonically_to_ui_within_64ms() {
+        for base in 0u8..=4 {
+            for step in 0u8..=4 {
+                let expected = base.saturating_sub(step);
+                let start = u64::from(step) * 16_000_000;
+                assert_eq!(effective_prio(base, start), expected);
+                assert_eq!(effective_prio(base, start + 15_999_999), expected);
+            }
+            assert_eq!(effective_prio(base, u64::MAX), 0);
+        }
+    }
+
+    #[test]
+    fn steal_never_pulls_ui_to_little_or_bg_to_big() {
+        let bg = SCHED_CLASS_BACKGROUND as u8;
+        assert!(!may_steal_to_core(true, false, 2, 0, CORE_PREF_LITTLE_ONLY as u8));
+        assert!(!may_steal_to_core(true, false, 2, bg, CORE_PREF_ANY as u8));
+        assert!(!may_steal_to_core(false, true, 1, 0, CORE_PREF_PREFER_BIG as u8));
+        assert!(may_steal_to_core(false, true, 2, 0, CORE_PREF_PREFER_BIG as u8));
+    }
+
+    #[test]
+    fn oneshot_timer_wakes_sub_ms_futex() {
+        let now = 12_000_000;
+        let hz = 24_000_000;
+        let mut busy_core_timers = [DEFAULT_TICK_NS; 6];
+        busy_core_timers[3] = next_timer_interval_ns(now, DEFAULT_TICK_NS, now + 250_000);
+        let fired = ticks_to_ns(ns_tval(*busy_core_timers.iter().min().unwrap(), hz) as u64, hz);
+        assert!(busy_core_timers[3] <= 250_000);
+        assert!((250_000..600_000).contains(&fired));
+        assert_eq!(next_timer_interval_ns(now, DEFAULT_TICK_NS, now + 1), MIN_ONESHOT_NS);
+        assert_eq!(next_timer_interval_ns(now, DEFAULT_TICK_NS, u64::MAX), DEFAULT_TICK_NS);
+        assert_eq!(ns_tval(0, hz), 1);
+        assert_eq!(ns_tval(u64::MAX, u64::MAX), u32::MAX);
+    }
 
     #[test]
     fn loader_network_identity() {
@@ -777,6 +980,68 @@ mod tests {
             assert_eq!(rk3399_role(mpidr), role, "{mpidr:#x}");
         }
         assert_eq!(RK3399_CORES.iter().filter(|c| c.1 == CoreRole::HardRt).count(), 2, "two A72 Hard-RT cores");
+    }
+
+    #[test]
+    fn sched_unpinned_avoids_core0_when_idle_siblings_exist() {
+        // The boot core spawns a worker before its pinned maintenance responder: every A53 idle.
+        let idle = |loads: [usize; 4]| (0..4).map(move |c| (c, loads[c], false));
+        let mut run: [std::vec::Vec<&str>; 4] = Default::default();
+        let worker = pick_os_core(idle([0; 4])).unwrap();
+        run[worker].push("worker");
+        run[0].push("serve_ota");
+        assert_eq!(worker, 1, "an idle sibling takes the worker, not core 0");
+        assert_ne!(worker, 0, "placed off the spawning core, so the reschedule IPI and SEV wake it");
+        assert_eq!(run[0], ["serve_ota"], "core 0's queue holds only the responder");
+        assert_eq!(pick_os_core(idle([0, 1, 1, 1])), Some(0), "core 0 still takes work when it alone is idle");
+        assert_eq!(pick_os_core(idle([1, 1, 0, 0])), Some(2), "the least loaded core wins first");
+        let with_big = (0..4).map(|c| (c, 0, false)).chain([(4, 0, true)]);
+        assert_eq!(pick_os_core(with_big), Some(4), "an idle big core still comes first");
+        assert_eq!(pick_os_core([(0, 0, false)]), Some(0), "a single-core boot uses core 0");
+        assert_eq!(pick_os_core([]), None, "no eligible core");
+    }
+
+    #[test]
+    fn mount_fallback_fits_max_order() {
+        use crate::store::{workspace_len, BlockDevice, Store, STORE_BLOCK_SIZE};
+        const MAX_ORDER: u32 = 15; // the kernel heap's largest buddy order, 4 KiB pages
+        let order = |bytes: u64| (bytes / 4096).next_power_of_two().trailing_zeros();
+        let size = heap_ram_store_bytes(4 << 30);
+        assert_eq!(size, 64 << 20, "4 GiB of RAM, no carve-out: a 64 MiB heap store");
+        assert!(order(size) <= MAX_ORDER, "order {} fits the heap", order(size));
+        assert!(order(ram_store_bytes(4 << 30)) > MAX_ORDER, "the uncapped 256 MiB would not fit");
+        for ram in [256 << 20, 512 << 20, 1 << 30, 8 << 30] {
+            assert!(order(heap_ram_store_bytes(ram)) <= MAX_ORDER, "{ram:#x} bytes of RAM");
+        }
+
+        struct Ram(std::vec::Vec<u8>);
+        impl BlockDevice for Ram {
+            fn block_count(&self) -> u64 { (self.0.len() / STORE_BLOCK_SIZE) as u64 }
+            fn read_blocks(&mut self, start: u64, buf: &mut [u8]) -> Result<(), HalError> {
+                buf.copy_from_slice(&self.0[start as usize * STORE_BLOCK_SIZE..][..buf.len()]);
+                Ok(())
+            }
+            fn write_blocks(&mut self, start: u64, buf: &[u8]) -> Result<(), HalError> {
+                self.0[start as usize * STORE_BLOCK_SIZE..][..buf.len()].copy_from_slice(buf);
+                Ok(())
+            }
+            fn flush(&mut self) -> Result<(), HalError> { Ok(()) }
+        }
+        let blocks = size / STORE_BLOCK_SIZE as u64;
+        let mut ws = std::vec![0; workspace_len(blocks)];
+        let store = Store::format(Ram(std::vec![0; size as usize]), &mut ws).expect("the 64 MiB store formats");
+        assert_eq!(store.superblock().total_blocks, blocks, "the store spans the whole allocation");
+        let disk = store.into_device();
+        let mut ws = std::vec![0; workspace_len(blocks)];
+        assert!(Store::mount(disk, &mut ws).is_ok(), "and mounts again");
+
+        let mut image = std::vec![0u8; 2 * STORE_BLOCK_SIZE];
+        assert!(!initrd_is_store(&image), "a zeroed initrd is no store");
+        image[..6].copy_from_slice(b"070701"); // a cpio initramfs
+        assert!(!initrd_is_store(&image), "a Linux initramfs is no store");
+        image[STORE_BLOCK_SIZE..][..8].copy_from_slice(b"MKPSTR01");
+        assert!(initrd_is_store(&image), "superblock B alone marks a store");
+        assert!(!initrd_is_store(&image[..12]), "a short head is no store");
     }
 
     #[test]

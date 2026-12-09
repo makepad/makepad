@@ -23,7 +23,8 @@ makepad-os-mali = { path = "../mali" }
 makepad-script = { path = "../../../platform/script" }
 makepad-hal = { path = "../../../platform/hal" }
 makepad-os-mali = { path = "../mali", features = ["mock-hw"] }
+makepad-os-driver-rk3399-display = { path = "../drivers/rk3399_display" }
 makepad-os-driver-dho900-input = { path = "../drivers/dho900_input" }
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)', 'cfg(feature, values("perf-trace"))'] }

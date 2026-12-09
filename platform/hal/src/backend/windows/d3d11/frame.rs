@@ -18,7 +18,7 @@ use crate::ledger::{Kind, Pool};
 use crate::session::{LentRef, Session, TextureObj, HOST};
 use crate::types::*;
 use makepad_windows_sys::Win32::Foundation::RECT;
-use makepad_windows_sys::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+use makepad_windows_sys::Win32::Graphics::Direct3D::{D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_PRIMITIVE_TOPOLOGY};
 use makepad_windows_sys::Win32::Graphics::Direct3D11::*;
 use makepad_windows_sys::Win32::Graphics::Dxgi::Common::*;
 use std::sync::Arc;
@@ -90,7 +90,8 @@ impl PassScratch {
 struct Prepared {
     program: Arc<Program>,
     vb: Option<ID3D11Buffer>,
-    ib: ID3D11Buffer,
+    ib: Option<ID3D11Buffer>,
+    non_indexed: bool,
     index_format: DXGI_FORMAT,
     cbs: std::ops::Range<usize>,
     ubufs: std::ops::Range<usize>,
@@ -98,8 +99,14 @@ struct Prepared {
     inst_words: Option<ID3D11ShaderResourceView>,
     ranges: std::ops::Range<usize>,
     blend: Option<ID3D11BlendState>,
+    blend_color: [f32; 4],
     depth_state: usize,
+    depth_ext: Option<ID3D11DepthStencilState>,
+    stencil_ref: u32,
     cull: usize,
+    raster_ext: Option<ID3D11RasterizerState>,
+    topology: D3D_PRIMITIVE_TOPOLOGY,
+    ext: Option<DrawExt>,
     scissor: RECT,
     /// the draw's own scissor (x, y, w, h), None: none. A pass's views clip it to each view.
     draw_scissor: Option<[f32; 4]>,
@@ -778,7 +785,8 @@ impl D3d11 {
         }
         let mut sc = std::mem::take(&mut self.scratch);
         sc.clear();
-        for d in draws {
+        for (draw_idx, d) in draws.iter().enumerate() {
+            let ext = crate::buffers::draw_ext_for(view.arena, pass.draw_exts, draw_idx as u32);
             s.stats.draws += 1;
             let Some(cull) = Draw::cull_mode(d.flags) else {
                 s.bad();
@@ -788,7 +796,7 @@ impl D3d11 {
             if d.index[1] == 0 || d.inst.count == 0 {
                 continue;
             }
-            match self.prepare(s, pass, d, cull, view.arena, stream, align, pick, &colors, &depth, target_size, &mut sc, now, deps) {
+            match self.prepare(s, pass, d, ext, cull, view.arena, stream, align, pick, &colors, &depth, target_size, &mut sc, now, deps) {
                 Ok(Some(p)) => {
                     if let Some(rec) = self.prof.as_mut() {
                         let size = |id: Id| self.buf.get(s.id, id.index).filter(|b| b.gen == id.gen).map_or(0, |b| b.buf.size);
@@ -837,15 +845,21 @@ impl D3d11 {
                 }
             }
             if let Some(dsv) = &dsv {
-                if pass.load[4] == pass_load::CLEAR {
-                    ctx.ClearDepthStencilView(dsv, (D3D11_CLEAR_DEPTH.0 | D3D11_CLEAR_STENCIL.0) as u32, pass.clear_depth, 0);
+                let mut clear_flags = 0u32;
+                if pass.load[4] == pass_load::CLEAR { clear_flags |= D3D11_CLEAR_DEPTH.0 as u32; }
+                if pass.effective_stencil_load() == pass_load::CLEAR { clear_flags |= D3D11_CLEAR_STENCIL.0 as u32; }
+                if clear_flags != 0 {
+                    ctx.ClearDepthStencilView(dsv, clear_flags, pass.clear_depth, pass.clear_stencil as u8);
                 }
             }
-            ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: v[0], TopLeftY: v[1], Width: v[2], Height: v[3], MinDepth: 0.0, MaxDepth: 1.0 }]));
+            let base_vp = D3D11_VIEWPORT { TopLeftX: v[0], TopLeftY: v[1], Width: v[2], Height: v[3], MinDepth: 0.0, MaxDepth: 1.0 };
+            ctx.RSSetViewports(Some(&[base_vp]));
             ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         }
         let mut shaders_bound: Option<*const Program> = None;
         let mut instance_slot = None;
+        let mut cur_topo = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+        let mut vp_overridden = false;
         let stream_cb = Some(self.cb_arena.buf.clone());
         let tail_cb = Some(self.tail_cb.buf.clone());
         for p in &sc.prepared {
@@ -868,16 +882,35 @@ impl D3d11 {
                         s.stats.binds += 2;
                     }
                 }
-                ctx.OMSetBlendState(p.blend.as_ref(), Some(&[0.0; 4]), 0xffff_ffff);
-                ctx.OMSetDepthStencilState(Some(&self.dev.states.depth[p.depth_state]), 0);
-                ctx.RSSetState(Some(&self.dev.states.raster[p.cull]));
+                if cur_topo != p.topology {
+                    ctx.IASetPrimitiveTopology(p.topology);
+                    cur_topo = p.topology;
+                }
+                ctx.OMSetBlendState(p.blend.as_ref(), Some(&p.blend_color), 0xffff_ffff);
+                let ds = p.depth_ext.as_ref().unwrap_or(&self.dev.states.depth[p.depth_state]);
+                ctx.OMSetDepthStencilState(Some(ds), p.stencil_ref);
+                let rs = p.raster_ext.as_ref().unwrap_or(&self.dev.states.raster[p.cull]);
+                ctx.RSSetState(Some(rs));
                 if !viewed {
+                    let has_vp = p.ext.is_some_and(|e| e.flags & (draw_ext_flags::HAS_VIEWPORT | draw_ext_flags::HAS_DEPTH_RANGE) != 0);
+                    if has_vp {
+                        let e = p.ext.unwrap();
+                        let r = if e.flags & draw_ext_flags::HAS_VIEWPORT != 0 { e.viewport_override } else { v };
+                        let dr = if e.flags & draw_ext_flags::HAS_DEPTH_RANGE != 0 { e.depth_range } else { [0.0, 1.0] };
+                        ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: r[0], TopLeftY: r[1], Width: r[2], Height: r[3], MinDepth: dr[0], MaxDepth: dr[1] }]));
+                        vp_overridden = true;
+                    } else if vp_overridden {
+                        ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: v[0], TopLeftY: v[1], Width: v[2], Height: v[3], MinDepth: 0.0, MaxDepth: 1.0 }]));
+                        vp_overridden = false;
+                    }
                     ctx.RSSetScissorRects(Some(&[p.scissor]));
                 }
                 let stride = p.program.stride;
                 let offset = 0u32;
                 ctx.IASetVertexBuffers(0, 1, Some(&p.vb as *const _), Some(&stride), Some(&offset));
-                ctx.IASetIndexBuffer(Some(&p.ib), p.index_format, 0);
+                if let Some(ib) = &p.ib {
+                    ctx.IASetIndexBuffer(Some(ib), p.index_format, 0);
+                }
                 s.stats.binds += 2;
                 for (slot, first, count) in &sc.cbs[p.cbs.clone()] {
                     if *count == 0 {
@@ -941,12 +974,17 @@ impl D3d11 {
                         }
                         s.stats.binds += 2;
                     }
+                    let base_vertex = p.ext.map_or(0, |e| e.base_vertex);
                     for (_, count, base_cb) in &sc.ranges[p.ranges.clone()] {
                         if p.program.instance_slot().is_some() {
                             ctx1.VSSetConstantBuffers1(INST_BASE_SLOT, 1, Some(&tail_cb as *const _), Some(base_cb as *const u32), Some(&WINDOW_CONSTANTS as *const u32));
                             s.stats.binds += 1;
                         }
-                        ctx.DrawIndexedInstanced(p.index_count, *count, p.index_first, 0, 0);
+                        if p.non_indexed {
+                            ctx.DrawInstanced(p.index_count, *count, p.index_first, 0);
+                        } else {
+                            ctx.DrawIndexedInstanced(p.index_count, *count, p.index_first, base_vertex, 0);
+                        }
                     }
                 }
             }
@@ -957,8 +995,8 @@ impl D3d11 {
         self.scratch = sc;
         self.give_back_shared();
         // render targets with a mip chain: the levels again from what this pass drew
-        for (_, color) in &colors {
-            if !pick && color.desc.mips > 1 {
+        for (i, color) in &colors {
+            if !pick && pass.color_mip[*i] == 0 && color.desc.mips > 1 {
                 if let Ok(view) = color.view(if color.desc.depth > 1 { shape::ARRAY } else { shape::TEX2D }) {
                     unsafe { ctx.GenerateMips(&view) };
                 }
@@ -971,7 +1009,7 @@ impl D3d11 {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn prepare(&mut self, s: &mut Session, pass: &Pass, d: &Draw, cull: CullMode, arena: &[u8], stream: &[u8], align: u32, pick: bool, colors: &[(usize, Arc<Texture>)], depth: &Option<Arc<Texture>>,
+    fn prepare(&mut self, s: &mut Session, pass: &Pass, d: &Draw, ext: Option<DrawExt>, cull: CullMode, arena: &[u8], stream: &[u8], align: u32, pick: bool, colors: &[(usize, Arc<Texture>)], depth: &Option<Arc<Texture>>,
         target_size: [u32; 2], sc: &mut PassScratch, now: u64, deps: &mut Vec<LentRef>) -> Result<Option<Prepared>, String> {
         for id in read_ids(arena, d.tex).chain(read_ids(arena, d.pick_tex)) {
             match exec::lent_state(s, s.id, id) {
@@ -998,11 +1036,17 @@ impl D3d11 {
         let buf_map = self.buf.session(sid);
         let buffer = |id: Id| buf_map.and_then(|m| m.get(id.index)).filter(|b| b.gen == id.gen).map(|b| b.buf.clone());
         let vb = if d.vb.is_none() { None } else { Some(buffer(d.vb).ok_or("missing vertex buffer")?) };
-        let ib = buffer(d.ib).ok_or("missing index buffer")?;
+        let non_indexed = d.flags & Draw::NON_INDEXED != 0;
         let width = if d.flags & Draw::INDEX_U32 != 0 { 4 } else { 2 };
-        if (d.index[0] as u64 + d.index[1] as u64) * width > ib.size {
-            return Err("index range exceeds buffer".into());
-        }
+        let ib = if non_indexed {
+            None
+        } else {
+            let idx = buffer(d.ib).ok_or("missing index buffer")?;
+            if (d.index[0] as u64 + d.index[1] as u64) * width > idx.size {
+                return Err("index range exceeds buffer".into());
+            }
+            Some(idx)
+        };
 
         // instances: the word view and the first instance in it
         if d.inst.id.is_none() && program.instance_slot().is_some() { return Err("a draw without instance data for a pipeline that reads instances".into()); }
@@ -1040,7 +1084,7 @@ impl D3d11 {
             if *slot == pipeline_binding::NONE {
                 continue;
             }
-            let id = d.ubufs.get(i).copied().unwrap_or(Id::NONE);
+            let id = if i < 4 { d.ubufs[i] } else { ext.map_or(Id::NONE, |e| id_at(arena, e.ubufs_extra, i - 4)) };
             let b = if id.is_none() { None } else { buffer(id) };
             sc.ubufs.push((*slot, b.map(|b| b.buf.clone())));
         }
@@ -1111,29 +1155,42 @@ impl D3d11 {
         } else { None };
 
         // fixed function: per-attachment blend/write, depth, cull, scissor
-        let raw = program.desc.blend & pipeline_blend::RAW != 0;
-        let add = program.desc.blend & pipeline_blend::ADD != 0;
-        let mut modes = 0u32;
-        for (i, c) in colors {
-            let written = program.desc.outputs & (1 << i) != 0 || (program.desc.outputs == 0 && *i == 0);
-            if !written {
-                continue;
+        let (blend, depth_ext, raster_ext, topology) = if let Some(rs) = program.render_state {
+            let topo = D3D_PRIMITIVE_TOPOLOGY(match rs.topology { 0 => 1, 1 => 2, 2 => 3, 4 => 5, _ => 4 });
+            (
+                self.dev.blend_state_ext(&rs),
+                self.dev.depth_state_ext(&rs, depth.is_some()),
+                self.dev.raster_state_ext(&rs, d.flags & Draw::WIREFRAME != 0),
+                topo,
+            )
+        } else {
+            let raw = program.desc.blend & pipeline_blend::RAW != 0;
+            let add = program.desc.blend & pipeline_blend::ADD != 0;
+            let mut modes = 0u32;
+            for (i, c) in colors {
+                let written = program.desc.outputs & (1 << i) != 0 || (program.desc.outputs == 0 && *i == 0);
+                if !written {
+                    continue;
+                }
+                if d.flags & Draw::BLEND != 0 && !raw && add && self.dev.blendable & (1 << c.desc.format) == 0 {
+                    state.fail(format!("blend_op: @Add requires D3D11_FORMAT_SUPPORT_BLENDABLE for target format {}", c.desc.format));
+                    return Ok(None);
+                }
+                modes |= 1 << (2 * i + 1);
+                if d.flags & Draw::BLEND != 0 && !raw && self.dev.blendable & (1 << c.desc.format) != 0
+                    && (add || matches!(c.desc.format, format::BGRA8 | format::RGBA8 | format::RGBA16F)) {
+                    modes |= 1 << (2 * i);
+                }
             }
-            if d.flags & Draw::BLEND != 0 && !raw && add && self.dev.blendable & (1 << c.desc.format) == 0 {
-                state.fail(format!("blend_op: @Add requires D3D11_FORMAT_SUPPORT_BLENDABLE for target format {}", c.desc.format));
+            let blend = self.dev.blend_state(modes, program.desc.blend & pipeline_blend::MAX != 0, add);
+            if add && !raw && d.flags & Draw::BLEND != 0 && blend.is_none() {
+                state.fail("blend_op: @Add could not create a D3D11 blend state".into());
                 return Ok(None);
             }
-            modes |= 1 << (2 * i + 1);
-            if d.flags & Draw::BLEND != 0 && !raw && self.dev.blendable & (1 << c.desc.format) != 0
-                && (add || matches!(c.desc.format, format::BGRA8 | format::RGBA8 | format::RGBA16F)) {
-                modes |= 1 << (2 * i);
-            }
-        }
-        let blend = self.dev.blend_state(modes, program.desc.blend & pipeline_blend::MAX != 0, add);
-        if add && !raw && d.flags & Draw::BLEND != 0 && blend.is_none() {
-            state.fail("blend_op: @Add could not create a D3D11 blend state".into());
-            return Ok(None);
-        }
+            (blend, None, None, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST)
+        };
+        let blend_color = ext.filter(|e| e.flags & draw_ext_flags::HAS_BLEND_COLOR != 0).map_or([0.0; 4], |e| e.blend_color);
+        let stencil_ref = ext.filter(|e| e.flags & draw_ext_flags::HAS_STENCIL_REF != 0).map_or(0, |e| e.stencil_ref);
         let depth_state = if depth.is_none() { 0 } else { (if d.flags & Draw::DEPTH_WRITE != 0 { 1 } else { 2 }) + if d.flags & Draw::DEPTH_GREATER != 0 { 2 } else { 0 } };
         let draw_scissor = (!d.scissor.iter().any(|n| n.is_nan())).then_some(d.scissor);
         let scissor = if d.scissor.iter().any(|n| n.is_nan()) || pass.view_rects.len != 0 {
@@ -1175,7 +1232,8 @@ impl D3d11 {
         Ok(Some(Prepared {
             storage, program,
             vb: vb.map(|b| b.buf.clone()),
-            ib: ib.buf.clone(),
+            ib: ib.map(|b| b.buf.clone()),
+            non_indexed,
             index_format,
             cbs: cbs_at..sc.cbs.len(),
             ubufs: ubufs_at..sc.ubufs.len(),
@@ -1183,8 +1241,14 @@ impl D3d11 {
             inst_words,
             ranges: ranges_at..sc.ranges.len(),
             blend,
+            blend_color,
             depth_state,
+            depth_ext,
+            stencil_ref,
             cull: cull as usize,
+            raster_ext,
+            topology,
+            ext,
             scissor,
             draw_scissor,
             pass_slot, pick_cb,

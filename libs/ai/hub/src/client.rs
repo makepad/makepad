@@ -326,11 +326,7 @@ impl LocalService {
         // (its `route_domain` names the domain); that hub need not have a model of its own.
         if request.model.is_empty() && request.route.is_none() {
             let models = self.list_models()?;
-            let chosen = models
-                .iter()
-                .find(|model| model.available && model.domain == domain.as_str())
-                .or_else(|| models.iter().find(|model| model.domain == domain.as_str()
-                    && model.unavailable_reason.as_deref().is_some_and(AssetAiError::paused_model)))
+            let chosen = pick_unnamed_model(&models, domain)
                 .ok_or_else(|| {
                     let why = format!("no available {} model on {}", domain.as_str(), self.base_url);
                     // A failed lookup precedes the POST. A routed attempt reserves
@@ -550,4 +546,53 @@ pub fn verify_artifact_bytes(
         }
     }
     Ok(())
+}
+
+/// The model an unnamed request of `domain` goes to: the first available one, else the first
+/// paused one (it resumes for the job). A model that only a request naming it may get
+/// ([`crate::fleet::is_explicit_only`]: mrt3, claude-cli, oracles) is never picked.
+fn pick_unnamed_model(models: &[ModelInfoJson], domain: Domain) -> Option<&ModelInfoJson> {
+    let candidates = || {
+        models.iter().filter(move |model| model.domain == domain.as_str() && !crate::fleet::is_explicit_only(model))
+    };
+    candidates().find(|model| model.available).or_else(|| {
+        candidates().find(|model| model.unavailable_reason.as_deref().is_some_and(AssetAiError::paused_model))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn music(id: &str, backend: &str, available: bool) -> ModelInfoJson {
+        let json = format!(
+            r#"{{"id":"{id}","domain":"music","backend":"{backend}","available":{available},"gated":false,"state":"ready"}}"#
+        );
+        ModelInfoJson::deserialize_json_lenient(&json).unwrap()
+    }
+
+    #[test]
+    fn client_unnamed_music_request_never_picks_mrt3() {
+        let mrt3 = music("mrt3-base", "mrt3", true);
+        let synthetic = music("mrt3-test", "mrt3-test", true);
+        let song = music("minimax-music3", "music3", true);
+
+        // MRT3 alone: nothing to pick, the request fails instead of landing on it.
+        assert!(pick_unnamed_model(&[mrt3.clone(), synthetic.clone()], Domain::Music).is_none());
+        // MRT3 listed first: the ordinary music model is picked.
+        let models = [mrt3.clone(), synthetic.clone(), song.clone()];
+        assert_eq!(pick_unnamed_model(&models, Domain::Music).map(|m| m.id.as_str()), Some("minimax-music3"));
+
+        // The paused fallback skips MRT3 too.
+        let mut paused_mrt3 = mrt3.clone();
+        paused_mrt3.available = false;
+        paused_mrt3.unavailable_reason = Some("local-use: the host uses the GPU".to_string());
+        let mut paused_song = song.clone();
+        paused_song.available = false;
+        paused_song.unavailable_reason = paused_mrt3.unavailable_reason.clone();
+        assert!(paused_mrt3.unavailable_reason.as_deref().is_some_and(AssetAiError::paused_model), "fixture is a pause");
+        assert!(pick_unnamed_model(&[paused_mrt3.clone()], Domain::Music).is_none());
+        let models = [paused_mrt3, paused_song];
+        assert_eq!(pick_unnamed_model(&models, Domain::Music).map(|m| m.id.as_str()), Some("minimax-music3"));
+    }
 }

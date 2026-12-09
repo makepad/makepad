@@ -58,6 +58,9 @@ pub mod plain_web_socket;
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
 pub mod p2p;
+#[cfg(any(makepad_os, feature = "pure-rust-tls"))]
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+pub mod makepad_os_tls;
 pub mod runtime;
 pub mod socket_stream;
 // TLS server and pinned identities on each OS's own TLS stack (native only).

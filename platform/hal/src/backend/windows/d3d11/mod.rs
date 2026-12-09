@@ -240,7 +240,7 @@ impl D3d11 {
             if win32::log_enabled() {
                 eprintln!("[hal-d3d11] compiling `{}` ({} bytes of HLSL)", src.name, src.code.source.len());
             }
-            let program = pipeline::build(&dev, &src.code, src.desc, src.bindings.clone(), src.layout.clone(), src.storage.clone(), &src.name);
+            let program = pipeline::build(&dev, &src.code, src.desc, src.render_state, src.bindings.clone(), src.layout.clone(), src.storage.clone(), &src.name);
             if win32::log_enabled() || t0.elapsed() > std::time::Duration::from_secs(2) {
                 eprintln!("[hal-d3d11] compiled `{}` in {:.0} ms", src.name, t0.elapsed().as_secs_f64() * 1e3);
             }
@@ -742,6 +742,61 @@ impl Gpu for D3d11 {
             b.evictable = true;
         }
     }
+    fn buffer_copy(&mut self, s: &mut Session, src: Id, dst: Id, src_off: u64, dst_off: u64, len: u64) {
+        use makepad_windows_sys::Win32::Graphics::Direct3D11::D3D11_BOX;
+        if len == 0 { return; }
+        let Some(sb) = self.buf.get(s.id, src.index).filter(|b| b.gen == src.gen).map(|b| b.buf.clone()) else { s.bad(); return };
+        let Some(db) = self.buf.get(s.id, dst.index).filter(|b| b.gen == dst.gen).map(|b| b.buf.clone()) else { s.bad(); return };
+        if src_off.checked_add(len).is_none_or(|e| e > sb.size) || dst_off.checked_add(len).is_none_or(|e| e > db.size) { s.bad(); return; }
+        let bx = D3D11_BOX { left: src_off as u32, top: 0, front: 0, right: (src_off + len) as u32, bottom: 1, back: 1 };
+        unsafe { self.dev.ctx.CopySubresourceRegion(db.buf.as_ID3D11Resource(), 0, dst_off as u32, 0, 0, sb.buf.as_ID3D11Resource(), 0, Some(&bx)) };
+    }
+    fn buffer_clear(&mut self, s: &mut Session, id: Id, offset: u64, len: u64) {
+        if len == 0 { return; }
+        let Some(db) = self.buf.get(s.id, id.index).filter(|b| b.gen == id.gen).map(|b| b.buf.clone()) else { s.bad(); return };
+        if offset.checked_add(len).is_none_or(|e| e > db.size) { s.bad(); return; }
+        if offset == 0 && len == db.size {
+            if let Some(uav) = &db.uav {
+                unsafe { self.dev.ctx.ClearUnorderedAccessViewUint(uav, &[0; 4]) };
+                return;
+            }
+        }
+        let zeros = vec![0u8; len.min(65536) as usize];
+        let mut at = 0u64;
+        while at < len {
+            let n = (len - at).min(zeros.len() as u64) as usize;
+            let part = [(offset + at, &zeros[..n])];
+            if db.update_parts(part.into_iter(), &mut s.stats.driver_uploads).is_err() { s.bad(); return; }
+            at += n as u64;
+        }
+    }
+    fn texture_copy(&mut self, s: &mut Session, src: Id, dst: Id, p: &TextureCopyParams) {
+        use makepad_windows_sys::Win32::Graphics::Direct3D11::D3D11_BOX;
+        if p.extent[0] == 0 || p.extent[1] == 0 { return; }
+        let (Some(st), Some(dt)) = (self.resolve(s, src), self.resolve(s, dst)) else { s.bad(); return };
+        if st.desc.format != dt.desc.format || p.src_mip >= st.desc.mips || p.dst_mip >= dt.desc.mips
+            || p.src_layer >= st.desc.depth || p.dst_layer >= dt.desc.depth { s.bad(); return; }
+        let bx = D3D11_BOX {
+            left: p.src_origin[0], top: p.src_origin[1], front: 0,
+            right: p.src_origin[0] + p.extent[0], bottom: p.src_origin[1] + p.extent[1], back: 1,
+        };
+        unsafe {
+            self.dev.ctx.CopySubresourceRegion(
+                dt.res.as_ID3D11Resource(), dt.sub(p.dst_mip, p.dst_layer),
+                p.dst_origin[0], p.dst_origin[1], 0,
+                st.res.as_ID3D11Resource(), st.sub(p.src_mip, p.src_layer),
+                Some(&bx),
+            );
+        }
+    }
+    fn texture_generate_mips(&mut self, s: &mut Session, id: Id) {
+        let Some(t) = self.resolve(s, id) else { s.bad(); return };
+        if t.desc.mips <= 1 || format::is_depth(t.desc.format) || format::is_block(t.desc.format) { return; }
+        let shp = if t.desc.depth > 1 { resources::shape::ARRAY } else { resources::shape::TEX2D };
+        if let Ok(view) = t.view(shp) {
+            unsafe { self.dev.ctx.GenerateMips(&view) };
+        }
+    }
     fn pipeline_create(&mut self, s: &mut Session, id: Id, dialect: u32, blob: &PipelineBlob, _: Attr) -> PipeStatus {
         if dialect != self::dialect::HLSL {
             return PipeStatus::Failed("D3D11 takes the HLSL payload".into());
@@ -757,6 +812,7 @@ impl Gpu for D3d11 {
         let src = PipeSrc {
             code,
             desc: blob.desc,
+            render_state: blob.render_state,
             bindings: blob.bindings.clone(),
             layout: blob.vertex_layout.clone(),
             storage: crate::compute::records(blob.raw, blob.desc.storage_buffers).unwrap_or_default(),

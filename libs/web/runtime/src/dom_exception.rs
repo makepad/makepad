@@ -78,7 +78,7 @@ fn get(cx: &mut JsContext, this: JsValue, key: &str) -> JsResult<JsValue> {
         let name = vm.str_of(value.as_str_id().unwrap());
         let code = LEGACY
             .iter()
-            .position(|(_, n)| !n.is_empty() && *n == name.as_ref())
+            .position(|(_, n)| !n.is_empty() && *n == name)
             .map_or(0, |i| i + 1);
         Ok(JsValue::from_i32(code as i32))
     })

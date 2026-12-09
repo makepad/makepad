@@ -1,0 +1,9 @@
+[package]
+name = "makepad-web-idb"
+version = "0.1.0"
+edition = "2021"
+description = "Origin-scoped IndexedDB storage for the Makepad browser"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+makepad-web-net = { path = "../net" }

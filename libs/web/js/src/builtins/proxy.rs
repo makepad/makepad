@@ -3,7 +3,7 @@
 use super::{arg, array_like_to_vec, methods, object::PropDesc, regexp::get_method};
 use crate::atom::Atom;
 use crate::error::{JsException, JsResult};
-use crate::object::{ObjectKind, PropFlags, SlotValue};
+use crate::object::{ObjectKind, PropFlags, ProxyInfo};
 use crate::value::{JsValue, ObjId};
 use crate::vm::{JsContext, Vm};
 use std::collections::HashSet;
@@ -24,11 +24,9 @@ fn create(cx: &mut JsContext, args: &[JsValue]) -> JsResult<ObjId> {
     let (Some(t), Some(h)) = (arg(args, 0).as_obj(), arg(args, 1).as_obj()) else {
         return Err(cx.vm.type_error("Cannot create proxy with a non-object as target or handler"));
     };
-    let kind = ObjectKind::Proxy {
-        target: Some(t), handler: Some(h), callable: cx.vm.is_callable(args[0]), constructable: cx.is_constructor(args[0]),
-    };
-    cx.vm.has_proxies = true;
-    Ok(cx.vm.alloc_object(None, kind))
+    let callable = cx.vm.is_callable(args[0]);
+    let constructable = cx.is_constructor(args[0]);
+    Ok(cx.vm.alloc_proxy(Some(t), Some(h), callable, constructable))
 }
 
 fn ctor(cx: &mut JsContext, _: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
@@ -41,9 +39,8 @@ fn revocable(cx: &mut JsContext, _: JsValue, args: &[JsValue]) -> JsResult<JsVal
     let vm = &mut *cx.vm;
     let revoke = vm.alloc_object(Some(vm.realm.function_proto), ObjectKind::ProxyRevoker(proxy));
     let name = vm.new_string("");
-    let f = vm.heap.obj_mut(revoke);
-    f.shape = vm.realm.fn_shape;
-    f.slots = vec![SlotValue::Data(JsValue::from_i32(0)), SlotValue::Data(name)];
+    let fn_shape = vm.realm.fn_shape;
+    vm.heap.obj_mut(revoke).init_inline_2(fn_shape, JsValue::from_i32(0), name);
     let pair = vm.new_object();
     vm.define_value(pair, Atom::PROXY, JsValue::from_obj(proxy), PropFlags::DEFAULT);
     vm.define_value(pair, Atom::REVOKE, JsValue::from_obj(revoke), PropFlags::DEFAULT);
@@ -52,11 +49,11 @@ fn revocable(cx: &mut JsContext, _: JsValue, args: &[JsValue]) -> JsResult<JsVal
 
 pub(crate) fn revoke(vm: &mut Vm, revoker: ObjId, proxy: ObjId) {
     if let ObjectKind::Proxy { target, handler, .. } = &mut vm.heap.obj_mut(proxy).kind {
-        *target = None;
-        *handler = None;
+        *target = ObjId::NONE;
+        *handler = ObjId::NONE;
         // An inactive revoker has the same call behavior as Function.prototype.
         let ObjectKind::NativeFn { func, .. } = vm.heap.obj(vm.realm.function_proto).kind else { unreachable!() };
-        vm.heap.obj_mut(revoker).kind = ObjectKind::NativeFn { func, name: Atom::EMPTY, length: 0, is_ctor: false };
+        vm.set_object_kind(revoker, ObjectKind::NativeFn { func, name: Atom::EMPTY, length: 0, is_ctor: false });
     }
 }
 
@@ -94,7 +91,7 @@ fn with_proxy_depth<T>(cx: &mut JsContext, proxy: ObjId, name: Atom, key: Option
     f: impl FnOnce(&mut JsContext, Trap) -> JsResult<T>) -> JsResult<T> {
     if cx.vm.proxy_depth >= MAX_PROXY_DEPTH { return Err(cx.vm.range_error("Maximum call stack size exceeded")); }
     cx.vm.tick()?;
-    let ObjectKind::Proxy { target: Some(t), handler: Some(h), .. } = cx.vm.heap.obj(proxy).kind else {
+    let Some(ProxyInfo { target: Some(t), handler: Some(h), .. }) = cx.vm.proxy_info(proxy) else {
         let name = cx.vm.atoms.to_rc(name);
         return Err(cx.vm.type_error(&format!("Cannot perform '{name}' on a proxy that has been revoked")));
     };

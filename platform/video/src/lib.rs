@@ -199,9 +199,9 @@ mod windows_encoder;
 mod windows_decoder;
 #[cfg(target_os = "windows")]
 mod windows_mft;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", not(makepad_os)))]
 mod windows_stream_encoder;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", not(makepad_os)))]
 mod windows_stream_decoder;
 #[cfg(target_os = "windows")]
 mod windows_audio_stream_decoder;
@@ -225,9 +225,9 @@ pub use apple_bgra_reader::BgraFrameReader;
 // Pure Rust and portable: the still writers that get bitstreams, not files (Apple, Android).
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
 mod mp4_single_frame;
-#[cfg(target_vendor = "apple")]
+#[cfg(all(target_vendor = "apple", not(makepad_os)))]
 mod apple_stream_encoder;
-#[cfg(target_vendor = "apple")]
+#[cfg(all(target_vendor = "apple", not(makepad_os)))]
 mod apple_stream_decoder;
 #[cfg(target_vendor = "apple")]
 use apple_decoder::MacosVideoFileDecoder as OsVideoFileDecoder;
@@ -257,6 +257,11 @@ use linux_encoder::LinuxVideoFileEncoder as OsVideoFileEncoder;
 mod hal_stream_encoder;
 #[cfg(target_os = "android")]
 mod hal_stream_decoder;
+
+#[cfg(any(makepad_os, feature = "makepados-sw-codec"))]
+pub mod makepados_stream_decoder;
+#[cfg(any(makepad_os, feature = "makepados-sw-codec"))]
+pub mod makepados_stream_encoder;
 
 // Android arm: NDK MediaExtractor + MediaCodec in the HAL host, reached through its ops.
 #[cfg(target_os = "android")]

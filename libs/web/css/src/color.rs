@@ -1,15 +1,16 @@
 //! Colours: hex, named and system colours and the colour functions.
+#![forbid(unsafe_code)]
 
-use crate::calc::{parse_angle, parse_calc, CalcUnit, CalcVal};
+use crate::calc::{parse_calc, CalcUnit, CalcVal};
 use crate::tokenizer::{tokenize, Token};
-use crate::values::{comp_function, comp_ident, split_commas, split_components, LengthCtx};
+use crate::values::{split_commas, split_components, LengthCtx};
 use makepad_web_types::Color;
 
 fn hex_digit(b: u8) -> Option<u8> {
     (b as char).to_digit(16).map(|d| d as u8)
 }
 
-fn parse_hex(s: &str) -> Option<Color> {
+pub(crate) fn parse_hex(s: &str) -> Option<Color> {
     let d: Option<Vec<u8>> = s.bytes().map(hex_digit).collect();
     let d = d?;
     match d.len() {
@@ -27,39 +28,47 @@ fn parse_hex(s: &str) -> Option<Color> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum ColorArg {
-    Number(f32),
-    Percent(f32),
+pub(crate) enum ColorArg {
+    Number(f64),
+    Percent(f64),
     /// Degrees.
-    Angle(f32),
+    Angle(f64),
     None,
 }
 
+fn clean_f64(v: f32) -> f64 {
+    if v.is_finite() { format!("{v}").parse::<f64>().unwrap_or(f64::from(v)) } else { f64::from(v) }
+}
+
 impl ColorArg {
-    fn of(c: &[Token]) -> Option<ColorArg> {
+    pub(crate) fn of(c: &[Token]) -> Option<ColorArg> {
         Some(match c {
-            [Token::Number { value, .. }] => ColorArg::Number(*value),
-            [Token::Percentage(v)] => ColorArg::Percent(*v),
-            [Token::Dimension { .. }] => ColorArg::Angle(parse_angle(c)?),
+            [Token::Number { value, .. }] => ColorArg::Number(clean_f64(*value)),
+            [Token::Percentage(v)] => ColorArg::Percent(clean_f64(*v)),
+            [Token::Dimension { value, unit, .. }] => {
+                ColorArg::Angle(crate::calc::angle_degrees_f64(clean_f64(*value), unit)?)
+            }
             [Token::Ident(n)] if n.eq_ignore_ascii_case("none") => ColorArg::None,
             [Token::Function(_), ..] => match parse_calc(c, &LengthCtx::default())? {
-                CalcVal::Lin { val, unit: CalcUnit::Number, .. } => ColorArg::Number(val),
-                CalcVal::Lin { pct, unit: CalcUnit::Percent, .. } => ColorArg::Percent(pct),
-                CalcVal::Lin { val, unit: CalcUnit::Angle, .. } => ColorArg::Angle(val),
+                CalcVal::Lin { val, unit: CalcUnit::Number, pct_used: false, .. } => ColorArg::Number(f64::from(val)),
+                CalcVal::Lin { pct, unit: CalcUnit::Percent, .. } => ColorArg::Percent(f64::from(pct)),
+                CalcVal::Node(n, CalcUnit::Percent, _) => ColorArg::Percent(f64::from(n.resolve(100.0))),
+                CalcVal::Node(n, CalcUnit::Number, _) => ColorArg::Number(f64::from(n.resolve(100.0))),
+                CalcVal::Lin { val, unit: CalcUnit::Angle, pct_used: false, .. } => ColorArg::Angle(f64::from(val)),
                 _ => return None,
             },
             _ => return None,
         })
     }
 
-    fn value(self) -> f64 {
+    pub(crate) fn value(self) -> f64 {
         match self {
-            ColorArg::Number(v) | ColorArg::Percent(v) | ColorArg::Angle(v) => or_zero(f64::from(v)),
+            ColorArg::Number(v) | ColorArg::Percent(v) | ColorArg::Angle(v) => or_zero(v),
             ColorArg::None => f64::NAN,
         }
     }
 
-    fn scaled(self, percent_base: f64) -> f64 {
+    pub(crate) fn scaled(self, percent_base: f64) -> f64 {
         match self {
             Self::Percent(_) => self.value() * percent_base / 100.0,
             _ => self.value(),
@@ -70,7 +79,7 @@ impl ColorArg {
 /// The three channels and alpha of a colour function (CSS Color 4 §5):
 /// the legacy comma form (`legacy` names its channel types) or the modern
 /// space form with an optional `/ alpha`.
-fn color_args(args: &[Token], name: &str) -> Option<([ColorArg; 3], Option<ColorArg>)> {
+pub(crate) fn color_args(args: &[Token], name: &str) -> Option<([ColorArg; 3], Option<ColorArg>)> {
     use ColorArg as A;
     let parts = split_commas(args);
     let (comps, alpha, legacy): (Vec<&[Token]>, Option<&[Token]>, bool) = if parts.len() > 1 {
@@ -144,26 +153,6 @@ const D65_TO_D50: Matrix = [
     [0.02962780877005599, 0.9904344267538799, -0.017073799063418826],
     [-0.009243040646204504, 0.015055191490298152, 0.7518742814281371],
 ];
-const P3_TO_XYZ: Matrix = [
-    [608311.0/1250200.0, 189793.0/714400.0, 198249.0/1000160.0],
-    [35783.0/156275.0, 247089.0/357200.0, 198249.0/2500400.0],
-    [0.0, 32229.0/714400.0, 5220557.0/5000800.0],
-];
-const A98_TO_XYZ: Matrix = [
-    [573536.0/994567.0, 263643.0/1420810.0, 187206.0/994567.0],
-    [591459.0/1989134.0, 6239551.0/9945670.0, 374412.0/4972835.0],
-    [53769.0/1989134.0, 351524.0/4972835.0, 4929758.0/4972835.0],
-];
-const PROPHOTO_TO_D50: Matrix = [
-    [0.7977666449006423, 0.13518129740053308, 0.03134773412839220],
-    [0.2880748288194013, 0.711835234241873, 0.00008993693872564],
-    [0.0, 0.0, 0.8251046025104602],
-];
-const REC2020_TO_XYZ: Matrix = [
-    [63426534.0/99577255.0, 20160776.0/139408157.0, 47086771.0/278816314.0],
-    [26158966.0/99577255.0, 472592308.0/697040785.0, 8267143.0/139408157.0],
-    [0.0, 19567812.0/697040785.0, 295819943.0/278816314.0],
-];
 
 fn transform(m: &Matrix, [x, y, z]: Channels) -> Channels {
     m.map(|[a, b, c]| a * x + b * y + c * z)
@@ -234,7 +223,8 @@ fn polar([l, a, b]: Channels, epsilon: f64) -> Channels {
     if c <= epsilon { [l, 0.0, f64::NAN] } else { [l, c, b.atan2(a).to_degrees().rem_euclid(360.0)] }
 }
 
-fn hsl_to_srgb([h, s, l]: Channels) -> Channels {
+pub(crate) fn hsl_to_srgb([h, s, l]: Channels) -> Channels {
+    if s <= 0.00001 + 1e-12 { return [l, l, l]; }
     let a = s * l.min(1.0 - l);
     [0.0, 8.0, 4.0].map(|n| {
         let k = (n + h / 30.0).rem_euclid(12.0);
@@ -242,12 +232,14 @@ fn hsl_to_srgb([h, s, l]: Channels) -> Channels {
     })
 }
 
-fn hwb_to_srgb([h, w, b]: Channels) -> Channels {
-    if w + b >= 1.0 { return [w / (w + b); 3]; }
-    hsl_to_srgb([h, 1.0, 0.5]).map(|c| c * (1.0 - w - b) + w)
+pub(crate) fn hwb_to_srgb([h, w, b]: Channels) -> Channels {
+    if 1.0 - (w + b) <= 0.00001 + 1e-12 { return [w / (w + b); 3]; }
+    hsl_to_srgb([h, 1.0, 0.5]).map(|c| {
+        if c == 1.0 { 1.0 - b } else if c == 0.0 { w } else { c * (1.0 - w - b) + w }
+    })
 }
 
-fn srgb_to_hue([r, g, b]: Channels, hwb: bool) -> Channels {
+pub(crate) fn srgb_to_hue([r, g, b]: Channels, hwb: bool) -> Channels {
     let max = r.max(g).max(b);
     let min = r.min(g).min(b);
     let d = max - min;
@@ -255,30 +247,27 @@ fn srgb_to_hue([r, g, b]: Channels, hwb: bool) -> Channels {
         else if max == g { 2.0 + (b - r) / d } else { 4.0 + (r - g) / d };
     let h = (h * 60.0).rem_euclid(360.0);
     if hwb {
-        if d.abs() <= 0.00001 { return [f64::NAN, min, 1.0 - min]; }
+        if d.abs() <= 0.00001 + 1e-9 { return [f64::NAN, min, 1.0 - min]; }
         return [h, min, 1.0 - max];
     }
     let l = (min + max) / 2.0;
+    if d.abs() <= 1e-6 && (l <= 1e-5 || l >= 1.0 - 1e-5) { return [f64::NAN, 0.0, l.clamp(0.0, 1.0)]; }
     let s = if l == 0.0 || l == 1.0 { 0.0 } else { (max - l) / l.min(1.0 - l) };
-    if s.abs() <= 0.00001 { return [f64::NAN, 0.0, l]; }
+    if s.abs() <= 0.00001 + 1e-9 { return [f64::NAN, 0.0, l]; }
     if s < 0.0 { [(h + 180.0).rem_euclid(360.0), -s, l] } else { [h, s, l] }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Space { Srgb, Linear, D65, D50, Lab, Lch, Oklab, Oklch, Hsl, Hwb }
+pub(crate) enum Space { Srgb, Linear, D65, D50, Lab, Lch, Oklab, Oklch, Hsl, Hwb }
 
 impl Space {
-    fn parse(name: &str) -> Option<Self> {
+    pub(crate) fn parse(name: &str) -> Option<Self> {
         Some(match name {
             "srgb" => Self::Srgb, "srgb-linear" => Self::Linear, "xyz" | "xyz-d65" => Self::D65,
             "xyz-d50" => Self::D50, "lab" => Self::Lab, "lch" => Self::Lch,
             "oklab" => Self::Oklab, "oklch" => Self::Oklch, "hsl" => Self::Hsl, "hwb" => Self::Hwb,
             _ => return None,
         })
-    }
-
-    fn hue_index(self) -> Option<usize> {
-        match self { Self::Lch | Self::Oklch => Some(2), Self::Hsl | Self::Hwb => Some(0), _ => None }
     }
 
     // CSS Color 4 analogous component categories, including R/X, G/Y, B/Z.
@@ -298,11 +287,11 @@ fn or_zero(c: f64) -> f64 { if c.is_nan() { 0.0 } else { c } }
 // Keep extended-range channels until display. Missing components are zero for
 // color space conversion, but must be carried forward during interpolation.
 #[derive(Clone, Copy)]
-struct ColorValue {
-    space: Space,
-    channels: Channels,
-    missing: [bool; 3],
-    alpha: f64,
+pub(crate) struct ColorValue {
+    pub(crate) space: Space,
+    pub(crate) channels: Channels,
+    pub(crate) missing: [bool; 3],
+    pub(crate) alpha: f64,
 }
 
 impl From<Color> for ColorValue {
@@ -313,11 +302,11 @@ impl From<Color> for ColorValue {
 }
 
 impl ColorValue {
-    fn new(space: Space, channels: Channels, alpha: f64) -> Self {
+    pub(crate) fn new(space: Space, channels: Channels, alpha: f64) -> Self {
         Self { space, channels: channels.map(or_zero), missing: channels.map(f64::is_nan), alpha }
     }
 
-    fn coordinates(self, target: Space) -> Channels {
+    pub(crate) fn coordinates(self, target: Space) -> Channels {
         use Space::*;
         if self.space == target { return self.channels; }
         let c = self.channels;
@@ -336,8 +325,12 @@ impl ColorValue {
             Srgb | Hsl | Hwb => transform(&LINEAR_TO_XYZ, rgb.unwrap().map(linear)),
             Linear => transform(&LINEAR_TO_XYZ, c),
             D65 => c, D50 => transform(&D50_TO_D65, c),
-            Lab | Lch => transform(&D50_TO_D65, lab_to_d50(if self.space == Lch { cartesian(c) } else { c })),
-            Oklab | Oklch => oklab_to_xyz(if self.space == Oklch { cartesian(c) } else { c }),
+            Lab | Lch => transform(&D50_TO_D65, lab_to_d50(if self.space == Lch {
+                if c[1] <= 0.0015 + 1e-9 { [c[0], 0.0, 0.0] } else { cartesian(c) }
+            } else { c })),
+            Oklab | Oklch => oklab_to_xyz(if self.space == Oklch {
+                if c[1] <= 0.000004 + 1e-12 { [c[0], 0.0, 0.0] } else { cartesian(c) }
+            } else { c }),
         };
         match target {
             D65 => xyz,
@@ -359,7 +352,7 @@ impl ColorValue {
         }
     }
 
-    fn for_mix(self, target: Space) -> Channels {
+    pub(crate) fn for_mix(self, target: Space) -> Channels {
         let mut channels = self.coordinates(target);
         if self.missing.contains(&true) {
             let from = self.space.components();
@@ -373,29 +366,6 @@ impl ColorValue {
         }
         channels
     }
-
-    fn rgba(self) -> Color {
-        let byte = |v: f64| (or_zero(v).clamp(0.0, 1.0) * 255.0).round() as u8;
-        let [r, g, b] = self.coordinates(Space::Srgb).map(byte);
-        Color::rgba(r, g, b, byte(self.alpha))
-    }
-}
-
-fn profile(name: &str, channels: Channels, alpha: f64) -> Option<ColorValue> {
-    use Space::*;
-    let c = channels.map(or_zero);
-    let (space, converted) = match name {
-        "srgb" => (Srgb, channels), "srgb-linear" => (Linear, channels),
-        "xyz" | "xyz-d65" => (D65, channels), "xyz-d50" => (D50, channels),
-        "display-p3" => (D65, transform(&P3_TO_XYZ, c.map(linear))),
-        "a98-rgb" => (D65, transform(&A98_TO_XYZ, c.map(|v| v.abs().powf(563.0 / 256.0).copysign(v)))),
-        "prophoto-rgb" => (D50, transform(&PROPHOTO_TO_D50, c.map(|v| {
-            if v.abs() <= 1.0 / 32.0 { v / 16.0 } else { v.abs().powf(1.8).copysign(v) }
-        }))),
-        "rec2020" => (D65, transform(&REC2020_TO_XYZ, c.map(|v| v.abs().powf(2.4).copysign(v)))),
-        _ => return None,
-    };
-    Some(ColorValue { space, channels: converted.map(or_zero), missing: channels.map(f64::is_nan), alpha })
 }
 
 /// What a colour value resolves against: `currentcolor` and the used
@@ -408,7 +378,7 @@ pub struct ColorCtx {
 
 /// Parses one colour component under `ctx`.
 pub fn parse_color_ctx(c: &[Token], ctx: ColorCtx) -> Option<Color> {
-    Some(parse_value(c, ctx, 0)?.rgba())
+    Some(crate::color_rcs::parse_parsed_color(c, ctx)?.rgba())
 }
 
 /// Parses one colour component. `current` is what `currentcolor` means here.
@@ -416,81 +386,11 @@ pub fn parse_color(c: &[Token], current: Color) -> Option<Color> {
     parse_color_ctx(c, ColorCtx { current, dark_mode: false })
 }
 
-const MAX_COLOR_DEPTH: usize = 16;
-
-fn parse_value(c: &[Token], ctx: ColorCtx, depth: usize) -> Option<ColorValue> {
-    match c {
-        [Token::Hash { value, .. }] => parse_hex(value).map(ColorValue::from),
-        [Token::Ident(name)] => {
-            let color = if name.eq_ignore_ascii_case("transparent") { Color::TRANSPARENT }
-                else if name.eq_ignore_ascii_case("currentcolor") { ctx.current }
-                else { named_color(name)? };
-            Some(color.into())
-        }
-        [Token::Function(_), ..] => {
-            let (name, args) = comp_function(c)?;
-            match name.to_ascii_lowercase().as_str() {
-                "light-dark" if depth < MAX_COLOR_DEPTH => {
-                    let parts = split_commas(args);
-                    let [first, second] = parts.as_slice() else { return None };
-                    let one = |p| match split_components(p).as_slice() {
-                        [c] => parse_value(c, ctx, depth + 1), _ => None,
-                    };
-                    let (light, dark) = (one(first)?, one(second)?);
-                    Some(if ctx.dark_mode { dark } else { light })
-                }
-                "color-mix" if depth < MAX_COLOR_DEPTH => color_mix(args, ctx, depth + 1),
-                "light-dark" | "color-mix" => None,
-                name => absolute_color(name, args),
-            }
-        }
-        _ => None,
-    }
-}
-
-fn absolute_color(name: &str, args: &[Token]) -> Option<ColorValue> {
-    use Space::*;
-    let (profile_name, args) = if name == "color" {
-        let start = args.iter().position(|t| *t != Token::Whitespace)?;
-        let Token::Ident(id) = &args[start] else { return None };
-        (Some(id), &args[start + 1..])
-    } else { (None, args) };
-    let (ch, alpha) = color_args(args, name)?;
-    let alpha = alpha.map_or(1.0, |v| v.scaled(1.0).clamp(0.0, 1.0));
-    if let Some(id) = profile_name {
-        return profile(&id.to_ascii_lowercase(), ch.map(|v| v.scaled(1.0)), alpha);
-    }
-    let [x, y, z] = ch;
-    let (space, channels) = match name {
-        "rgb" | "rgba" => (Srgb, ch.map(|v| (v.scaled(255.0) / 255.0).clamp(0.0, 1.0))),
-        "hsl" | "hsla" | "hwb" => {
-            let unit = |v: ColorArg| (v.value() / 100.0).clamp(0.0, 1.0);
-            (if name == "hwb" { Hwb } else { Hsl }, [x.value().rem_euclid(360.0), unit(y), unit(z)])
-        }
-        "lab" | "lch" | "oklab" | "oklch" => {
-            let space = Space::parse(name)?;
-            let ok = matches!(space, Oklab | Oklch);
-            let max_l = if ok { 1.0 } else { 100.0 };
-            let l = x.scaled(max_l).clamp(0.0, max_l);
-            let channels = if space.hue_index().is_some() {
-                let c = y.scaled(if ok { 0.4 } else { 150.0 });
-                [l, if c < 0.0 { 0.0 } else { c }, z.value().rem_euclid(360.0)]
-            } else {
-                let magnitude = if ok { 0.4 } else { 125.0 };
-                [l, y.scaled(magnitude), z.scaled(magnitude)]
-            };
-            (space, channels)
-        }
-        _ => return None,
-    };
-    Some(ColorValue::new(space, channels, alpha))
-}
-
 #[derive(Clone, Copy)]
-enum HueMethod { Shorter, Longer, Increasing, Decreasing }
+pub(crate) enum HueMethod { Shorter, Longer, Increasing, Decreasing }
 
 impl HueMethod {
-    fn interpolate(self, a: f64, b: f64, t: f64) -> f64 {
+    pub(crate) fn interpolate(self, a: f64, b: f64, t: f64) -> f64 {
         let d = b - a;
         let delta = match self {
             Self::Shorter if d > 180.0 => d - 360.0,
@@ -503,65 +403,6 @@ impl HueMethod {
         };
         (a + delta * t).rem_euclid(360.0)
     }
-}
-
-fn mix_stop(tokens: &[Token], ctx: ColorCtx, depth: usize) -> Option<(ColorValue, Option<f64>)> {
-    let components = split_components(tokens);
-    let (c, weight) = match components.as_slice() {
-        [c] => (c, None),
-        [c, p] => {
-            let ColorArg::Percent(p) = ColorArg::of(p)? else { return None };
-            if !(0.0..=100.0).contains(&p) { return None; }
-            (c, Some(f64::from(p)))
-        }
-        _ => return None,
-    };
-    Some((parse_value(c, ctx, depth)?, weight))
-}
-
-fn color_mix(args: &[Token], ctx: ColorCtx, depth: usize) -> Option<ColorValue> {
-    let parts = split_commas(args);
-    let [method, first, second] = parts.as_slice() else { return None };
-    let method = split_components(method);
-    let [in_kw, name, hue_method @ ..] = method.as_slice() else { return None };
-    if !comp_ident(in_kw)?.eq_ignore_ascii_case("in") { return None; }
-    let space = Space::parse(&comp_ident(name)?.to_ascii_lowercase())?;
-    let hue = space.hue_index();
-    let method = match hue_method {
-        [] => HueMethod::Shorter,
-        [m, h] if hue.is_some() && comp_ident(h)?.eq_ignore_ascii_case("hue") => {
-            match comp_ident(m)?.to_ascii_lowercase().as_str() {
-                "shorter" => HueMethod::Shorter, "longer" => HueMethod::Longer,
-                "increasing" => HueMethod::Increasing, "decreasing" => HueMethod::Decreasing,
-                _ => return None,
-            }
-        }
-        _ => return None,
-    };
-    let (a, aw) = mix_stop(first, ctx, depth)?;
-    let (b, bw) = mix_stop(second, ctx, depth)?;
-    let aw = aw.unwrap_or_else(|| 100.0 - bw.unwrap_or(50.0));
-    let bw = bw.unwrap_or(100.0 - aw);
-    let sum = aw + bw;
-    if sum == 0.0 { return None; }
-    let (p, q) = (aw / sum, bw / sum);
-    let fill_missing = |x: f64, y: f64| if x.is_nan() { y } else { x };
-    let alpha_a = fill_missing(a.alpha, b.alpha);
-    let alpha_b = fill_missing(b.alpha, a.alpha);
-    // If both alphas are missing, interpolate the channels as opaque and carry
-    // the missing alpha through to the next enclosing mix.
-    let (ap, bq) = if alpha_a.is_nan() { (p, q) } else { (alpha_a * p, alpha_b * q) };
-    let alpha = ap + bq;
-    let (a, b) = (a.for_mix(space), b.for_mix(space));
-    let channels = std::array::from_fn(|i| {
-        let x = fill_missing(a[i], b[i]);
-        let y = fill_missing(b[i], a[i]);
-        if hue == Some(i) { method.interpolate(x, y, q) }
-        else if x.is_nan() || alpha == 0.0 { x * alpha }
-        else { (ap * x + bq * y) / alpha }
-    });
-    let alpha = if alpha_a.is_nan() { f64::NAN } else { alpha * (sum / 100.0).min(1.0) };
-    Some(ColorValue::new(space, channels, alpha))
 }
 
 /// Parses a colour from CSS text (`currentcolor` is black).
@@ -579,9 +420,42 @@ fn lookup<T: Copy>(table: &[(&str, T)], name: &str) -> Option<T> {
     table.binary_search_by(|(n, _)| n.bytes().cmp(name.bytes().map(|b| b.to_ascii_lowercase()))).ok().map(|i| table[i].1)
 }
 
-fn named_color(name: &str) -> Option<Color> {
-    let find = |name: &str| lookup(NAMED_COLORS, name).or_else(|| lookup(SYSTEM_COLORS, name));
-    let v = find(name).or_else(|| find(lookup(DEPRECATED_SYSTEM_COLORS, name)?))?;
+pub(crate) fn is_system_color_name(lower: &str) -> bool {
+    lookup(SYSTEM_COLORS, lower).is_some() || lookup(DEPRECATED_SYSTEM_COLORS, lower).is_some()
+}
+
+/// The index of a colour keyword (any ASCII case) among `NAMED_COLORS`, `SYSTEM_COLORS`,
+/// `DEPRECATED_SYSTEM_COLORS` and `transparent`, in that order; `color_keyword` reverses it.
+pub(crate) fn color_keyword_index(word: &str) -> Option<u16> {
+    fn find<T>(table: &[(&str, T)], word: &str) -> Option<usize> {
+        table.binary_search_by(|(n, _)| n.bytes().cmp(word.bytes().map(|b| b.to_ascii_lowercase()))).ok()
+    }
+    let (named, system) = (NAMED_COLORS.len(), NAMED_COLORS.len() + SYSTEM_COLORS.len());
+    let index = find(NAMED_COLORS, word)
+        .or_else(|| find(SYSTEM_COLORS, word).map(|i| named + i))
+        .or_else(|| find(DEPRECATED_SYSTEM_COLORS, word).map(|i| system + i))
+        .or_else(|| word.eq_ignore_ascii_case("transparent").then_some(system + DEPRECATED_SYSTEM_COLORS.len()))?;
+    u16::try_from(index).ok()
+}
+
+/// The lowercase colour keyword at `index` of `color_keyword_index`.
+pub(crate) fn color_keyword(index: u16) -> &'static str {
+    let i = usize::from(index);
+    let (named, system) = (NAMED_COLORS.len(), NAMED_COLORS.len() + SYSTEM_COLORS.len());
+    if i < named {
+        NAMED_COLORS[i].0
+    } else if i < system {
+        SYSTEM_COLORS[i - named].0
+    } else {
+        DEPRECATED_SYSTEM_COLORS.get(i - system).map_or("transparent", |(n, _)| *n)
+    }
+}
+
+pub(crate) fn named_color_ctx(name: &str, dark_mode: bool) -> Option<Color> {
+    let find_sys = |n: &str| lookup(SYSTEM_COLORS, n).map(|(light, dark)| if dark_mode { dark } else { light });
+    let v = lookup(NAMED_COLORS, name)
+        .or_else(|| find_sys(name))
+        .or_else(|| find_sys(lookup(DEPRECATED_SYSTEM_COLORS, name)?))?;
     Some(Color::rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
 }
 
@@ -613,21 +487,27 @@ const DEPRECATED_SYSTEM_COLORS: &[(&str, &str)] = &[
     ("windowtext", "canvastext"),
 ];
 
-/// CSS system colours, light scheme, sorted by name.
-const SYSTEM_COLORS: &[(&str, u32)] = &[
-    ("activetext", 0xff0000),
-    ("buttonborder", 0x767676),
-    ("buttonface", 0xefefef),
-    ("buttontext", 0x000000),
-    ("canvas", 0xffffff),
-    ("canvastext", 0x000000),
-    ("field", 0xffffff),
-    ("fieldtext", 0x000000),
-    ("graytext", 0x808080),
-    ("highlight", 0x3367d6),
-    ("highlighttext", 0xffffff),
-    ("linktext", 0x0000ee),
-    ("visitedtext", 0x551a8b),
+/// CSS Color 4 system colours `(name, (light_rgb, dark_rgb))`, sorted by name.
+const SYSTEM_COLORS: &[(&str, (u32, u32))] = &[
+    ("accentcolor", (0x0075ff, 0x4d9eff)),
+    ("accentcolortext", (0xffffff, 0x000000)),
+    ("activetext", (0xff0000, 0xff6666)),
+    ("buttonborder", (0x767676, 0x858585)),
+    ("buttonface", (0xefefef, 0x3b3b3b)),
+    ("buttontext", (0x000000, 0xffffff)),
+    ("canvas", (0xffffff, 0x121212)),
+    ("canvastext", (0x000000, 0xffffff)),
+    ("field", (0xffffff, 0x1e1e1e)),
+    ("fieldtext", (0x000000, 0xffffff)),
+    ("graytext", (0x808080, 0xa0a0a0)),
+    ("highlight", (0x3367d6, 0x4d9eff)),
+    ("highlighttext", (0xffffff, 0x000000)),
+    ("linktext", (0x0000ee, 0x9e9eff)),
+    ("mark", (0xffff00, 0xb5a642)),
+    ("marktext", (0x000000, 0x000000)),
+    ("selecteditem", (0x3367d6, 0x4d9eff)),
+    ("selecteditemtext", (0xffffff, 0x000000)),
+    ("visitedtext", (0x551a8b, 0xd0adf0)),
 ];
 
 /// The 148 CSS named colours, sorted by name.
@@ -852,8 +732,8 @@ mod tests {
             near(&format!("color-mix(in {space}, red, blue)"), Color::rgb(188, 0, 188));
         }
         for css in ["color-mix(in bogus, red, blue)", "color-mix(in srgb longer hue, red, blue)",
-            "color-mix(in srgb, red -10%, blue)", "color-mix(in lab, red, blue 101%)",
-            "color-mix(in lab, red 0%, blue 0%)", "color-mix(in lch fast hue, red, blue)"] {
+            "color-mix(in srgb, red -10%, blue)",
+            "color-mix(in lab, red, blue 101%)", "color-mix(in lch fast hue, red, blue)"] {
             assert_eq!(parse_color_str(css), None, "{css}");
         }
     }
@@ -870,7 +750,7 @@ mod tests {
         let css = "color-mix(in srgb, color-mix(in srgb, black, #010101), black)";
         assert_eq!(parse_color_str(css), Some(Color::BLACK));
         let nest = |n| format!("{}red{}", "color-mix(in srgb, blue, ".repeat(n), ")".repeat(n));
-        assert!(parse_color_str(&nest(MAX_COLOR_DEPTH)).is_some());
-        assert!(parse_color_str(&nest(MAX_COLOR_DEPTH + 1)).is_none());
+        assert!(parse_color_str(&nest(16)).is_some());
+        assert!(parse_color_str(&nest(17)).is_none());
     }
 }

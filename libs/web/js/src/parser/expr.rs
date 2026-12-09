@@ -55,6 +55,12 @@ fn assign_op(p: P) -> Option<Option<BinOp>> {
     })
 }
 
+enum AssignFrame {
+    Cond { line: u32, test: ExprId, then: ExprId },
+    Assign { line: u32, op: Option<BinOp>, target: ExprId },
+    LogicalAssign { line: u32, op: LogOp, target: ExprId },
+}
+
 impl Parser<'_> {
     /// Expression: assignments separated by commas.
     pub(super) fn expression(&mut self) -> PResult<ExprId> {
@@ -78,71 +84,94 @@ impl Parser<'_> {
     }
 
     fn assign_inner(&mut self) -> PResult<ExprId> {
-        let line = self.tok.line;
-        if self.is_contextual(Atom::YIELD) && self.ctx().is_generator {
-            if self.ctx().in_params {
-                return self.err("yield in generator parameters");
-            }
-            self.advance()?;
-            let bare = self.tok.nl_before
-                || matches!(
-                    self.tok.tok,
-                    Tok::Eof | Tok::Punct(P::Semi | P::Comma | P::RParen | P::RBracket | P::RBrace | P::Colon)
-                );
-            let star = !bare && self.eat_p(P::Star)?;
-            let value = if bare { None } else { Some(self.assign()?) };
-            return Ok(self.ast.add_expr(Expr::Yield(value, star), line));
-        }
-        // `x => body`
-        if let Tok::Ident(name) = self.tok.tok {
-            if matches!(self.peek()?.tok, Tok::Punct(P::Arrow)) {
-                let start = self.tok.start;
-                self.check_ident_ref(name, self.tok.escaped, line)?;
-                if name == Atom::AWAIT {
-                    self.ctx().await_idents += 1;
+        let mut frames = Vec::new();
+        let mut rhs = loop {
+            let line = self.tok.line;
+            if self.is_contextual(Atom::YIELD) && self.ctx().is_generator {
+                if self.ctx().in_params {
+                    return self.err("yield in generator parameters");
                 }
                 self.advance()?;
-                return self.arrow(vec![Pattern::Name(name)], false, line, start);
+                let bare = self.tok.nl_before
+                    || matches!(
+                        self.tok.tok,
+                        Tok::Eof | Tok::Punct(P::Semi | P::Comma | P::RParen | P::RBracket | P::RBrace | P::Colon)
+                    );
+                let star = !bare && self.eat_p(P::Star)?;
+                let value = if bare { None } else { Some(self.assign()?) };
+                break self.ast.add_expr(Expr::Yield(value, star), line);
             }
-        }
-        let target = self.conditional()?;
-        let Tok::Punct(p) = self.tok.tok else { return Ok(target) };
-        let logical = match p {
-            P::AndAssign => Some(LogOp::And),
-            P::OrAssign => Some(LogOp::Or),
-            P::NullishAssign => Some(LogOp::Nullish),
-            _ => None,
-        };
-        let op = match assign_op(p) {
-            Some(op) => op,
-            None if logical.is_some() => None,
-            None => return Ok(target),
-        };
-        if p == P::Assign
-            && !self.parenthesized.contains(&target.0)
-            && matches!(self.ast.expr(target), Expr::Array(_) | Expr::Object(_))
-        {
-            let pat = self.expr_to_pattern(target, false)?;
+            // `x => body`
+            if let Tok::Ident(name) = self.tok.tok {
+                if matches!(self.peek()?.tok, Tok::Punct(P::Arrow)) {
+                    let start = self.tok.start;
+                    self.check_ident_ref(name, self.tok.escaped, line)?;
+                    if name == Atom::AWAIT {
+                        self.ctx().await_idents += 1;
+                    }
+                    self.advance()?;
+                    break self.arrow(vec![Pattern::Name(name)], false, line, start)?;
+                }
+            }
+            let target = self.binary(0)?;
+            if self.eat_p(P::Question)? {
+                let saved_no_in = std::mem::replace(&mut self.no_in, false);
+                let then = self.assign();
+                self.no_in = saved_no_in;
+                let then = then?;
+                self.expect_p(P::Colon)?;
+                frames.push(AssignFrame::Cond { line, test: target, then });
+                continue;
+            }
+            let Tok::Punct(p) = self.tok.tok else { break target };
+            let logical = match p {
+                P::AndAssign => Some(LogOp::And),
+                P::OrAssign => Some(LogOp::Or),
+                P::NullishAssign => Some(LogOp::Nullish),
+                _ => None,
+            };
+            let op = match assign_op(p) {
+                Some(op) => op,
+                None if logical.is_some() => None,
+                None => break target,
+            };
+            if p == P::Assign
+                && !self.ast.parenthesized.contains(&target.0)
+                && matches!(self.ast.expr(target), Expr::Array(_) | Expr::Object(_))
+            {
+                let pat = self.expr_to_pattern(target, false)?;
+                self.advance()?;
+                let rhs = self.assign()?;
+                break self.ast.add_expr(Expr::PatternAssign(Box::new(pat), rhs), line);
+            }
+            if !matches!(
+                self.ast.expr(target),
+                Expr::Ident(_) | Expr::Member(..) | Expr::Index(..) | Expr::SuperMember(_) | Expr::SuperIndex(_)
+            ) && !(logical.is_none()
+                && !self.funcs.last().is_some_and(|f| f.strict)
+                && matches!(self.ast.expr(target), Expr::Call(..)))
+            {
+                return self.err("Invalid left-hand side in assignment");
+            }
+            if let Expr::Ident(n) = self.ast.expr(target) {
+                self.check_simple_target(*n)?;
+            }
             self.advance()?;
-            let rhs = self.assign()?;
-            return Ok(self.ast.add_expr(Expr::PatternAssign(Box::new(pat), rhs), line));
-        }
-        if !matches!(
-            self.ast.expr(target),
-            Expr::Ident(_) | Expr::Member(..) | Expr::Index(..) | Expr::SuperMember(_) | Expr::SuperIndex(_)
-        ) {
-            return self.err("Invalid left-hand side in assignment");
-        }
-        if let Expr::Ident(n) = self.ast.expr(target) {
-            self.check_simple_target(*n)?;
-        }
-        self.advance()?;
-        let value = self.assign()?;
-        let expr = match logical {
-            Some(op) => Expr::LogicalAssign(op, target, value),
-            None => Expr::Assign(op, target, value),
+            frames.push(match logical {
+                Some(op) => AssignFrame::LogicalAssign { line, op, target },
+                None => AssignFrame::Assign { line, op, target },
+            });
         };
-        Ok(self.ast.add_expr(expr, line))
+        while let Some(frame) = frames.pop() {
+            rhs = match frame {
+                AssignFrame::Cond { line, test, then } => self.ast.add_expr(Expr::Cond(test, then, rhs), line),
+                AssignFrame::Assign { line, op, target } => self.ast.add_expr(Expr::Assign(op, target, rhs), line),
+                AssignFrame::LogicalAssign { line, op, target } => {
+                    self.ast.add_expr(Expr::LogicalAssign(op, target, rhs), line)
+                }
+            };
+        }
+        Ok(rhs)
     }
 
     /// Strict code may not assign `eval` or `arguments`.
@@ -158,7 +187,7 @@ impl Parser<'_> {
     /// An arrow function written without parentheses around it: an
     /// assignment expression, so no operand or class heritage.
     pub(super) fn is_bare_arrow(&self, e: ExprId) -> bool {
-        matches!(self.ast.expr(e), Expr::Function(f) if self.ast.func(*f).kind == FuncKind::Arrow) && !self.parenthesized.contains(&e.0)
+        matches!(self.ast.expr(e), Expr::Function(f) if self.ast.func(*f).kind == FuncKind::Arrow) && !self.ast.parenthesized.contains(&e.0)
     }
 
     fn arrow(&mut self, params: Vec<Pattern>, param_eval: bool, line: u32, start: usize) -> PResult<ExprId> {
@@ -178,6 +207,7 @@ impl Parser<'_> {
         }
         self.expect_p(P::Arrow)?;
         let (strict, super_prop) = (self.ctx().strict, self.ctx().super_prop);
+        let no_in = self.no_in;
         let f = self.function_body(
             None,
             params,
@@ -186,21 +216,11 @@ impl Parser<'_> {
             line,
             start,
         )?;
+        // Every arrow starts on the line of its first token (`line`).
+        use crate::lazy::{LP_NO_IN, LP_STRICT, LP_SUPER_PROP};
+        let flags = u8::from(strict) * LP_STRICT | u8::from(super_prop) * LP_SUPER_PROP | u8::from(no_in) * LP_NO_IN;
+        self.record_lazy_parse(f, start as u32, line, line, flags);
         Ok(self.ast.add_expr(Expr::Function(f), line))
-    }
-
-    fn conditional(&mut self) -> PResult<ExprId> {
-        let line = self.tok.line;
-        let test = self.binary(0)?;
-        if !self.eat_p(P::Question)? {
-            return Ok(test);
-        }
-        let saved_no_in = std::mem::replace(&mut self.no_in, false);
-        let then = self.assign()?;
-        self.no_in = saved_no_in;
-        self.expect_p(P::Colon)?;
-        let other = self.assign()?;
-        Ok(self.ast.add_expr(Expr::Cond(test, then, other), line))
     }
 
     fn binary(&mut self, min_prec: u8) -> PResult<ExprId> {
@@ -225,16 +245,44 @@ impl Parser<'_> {
                 break;
             }
             self.advance()?;
-            if op == Ok(BinOp::Pow) && !parenthesized && matches!(self.ast.expr(left), Expr::Unary(..) | Expr::Await(_))
-            {
-                return self.err("Unary expression on the left of exponentiation");
+            if op == Ok(BinOp::Pow) {
+                if !parenthesized && matches!(self.ast.expr(left), Expr::Unary(..) | Expr::Await(_)) {
+                    return self.err("Unary expression on the left of exponentiation");
+                }
+                let mut operands = vec![(line, left)];
+                loop {
+                    let op_line = self.tok.line;
+                    let rhs_paren = self.is_p(P::LParen);
+                    let rhs = self.unary()?;
+                    if self.is_bare_arrow(rhs) {
+                        return self.err("An arrow function cannot be an operand");
+                    }
+                    if self.is_p(P::StarStar) {
+                        if !rhs_paren && matches!(self.ast.expr(rhs), Expr::Unary(..) | Expr::Await(_)) {
+                            return self.err("Unary expression on the left of exponentiation");
+                        }
+                        self.advance()?;
+                        operands.push((op_line, rhs));
+                    } else {
+                        let mut acc = rhs;
+                        while let Some((op_line, lhs)) = operands.pop() {
+                            acc = self.ast.add_expr(Expr::Binary(BinOp::Pow, lhs, acc), op_line);
+                        }
+                        left = acc;
+                        break;
+                    }
+                }
+                continue;
             }
-            // `**` is right-associative; everything else binds to the left.
-            let right = if op == Ok(BinOp::Pow) { self.binary(prec)? } else { self.binary(prec + 1)? };
+            let right = self.binary(prec + 1)?;
+            if self.is_bare_arrow(right) {
+                // `a || () => {}`: an arrow function is an AssignmentExpression.
+                return self.err("An arrow function cannot be an operand");
+            }
             if let Err(current) = op {
                 for child in [left, right] {
                     if let Expr::Logical(other, ..) = self.ast.expr(child) {
-                        if !self.parenthesized.contains(&child.0)
+                        if !self.ast.parenthesized.contains(&child.0)
                             && (current == LogOp::Nullish) != (*other == LogOp::Nullish)
                         {
                             return self.err("Cannot mix ?? with && or || without parentheses");
@@ -296,7 +344,8 @@ impl Parser<'_> {
         if matches!(
             self.ast.expr(target),
             Expr::Ident(_) | Expr::Member(..) | Expr::Index(..) | Expr::SuperMember(_) | Expr::SuperIndex(_)
-        ) {
+        ) || (!self.funcs.last().is_some_and(|f| f.strict) && matches!(self.ast.expr(target), Expr::Call(..)))
+        {
             Ok(())
         } else {
             self.err("Invalid left-hand side expression in increment or decrement")
@@ -326,7 +375,7 @@ impl Parser<'_> {
         }
     }
 
-    fn arguments(&mut self) -> PResult<Vec<ExprId>> {
+    pub(super) fn arguments(&mut self) -> PResult<Vec<ExprId>> {
         Ok(self.arguments_with_trailing()?.0)
     }
 
@@ -355,12 +404,16 @@ impl Parser<'_> {
 
     /// Member accesses and calls after `e`, whose source starts at `start`.
     fn member_tail(&mut self, mut e: ExprId, allow_call: bool, start: usize) -> PResult<ExprId> {
+        if self.is_bare_arrow(e) {
+            return Ok(e);
+        }
         loop {
             let line = self.tok.line;
             if matches!(self.tok.tok, Tok::Template { .. }) {
-                if matches!(self.ast.expr(e), Expr::OptionalChain { .. }) && !self.parenthesized.contains(&e.0) {
+                if matches!(self.ast.expr(e), Expr::OptionalChain { .. }) && !self.ast.parenthesized.contains(&e.0) {
                     return self.err("Tagged template in optional chain");
                 }
+                self.ast.callee_spans.insert(e.0 as u64, (start as u32, self.prev_end as u32));
                 e = self.template(Some(e))?;
             } else if self.is_p(P::QuestionDot) {
                 if !allow_call {
@@ -369,8 +422,11 @@ impl Parser<'_> {
                 let base = e;
                 let mut parts = Vec::new();
                 loop {
+                    let callee_end = self.prev_end;
                     let optional = self.eat_p(P::QuestionDot)?;
                     let part = if self.is_p(P::LParen) {
+                        let key = Ast::chain_callee_key(base, parts.len());
+                        self.ast.callee_spans.insert(key, (start as u32, callee_end as u32));
                         ChainPart::Call(self.arguments()?)
                     } else if self.eat_p(P::LBracket)? {
                         let old = std::mem::replace(&mut self.no_in, false);
@@ -411,9 +467,10 @@ impl Parser<'_> {
                 self.expect_p(P::RBracket)?;
                 e = self.index_expr(e, key, line);
             } else if allow_call && self.is_p(P::LParen) {
+                let callee_span = (start as u32, self.prev_end as u32);
                 let async_head = matches!(self.ast.expr(e), Expr::Ident(Atom::ASYNC))
                     && !self.tok.nl_before
-                    && !self.parenthesized.contains(&e.0);
+                    && !self.ast.parenthesized.contains(&e.0);
                 let old = std::mem::take(&mut self.ctx().has_direct_eval);
                 let awaits = self.ctx().await_idents;
                 let (args, trailing) = self.arguments_with_trailing()?;
@@ -443,6 +500,7 @@ impl Parser<'_> {
                     ctx.uses_arguments = true;
                     ctx.reads_receiver = true;
                 }
+                self.ast.callee_spans.insert(e.0 as u64, callee_span);
                 e = self.ast.add_expr(Expr::Call(e, args), line);
             } else {
                 return Ok(e);
@@ -454,6 +512,7 @@ impl Parser<'_> {
     fn index_expr(&mut self, obj: ExprId, key: ExprId, line: u32) -> ExprId {
         let atom = match self.ast.expr(key) {
             Expr::Str(s) => Some(self.atoms.intern(s)),
+            Expr::StrUtf16(u) => Some(self.atoms.intern_utf16(u)),
             Expr::Num(n) if *n >= 0.0 && n.fract() == 0.0 && *n < 2147483648.0 => Atom::from_index(*n as u32),
             _ => None,
         };
@@ -479,13 +538,15 @@ impl Parser<'_> {
             return Ok(self.ast.add_expr(Expr::NewTarget, line));
         }
         self.enter()?;
+        let callee_start = self.tok.start;
         let callee = self.new_or_primary();
         self.depth -= 1;
         let callee = callee?;
-        if matches!(self.ast.expr(callee), Expr::DynamicImport(..)) && !self.parenthesized.contains(&callee.0) {
+        if matches!(self.ast.expr(callee), Expr::DynamicImport(..)) && !self.ast.parenthesized.contains(&callee.0) {
             return self.err("Cannot use new with import()");
         }
-        let callee = self.member_tail(callee, false, 0)?;
+        let callee = self.member_tail(callee, false, callee_start)?;
+        self.ast.callee_spans.insert(callee.0 as u64, (callee_start as u32, self.prev_end as u32));
         let args = if self.is_p(P::LParen) { self.arguments()? } else { Vec::new() };
         Ok(self.ast.add_expr(Expr::New(callee, args), line))
     }
@@ -497,6 +558,7 @@ impl Parser<'_> {
             Tok::Num(n) => Expr::Num(n),
             Tok::BigInt(s) => Expr::BigInt(s),
             Tok::Str(s) => Expr::Str(s),
+            Tok::StrUtf16(u) => Expr::StrUtf16(u),
             Tok::Ident(a) => {
                 if a == Atom::ARGUMENTS {
                     self.ctx().uses_arguments = true;
@@ -511,9 +573,12 @@ impl Parser<'_> {
                         return Ok(self.ast.add_expr(Expr::Function(f), line));
                     }
                     if matches!(self.peek()?.tok, Tok::Ident(_)) {
-                        self.advance()?;
-                        let name = self.ident()?;
-                        return self.arrow_flags(vec![Pattern::Name(name)], false, line, true, start);
+                        let mut ahead = self.lx.clone();
+                        if ahead.next_token(self.atoms).is_ok_and(|t| t.tok == Tok::Punct(P::Arrow)) {
+                            self.advance()?;
+                            let name = self.ident()?;
+                            return self.arrow_flags(vec![Pattern::Name(name)], false, line, true, start);
+                        }
                     }
                 }
                 self.check_ident_ref(a, self.tok.escaped, line)?;
@@ -527,6 +592,12 @@ impl Parser<'_> {
                     return Ok(id);
                 }
                 Expr::Ident(a)
+            }
+            Tok::Punct(P::At) => {
+                let decs = self.parse_decorators()?;
+                self.expect_kw(Kw::Class)?;
+                let c = self.class_decorated(false, start, decs)?;
+                return Ok(self.ast.add_expr(Expr::Class(c), line));
             }
             Tok::Keyword(kw, _) => match kw {
                 Kw::Import => return self.import_expression(),
@@ -579,7 +650,15 @@ impl Parser<'_> {
                 debug_assert!(self.peeked.is_none());
                 let (pattern, flags) = self.lx.regex_literal(self.is_p(P::SlashAssign))?;
                 self.tok.end = self.lx.pos();
-                Expr::RegExp(crate::regexp::compile(&pattern, &flags).map_err(|e| ParseError { message: e.message, line })?)
+                if let Some(re) = self.kid_regex() {
+                    self.advance()?;
+                    return Ok(self.ast.add_expr(Expr::RegExp(re), line));
+                }
+                let js_pat = match &pattern {
+                    crate::wtf16::LiteralStr::Utf8(s) => crate::wtf16::JsStr::Utf8(s),
+                    crate::wtf16::LiteralStr::Utf16(u) => crate::wtf16::JsStr::Utf16(u),
+                };
+                Expr::RegExp(crate::regexp::compile_js(js_pat, &flags).map_err(|e| ParseError { message: e.message, line })?)
             }
             _ => return self.unexpected(),
         };
@@ -653,12 +732,12 @@ impl Parser<'_> {
             return self.err("Unexpected trailing comma");
         }
         let inner = if items.len() == 1 { items[0] } else { self.ast.add_expr(Expr::Seq(items), line) };
-        self.parenthesized.insert(inner.0);
+        self.ast.parenthesized.insert(inner.0);
         Ok(inner)
     }
 
     pub(super) fn expr_to_pattern(&self, e: ExprId, binding: bool) -> PResult<Pattern> {
-        if self.parenthesized.contains(&e.0)
+        if self.ast.parenthesized.contains(&e.0)
             && (binding
                 || matches!(
                     self.ast.expr(e),
@@ -675,7 +754,9 @@ impl Parser<'_> {
                 self.check_simple_target(*n)?;
                 Pattern::Name(*n)
             }
-            Expr::Index(..) | Expr::Member(..) if !binding => Pattern::Target(e),
+            Expr::Index(..) | Expr::Member(..) | Expr::SuperIndex(_) | Expr::SuperMember(_) if !binding => {
+                Pattern::Target(e)
+            }
             Expr::Assign(None, left, right) => {
                 Pattern::Default(Box::new(self.expr_to_pattern(*left, binding)?), *right)
             }
@@ -810,10 +891,9 @@ impl Parser<'_> {
                 PropKind::Method(f)
             } else if self.eat_p(P::Colon)? {
                 let value = self.assign()?;
-                if key == Atom::PROTO {
-                    if props.iter().any(|p: &PropDef| matches!(p.kind, PropKind::Prototype(_))) {
-                        return self.err("Duplicate __proto__ fields are not allowed in object literals");
-                    }
+                if key == Atom::PROTO && computed.is_none() {
+                    // Duplicate `__proto__` is allowed in an assignment pattern
+                    // and rejected when compiled as an object literal.
                     PropKind::Prototype(value)
                 } else {
                     PropKind::Value(value)

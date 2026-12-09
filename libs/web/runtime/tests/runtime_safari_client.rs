@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! The browser's Safari-compatible client end to end, against a mock network:
 //! wire headers per destination, referrers, the shared and persistent cookie
 //! jar, form submission (GET, POST, script, keyboard), `navigator`, `screen`,
@@ -153,7 +154,7 @@ fn safari_navigator_screen_window_and_intl_identity() {
     );
     assert_eq!(identity, "true|Apple Computer, Inc.|MacIntel|en-US|en-US,en|true|false|true|0|true|true|true|false");
     let screen = tab.eval("[screen.width, screen.height, screen.availHeight, screen.colorDepth, screen instanceof Screen].join()");
-    assert_eq!(screen, "1440,900,875,24,true", "screen of a desktop Mac");
+    assert_eq!(screen, "1440,900,805,24,true", "screen of a desktop Mac");
     let window = tab.eval("[top === self, parent === window, isSecureContext, origin, devicePixelRatio, outerWidth].join()");
     assert_eq!(window, "true,true,true,https://www.google.com,1,800");
     let intl = tab.eval(
@@ -188,7 +189,7 @@ fn safari_wire_headers_across_document_css_js_img_font_fetch() {
     for (name, value) in [
         ("accept", Some("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")),
         ("accept-language", Some("en-US,en;q=0.9")), ("accept-encoding", Some("gzip, deflate, br")),
-        ("upgrade-insecure-requests", Some("1")), ("sec-fetch-dest", Some("document")),
+        ("upgrade-insecure-requests", None), ("sec-fetch-dest", Some("document")),
         ("sec-fetch-mode", Some("navigate")), ("sec-fetch-site", Some("none")), ("sec-fetch-user", Some("?1")),
         ("referer", None),
     ] {

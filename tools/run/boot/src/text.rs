@@ -4,6 +4,7 @@ use makepad_font_core::{
     font_face::{FontData, FontFace},
     rustybuzz,
 };
+#[cfg(feature = "desktop")]
 use makepad_script::{id, LiveId};
 use makepad_hal::{
     font::{wire, FontSource, GlyphEntry},
@@ -153,6 +154,7 @@ impl Text {
     }
 
     /// Where the baseline of a line of `size` sits below the line's top.
+    #[cfg(feature = "desktop")]
     pub fn ascender(&self, size: f32) -> f32 {
         self.font.ascender_in_ems() * size
     }
@@ -288,6 +290,7 @@ impl Text {
 
     /// Appends the glyph instances of `line` (its top at `y`) clipped to `bounds`; the glyphs
     /// the atlas lacks are asked for in `requests`.
+    #[cfg(feature = "desktop")]
     #[allow(clippy::too_many_arguments)]
     pub fn glyph_instances(
         &mut self,
@@ -400,6 +403,7 @@ impl Text {
     }
 
     /// What the last frame's text waits for before it can be drawn, while it waits (`drawable`).
+    #[cfg(any(feature = "desktop", test))]
     pub fn waits(&self) -> Option<&'static str> {
         if self.drawable(&self.used) {
             None
@@ -414,12 +418,14 @@ impl Text {
 
     /// A frame drawn apart from the boot window's (the JIT ring's tooltip): its glyphs are
     /// pinned (`finish_pinned`) instead of this frame's.
+    #[cfg(any(feature = "desktop", test))]
     pub fn begin_pinned(&mut self) {
         self.pinned.clear();
         self.pinning = true;
     }
 
     /// Asks for the pinned glyphs the atlas lacks; whether they are all there to draw.
+    #[cfg(any(feature = "desktop", test))]
     pub fn finish_pinned(&mut self, writer: &mut CmdWriter, requests: &[(u32, f32)]) -> bool {
         self.pinning = false;
         if !requests.is_empty() {
@@ -429,6 +435,7 @@ impl Text {
     }
 
     /// The pinned glyphs may go (the next frame of the boot window releases them).
+    #[cfg(feature = "desktop")]
     pub fn unpin(&mut self) {
         self.pinned.clear();
     }

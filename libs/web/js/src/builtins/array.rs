@@ -4,9 +4,14 @@
 //! they read `length` and elements through ordinary property access. Arrays
 //! with a dense backing store take a direct path where it pays.
 
+use super::array_fast::{
+    fast_concat_item, fast_fill, fast_includes, fast_index_of, fast_join, fast_last_index_of, fast_sort_collect,
+    fast_sort_default, fast_sort_writeback, ScanResult,
+};
+pub(super) use super::array_iter::merge_sort;
 use super::array_iter::{
-    every, filter, find, find_index, find_last, find_last_index, flat, flat_map, for_each, map, reduce, reduce_right,
-    some, to_reversed, to_sorted, to_spliced, with_value,
+    at, copy_within, every, filter, find, find_index, find_last, find_last_index, flat, flat_map, for_each, map,
+    reduce, reduce_right, some, to_reversed, to_sorted, to_spliced, with_value,
 };
 use super::{arg, constructor, methods, relative_index};
 use crate::atom::Atom;
@@ -14,7 +19,6 @@ use crate::error::JsResult;
 use crate::object::{ObjectKind, PropFlags, SlotValue};
 use crate::value::{JsValue, ObjId};
 use crate::vm::{JsContext, Vm};
-use std::rc::Rc;
 
 pub(super) fn install(vm: &mut Vm) {
     let proto = vm.realm.array_proto;
@@ -87,13 +91,12 @@ fn array_ctor(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsRes
             if len < 0.0 || len.fract() != 0.0 || len > 4294967295.0 {
                 return Err(cx.vm.range_error("Invalid array length"));
             }
-            let arr = cx.vm.new_array(Vec::new());
-            cx.vm.set_array_length(arr, len as u32);
-            arr
+            let len = cx.to_uint32(*n)?;
+            cx.vm.new_array_with_len(len)
         }
         _ => cx.vm.new_array(args.to_vec()),
     };
-    cx.vm.heap.obj_mut(arr).proto = Some(proto);
+    cx.vm.set_object_proto(arr, Some(proto));
     Ok(JsValue::from_obj(arr))
 }
 
@@ -105,6 +108,9 @@ fn is_array(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResul
 /// another constructor, which is then called with `len` (or no argument).
 fn out_of_this(cx: &mut JsContext<'_>, this: JsValue, len: Option<usize>) -> JsResult<Out> {
     if this.as_obj() == Some(cx.vm.realm.array_ctor) || !cx.is_constructor(this) {
+        if len.is_some_and(|n| n > MAX_ARRAY_LENGTH) {
+            return Err(cx.vm.range_error("Invalid array length"));
+        }
         return Ok(Out::new(cx, None));
     }
     let len = len.map(|n| JsValue::number(n as f64));
@@ -177,20 +183,23 @@ pub(super) fn new_rooted_array(cx: &mut JsContext<'_>) -> ObjId {
 
 /// Appends to an array this module created (dense, ordinary).
 pub(super) fn append(vm: &mut Vm, arr: ObjId, v: JsValue) {
-    if let ObjectKind::Array { elements, len, .. } = &mut vm.heap.obj_mut(arr).kind {
-        elements.push(v);
-        *len = elements.len() as u32;
+    if let Some(array) = vm.array_data_mut(arr) {
+        array.elements.push(v);
+        array.len = u32::try_from(array.elements.len()).expect("an array's length fits u32");
+        if v.is_hole() {
+            vm.heap.obj_mut(arr).shape_flags &= !crate::object_slots::OBJ_FLAG_DENSE_PACKED;
+        }
     }
     vm.heap.note_alloc(8);
 }
 
 /// The longest array, and the largest `length` of an array-like.
 pub(super) const MAX_ARRAY_LENGTH: usize = u32::MAX as usize;
-const MAX_LENGTH: usize = 9_007_199_254_740_991;
+const MAX_LENGTH: u64 = 9_007_199_254_740_991;
 
 /// The TypeError of a method that would make `this` longer than 2^53 - 1.
 fn check_grown_length(cx: &mut JsContext<'_>, len: usize) -> JsResult<()> {
-    if len > MAX_LENGTH {
+    if (len as u64) > MAX_LENGTH {
         return Err(cx.vm.type_error("The array-like would be longer than 2^53 - 1"));
     }
     Ok(())
@@ -209,6 +218,12 @@ pub(super) fn species_create(cx: &mut JsContext<'_>, original: ObjId, len: usize
     }
     let mut ctor = cx.get_prop(original, Atom::CONSTRUCTOR, this)?;
     if let Some(c) = ctor.as_obj() {
+        if cx.is_constructor(ctor) {
+            let realm_c = cx.get_function_realm(c)?;
+            if realm_c != cx.vm.current_realm && c == cx.vm.realm_ref(realm_c).array_ctor {
+                return plain(cx);
+            }
+        }
         if c == cx.vm.realm.array_ctor
             && matches!(cx.vm.get_own(c, Atom::SYM_SPECIES), Some((SlotValue::Accessor { get: Some(g), .. }, _)) if g == cx.vm.realm.array_species)
         {
@@ -245,18 +260,31 @@ pub(super) struct Out {
 impl Out {
     /// Kept alive for the rest of the native call.
     pub(super) fn new(cx: &mut JsContext<'_>, target: Option<ObjId>) -> Out {
+        Self::new_with_cap(cx, target, 0)
+    }
+
+    pub(super) fn new_with_cap(cx: &mut JsContext<'_>, target: Option<ObjId>, cap: usize) -> Out {
         match target {
             Some(obj) => {
                 cx.root(JsValue::from_obj(obj));
                 Out { obj, species: true, next: 0 }
             }
-            None => Out { obj: new_rooted_array(cx), species: false, next: 0 },
+            None => {
+                let arr = cx.vm.new_array(Vec::with_capacity(cap.min(1 << 20)));
+                cx.root(JsValue::from_obj(arr));
+                Out { obj: arr, species: false, next: 0 }
+            }
         }
     }
 
     pub(super) fn create(cx: &mut JsContext<'_>, original: ObjId, len: usize) -> JsResult<Out> {
         let target = species_create(cx, original, len)?;
-        Ok(Out::new(cx, target))
+        let cap = if target.is_none() {
+            cx.vm.dense_elements(original).map_or(0, Vec::len).min(len)
+        } else {
+            0
+        };
+        Ok(Out::new_with_cap(cx, target, cap))
     }
 
     /// The next element is `v`; a hole leaves it absent.
@@ -306,7 +334,7 @@ pub(super) fn has_index(cx: &mut JsContext<'_>, obj: ObjId, index: usize) -> JsR
     cx.mop_has(obj, key)
 }
 
-fn delete_index(cx: &mut JsContext<'_>, obj: ObjId, index: usize) -> JsResult<()> {
+pub(super) fn delete_index(cx: &mut JsContext<'_>, obj: ObjId, index: usize) -> JsResult<()> {
     let key = match cx.lookup_index_key(index) {
         Some(k) => k, None if cx.vm.is_proxy(obj) => cx.index_key(index), None => return Ok(()),
     };
@@ -315,7 +343,7 @@ fn delete_index(cx: &mut JsContext<'_>, obj: ObjId, index: usize) -> JsResult<()
 
 fn push(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let (o, obj) = this_object(cx, this)?;
-    if cx.vm.heap.obj(o).extensible && !cx.vm.has_proxy_in_chain(o) {
+    if cx.vm.heap.obj(o).extensible() && !cx.vm.has_proxy_in_chain(o) {
         let guarded = cx.vm.index_guards && {
             let old = cx.vm.dense_elements(o).map_or(0, Vec::len);
             cx.vm.proto_guards_index(o, old, old + args.len())
@@ -394,7 +422,7 @@ fn shift(cx: &mut JsContext<'_>, this: JsValue, _args: &[JsValue]) -> JsResult<J
 
 fn unshift(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let (o, obj) = this_object(cx, this)?;
-    if cx.vm.heap.obj(o).extensible && !cx.vm.has_proxy_in_chain(o) {
+    if cx.vm.heap.obj(o).extensible() && !cx.vm.has_proxy_in_chain(o) {
         let guarded = cx.vm.index_guards && {
             let old = cx.vm.dense_elements(o).map_or(0, Vec::len);
             cx.vm.proto_guards_index(o, 0, old + args.len())
@@ -462,8 +490,12 @@ fn splice(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<J
     let items = args.get(2..).unwrap_or(&[]);
     check_grown_length(cx, (len - delete_count).saturating_add(items.len()))?;
     let target = species_create(cx, o, delete_count)?;
-    if target.is_none() && cx.vm.heap.obj(o).extensible && !cx.vm.has_proxy_in_chain(o) {
-        if let Some(elements) = cx.vm.dense_elements_mut(o) {
+    if target.is_none() && cx.vm.heap.obj(o).extensible() && !cx.vm.has_proxy_in_chain(o) {
+        let guarded = cx.vm.index_guards && {
+            let old = cx.vm.dense_elements(o).map_or(0, Vec::len);
+            cx.vm.proto_guards_index(o, start, old.max(start + items.len()))
+        };
+        if let Some(elements) = cx.vm.dense_elements_mut(o).filter(|e| !guarded && !e.iter().any(|v| v.is_hole())) {
             if start + delete_count <= elements.len() {
                 let removed: Vec<JsValue> = elements.splice(start..start + delete_count, items.iter().copied()).collect();
                 cx.vm.sync_array_len(o);
@@ -536,6 +568,10 @@ fn concat(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<J
         let o = item.as_obj().expect("spreadable object");
         let len = cx.length_of(item)?;
         check_grown_length(cx, out.next.saturating_add(len))?;
+        if !out.species && fast_concat_item(cx, out.obj, o, len)? {
+            out.next += len;
+            continue;
+        }
         for i in 0..len {
             cx.vm.tick()?;
             let v = if has_index(cx, o, i)? { cx.get_index(item, i)? } else { JsValue::HOLE };
@@ -554,35 +590,57 @@ fn join(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsV
     }
     let len = cx.length_of(obj)?;
     let sep = arg(args, 0);
-    let sep = if sep.is_undefined() { ",".into() } else { cx.to_string(sep)? };
-    join_with(cx, o, obj, len, &sep, None)
+    let sep = if sep.is_undefined() {
+        None
+    } else {
+        let id = cx.to_str_id(sep)?;
+        cx.root(JsValue::from_str_id(id));
+        Some(id)
+    };
+    if let Some(fast) = fast_join(cx, o, len, sep)? {
+        return Ok(fast);
+    }
+    join_with(cx, o, obj, len, sep, None, &[])
 }
 
-/// `Array.prototype.toLocaleString`: each element's own `toLocaleString`,
+/// `Array.prototype.toLocaleString`: each element's own `toLocaleString(locales, options)`,
 /// joined with commas.
-fn to_locale_string(cx: &mut JsContext<'_>, this: JsValue, _args: &[JsValue]) -> JsResult<JsValue> {
+fn to_locale_string(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let (o, obj) = this_object(cx, this)?;
     if cx.vm.join_stack.contains(&o) {
         return Ok(cx.vm.new_string(""));
     }
     let len = cx.length_of(obj)?;
     let method = cx.vm.atoms.intern("toLocaleString");
-    join_with(cx, o, obj, len, ",", Some(method))
+    let fwd = [arg(args, 0), arg(args, 1)];
+    join_with(cx, o, obj, len, None, Some(method), &fwd)
 }
 
 /// Joins the elements of `obj`; with `method`, each is the string that
 /// method of the element returns.
-fn join_with(cx: &mut JsContext<'_>, o: ObjId, obj: JsValue, len: usize, sep: &str, method: Option<Atom>) -> JsResult<JsValue> {
+fn join_with(
+    cx: &mut JsContext<'_>,
+    o: ObjId,
+    obj: JsValue,
+    len: usize,
+    sep: Option<crate::value::StrId>,
+    method: Option<Atom>,
+    call_args: &[JsValue],
+) -> JsResult<JsValue> {
     cx.vm.join_stack.push(o);
-    let mut out = String::new();
+    let mut out = crate::wtf16::Utf16Builder::new();
     let mut result = Ok(());
     for i in 0..len {
         if i > 0 {
-            out.push_str(sep);
+            match sep {
+                Some(id) => out.push_js_str(cx.vm.js_str(id)),
+                None => out.push_str(","),
+            }
         }
-        let piece = join_piece(cx, obj, i, out.len(), method);
+        let piece = join_piece(cx, obj, i, out.approx_bytes(), method, call_args);
         match piece {
-            Ok(s) => out.push_str(&s),
+            Ok(Some(id)) => out.push_js_str(cx.vm.js_str(id)),
+            Ok(None) => {}
             Err(e) => {
                 result = Err(e);
                 break;
@@ -591,34 +649,46 @@ fn join_with(cx: &mut JsContext<'_>, o: ObjId, obj: JsValue, len: usize, sep: &s
     }
     cx.vm.join_stack.pop();
     result?;
-    Ok(cx.vm.new_string(&out))
+    Ok(out.finish_value(cx.vm))
 }
 
 /// Element `i` as `join` shows it, with `built` bytes joined so far.
-fn join_piece(cx: &mut JsContext<'_>, obj: JsValue, i: usize, built: usize, method: Option<Atom>) -> JsResult<Rc<str>> {
+fn join_piece(
+    cx: &mut JsContext<'_>,
+    obj: JsValue,
+    i: usize,
+    built: usize,
+    method: Option<Atom>,
+    call_args: &[JsValue],
+) -> JsResult<Option<crate::value::StrId>> {
     cx.vm.tick()?;
     cx.vm.check_string_len(built)?;
     let v = cx.get_index(obj, i)?;
     if v.is_nullish() {
-        return Ok("".into());
+        return Ok(None);
     }
-    match method {
+    let id = match method {
         Some(name) => {
             let mark = cx.root_mark();
             cx.root(v);
             let f = cx.get_v(v, name);
-            let r = f.and_then(|f| cx.call(f, v, &[]));
+            let r = f.and_then(|f| cx.call(f, v, call_args));
             cx.root_reset(mark);
-            cx.to_string(r?)
+            cx.to_str_id(r?)?
         }
-        None => cx.to_string(v),
-    }
+        None => cx.to_str_id(v)?,
+    };
+    Ok(Some(id))
 }
 
 fn reverse(cx: &mut JsContext<'_>, this: JsValue, _args: &[JsValue]) -> JsResult<JsValue> {
     let (o, obj) = this_object(cx, this)?;
     if !cx.vm.has_proxy_in_chain(o) {
-        if let Some(elements) = cx.vm.dense_elements_mut(o) { elements.reverse(); return Ok(obj); }
+        let guarded = cx.vm.index_guards && {
+            let old = cx.vm.dense_elements(o).map_or(0, Vec::len);
+            cx.vm.proto_guards_index(o, 0, old)
+        };
+        if let Some(elements) = cx.vm.dense_elements_mut(o).filter(|e| !guarded && !e.iter().any(|v| v.is_hole())) { elements.reverse(); return Ok(obj); }
     }
     let len = cx.length_of(obj)?;
     for lower in 0..len / 2 {
@@ -652,7 +722,11 @@ fn index_of(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult
     }
     let start = relative_index(cx, arg(args, 1), len, 0)?;
     let target = arg(args, 0);
-    for i in start..len {
+    let resume = match fast_index_of(cx, o, len, start, target)? {
+        ScanResult::Done(v) => return Ok(v),
+        ScanResult::SlowFrom(i) => i,
+    };
+    for i in resume..len {
         cx.vm.tick()?;
         if has_index(cx, o, i)? {
             let v = cx.get_index(obj, i)?;
@@ -672,16 +746,18 @@ fn last_index_of(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsR
     }
     let from = if args.len() > 1 {
         let n = cx.to_integer(args[1])?;
-        if n < 0.0 {
-            len as f64 + n
-        } else {
-            n.min(len as f64 - 1.0)
-        }
+        if n < 0.0 { len as f64 + n } else { n.min(len as f64 - 1.0) }
     } else {
         len as f64 - 1.0
     };
     let target = arg(args, 0);
     let mut i = from;
+    if i >= 0.0 {
+        match fast_last_index_of(cx, o, len, i as usize, target)? {
+            ScanResult::Done(v) => return Ok(v),
+            ScanResult::SlowFrom(at) => i = at as f64,
+        }
+    }
     while i >= 0.0 {
         cx.vm.tick()?;
         if has_index(cx, o, i as usize)? {
@@ -696,16 +772,21 @@ fn last_index_of(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsR
 }
 
 fn includes(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let (_, obj) = this_object(cx, this)?;
+    let (o, obj) = this_object(cx, this)?;
     let len = cx.length_of(obj)?;
     if len == 0 {
         return Ok(JsValue::FALSE);
     }
     let start = relative_index(cx, arg(args, 1), len, 0)?;
-    for i in start..len {
+    let target = arg(args, 0);
+    let resume = match fast_includes(cx, o, len, start, target)? {
+        ScanResult::Done(v) => return Ok(v),
+        ScanResult::SlowFrom(i) => i,
+    };
+    for i in resume..len {
         cx.vm.tick()?;
         let v = cx.get_index(obj, i)?;
-        if cx.vm.same_value_zero(v, arg(args, 0)) {
+        if cx.vm.same_value_zero(v, target) {
             return Ok(JsValue::TRUE);
         }
     }
@@ -713,53 +794,19 @@ fn includes(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult
 }
 
 fn fill(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let (_, obj) = this_object(cx, this)?;
+    let (o, obj) = this_object(cx, this)?;
     let len = cx.length_of(obj)?;
     let start = relative_index(cx, arg(args, 1), len, 0)?;
     let end = relative_index(cx, arg(args, 2), len, len)?;
+    let val = arg(args, 0);
+    if fast_fill(cx, o, len, start, end, val)? {
+        return Ok(obj);
+    }
     for i in start..end.max(start) {
         cx.vm.tick()?;
-        set_index(cx, obj, i, arg(args, 0))?;
+        set_index(cx, obj, i, val)?;
     }
     Ok(obj)
-}
-
-/// A stable merge sort whose comparison may throw.
-pub(super) fn merge_sort(
-    cx: &mut JsContext<'_>,
-    items: &mut Vec<JsValue>,
-    less: &mut dyn FnMut(&mut JsContext<'_>, JsValue, JsValue) -> JsResult<bool>,
-) -> JsResult<()> {
-    let n = items.len();
-    let mut buf = items.clone();
-    let mut width = 1;
-    while width < n {
-        let mut start = 0;
-        while start < n {
-            let mid = (start + width).min(n);
-            let end = (start + 2 * width).min(n);
-            let (mut i, mut j, mut k) = (start, mid, start);
-            while i < mid && j < end {
-                cx.vm.tick()?;
-                // Take from the right run only when it is strictly smaller.
-                if less(cx, items[j], items[i])? {
-                    buf[k] = items[j];
-                    j += 1;
-                } else {
-                    buf[k] = items[i];
-                    i += 1;
-                }
-                k += 1;
-            }
-            buf[k..k + mid - i].copy_from_slice(&items[i..mid]);
-            k += mid - i;
-            buf[k..k + end - j].copy_from_slice(&items[j..end]);
-            start = end;
-        }
-        std::mem::swap(items, &mut buf);
-        width *= 2;
-    }
-    Ok(())
 }
 
 pub(super) fn sort(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
@@ -770,27 +817,31 @@ pub(super) fn sort(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> J
     let (o, obj) = this_object(cx, this)?;
     let len = cx.length_of(obj)?;
     // Collect the present elements; `undefined` sorts last, holes after it.
-    let mut items = Vec::new();
-    let mut undefined_count = 0;
-    for i in 0..len {
-        cx.vm.tick()?;
-        if has_index(cx, o, i)? {
-            let v = cx.get_index(obj, i)?;
-            if v.is_undefined() {
-                undefined_count += 1;
-            } else {
-                items.push(cx.root(v));
+    let (mut items, undefined_count) = match fast_sort_collect(cx, o, len)? {
+        Some(pair) => pair,
+        None => {
+            let mut items = Vec::new();
+            let mut undefined_count = 0;
+            for i in 0..len {
+                cx.vm.tick()?;
+                if has_index(cx, o, i)? {
+                    let v = cx.get_index(obj, i)?;
+                    if v.is_undefined() { undefined_count += 1; } else { items.push(cx.root(v)); }
+                }
             }
+            (items, undefined_count)
         }
-    }
+    };
     if compare.is_undefined() {
-        // The default order compares the elements as strings.
-        let mut keyed = Vec::with_capacity(items.len());
-        for &v in &items {
-            keyed.push((cx.to_string(v)?, v));
+        if !fast_sort_default(cx, &mut items)? {
+            let mut keyed = Vec::with_capacity(items.len());
+            for &v in &items { keyed.push((cx.to_string(v)?, v)); }
+            keyed.sort_by(|a, b| {
+                if a.0.is_ascii() && b.0.is_ascii() { a.0.cmp(&b.0) }
+                else { a.0.encode_utf16().cmp(b.0.encode_utf16()) }
+            });
+            items = keyed.into_iter().map(|(_, v)| v).collect();
         }
-        keyed.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
-        items = keyed.into_iter().map(|(_, v)| v).collect();
     } else {
         let mut less = |cx: &mut JsContext<'_>, a: JsValue, b: JsValue| -> JsResult<bool> {
             let r = cx.call(compare, JsValue::UNDEFINED, &[a, b])?;
@@ -798,17 +849,13 @@ pub(super) fn sort(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> J
         };
         merge_sort(cx, &mut items, &mut less)?;
     }
+    if fast_sort_writeback(cx, o, len, &items, undefined_count) {
+        return Ok(obj);
+    }
     let sorted = items.len();
-    for (i, v) in items.into_iter().enumerate() {
-        set_index(cx, obj, i, v)?;
-    }
-    for i in sorted..sorted + undefined_count {
-        set_index(cx, obj, i, JsValue::UNDEFINED)?;
-    }
-    for i in sorted + undefined_count..len {
-        cx.vm.tick()?;
-        delete_index(cx, o, i)?;
-    }
+    for (i, v) in items.into_iter().enumerate() { set_index(cx, obj, i, v)?; }
+    for i in sorted..sorted + undefined_count { set_index(cx, obj, i, JsValue::UNDEFINED)?; }
+    for i in sorted + undefined_count..len { cx.vm.tick()?; delete_index(cx, o, i)?; }
     Ok(obj)
 }
 
@@ -827,41 +874,12 @@ pub(super) fn actual_index(cx: &mut JsContext<'_>, arg: JsValue, len: usize) -> 
     Ok((i >= 0.0 && i < len as f64).then_some(i as usize))
 }
 
-fn at(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let (_, obj) = this_object(cx,this)?;
-    let len = cx.length_of(obj)?;
-    match actual_index(cx,arg(args,0),len)? {
-        Some(i) => cx.get_index(obj,i),
-        None => Ok(JsValue::UNDEFINED),
-    }
-}
-
-fn copy_within(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let (o,obj) = this_object(cx,this)?;
-    let len = cx.length_of(obj)?;
-    let target = relative_index(cx,arg(args,0),len,0)?;
-    let start = relative_index(cx,arg(args,1),len,0)?;
-    let end = relative_index(cx,arg(args,2),len,len)?;
-    let count = end.saturating_sub(start).min(len-target);
-    for j in 0..count {
-        cx.vm.tick()?;
-        let i = if target > start && target < start + count { count - 1 - j } else { j };
-        if has_index(cx,o,start+i)? {
-            let v = cx.get_index(obj,start+i)?;
-            set_index(cx,obj,target+i,v)?;
-        } else {
-            delete_index(cx,o,target+i)?;
-        }
-    }
-    Ok(obj)
-}
-
 impl JsContext<'_> {
     /// The value a write of `key` stores: an array's `length` becomes the
     /// u32 it names, or a RangeError (`ArraySetLength`, which converts the
     /// value twice).
     pub fn array_length_value(&mut self, obj: ObjId, key: Atom, val: JsValue) -> JsResult<JsValue> {
-        if key != Atom::LENGTH || !matches!(self.vm.heap.obj(obj).kind, ObjectKind::Array { .. }) {
+        if key != Atom::LENGTH || !matches!(self.vm.heap.obj(obj).kind, ObjectKind::Array(_)) {
             return Ok(val);
         }
         if val.is_object() {

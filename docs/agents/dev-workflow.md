@@ -88,6 +88,16 @@ JIT. The numbers are one day of all lanes (medians / p90):
 - `devhub lanes` and `devhub lane quiet` list lanes, their merge and land state, and which
   ones went quiet.
 
+### Cleanup after work
+
+Once a lane's work is merged (or abandoned by the user's decision), its owner cleans up what it created the same day on every machine it used (local and build/bench nodes):
+
+- Remove its git worktrees (`git worktree remove`) and delete its merged branches. First verify every commit's content is on the branch it was merged into; keep and report any branch/worktree with unmerged commits instead of deleting it.
+- Delete its build output (Cargo `target` dirs, alternate target dirs), scratch and temp dirs, sweep/bench outputs already summarised in a report, and per-lane directories on remote nodes.
+- Stop its processes and hidden app instances by recorded PID (never by pattern), and release any lock or slot it held.
+- Keep reports and plans under `local/`, and leave alone anything owned by another lane, a running service, or the user (keep user untracked files; when unsure, copy aside and ask).
+- When a machine runs low on disk, clean up finished lanes first, then report what remains and who owns it.
+
 ## 3. Leases and the queue
 
 Everything that runs on a box runs under a lease: `run`, `test`, `job`, `live` and the
@@ -194,6 +204,8 @@ buckets ask for one, and the queue decides where and when.
   checkout.
 - `job rerun <id>` runs the same snapshot and command again; `job cancel <id>` stops one.
 - Never poll: no `sleep` or `until` loops, no repeated `job list`, `tail` or `lanes`.
+- A Monitor on a log must end in a stage that flushes: `grep --line-buffered` does; `cut`, `head` and `sed` hold the matches back, so it stays silent.
+- `devhub <cmd> --help` prints that command's entry; don't read or grep the whole help.
 
 Register a tracked upstream sync recipe with `devhub upstream add <recipe path>`. A manual `upstream run <name> --no-land` fetches the pins, runs the conversion in its own lane, checks guards and platform gates, and parks the green commit for hand-in. `upstream status <name>` shows the saved step and the report for a stop. Fix the lane and use `upstream resume <name>` to continue, or `upstream drop <name>` to preserve its carry and request retirement. The master watches the driver across restarts. Scheduled runs and automatic hand-in default off. Enable them with `upstream on <name> --every <hours>` and `upstream handin <name> auto`.
 
@@ -252,6 +264,11 @@ Register a tracked upstream sync recipe with `devhub upstream add <recipe path>`
     change. About four in five store lookups hit;
   - `devhub cache` and `devhub warm` show what is there;
   - a `JIT error, not your change` answer (exit 3) is not your bug: carry on.
+- **Workspace, profiles, and build flags:**
+  - Build profiles live in the root `Cargo.toml` (dev keeps line tables only; release is incremental without LTO; `cargo-makepad` packaging builds release non-incrementally). `Cargo.lock` is not committed.
+  - The private commercial repository (`apps/commercial`: Stage, Scope, Sandbox) shares this workspace via `cfg(any())` path dependencies in its root `Cargo.toml` (`apps/commercial/sandbox` is excluded as its own workspace); nothing is required when the clone is absent.
+  - Host builds use `.cargo/config.toml` (`-Z threads=8`, `-Z allow-features=`, `RUSTC_BOOTSTRAP = "1"`). Do not duplicate these flags in `~/.cargo/config.toml` or `RUSTFLAGS` (a different flag set recompiles every crate). Cross targets add `-Z allow-features=` except nightly `-Z build-std` builds.
+  - Embedded AI chat apps build only CLI/MCP/cloud backends by default; local model runtimes require `--features localai` (or `features` in `libs/app_registry/runner_apps.json`). It is on by default only in `apps/ai-hub` route and files.
 
 ## 6. Landing
 

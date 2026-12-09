@@ -1,5 +1,5 @@
 //! Synopsys DesignWare Mobile Storage Host (DW-MMC) as the RK3399's SDMMC controller, driving a
-//! 4-bit SD card in polled PIO mode, plus the Rockchip `PARM` partition table of the DHO900's
+//! 4-bit SD card with PIO and qualified IDMAC reads, plus the Rockchip `PARM` partition table of the DHO900's
 //! boot card and a `BlockDevice` over one partition of it.
 //!
 //! Card bring-up follows the SD Physical Layer Simplified Specification: CMD0, CMD8 (v2 card
@@ -10,6 +10,21 @@
 //! Safety: the boot card holds the instrument's own system. `SdBlockDevice` writes only to a
 //! partition named `makepad`; every other partition is read-only whatever the caller asks.
 
+#![forbid(unsafe_code)]
+
+mod high_speed;
+mod idmac;
+mod qualify;
+#[cfg(test)]
+mod test_dma;
+#[cfg(test)]
+pub(crate) mod tests;
+
+pub use high_speed::*;
+pub use idmac::*;
+pub use qualify::*;
+
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use makepad_os_core::hal::HalError;
@@ -60,6 +75,10 @@ pub const CTRL_RESET: u32 = 1 << 0;
 pub const CTRL_FIFO_RESET: u32 = 1 << 1;
 pub const CTRL_DMA_RESET: u32 = 1 << 2;
 pub const CTRL_ALL_RESETS: u32 = CTRL_RESET | CTRL_FIFO_RESET | CTRL_DMA_RESET;
+pub const SD_DS_HZ: u64 = 25_000_000;
+pub const SD_HS_HZ: u64 = 50_000_000;
+pub const CTRL_INT_ENABLE: u32 = 1 << 4;
+pub const CTRL_DMA_ENABLE: u32 = 1 << 5;
 pub const CTRL_USE_IDMAC: u32 = 1 << 25;
 
 pub const CMD_START: u32 = 1 << 31;
@@ -102,6 +121,9 @@ pub fn status_fifo_count(status: u32) -> u32 {
 pub const FIFO_WORDS: u32 = 256;
 /// Most sectors one command moves; longer requests are split (not refused).
 pub const MAX_SECTORS_PER_CMD: usize = 1024;
+pub const MAX_WRITE_SECTORS_PER_CMD: usize = 128;
+const DATA_STALL_US: u64 = 1_000_000;
+const WRITE_BUSY_TIMEOUT_US: u64 = 10_000_000;
 const CMD_TIMEOUT_US: u64 = 100_000;
 const DATA_TIMEOUT_US: u64 = 1_000_000;
 const INIT_TIMEOUT_US: u64 = 1_000_000;
@@ -195,6 +217,33 @@ pub struct CardInfo {
     pub v2: bool,
     pub sectors: u64,
     pub cid: u128,
+    pub ccc: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransferDiag {
+    pub cmd: u8,
+    pub lba: u64,
+    pub len: usize,
+    pub off: usize,
+    pub rintsts: u32,
+    pub status: u32,
+    pub tcbcnt: u32,
+    pub tbbcnt: u32,
+    pub idsts: u32,
+    pub dma: bool,
+    pub card_hz: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SdStats {
+    pub dma_chunks: u64,
+    pub pio_chunks: u64,
+    pub faults: u64,
+    pub dma_retired: u32,
+    pub hs_demoted: u32,
+    pub ri_missing: u64,
+    pub last_fault: Option<TransferDiag>,
 }
 
 pub struct DwMmc<M: MmioSpace> {
@@ -202,12 +251,18 @@ pub struct DwMmc<M: MmioSpace> {
     base: u64,
     ciu_hz: u64,
     pub card: Option<CardInfo>,
+    pub last_error: Option<TransferDiag>,
+    dma: Option<Box<dyn IdmacMemory + Send>>,
+    stats: SdStats,
+    pending_class: FaultClass,
+    controller_poisoned: bool,
 }
 
 impl<M: MmioSpace> DwMmc<M> {
     /// `ciu_hz` is the controller's card-interface clock as the CRU feeds it.
     pub fn new(mmio: M, base: u64, ciu_hz: u64) -> Self {
-        Self { mmio, base, ciu_hz, card: None }
+        Self { mmio, base, ciu_hz, card: None, last_error: None, dma: None,
+            stats: SdStats::default(), pending_class: FaultClass::Bus, controller_poisoned: false }
     }
 
     fn r(&self, off: u64) -> u32 {
@@ -215,6 +270,43 @@ impl<M: MmioSpace> DwMmc<M> {
     }
     fn w(&self, off: u64, v: u32) {
         self.mmio.write32(self.base + off, v)
+    }
+
+    pub fn set_ciu_hz(&mut self, hz: u64) { self.ciu_hz = hz; }
+    pub fn ciu_hz(&self) -> u64 { self.ciu_hz }
+
+    pub fn card_hz(&self) -> u64 {
+        if self.r(CLKENA) & 1 == 0 { return 0; }
+        let div = self.r(CLKDIV) & 0xFF;
+        if div == 0 { self.ciu_hz } else { self.ciu_hz / (2 * u64::from(div)) }
+    }
+
+    pub fn stats(&self) -> SdStats { self.stats }
+
+    pub fn fast_path_active(&self) -> bool {
+        self.dma.is_some() || self.card_hz() > SD_DS_HZ
+    }
+
+    fn demote_clock(&mut self) -> SocResult<bool> {
+        if self.controller_poisoned { return Err(SocError::Io); }
+        if self.card_hz() <= SD_DS_HZ { return Ok(false); }
+        if let Err(e) = self.set_clock(SD_DS_HZ) {
+            // CLKENA/CLKDIV can already have changed without being latched by the CIU.
+            self.controller_poisoned = true;
+            return Err(e);
+        }
+        self.stats.hs_demoted += 1;
+        Ok(true)
+    }
+
+    pub fn demote_to_baseline(&mut self) -> SocResult<bool> {
+        let mut changed = false;
+        if self.dma_attached() {
+            self.retire_dma();
+            changed = true;
+        }
+        if self.demote_clock()? { changed = true; }
+        Ok(changed)
     }
 
     fn wait_cmd_taken(&self) -> SocResult<()> {
@@ -229,6 +321,11 @@ impl<M: MmioSpace> DwMmc<M> {
     fn update_clock(&self) -> SocResult<()> {
         self.w(CMD, CMD_START | CMD_USE_HOLD_REG | CMD_UPDATE_CLOCK_ONLY | CMD_WAIT_PRVDATA);
         self.wait_cmd_taken()
+    }
+
+    pub fn disable_clock(&mut self) -> SocResult<()> {
+        self.w(CLKENA, 0);
+        self.update_clock()
     }
 
     /// Sets the card clock to at most `hz`; returns the rate reached.
@@ -290,13 +387,10 @@ impl<M: MmioSpace> DwMmc<M> {
         self.card = None;
         self.w(PWREN, 1);
         self.mmio.delay_us(1_000);
-        self.w(CTRL, CTRL_ALL_RESETS);
-        poll_until(&self.mmio, CMD_TIMEOUT_US, || self.r(CTRL) & CTRL_ALL_RESETS == 0)?;
-        self.w(RINTSTS, 0xFFFF_FFFF);
+        self.reset_controller()?;
         self.w(INTMASK, 0);
         self.w(TMOUT, 0xFFFF_FFFF);
         self.w(FIFOTH, (2 << 28) | ((FIFO_WORDS / 2 - 1) << 16) | (FIFO_WORDS / 2));
-        self.w(BMOD, 0);
         self.w(CTYPE, 0);
         if self.r(CDETECT) & 1 != 0 {
             return Err(SocError::NoDevice);
@@ -336,16 +430,24 @@ impl<M: MmioSpace> DwMmc<M> {
             self.send(16, SECTOR as u32, Resp::R1, Data::None, false)?;
         }
         self.set_clock(transfer_hz)?;
-        let info = CardInfo { rca, high_capacity, v2, sectors, cid: join(cid) };
+        let info = CardInfo { rca, high_capacity, v2, sectors, cid: join(cid), ccc: ((join(csd) >> 84) & 0xFFF) as u16 };
         self.card = Some(info);
         Ok(info)
     }
 
-    fn prepare_data(&self, bytes: usize) -> SocResult<()> {
-        self.wait_not_busy(DATA_TIMEOUT_US)?;
+    fn pio_mode(&self) -> SocResult<()> {
+        if self.controller_poisoned || self.r(CTRL) & (CTRL_USE_IDMAC | CTRL_DMA_ENABLE | CTRL_ALL_RESETS) != 0
+            || self.r(BMOD) & (BMOD_DE | BMOD_SWR) != 0 || !self.idmac_idle() {
+            return Err(SocError::Io);
+        }
+        Ok(())
+    }
+
+    fn prepare_data(&self, bytes: usize, blksz: u32, busy_timeout: u64) -> SocResult<()> {
+        self.wait_not_busy(busy_timeout)?;
         self.w(CTRL, self.r(CTRL) | CTRL_FIFO_RESET);
         poll_until(&self.mmio, CMD_TIMEOUT_US, || self.r(CTRL) & CTRL_FIFO_RESET == 0)?;
-        self.w(BLKSIZ, SECTOR as u32);
+        self.w(BLKSIZ, blksz);
         self.w(BYTCNT, bytes as u32);
         Ok(())
     }
@@ -376,154 +478,159 @@ impl<M: MmioSpace> DwMmc<M> {
         Ok(())
     }
 
+    /// Reads the full Rockchip parameter text, which spans sectors on stock cards.
+    pub fn read_parm_table(&mut self) -> SocResult<ParmTable> {
+        let mut buf = [0; dho900_card::PARM_READ_BYTES];
+        self.read_sectors(dho900_card::PARM_LBA, &mut buf)?;
+        ParmTable::parse(&buf, dho900_card::PARM_LBA)
+    }
+
+    fn record_fault(&mut self, cmd: u8, lba: u64, len: usize, off: usize, dma: bool) {
+        let diag = TransferDiag { cmd, lba, len, off, rintsts: self.r(RINTSTS),
+            status: self.r(STATUS), tcbcnt: self.r(TCBCNT), tbbcnt: self.r(TBBCNT),
+            idsts: self.r(IDSTS), dma, card_hz: self.card_hz() };
+        self.last_error = Some(diag);
+        self.stats.last_fault = Some(diag);
+        self.stats.faults += 1;
+    }
+
+    fn retry_chunk(&mut self, cmd: u8, lba: u64, len: usize,
+        mut transfer: impl FnMut(&mut Self, &mut usize) -> SocResult<()>) -> SocResult<()> {
+        for attempt in 1..=3 {
+            self.pio_mode()?;
+            let mut off = 0;
+            let dma_used = self.dma.is_some() && matches!(cmd, 17 | 18);
+            match transfer(self, &mut off) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    self.record_fault(cmd, lba, len, off, dma_used);
+                    if dma_used {
+                        if self.idmac_abort().is_err() {
+                            self.retire_dma();
+                            self.reset_controller()?;
+                        } else if self.pending_class == FaultClass::Engine || attempt >= 2 {
+                            self.retire_dma();
+                        }
+                    }
+                    self.pending_class = FaultClass::Bus;
+                    self.recover()?;
+                    self.demote_clock()?;
+                    if attempt == 3 { return Err(e); }
+                }
+            }
+        }
+        unreachable!()
+    }
+
     /// Reads whole sectors from `lba` on.
     pub fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> SocResult<()> {
+        self.last_error = None;
         self.check_range(lba, buf.len())?;
         for (i, chunk) in buf.chunks_mut(MAX_SECTORS_PER_CMD * SECTOR).enumerate() {
             let at = lba + (i * MAX_SECTORS_PER_CMD) as u64;
-            if let Err(e) = self.read_chunk(at, chunk) {
-                self.recover();
-                return Err(e);
-            }
+            let cmd = if chunk.len() > SECTOR { 18 } else { 17 };
+            self.retry_chunk(cmd, at, chunk.len(), |s, off| s.read_chunk_any(cmd, at, chunk, off))?;
         }
         Ok(())
     }
 
-    fn read_chunk(&self, lba: u64, buf: &mut [u8]) -> SocResult<()> {
-        let multi = buf.len() > SECTOR;
-        self.prepare_data(buf.len())?;
-        self.send(if multi { 18 } else { 17 }, self.card_addr(lba)?, Resp::R1, Data::Read, multi)?;
-        let mut off = 0;
-        let start = self.mmio.now_us();
+    fn read_chunk_any(&mut self, cmd: u8, lba: u64, buf: &mut [u8], off: &mut usize) -> SocResult<()> {
+        if self.dma.is_some() {
+            self.read_chunk_dma(cmd, lba, buf, off).map_err(|fail| {
+                self.pending_class = fail.class;
+                fail.err
+            })?;
+            self.stats.dma_chunks += 1;
+        } else {
+            self.read_chunk(cmd, lba, buf, off)?;
+            self.stats.pio_chunks += 1;
+        }
+        Ok(())
+    }
+
+    fn read_chunk(&self, cmd: u8, lba: u64, buf: &mut [u8], off: &mut usize) -> SocResult<()> {
+        self.pio_read(cmd, self.card_addr(lba)?, SECTOR as u32, buf, off)
+    }
+
+    pub(super) fn pio_read(&self, cmd: u8, arg: u32, blksz: u32, buf: &mut [u8], off: &mut usize) -> SocResult<()> {
+        self.prepare_data(buf.len(), blksz, DATA_TIMEOUT_US)?;
+        self.send(cmd, arg, Resp::R1, Data::Read, buf.len() > blksz as usize)?;
+        let mut last_progress = self.mmio.now_us();
         loop {
             let st = self.r(RINTSTS);
-            if let Some(e) = Self::data_error(st) {
-                return Err(e);
-            }
+            if let Some(e) = Self::data_error(st) { return Err(e); }
             if st & (INT_RXDR | INT_DTO) != 0 {
                 let count = status_fifo_count(self.r(STATUS)) as usize;
-                for _ in 0..count {
-                    let word = self.r(DATA).to_le_bytes();
-                    let n = (buf.len() - off).min(4);
-                    buf[off..off + n].copy_from_slice(&word[..n]);
-                    off += n;
+                if count > (buf.len() - *off) / 4 { return Err(SocError::Io); }
+                for word in buf[*off..][..count * 4].chunks_exact_mut(4) {
+                    word.copy_from_slice(&self.r(DATA).to_le_bytes());
                 }
+                *off += count * 4;
                 self.w(RINTSTS, INT_RXDR);
-                if st & INT_DTO != 0 && off >= buf.len() {
+                if st & INT_DTO != 0 && *off == buf.len() {
                     self.w(RINTSTS, INT_DTO | INT_ACD);
                     return Ok(());
                 }
-                if count > 0 {
+                if count != 0 {
+                    last_progress = self.mmio.now_us();
                     continue;
                 }
             }
-            if self.mmio.now_us().wrapping_sub(start) > DATA_TIMEOUT_US {
-                return Err(SocError::Timeout);
-            }
+            if self.mmio.now_us().wrapping_sub(last_progress) > DATA_STALL_US { return Err(SocError::Timeout); }
             self.mmio.delay_us(1);
         }
     }
 
     /// Writes whole sectors from `lba` on and waits until the card has programmed them.
     pub fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> SocResult<()> {
+        self.last_error = None;
         self.check_range(lba, buf.len())?;
-        for (i, chunk) in buf.chunks(MAX_SECTORS_PER_CMD * SECTOR).enumerate() {
-            let at = lba + (i * MAX_SECTORS_PER_CMD) as u64;
-            if let Err(e) = self.write_chunk(at, chunk) {
-                self.recover();
-                return Err(e);
-            }
+        for (i, chunk) in buf.chunks(MAX_WRITE_SECTORS_PER_CMD * SECTOR).enumerate() {
+            let at = lba + (i * MAX_WRITE_SECTORS_PER_CMD) as u64;
+            let cmd = if chunk.len() > SECTOR { 25 } else { 24 };
+            self.retry_chunk(cmd, at, chunk.len(), |s, off| s.write_chunk(cmd, at, chunk, off))?;
         }
         Ok(())
     }
 
-    fn write_chunk(&self, lba: u64, buf: &[u8]) -> SocResult<()> {
-        let multi = buf.len() > SECTOR;
-        self.prepare_data(buf.len())?;
-        self.send(if multi { 25 } else { 24 }, self.card_addr(lba)?, Resp::R1, Data::Write, multi)?;
-        let mut off = 0;
-        let start = self.mmio.now_us();
+    fn write_chunk(&self, cmd: u8, lba: u64, buf: &[u8], off: &mut usize) -> SocResult<()> {
+        self.prepare_data(buf.len(), SECTOR as u32, WRITE_BUSY_TIMEOUT_US)?;
+        self.send(cmd, self.card_addr(lba)?, Resp::R1, Data::Write, buf.len() > SECTOR)?;
+        let mut last_progress = self.mmio.now_us();
         loop {
             let st = self.r(RINTSTS);
-            if let Some(e) = Self::data_error(st) {
-                return Err(e);
-            }
-            if off < buf.len() && st & INT_TXDR != 0 {
+            if let Some(e) = Self::data_error(st) { return Err(e); }
+            if *off < buf.len() && st & INT_TXDR != 0 {
                 let room = FIFO_WORDS.saturating_sub(status_fifo_count(self.r(STATUS))) as usize;
-                for _ in 0..room {
-                    if off >= buf.len() {
-                        break;
-                    }
-                    let mut word = [0u8; 4];
-                    let n = (buf.len() - off).min(4);
-                    word[..n].copy_from_slice(&buf[off..off + n]);
-                    self.w(DATA, u32::from_le_bytes(word));
-                    off += n;
+                let wrote = room.min((buf.len() - *off) / 4);
+                for word in buf[*off..][..wrote * 4].chunks_exact(4) {
+                    self.w(DATA, u32::from_le_bytes(word.try_into().unwrap()));
                 }
+                *off += wrote * 4;
                 self.w(RINTSTS, INT_TXDR);
-                continue;
+                if wrote != 0 {
+                    last_progress = self.mmio.now_us();
+                    continue;
+                }
             }
-            if off >= buf.len() && st & INT_DTO != 0 {
+            if *off == buf.len() && st & INT_DTO != 0 {
                 self.w(RINTSTS, INT_DTO | INT_ACD);
-                return self.wait_not_busy(DATA_TIMEOUT_US);
+                return self.wait_not_busy(WRITE_BUSY_TIMEOUT_US);
             }
-            if self.mmio.now_us().wrapping_sub(start) > DATA_TIMEOUT_US {
-                return Err(SocError::Timeout);
-            }
+            if self.mmio.now_us().wrapping_sub(last_progress) > WRITE_BUSY_TIMEOUT_US { return Err(SocError::Timeout); }
             self.mmio.delay_us(1);
         }
     }
 
     /// After a failed transfer: stop the card's data phase and empty the FIFO.
-    fn recover(&self) {
+    fn recover(&self) -> SocResult<()> {
+        self.pio_mode()?;
         let _ = self.send(12, 0, Resp::R1b, Data::None, false);
         self.w(CTRL, self.r(CTRL) | CTRL_FIFO_RESET);
-        let _ = poll_until(&self.mmio, CMD_TIMEOUT_US, || self.r(CTRL) & CTRL_FIFO_RESET == 0);
+        poll_until(&self.mmio, CMD_TIMEOUT_US, || self.r(CTRL) & CTRL_FIFO_RESET == 0)?;
         self.w(RINTSTS, 0xFFFF_FFFF);
+        Ok(())
     }
-}
-
-// --- IDMAC descriptors ---------------------------------------------------------------------
-
-/// One 32-bit internal-DMA descriptor (chained mode), as the controller reads it from memory.
-#[repr(C, align(16))]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct IdmacDesc {
-    pub des0: u32,
-    pub des1: u32,
-    pub des2: u32,
-    pub des3: u32,
-}
-
-pub const IDMAC_OWN: u32 = 1 << 31;
-pub const IDMAC_CH: u32 = 1 << 4;
-pub const IDMAC_FS: u32 = 1 << 3;
-pub const IDMAC_LD: u32 = 1 << 2;
-pub const IDMAC_DIC: u32 = 1 << 1;
-/// Bytes one descriptor moves (a page: buffers stay page-granular for non-coherent DMA).
-pub const IDMAC_MAX_BYTES: usize = 4096;
-
-/// Fills `out` with the chain that moves `len` bytes at bus address `buf_bus`; the descriptors
-/// themselves live at bus address `desc_bus`. Returns how many it used.
-pub fn idmac_chain(buf_bus: u32, len: usize, desc_bus: u32, out: &mut [IdmacDesc]) -> SocResult<usize> {
-    let n = len.div_ceil(IDMAC_MAX_BYTES);
-    if len == 0 || n > out.len() || u64::from(buf_bus) + len as u64 > 1 << 32 {
-        return Err(SocError::InvalidArg);
-    }
-    for (i, d) in out[..n].iter_mut().enumerate() {
-        let bytes = (len - i * IDMAC_MAX_BYTES).min(IDMAC_MAX_BYTES);
-        let mut flags = IDMAC_OWN | IDMAC_CH | IDMAC_DIC;
-        if i == 0 {
-            flags |= IDMAC_FS;
-        }
-        if i == n - 1 {
-            flags |= IDMAC_LD;
-            flags &= !IDMAC_DIC;
-        }
-        let next = desc_bus + ((i + 1) % n * core::mem::size_of::<IdmacDesc>()) as u32;
-        *d = IdmacDesc { des0: flags, des1: bytes as u32, des2: buf_bus + (i * IDMAC_MAX_BYTES) as u32, des3: if i == n - 1 { 0 } else { next } };
-    }
-    Ok(n)
 }
 
 // --- Rockchip PARM partition table ----------------------------------------------------------
@@ -532,12 +639,17 @@ pub fn idmac_chain(buf_bus: u32, len: usize, desc_bus: u32, out: &mut [IdmacDesc
 /// sectors from the start of the card).
 pub mod dho900_card {
     pub const PARM_LBA: u64 = 8192;
+    pub const PARM_READ_SECTORS: usize = 16;
+    pub const PARM_READ_BYTES: usize = PARM_READ_SECTORS * 512;
     pub const MISC_LBA: u64 = 32768;
     pub const MISC_SECTORS: u64 = 0x2000;
     pub const BOOT_LBA: u64 = 122_880;
     pub const BOOT_SECTORS: u64 = 0x1_0000;
     pub const RECOVERY_LBA: u64 = 188_416;
     pub const RECOVERY_SECTORS: u64 = 0x2_0000;
+    pub const BACKUP_LBA: u64 = 319_488;
+    pub const BACKUP_SECTORS: u64 = 0x3_8000;
+    pub const USERDATA_LBA: u64 = 6_299_648;
     /// OOS data, named by the kernel command line rather than `PARM`.
     pub const OOSDATA_LBA: u64 = 516_096;
     pub const RIGOL_LBA: u64 = 5_047_360;
@@ -576,7 +688,7 @@ impl ParmTable {
             return Err(SocError::Corrupt);
         }
         let len = u32::from_le_bytes([block[4], block[5], block[6], block[7]]) as usize;
-        let text = block.get(8..8 + len).ok_or(SocError::Corrupt)?;
+        let text = block[8..].get(..len).ok_or(SocError::Corrupt)?;
         let text = core::str::from_utf8(text).map_err(|_| SocError::Corrupt)?;
         let at = text.find("mtdparts=").ok_or(SocError::Corrupt)?;
         let list = &text[at + "mtdparts=".len()..];
@@ -590,7 +702,7 @@ impl ParmTable {
             let (size, off) = geom.split_once('@').ok_or(SocError::Corrupt)?;
             let sectors = if size.trim() == "-" { None } else { Some(parse_num(size).ok_or(SocError::Corrupt)?) };
             let lba = base_lba.checked_add(parse_num(off).ok_or(SocError::Corrupt)?).ok_or(SocError::Corrupt)?;
-            if name.is_empty() {
+            if name.is_empty() || sectors.is_some_and(|s| lba.checked_add(s).is_none()) {
                 return Err(SocError::Corrupt);
             }
             parts.push(ParmPartition { name: String::from(name), lba, sectors });
@@ -657,6 +769,11 @@ impl<M: MmioSpace> SdBlockDevice<M> {
     pub fn is_writable(&self) -> bool {
         self.writable
     }
+
+    /// Inclusive-start, exclusive-end 512-byte sector LBA range of this partition on the SD card.
+    pub fn lba_range(&self) -> (u64, u64) {
+        (self.first_lba, self.first_lba + self.sectors)
+    }
 }
 
 const SECTORS_PER_BLOCK: u64 = (STORE_BLOCK_SIZE / SECTOR) as u64;
@@ -691,316 +808,5 @@ impl<M: MmioSpace> BlockDevice for SdBlockDevice<M> {
     fn flush(&mut self) -> Result<(), HalError> {
         // A write returns once the card has left its busy state: nothing is cached here.
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::mmio::{MockDevice, MockMmio, MockRegs};
-    use makepad_os_core::store::{workspace_len, Store};
-    use std::collections::{BTreeMap, VecDeque};
-
-    const B: u64 = SDMMC_BASE;
-
-    /// An SDHC card (sparse contents) behind a DW-MMC FIFO of `FIFO_WORDS` words.
-    struct Card {
-        sectors: BTreeMap<u64, [u8; 512]>,
-        total_sectors: u64,
-        high_capacity: bool,
-        v2: bool,
-        acmd41_polls_left: u32,
-        app: bool,
-        rca: u16,
-        four_bit: bool,
-        log: Vec<u8>,
-        fifo: VecDeque<u32>,
-        pending_read: VecDeque<u32>,
-        write: Option<(u64, usize, Vec<u8>)>,
-        fail_next_read_crc: bool,
-    }
-
-    impl Card {
-        fn new(total_sectors: u64) -> Self {
-            Self {
-                sectors: BTreeMap::new(),
-                total_sectors,
-                high_capacity: true,
-                v2: true,
-                acmd41_polls_left: 3,
-                app: false,
-                rca: 0xB368,
-                four_bit: false,
-                log: Vec::new(),
-                fifo: VecDeque::new(),
-                pending_read: VecDeque::new(),
-                write: None,
-                fail_next_read_crc: false,
-            }
-        }
-        fn sector(&self, lba: u64) -> [u8; 512] {
-            self.sectors.get(&lba).copied().unwrap_or([0; 512])
-        }
-        fn refill(&mut self) {
-            while self.fifo.len() < FIFO_WORDS as usize {
-                match self.pending_read.pop_front() {
-                    Some(w) => self.fifo.push_back(w),
-                    None => break,
-                }
-            }
-        }
-        fn command(&mut self, regs: &mut MockRegs, cmd: u32) {
-            let index = (cmd & 0x3F) as u8;
-            let arg = regs.get(B + CMDARG);
-            let app = core::mem::take(&mut self.app);
-            self.log.push(index);
-            let mut resp = [0u32; 4];
-            let mut st = INT_CMD_DONE;
-            let lba = |a: u32| if self.high_capacity { u64::from(a) } else { u64::from(a) / 512 };
-            match (app, index) {
-                (_, 0) => {}
-                (false, 8) if self.v2 => resp[0] = arg & 0xFFF,
-                (false, 8) => st = INT_RTO,
-                (_, 55) => {
-                    self.app = true;
-                    resp[0] = 1 << 5;
-                }
-                (true, 41) => {
-                    if self.acmd41_polls_left > 0 {
-                        self.acmd41_polls_left -= 1;
-                        resp[0] = 0x00FF_8000;
-                    } else {
-                        resp[0] = 0x00FF_8000 | (1 << 31) | if self.high_capacity && arg & (1 << 30) != 0 { 1 << 30 } else { 0 };
-                    }
-                }
-                (_, 2) => resp = [0x1122_3344, 0x5566_7788, 0x99AA_BBCC, 0x0353_4453],
-                (_, 3) => resp[0] = u32::from(self.rca) << 16,
-                (_, 9) => {
-                    assert_eq!(arg >> 16, u32::from(self.rca), "CMD9 to the card's RCA");
-                    let c_size = (self.total_sectors / 1024 - 1) as u128;
-                    let csd: u128 = (1u128 << 126) | (c_size << 48) | 1;
-                    resp = [csd as u32, (csd >> 32) as u32, (csd >> 64) as u32, (csd >> 96) as u32];
-                }
-                (_, 7) | (_, 16) | (_, 12) => {}
-                (true, 6) => self.four_bit = arg & 3 == 2,
-                (_, 17) | (_, 18) => {
-                    let count = regs.get(B + BYTCNT) as u64 / 512;
-                    for s in 0..count {
-                        let data = self.sector(lba(arg) + s);
-                        for w in data.chunks(4) {
-                            self.pending_read.push_back(u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
-                        }
-                    }
-                    if core::mem::take(&mut self.fail_next_read_crc) {
-                        self.pending_read.clear();
-                        st |= INT_DCRC;
-                    }
-                    self.refill();
-                }
-                (_, 24) | (_, 25) => self.write = Some((lba(arg), regs.get(B + BYTCNT) as usize, Vec::new())),
-                _ => st = INT_RTO,
-            }
-            for (i, r) in resp.iter().enumerate() {
-                regs.set(B + RESP0 + i as u64 * 4, *r);
-            }
-            regs.set(B + RINTSTS, regs.get(B + RINTSTS) | st);
-        }
-    }
-
-    impl MockDevice for Card {
-        fn read(&mut self, regs: &mut MockRegs, addr: u64) -> Option<u32> {
-            match addr - B {
-                STATUS => Some((self.fifo.len() as u32) << 17 | if self.fifo.is_empty() { STATUS_FIFO_EMPTY } else { 0 }),
-                CDETECT => Some(0),
-                DATA => {
-                    let w = self.fifo.pop_front().unwrap_or(0xDEAD_DEAD);
-                    self.refill();
-                    if self.fifo.is_empty() && self.pending_read.is_empty() {
-                        regs.set(B + RINTSTS, regs.get(B + RINTSTS) | INT_DTO);
-                    }
-                    Some(w)
-                }
-                RINTSTS => {
-                    let mut v = regs.get(B + RINTSTS);
-                    if !self.fifo.is_empty() {
-                        v |= INT_RXDR;
-                    }
-                    if self.write.as_ref().is_some_and(|w| w.2.len() < w.1) {
-                        v |= INT_TXDR;
-                    }
-                    Some(v)
-                }
-                _ => None,
-            }
-        }
-        fn write(&mut self, regs: &mut MockRegs, addr: u64, v: u32) -> bool {
-            match addr - B {
-                CMD if v & CMD_START != 0 => {
-                    regs.set(addr, v & !CMD_START);
-                    if v & CMD_UPDATE_CLOCK_ONLY == 0 {
-                        self.command(regs, v);
-                    }
-                    true
-                }
-                CTRL => {
-                    if v & CTRL_FIFO_RESET != 0 {
-                        self.fifo.clear();
-                        self.pending_read.clear();
-                    }
-                    regs.set(addr, v & !CTRL_ALL_RESETS);
-                    true
-                }
-                RINTSTS => {
-                    regs.set(addr, regs.get(addr) & !v);
-                    true
-                }
-                DATA => {
-                    let (lba, total, buf) = self.write.as_mut().expect("DATA written outside a write command");
-                    buf.extend_from_slice(&v.to_le_bytes());
-                    if buf.len() >= *total {
-                        let (lba, buf) = (*lba, core::mem::take(buf));
-                        for (i, s) in buf.chunks(512).enumerate() {
-                            self.sectors.insert(lba + i as u64, s.try_into().unwrap());
-                        }
-                        self.write = None;
-                        regs.set(B + RINTSTS, regs.get(B + RINTSTS) | INT_DTO);
-                    }
-                    true
-                }
-                _ => false,
-            }
-        }
-    }
-
-    fn parm_block(text: &str) -> [u8; 512] {
-        let mut b = [0u8; 512];
-        b[..4].copy_from_slice(b"PARM");
-        b[4..8].copy_from_slice(&(text.len() as u32).to_le_bytes());
-        b[8..8 + text.len()].copy_from_slice(text.as_bytes());
-        b
-    }
-
-    const PARM_TEXT: &str = "FIRMWARE_VER:6.0.1\nMACHINE_MODEL:DHO900\nCMDLINE: console=ttyFIQ0 mtdparts=rk29xxnand:0x00002000@0x00002000(uboot),0x00002000@0x00004000(trust),0x00002000@0x00006000(misc),0x00008000@0x00014000(resource),0x00008000@0x0000c000(kernel),0x00010000@0x0001c000(boot),0x00020000@0x0002c000(recovery),0x00040000@0x0006c000(makepad),0x00100000@0x004ce440(rigol),-@0x005ce440(userdata:grow)\n";
-
-    #[test]
-    fn dwmmc_helpers_cmd_flags_clock_csd_and_idmac() {
-        assert_eq!(clk_div(50_000_000, 400_000), Ok(63), "50 MHz / 126 = 397 kHz");
-        assert_eq!(clk_div(50_000_000, 25_000_000), Ok(1));
-        assert_eq!(clk_div(50_000_000, 50_000_000), Ok(0), "bypass");
-        assert!(clk_div(400_000_000, 100_000).is_err(), "divider is 8 bits");
-
-        let read_multi = cmd_flags(18, Resp::R1, Some(true), true);
-        assert_eq!(read_multi & 0x3F, 18);
-        assert!(read_multi & CMD_DATA_EXPECTED != 0 && read_multi & CMD_WRITE == 0 && read_multi & CMD_SEND_AUTO_STOP != 0, "multi read with auto-stop");
-        let write = cmd_flags(24, Resp::R1, Some(false), false);
-        assert!(write & CMD_WRITE != 0 && write & CMD_SEND_AUTO_STOP == 0, "single write");
-        assert_eq!(cmd_flags(41, Resp::R3, None, false) & CMD_CHECK_CRC, 0, "R3 has no CRC");
-        assert!(cmd_flags(9, Resp::R2, None, false) & CMD_LONG_RESP != 0, "R2 is long");
-        assert!(cmd_flags(0, Resp::None, None, false) & CMD_SEND_INIT != 0, "CMD0 sends the init clocks");
-        assert!(cmd_flags(12, Resp::R1b, None, false) & CMD_STOP_ABORT != 0, "CMD12 aborts");
-
-        let c_size: u128 = 15_159; // a 7.4 GiB SDHC card
-        assert_eq!(csd_sectors((1 << 126) | (c_size << 48)), Ok((15_159 + 1) * 1024), "CSD v2");
-        // CSD v1: 2 GiB = (4095 + 1) * 2^(7 + 2) * 2^10.
-        let v1: u128 = (4095u128 << 62) | (7u128 << 47) | (10u128 << 80);
-        assert_eq!(csd_sectors(v1), Ok(2 * 1024 * 1024 * 1024 / 512), "CSD v1");
-        assert_eq!(csd_sectors(3 << 126), Err(SocError::Corrupt), "reserved CSD structure");
-
-        let mut descs = [IdmacDesc::default(); 4];
-        assert_eq!(idmac_chain(0x1000_0000, 10_000, 0x2000_0000, &mut descs), Ok(3));
-        assert_eq!(descs[0].des0 & (IDMAC_OWN | IDMAC_FS | IDMAC_CH), IDMAC_OWN | IDMAC_FS | IDMAC_CH, "first: owned, first segment");
-        assert_eq!(descs[2].des0 & (IDMAC_LD | IDMAC_DIC), IDMAC_LD, "last: last descriptor, interrupts on");
-        assert_eq!([descs[0].des1, descs[1].des1, descs[2].des1], [4096, 4096, 10_000 - 8192], "sizes");
-        assert_eq!([descs[0].des2, descs[1].des2, descs[2].des2], [0x1000_0000, 0x1000_1000, 0x1000_2000], "buffers");
-        assert_eq!([descs[0].des3, descs[1].des3], [0x2000_0010, 0x2000_0020], "chained to the next descriptor");
-        assert_eq!(idmac_chain(0x1000_0000, 20_000, 0x2000_0000, &mut descs), Err(SocError::InvalidArg), "too few descriptors");
-        assert_eq!(idmac_chain(0xFFFF_F000, 8192, 0, &mut descs), Err(SocError::InvalidArg), "buffer crosses 4 GiB");
-    }
-
-    #[test]
-    fn parm_table_parses_and_verifies_dho900_layout() {
-        let t = ParmTable::parse(&parm_block(PARM_TEXT), dho900_card::PARM_LBA).unwrap();
-        assert_eq!(t.parts.len(), 10, "every partition");
-        assert_eq!(t.find("boot"), Some(&ParmPartition { name: "boot".into(), lba: 122_880, sectors: Some(0x1_0000) }));
-        assert_eq!(t.find("recovery").unwrap().lba, 188_416);
-        assert_eq!(t.find("misc").unwrap().lba, 32_768);
-        assert_eq!(t.find("rigol").unwrap().lba, 5_047_360);
-        assert_eq!(t.find("userdata"), Some(&ParmPartition { name: "userdata".into(), lba: 0x5ce440 + 8192, sectors: None }), ":grow stripped");
-        assert_eq!(t.verify_dho900(), Ok(()), "stock layout");
-
-        let moved = PARM_TEXT.replace("0x00020000@0x0002c000(recovery)", "0x00020000@0x0002e000(recovery)");
-        let t2 = ParmTable::parse(&parm_block(&moved), dho900_card::PARM_LBA);
-        assert!(t2.is_err() || t2.unwrap().verify_dho900().is_err(), "a moved recovery is not the stock card");
-        let shrunk = PARM_TEXT.replace("0x00010000@0x0001c000(boot)", "0x00008000@0x0001c000(boot)");
-        assert_eq!(ParmTable::parse(&parm_block(&shrunk), 8192).unwrap().verify_dho900(), Err(SocError::Corrupt), "a resized boot");
-        let overlap = PARM_TEXT.replace("0x00040000@0x0006c000(makepad)", "0x00040000@0x0002c000(makepad)");
-        assert_eq!(ParmTable::parse(&parm_block(&overlap), 8192), Err(SocError::Corrupt), "overlapping partitions");
-        let mut bad = parm_block(PARM_TEXT);
-        bad[0] = b'X';
-        assert_eq!(ParmTable::parse(&bad, 8192), Err(SocError::Corrupt), "bad magic");
-        assert_eq!(ParmTable::parse(&parm_block("CMDLINE: console=ttyS2"), 8192), Err(SocError::Corrupt), "no mtdparts");
-    }
-
-    #[test]
-    fn dwmmc_brings_up_sdhc_reads_writes_and_hosts_a_store() {
-        let total = 16 * 1024 * 1024 * 2; // a 16 GiB card, stored sparsely
-        let mut card = Card::new(total);
-        card.sectors.insert(dho900_card::PARM_LBA, parm_block(PARM_TEXT));
-        let m = MockMmio::with_device(card);
-        let mut host = DwMmc::new(&m, SDMMC_BASE, 50_000_000);
-        let info = host.init_card(25_000_000).unwrap();
-        assert_eq!(info, CardInfo { rca: 0xB368, high_capacity: true, v2: true, sectors: total, cid: info.cid }, "card info");
-        assert_eq!(&m.dev.borrow().log[..6], &[0, 8, 55, 41, 55, 41], "CMD0, CMD8, then ACMD41 polled");
-        assert!(m.dev.borrow().log.ends_with(&[2, 3, 9, 7, 55, 6]), "CID, RCA, CSD, select, 4-bit bus");
-        assert!(m.dev.borrow().four_bit, "card switched to 4 bits");
-        assert_eq!(m.get(B + CTYPE), 1, "host switched to 4 bits");
-        assert_eq!(m.get(B + CLKDIV), 1, "25 MHz transfer clock");
-        assert_eq!(m.get(B + CLKENA), 1);
-
-        // Single and multi-sector reads, across the FIFO size.
-        let mut one = [0u8; 512];
-        host.read_sectors(dho900_card::PARM_LBA, &mut one).unwrap();
-        assert_eq!(&one[..4], b"PARM", "CMD17 read the PARM block");
-        let table = ParmTable::parse(&one, dho900_card::PARM_LBA).unwrap();
-        table.verify_dho900().unwrap();
-
-        let pattern: Vec<u8> = (0..8 * 512).map(|i| (i * 31 % 251) as u8).collect();
-        host.write_sectors(1_000, &pattern).unwrap();
-        let mut back = std::vec![0u8; 8 * 512];
-        host.read_sectors(1_000, &mut back).unwrap();
-        assert_eq!(back, pattern, "CMD25 then CMD18 round trip");
-        assert!(m.dev.borrow().log.contains(&25) && m.dev.borrow().log.contains(&18), "multi-block commands used");
-        assert_eq!(host.read_sectors(total - 1, &mut back), Err(SocError::InvalidArg), "read past the end refused");
-        assert_eq!(host.read_sectors(0, &mut [0u8; 100]), Err(SocError::InvalidArg), "partial sector refused");
-
-        m.dev.borrow_mut().fail_next_read_crc = true;
-        assert_eq!(host.read_sectors(1_000, &mut one), Err(SocError::Crc), "data CRC error reported");
-        host.read_sectors(1_000, &mut one).unwrap();
-        assert_eq!(&one[..], &pattern[..512], "the host recovers after an error");
-
-        // The boot partition is read-only, whatever is asked.
-        let boot = SdBlockDevice::open(DwMmc { mmio: &m, base: SDMMC_BASE, ciu_hz: 50_000_000, card: host.card }, &table, "boot", true).unwrap();
-        assert!(!boot.is_writable(), "boot never writable");
-        let mut boot = boot;
-        assert_eq!(boot.write_blocks(0, &[0u8; 4096]), Err(HalError::Unsupported), "write to boot refused");
-        assert_eq!(boot.block_count(), 0x1_0000 / 8);
-
-        // The makepad partition hosts a store: format, put, commit, remount, get.
-        let dev = SdBlockDevice::open(host, &table, "makepad", true).unwrap();
-        assert!(dev.is_writable());
-        let blocks = dev.block_count();
-        assert_eq!(blocks, 0x4_0000 / 8, "128 MiB partition in 4 KiB blocks");
-        let mut ws = std::vec![0u8; workspace_len(blocks)];
-        let mut store = Store::format(dev, &mut ws).unwrap();
-        store.put_kv(b"drivers/rk3399_soc", b"loaded").unwrap();
-        let dev = store.into_device();
-        let mut ws2 = std::vec![0u8; workspace_len(blocks)];
-        let mut store = Store::mount(dev, &mut ws2).unwrap();
-        let mut out = [0u8; 16];
-        let n = store.get_kv(b"drivers/rk3399_soc", &mut out).unwrap();
-        assert_eq!(&out[..n], b"loaded", "the store round-trips through the SD host");
-        let first = 0x6c000 + 8192;
-        assert!(m.dev.borrow().sectors.keys().any(|&s| s >= first), "store data landed in the makepad partition");
-        assert!(m.dev.borrow().sectors.keys().all(|&s| s == dho900_card::PARM_LBA || s == 1_000 || (1_000..1_008).contains(&s) || s >= first), "nothing else on the card was written");
     }
 }

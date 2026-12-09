@@ -1,14 +1,14 @@
 //! CSS transforms: the computed function list, the individual `translate`, `rotate` and
 //! `scale` properties, their parsers and the affine helpers.
 //!
-//! Everything is flattened to a 2D affine map. A list of 2D functions is composed in `f32`
-//! as it always was. A list with a 3D function is accumulated as a 4×4 matrix in `f64` and its
-//! x and y rows are kept: no accepted function has a perspective row, so that is exact.
+//! A list of 2D functions is composed in `f32`. Lists containing 3D functions
+//! accumulate a homogeneous 4×4 matrix in `f64`.
+#![forbid(unsafe_code)]
 
 use crate::shorthand::{ident_in, kw, parse_lp, single, trim, Builder};
 use crate::style::{BoxStyle, PropId};
 use crate::tokenizer::Token;
-use crate::values::{comp_function, comp_ident, parse_angle, parse_length, parse_number, split_commas, split_components, LengthCtx, LengthPercentage};
+use crate::values::{comp_function, comp_ident, parse_angle_ctx, parse_length, parse_number, split_commas, split_components, LengthCtx, LengthPercentage};
 use makepad_web_types::{Point, Rect};
 use std::borrow::Cow;
 
@@ -23,7 +23,7 @@ pub enum TransformOp {
     RotateAxis { axis: [f32; 3], angle: f32 },
     Scale3(f32, f32, f32),
     TranslateZ(f32),
-    /// `matrix3d()` in its column-major order, without perspective terms.
+    /// `matrix3d()` in column-major order.
     Matrix3d([f32; 16]),
 }
 
@@ -141,7 +141,13 @@ pub fn resolve_transform_matrix(
     }
     if ops.iter().any(TransformOp::is_3d) {
         let m = accumulate(ops, origin, border_box);
-        let flat = [m[0][0], m[1][0], m[0][1], m[1][1], m[0][3], m[1][3]].map(|v| v as f32);
+        // On the element's z=0 plane a constant homogeneous divisor still gives
+        // an affine transform (e.g. perspective followed by translateZ).
+        let w = m[3][3];
+        if m[3][0] != 0.0 || m[3][1] != 0.0 || w <= 0.0 || !w.is_finite() {
+            return None;
+        }
+        let flat = [m[0][0], m[1][0], m[0][1], m[1][1], m[0][3], m[1][3]].map(|v| (v / w) as f32);
         return flat.iter().all(|v| v.is_finite()).then_some(flat);
     }
     let width = border_box.width;
@@ -243,10 +249,12 @@ fn transform_op(v: &[Token], ctx: &LengthCtx, out: &mut Vec<TransformOp>) -> Opt
     let (name, args) = comp_function(v)?;
     let args = split_commas(args);
     let part = |i| args.get(i).copied().map(trim).and_then(single);
-    let number = |i| parse_number(part(i)?, ctx).filter(|n| n.is_finite());
+    let safe = |n: f32| if n.is_nan() { 0.0 } else { n };
+    let number = |i| parse_number(part(i)?, ctx).map(safe);
+    let scale_arg = |i| crate::calc::parse_number_or_percentage(part(i)?, ctx).map(safe);
     let length = |i| parse_lp(part(i)?, ctx);
-    let depth = |i| parse_length(part(i)?, ctx).filter(|n| n.is_finite());
-    let radians = |i| parse_angle(part(i)?).map(f32::to_radians).filter(|n| n.is_finite());
+    let depth = |i| parse_length(part(i)?, ctx).map(safe);
+    let radians = |i| parse_angle_ctx(part(i)?, ctx).map(|d| safe(d).to_radians());
     let about = |axis, i| Some(TransformOp::RotateAxis { axis, angle: radians(i)? });
     let zero = LengthPercentage::ZERO;
     let op = match (name.to_ascii_lowercase().as_str(), args.len()) {
@@ -259,12 +267,12 @@ fn transform_op(v: &[Token], ctx: &LengthCtx, out: &mut Vec<TransformOp>) -> Opt
             TransformOp::TranslateZ(z)
         }
         ("translatez", 1) => TransformOp::TranslateZ(depth(0)?),
-        ("scale", 1) => TransformOp::Scale(number(0)?, number(0)?),
-        ("scale", 2) => TransformOp::Scale(number(0)?, number(1)?),
-        ("scalex", 1) => TransformOp::Scale(number(0)?, 1.0),
-        ("scaley", 1) => TransformOp::Scale(1.0, number(0)?),
-        ("scale3d", 3) => TransformOp::Scale3(number(0)?, number(1)?, number(2)?),
-        ("scalez", 1) => TransformOp::Scale3(1.0, 1.0, number(0)?),
+        ("scale", 1) => { let s = scale_arg(0)?; TransformOp::Scale(s, s) }
+        ("scale", 2) => TransformOp::Scale(scale_arg(0)?, scale_arg(1)?),
+        ("scalex", 1) => TransformOp::Scale(scale_arg(0)?, 1.0),
+        ("scaley", 1) => TransformOp::Scale(1.0, scale_arg(0)?),
+        ("scale3d", 3) => TransformOp::Scale3(scale_arg(0)?, scale_arg(1)?, scale_arg(2)?),
+        ("scalez", 1) => TransformOp::Scale3(1.0, 1.0, scale_arg(0)?),
         ("rotate" | "rotatez", 1) => TransformOp::Rotate(radians(0)?),
         ("rotatex", 1) => about([1.0, 0.0, 0.0], 0)?,
         ("rotatey", 1) => about([0.0, 1.0, 0.0], 0)?,
@@ -273,12 +281,18 @@ fn transform_op(v: &[Token], ctx: &LengthCtx, out: &mut Vec<TransformOp>) -> Opt
         ("skewy", 1) => TransformOp::Skew(0.0, radians(0)?),
         ("skew", 2) => TransformOp::Skew(radians(0)?, radians(1)?),
         ("matrix", 6) => TransformOp::Matrix([number(0)?, number(1)?, number(2)?, number(3)?, number(4)?, number(5)?]),
+        ("perspective", 1) => {
+            let mut matrix = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
+            if !ident_in(part(0)?, &["none"]) {
+                let distance = depth(0)?;
+                if distance < 0.0 && !matches!(part(0)?.first(), Some(Token::Function(_))) { return None; }
+                matrix[11] = -1.0 / distance.max(1.0);
+            }
+            TransformOp::Matrix3d(matrix)
+        }
         ("matrix3d", 16) => {
             let mut m = [0.0; 16];
             for (i, v) in m.iter_mut().enumerate() { *v = number(i)?; }
-            // A perspective row would need projective quads, which this engine does not draw:
-            // `perspective()` and such a matrix stay unsupported, so `CSS.supports` is honest.
-            if m[3] != 0.0 || m[7] != 0.0 || m[11] != 0.0 || m[15] != 1.0 { return None; }
             TransformOp::Matrix3d(m)
         }
         _ => return None,
@@ -317,9 +331,9 @@ fn rotate(v: &[Token], ctx: &LengthCtx) -> Option<Option<([f32; 3], f32)>> {
     if ident_in(v, &["none"]) { return Some(None); }
     let mut parts = split_components(v);
     // The angle comes first or last. A bare zero is a number, not an angle.
-    let is_angle = |c: &[Token]| !matches!(c, [Token::Number { .. }]) && parse_angle(c).is_some();
+    let is_angle = |c: &[Token]| !matches!(c, [Token::Number { .. }]) && parse_angle_ctx(c, ctx).is_some();
     let at = if parts.first().is_some_and(|c| is_angle(c)) { 0 } else { parts.len().checked_sub(1)? };
-    let angle = Some(parts.remove(at)).filter(|c| is_angle(c)).and_then(parse_angle)?.to_radians();
+    let angle = Some(parts.remove(at)).filter(|c| is_angle(c)).and_then(|c| parse_angle_ctx(c, ctx))?.to_radians();
     let axis = match parts.as_slice() {
         [] => [0.0, 0.0, 1.0],
         [word] => kw(word, &[("x", [1.0, 0.0, 0.0]), ("y", [0.0, 1.0, 0.0]), ("z", [0.0, 0.0, 1.0])])?,
@@ -333,10 +347,7 @@ fn rotate(v: &[Token], ctx: &LengthCtx) -> Option<Option<([f32; 3], f32)>> {
 fn scale(v: &[Token], ctx: &LengthCtx) -> Option<Option<[f32; 3]>> {
     if ident_in(v, &["none"]) { return Some(None); }
     let parts = split_components(v);
-    let factor = |c: &&[Token]| match c {
-        [Token::Percentage(p)] => Some(p / 100.0),
-        c => parse_number(c, ctx),
-    }.filter(|n| n.is_finite());
+    let factor = |c: &&[Token]| crate::calc::parse_number_or_percentage(c, ctx).map(|n| if n.is_nan() { 0.0 } else { n.clamp(-f32::MAX, f32::MAX) });
     let f: Vec<f32> = parts.iter().map(factor).collect::<Option<_>>()?;
     Some(Some(match f.as_slice() {
         [x] => [*x, *x, 1.0],
@@ -367,8 +378,22 @@ impl Builder<'_> {
             }};
         }
         match id {
-            P::Transform => assign!(transform, transforms(v, ctx)),
-            P::TransformOrigin => assign!(transform_origin, transform_origin(v, ctx)),
+            P::Transform => {
+                assign!(transform, transforms(v, ctx));
+                let css = if v.iter().any(|t| matches!(t, Token::Function(n) if n.eq_ignore_ascii_case("perspective"))) {
+                    crate::cssom_specified::serialize_specified_property("transform", v)
+                } else { None };
+                if css.is_some() || self.bx.ext.is_some() {
+                    self.bx.ext.get_or_insert_with(Default::default).set_extra(id, css);
+                }
+            }
+            P::TransformOrigin => {
+                let Some((origin, z)) = transform_origin_with_z(v, ctx) else { return false };
+                self.bx.transform_origin = origin;
+                if z != 0.0 || self.bx.ext.as_ref().is_some_and(|e| e.transform_origin_z != 0.0) {
+                    self.bx.ext.get_or_insert_with(Default::default).transform_origin_z = z;
+                }
+            }
             P::Translate => assign!(translate, translate(v, ctx)),
             P::Rotate => assign!(rotate, rotate(v, ctx)),
             P::Scale => assign!(scale, scale(v, ctx)),
@@ -383,7 +408,13 @@ impl Builder<'_> {
         use PropId as P;
         match id {
             P::Transform => self.bx.transform = sb.transform.clone(),
-            P::TransformOrigin => self.bx.transform_origin = sb.transform_origin.clone(),
+            P::TransformOrigin => {
+                self.bx.transform_origin = sb.transform_origin.clone();
+                let z = sb.ext.as_ref().map_or(0.0, |e| e.transform_origin_z);
+                if z != 0.0 || self.bx.ext.as_ref().is_some_and(|e| e.transform_origin_z != 0.0) {
+                    self.bx.ext.get_or_insert_with(Default::default).transform_origin_z = z;
+                }
+            }
             P::Translate => self.bx.translate = sb.translate.clone(),
             P::Rotate => self.bx.rotate = sb.rotate,
             P::Scale => self.bx.scale = sb.scale,
@@ -394,29 +425,65 @@ impl Builder<'_> {
     }
 }
 
-pub(crate) fn transform_origin(v: &[Token], ctx: &LengthCtx) -> Option<TransformOrigin> {
-    let mut parts = split_components(v);
-    // A transform-origin can specify a z-offset. It has no effect on a 2D map.
-    if parts.len() == 3 {
-        parse_length(parts.pop()?, ctx)?;
-    }
-    let axis = |c: &[Token], horizontal| {
-        let (start, end) = if horizontal { ("left", "right") } else { ("top", "bottom") };
-        kw(c, &[(start, 0.0), ("center", 50.0), (end, 100.0)])
-            .map(LengthPercentage::Percent)
-            .or_else(|| parse_lp(c, ctx))
+/// The WebKit unitless-length quirk: a bare `<number>` in `-webkit-perspective`
+/// and in the `perspective()` function of `-webkit-transform` is a `px` length
+/// (CSS Transforms 2, WebKit compatibility). Applied when a declaration is parsed,
+/// so the cascade and the CSSOM both see the `px` form.
+pub(crate) fn webkit_unitless_px(name: &str, value: &mut [Token]) {
+    let px = |t: &mut Token| {
+        if let Token::Number { value, is_integer, has_sign } = *t {
+            *t = Token::Dimension { value, unit: "px".into(), is_integer, has_sign };
+        }
     };
+    if name.eq_ignore_ascii_case("-webkit-perspective") {
+        let idx: Vec<usize> = (0..value.len()).filter(|&i| value[i] != Token::Whitespace).collect();
+        if let [only] = idx[..] { px(&mut value[only]); }
+    } else if name.eq_ignore_ascii_case("-webkit-transform") {
+        let mut i = 0;
+        while i < value.len() {
+            if matches!(&value[i], Token::Function(f) if f.eq_ignore_ascii_case("perspective")) {
+                let end = crate::tokenizer::block_end(value, i).min(value.len());
+                let args: Vec<usize> = (i + 1..end).filter(|&j| value[j] != Token::Whitespace).collect();
+                if let [only] = args[..] { px(&mut value[only]); }
+                i = end;
+            }
+            i += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn transform_origin(v: &[Token], ctx: &LengthCtx) -> Option<TransformOrigin> {
+    transform_origin_with_z(v, ctx).map(|(o, _)| o)
+}
+
+pub(crate) fn transform_origin_with_z(v: &[Token], ctx: &LengthCtx) -> Option<(TransformOrigin, f32)> {
+    let mut parts = split_components(v);
+    let mut z = 0.0f32;
+    if parts.len() == 3 {
+        z = parse_length(parts.pop()?, ctx)?;
+    }
+    let horiz_kw = |c: &[Token]| kw(c, &[("left", 0.0), ("center", 50.0), ("right", 100.0)]).map(LengthPercentage::Percent);
+    let vert_kw = |c: &[Token]| kw(c, &[("top", 0.0), ("center", 50.0), ("bottom", 100.0)]).map(LengthPercentage::Percent);
     let mid = LengthPercentage::Percent(50.0);
     let (x, y) = match parts.as_slice() {
-        [one] if ident_in(one, &["top", "bottom"]) => (mid, axis(one, false)?),
-        [one] => (axis(one, true)?, mid),
-        [first, second] if ident_in(first, &["top", "bottom"]) || ident_in(second, &["left", "right"]) => {
-            (axis(second, true)?, axis(first, false)?)
+        [one] if ident_in(one, &["top", "bottom"]) => (mid, vert_kw(one)?),
+        [one] => (horiz_kw(one).or_else(|| parse_lp(one, ctx))?, mid),
+        // CSS Transforms 1 §10: swapped order is ONLY valid when BOTH values are keywords!
+        [first, second] if ident_in(first, &["top", "bottom"]) && ident_in(second, &["left", "center", "right"]) => {
+            (horiz_kw(second)?, vert_kw(first)?)
         }
-        [x, y] => (axis(x, true)?, axis(y, false)?),
+        [first, second] if ident_in(first, &["center"]) && ident_in(second, &["left", "right"]) => {
+            (horiz_kw(second)?, mid)
+        }
+        [x, y] => {
+            let xv = horiz_kw(x).or_else(|| parse_lp(x, ctx))?;
+            let yv = vert_kw(y).or_else(|| parse_lp(y, ctx))?;
+            (xv, yv)
+        }
         _ => return None,
     };
-    Some(TransformOrigin { x, y })
+    Some((TransformOrigin { x, y }, z))
 }
 
 #[cfg(test)]
@@ -474,14 +541,24 @@ mod tests {
     }
 
     #[test]
-    fn perspective_stays_unsupported() {
+    fn perspective_identity_and_projective_coefficients() {
         let ctx = LengthCtx::default();
-        for css in ["perspective(500px)", "rotateY(10deg) perspective(500px)", "matrix3d(1,0,0,0.001, 0,1,0,0, 0,0,1,0, 0,0,0,1)",
-            "matrix3d(1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,2)", "translate3d(1px, 2px)", "translateZ(10%)", "rotate3d(1, 0, 0)",
+        let matrix = |css: &str| {
+            let ops = transforms(&tokenize(css), &ctx).unwrap();
+            resolve_transform_matrix3d(&ops, &TransformOrigin::default(), Rect::ZERO).unwrap()
+        };
+        assert_eq!(flat("matrix3d(1,0,0,0,0,1,0,0,0,0,1,-0.01,0,0,0,1) translateZ(50px)"), [2., 0., 0., 2., 0., 0.]);
+        assert_eq!(matrix("perspective(none)")[11], 0.0);
+        assert_eq!(matrix("perspective(0px)")[11], -1.0);
+        assert_eq!(matrix("perspective(200px)")[11], -0.005);
+        assert_eq!(matrix("matrix3d(1,0,0,0.25, 0,1,0,0, 0,0,1,0, 0,0,0,2)")[3], 0.25);
+        for css in ["perspective(-1px)", "perspective(10%)", "translate3d(1px, 2px)", "translateZ(10%)", "rotate3d(1, 0, 0)",
             "scale3d(1, 2)", "rotateX(10)", "matrix3d(1,0,0,0, 0,1,0,0, 0,0,1,0)"] {
             assert!(transforms(&tokenize(css), &ctx).is_none(), "{css}");
         }
-        assert!(crate::validate_declaration("perspective", "500px").is_none(), "the property stays unknown");
+        // The `perspective` property is parsed and stored for the 3D paint path (CSS Transforms 2 §6).
+        assert!(crate::validate_declaration("perspective", "500px").is_some(), "the property parses");
+        assert!(crate::validate_declaration("perspective", "-1px").is_none(), "negative lengths are invalid");
         assert!(crate::validate_declaration("transform", "translate3d(0, 0, 0)").is_some());
     }
 
@@ -522,5 +599,25 @@ mod tests {
         let wc = |css: &str| BoxStyle { will_change: will_change(&tokenize(css)).unwrap(), ..Default::default() };
         assert!(wc("opacity").will_change(false) && !wc("opacity").will_change(true) && wc("transform").will_change(true));
         assert!(!wc("top, contents").will_change(false) && !wc("auto").will_change(false));
+    }
+
+    #[test]
+    fn transform_perspective_none_and_webkit_unitless() {
+        let ctx = LengthCtx::default();
+        let m = |css: &str| resolve_transform_matrix3d(&transforms(&tokenize(css), &ctx).unwrap(),
+            &TransformOrigin::default(), Rect::ZERO).unwrap();
+        assert_eq!(m("perspective(none)")[11], 0.0, "perspective(none) is the identity");
+        assert_eq!(m("perspective(none) translateZ(10px)")[14], 10.0);
+        // Legacy `-webkit-` unitless lengths become px; standard properties stay strict.
+        let quirk = |name: &str, css: &str| {
+            let mut t = tokenize(css);
+            webkit_unitless_px(name, &mut t);
+            crate::tokenizer::serialize(&t)
+        };
+        assert_eq!(quirk("-webkit-perspective", "300"), "300px");
+        assert_eq!(quirk("-webkit-transform", "perspective(20) rotate(1deg)"), "perspective(20px) rotate(1deg)");
+        assert_eq!(quirk("perspective", "300"), "300");
+        assert!(crate::validate_declaration("-webkit-perspective", "300").is_some());
+        assert!(crate::validate_declaration("perspective", "300").is_none());
     }
 }

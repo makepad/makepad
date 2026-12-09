@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use makepad_web_net::*;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -68,7 +70,6 @@ fn safari_document_navigation_headers_and_no_client_hints() {
         ("accept", DOC_ACCEPT),
         ("accept-language", "en-US,en;q=0.9"),
         ("accept-encoding", "gzip, deflate, br"),
-        ("upgrade-insecure-requests", "1"),
         ("sec-fetch-dest", "document"),
         ("sec-fetch-mode", "navigate"),
         ("sec-fetch-site", "none"),
@@ -77,6 +78,7 @@ fn safari_document_navigation_headers_and_no_client_hints() {
         assert_eq!(header(nav, name), Some(value), "navigation {name}");
         assert_eq!(count(nav, name), 1, "one {name}");
     }
+    assert_eq!(header(nav, "upgrade-insecure-requests"), None);
     assert!(SAFARI_USER_AGENT.contains("Version/18") && SAFARI_USER_AGENT.contains("Safari/605.1.15"));
     assert!(!nav.headers.iter().any(|(k, _)| k.to_ascii_lowercase().starts_with("sec-ch-")), "no client hints");
     assert!(!nav.headers.iter().any(|(_, v)| v.contains("zstd")), "no zstd advertised");
@@ -573,6 +575,7 @@ fn post_redirect_301_302_303_307_308_and_origin_headers() {
             origin: Some(form.origin()),
             mode: RequestMode::Navigate,
             credentials: CredentialsMode::Include,
+            redirect: RedirectMode::Follow,
         };
         let meta = FetchMetadata { referrer: Some(form.clone()), user_activated: true, ..meta(RequestDestination::Document) };
         (req, meta)

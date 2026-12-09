@@ -1,0 +1,15 @@
+[package]
+name = "makepad-os-driver-usb-cdc-acm"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "usb_cdc_acm"
+
+[dependencies]
+makepad-os-core = { path = "../../core" }
+
+[dev-dependencies]
+makepad-os-core = { path = "../../core", features = ["alloc"] }

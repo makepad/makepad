@@ -105,8 +105,8 @@ fn buffered<const WINDOWS: bool>(cx: &mut JsContext<'_>, this: JsValue, args: &[
     let mut partial = false;
     let undersized = arg(args, 1);
     if WINDOWS && !undersized.is_undefined() {
-        let mode = undersized.as_str_id().map(|s| cx.vm.heap.str(s).clone());
-        partial = match mode.as_deref() {
+        let mode = undersized.as_str_id().map(|s| cx.vm.str_of(s));
+        partial = match mode {
             Some("only-full") => false,
             Some("allow-partial") => true,
             _ => {

@@ -30,6 +30,7 @@ pub struct Program {
     /// geometry vertex stride in bytes
     pub stride: u32,
     pub desc: PipelineDesc,
+    pub render_state: Option<RenderStateDesc>,
 }
 
 impl Program {
@@ -46,6 +47,7 @@ impl Program {
 pub struct PipeSrc {
     pub code: HlslPipeline,
     pub desc: PipelineDesc,
+    pub render_state: Option<RenderStateDesc>,
     pub bindings: Vec<u32>,
     pub storage: Vec<StorageBinding>,
     pub layout: Vec<u32>,
@@ -59,16 +61,19 @@ impl PipeSrc {
             && self.bindings == o.bindings
             && self.layout == o.layout
             && self.storage == o.storage
+            && self.render_state == o.render_state
             && self.desc.color_formats == o.desc.color_formats
             && (self.desc.blend, self.desc.flags, self.desc.instance_stride, self.desc.outputs) == (o.desc.blend, o.desc.flags, o.desc.instance_stride, o.desc.outputs)
     }
     /// The program map's key (collisions are told apart by `same_program`).
     pub fn hash_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
+        use crate::buffers::Wire;
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.code.hash(&mut h);
         self.bindings.hash(&mut h);
         self.layout.hash(&mut h);
+        if let Some(rs) = self.render_state { rs.wire_bytes().hash(&mut h); }
         self.desc.color_formats.hash(&mut h);
         (self.desc.blend, self.desc.flags, self.desc.instance_stride, self.desc.outputs).hash(&mut h);
         h.finish()
@@ -333,7 +338,8 @@ pub fn build_compute(dev: &Device, hlsl: &str, precise: bool, name: &str) -> Res
 }
 
 /// Compiles and creates a pipeline (any thread: no immediate-context work).
-pub fn build(dev: &Device, code: &HlslPipeline, desc: PipelineDesc, bindings: Vec<u32>, vertex_layout: Vec<u32>, storage: Vec<StorageBinding>, name: &str) -> Result<Arc<Program>, String> {
+#[allow(clippy::too_many_arguments)]
+pub fn build(dev: &Device, code: &HlslPipeline, desc: PipelineDesc, render_state: Option<RenderStateDesc>, bindings: Vec<u32>, vertex_layout: Vec<u32>, storage: Vec<StorageBinding>, name: &str) -> Result<Arc<Program>, String> {
     if desc.blend & (pipeline_blend::ADD | pipeline_blend::RAW) == pipeline_blend::ADD {
         for (i, f) in desc.color_formats.iter().enumerate() {
             if desc.outputs & (1 << i) != 0 && dev.blendable & (1u64.checked_shl(*f).unwrap_or(0)) == 0 {
@@ -422,6 +428,7 @@ pub fn build(dev: &Device, code: &HlslPipeline, desc: PipelineDesc, bindings: Ve
         bindings,
         stride,
         desc,
+        render_state,
     }))
 }
 

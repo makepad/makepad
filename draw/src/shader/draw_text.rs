@@ -24,7 +24,7 @@ use {
             geom::{Point, Rect as TextRect, Size, Transform},
             layouter::{
                 get_hyphen, BorrowedLayoutParams, LaidoutGlyph, LaidoutRow, LaidoutText,
-                LayoutOptions, Style,
+                LayoutOptions, Style, UncachedLayoutParams,
             },
             line_break::{FollowingContext, PrecedingContext},
             loader::{FontDefinition, FontFamilyDefinition},
@@ -134,68 +134,6 @@ script_mod! {
         curve_texture: texture_2d(float)
         band_texture: texture_2d(float)
 
-
-
-        vertex: fn() {
-            let use_slug = if self.texture_index > 2.5 {1.0} else {0.0}
-
-            // The baseline on a device pixel, where it lands after layout and scrolling: the
-            // glyph moves by less than half a device pixel, and a row's glyphs all alike.
-            let dpi = max(self.draw_pass.dpi_factor, 0.0001)
-            let baseline = self.rect_pos.y + self.baseline_y + self.draw_list.view_shift.y
-            let quad_pos = vec2(self.rect_pos.x, self.rect_pos.y + floor(baseline * dpi + 0.5) / dpi - baseline)
-
-            let p_raster = mix(quad_pos, quad_pos + self.rect_size, self.geom.pos)
-            let p_clipped_raster = clamp(
-                clamp(p_raster, self.draw_clip.xy, self.draw_clip.zw) + self.draw_list.view_shift,
-                self.draw_list.view_clip.xy,
-                self.draw_list.view_clip.zw
-            )
-            let p_normalized_raster = (p_clipped_raster - self.draw_list.view_shift - quad_pos) / self.rect_size
-
-            let pad_lpx = self.aa_pad_px / dpi
-            let content_rect_pos = quad_pos + vec2(pad_lpx, pad_lpx)
-            let content_rect_size = vec2(
-                max(self.rect_size.x - 2.0 * pad_lpx, 0.0001),
-                max(self.rect_size.y - 2.0 * pad_lpx, 0.0001)
-            )
-            let p_slug = mix(content_rect_pos, content_rect_pos + content_rect_size, self.geom.pos)
-            let jac = vec4(1.0 / content_rect_size.x, 0.0, 0.0, 1.0 / content_rect_size.y)
-            let corner = self.geom.pos * 2.0 - 1.0
-            let normal = if dot(corner, corner) > 0.000001 {
-                corner
-            } else {
-                vec2(1.0, 0.0)
-            }
-            let dilated = self.slug_dilate(p_slug, self.geom.pos, jac, normal)
-            let p_clipped_slug = clamp(
-                clamp(dilated.zw, self.draw_clip.xy, self.draw_clip.zw) + self.draw_list.view_shift,
-                self.draw_list.view_clip.xy,
-                self.draw_list.view_clip.zw
-            )
-            let p_sample_slug = p_clipped_slug - self.draw_list.view_shift
-            let pos_slug = vec2(
-                dilated.x + (p_sample_slug.x - dilated.z) * jac.x,
-                dilated.y + (p_sample_slug.y - dilated.w) * jac.w
-            )
-
-            self.pos = mix(p_normalized_raster, pos_slug, use_slug)
-            self.set_atlas_uvs(p_normalized_raster.xy)
-            let final_pos = mix(p_clipped_raster, p_clipped_slug, use_slug)
-            self.world = self.draw_list.view_transform * vec4(
-                final_pos.x,
-                final_pos.y,
-                self.glyph_depth + self.draw_call.zbias,
-                1.
-            )
-            self.vertex_pos = self.draw_pass.camera_projection * (self.draw_pass.camera_view * self.world)
-        }
-
-
-
-
-
-
         // The glyph's atlas texels as UVs of the atlas as it is now, so a draw recorded before
         // the atlas grew still samples its glyph. `t`, `t_min` and `t_max` are UVs.
         set_atlas_uvs: fn(p: vec2) {
@@ -223,59 +161,6 @@ script_mod! {
 
         slug_fill_flags: fn() -> float {
             return self.atlas_plane
-        }
-
-
-
-
-
-
-
-
-
-
-        sample_slug_pixel: fn() {
-            if self.slug_curve_count() < 0.5 {
-                return vec4(0.0, 0.0, 0.0, 0.0)
-            }
-
-            let sample = self.pos
-            // The pixel's footprint in glyph space, from both screen axes (Euclidean, so a
-            // rotated glyph is not blurred), and its sub-pixel taps stepped along the screen axes.
-            let dsdx = dFdx(sample)
-            let dsdy = dFdy(sample)
-            let px_x = max(length(vec2(dsdx.x, dsdy.x)), 0.00001)
-            let px_y = max(length(vec2(dsdx.y, dsdy.y)), 0.00001)
-            // One loop over the supersample grid (4x4, 2x2, or the pixel centre),
-            // so alpha_at and its four curve-scan loops are inlined once. Unrolled
-            // into 21 calls they made Adreno 630's compiler spend ~3.5 s on each
-            // text program. Offsets match the unrolled ones: (i + 0.5) / grid - 0.5 px.
-            let grid = if self.aa_4x4 > 0.5 {4.0} else if self.aa_2x2 > 0.5 {2.0} else {1.0}
-            // 1/grid is exact (1, 1/2, 1/4): offsets and the average round
-            // exactly as the unrolled sums did, and the row index is exact
-            // (no division, which some GPUs approximate).
-            let inv_grid = if self.aa_4x4 > 0.5 {0.25} else if self.aa_2x2 > 0.5 {0.5} else {1.0}
-            // Each tap integrates its own 1/grid of the pixel, so the taps tile the pixel box.
-            let sub_px_x = max(px_x * inv_grid, 0.00001)
-            let sub_px_y = max(px_y * inv_grid, 0.00001)
-            var alpha_sum = 0.0
-            var sample_index = 0.0
-            loop {
-                if sample_index >= grid * grid { break }
-                let row = floor(sample_index * inv_grid)
-                let col = sample_index - row * grid
-                let u_off = (col + 0.5) * inv_grid - 0.5
-                let v_off = (row + 0.5) * inv_grid - 0.5
-                let offset = dsdx * u_off + dsdy * v_off
-                alpha_sum = alpha_sum + self.alpha_at(sample + offset, sub_px_x, sub_px_y)
-                sample_index = sample_index + 1.0
-            }
-            let alpha_base = clamp(alpha_sum * inv_grid * inv_grid, 0.0, 1.0)
-            let darken = clamp(max(px_x, px_y) * self.stem_darken, 0.0, self.stem_darken_max)
-            let edge_weight = clamp(1.0 - abs(alpha_base * 2.0 - 1.0), 0.0, 1.0)
-            let alpha = clamp(alpha_base + darken * edge_weight, 0.0, 1.0)
-            let color = self.get_color()
-            return vec4(color.rgb * color.a * alpha, color.a * alpha)
         }
 
         get_color: fn() {
@@ -330,6 +215,161 @@ script_mod! {
 
         pixel: fn() {
             return self.sample_text_pixel()
+        }
+
+        ..mod.draw._DrawTextOverride
+    }
+}
+
+#[cfg(all(makepad_os, target_arch = "aarch64"))]
+pub(crate) mod platform_text_override {
+    use crate::makepad_platform::*;
+    script_mod! {
+        use mod.pod.*
+        use mod.math.*
+        use mod.shader.*
+        use mod.draw
+
+        mod.draw._DrawTextOverride = {
+            vertex: fn() {
+                let dpi = max(self.draw_pass.dpi_factor, 0.0001)
+                let baseline = self.rect_pos.y + self.baseline_y + self.draw_list.view_shift.y
+                let quad_pos = vec2(self.rect_pos.x, self.rect_pos.y + floor(baseline * dpi + 0.5) / dpi - baseline)
+
+                let p_raster = mix(quad_pos, quad_pos + self.rect_size, self.geom.pos)
+                let p_clipped_raster = clamp(
+                    clamp(p_raster, self.draw_clip.xy, self.draw_clip.zw) + self.draw_list.view_shift,
+                    self.draw_list.view_clip.xy,
+                    self.draw_list.view_clip.zw
+                )
+                let p_normalized_raster = (p_clipped_raster - self.draw_list.view_shift - quad_pos) / self.rect_size
+
+                self.pos = p_normalized_raster
+                self.set_atlas_uvs(p_normalized_raster.xy)
+                self.world = self.draw_list.view_transform * vec4(
+                    p_clipped_raster.x,
+                    p_clipped_raster.y,
+                    self.glyph_depth + self.draw_call.zbias,
+                    1.
+                )
+                self.vertex_pos = self.draw_pass.camera_projection * (self.draw_pass.camera_view * self.world)
+            }
+
+            sample_slug_pixel: fn() {
+                return vec4(0.0, 0.0, 0.0, 0.0)
+            }
+        }
+    }
+}
+
+#[cfg(not(all(makepad_os, target_arch = "aarch64")))]
+pub(crate) mod platform_text_override {
+    use crate::makepad_platform::*;
+    script_mod! {
+        use mod.pod.*
+        use mod.math.*
+        use mod.shader.*
+        use mod.draw
+
+        mod.draw._DrawTextOverride = {
+            vertex: fn() {
+                let use_slug = if self.texture_index > 2.5 {1.0} else {0.0}
+
+                // The baseline on a device pixel, where it lands after layout and scrolling: the
+                // glyph moves by less than half a device pixel, and a row's glyphs all alike.
+                let dpi = max(self.draw_pass.dpi_factor, 0.0001)
+                let baseline = self.rect_pos.y + self.baseline_y + self.draw_list.view_shift.y
+                let quad_pos = vec2(self.rect_pos.x, self.rect_pos.y + floor(baseline * dpi + 0.5) / dpi - baseline)
+
+                let p_raster = mix(quad_pos, quad_pos + self.rect_size, self.geom.pos)
+                let p_clipped_raster = clamp(
+                    clamp(p_raster, self.draw_clip.xy, self.draw_clip.zw) + self.draw_list.view_shift,
+                    self.draw_list.view_clip.xy,
+                    self.draw_list.view_clip.zw
+                )
+                let p_normalized_raster = (p_clipped_raster - self.draw_list.view_shift - quad_pos) / self.rect_size
+
+                let pad_lpx = self.aa_pad_px / dpi
+                let content_rect_pos = quad_pos + vec2(pad_lpx, pad_lpx)
+                let content_rect_size = vec2(
+                    max(self.rect_size.x - 2.0 * pad_lpx, 0.0001),
+                    max(self.rect_size.y - 2.0 * pad_lpx, 0.0001)
+                )
+                let p_slug = mix(content_rect_pos, content_rect_pos + content_rect_size, self.geom.pos)
+                let jac = vec4(1.0 / content_rect_size.x, 0.0, 0.0, 1.0 / content_rect_size.y)
+                let corner = self.geom.pos * 2.0 - 1.0
+                let normal = if dot(corner, corner) > 0.000001 {
+                    corner
+                } else {
+                    vec2(1.0, 0.0)
+                }
+                let dilated = self.slug_dilate(p_slug, self.geom.pos, jac, normal)
+                let p_clipped_slug = clamp(
+                    clamp(dilated.zw, self.draw_clip.xy, self.draw_clip.zw) + self.draw_list.view_shift,
+                    self.draw_list.view_clip.xy,
+                    self.draw_list.view_clip.zw
+                )
+                let p_sample_slug = p_clipped_slug - self.draw_list.view_shift
+                let pos_slug = vec2(
+                    dilated.x + (p_sample_slug.x - dilated.z) * jac.x,
+                    dilated.y + (p_sample_slug.y - dilated.w) * jac.w
+                )
+
+                self.pos = mix(p_normalized_raster, pos_slug, use_slug)
+                self.set_atlas_uvs(p_normalized_raster.xy)
+                let final_pos = mix(p_clipped_raster, p_clipped_slug, use_slug)
+                self.world = self.draw_list.view_transform * vec4(
+                    final_pos.x,
+                    final_pos.y,
+                    self.glyph_depth + self.draw_call.zbias,
+                    1.
+                )
+                self.vertex_pos = self.draw_pass.camera_projection * (self.draw_pass.camera_view * self.world)
+            }
+
+            sample_slug_pixel: fn() {
+                if self.slug_curve_count() < 0.5 {
+                    return vec4(0.0, 0.0, 0.0, 0.0)
+                }
+
+                let sample = self.pos
+                // The pixel's footprint in glyph space, from both screen axes (Euclidean, so a
+                // rotated glyph is not blurred), and its sub-pixel taps stepped along the screen axes.
+                let dsdx = dFdx(sample)
+                let dsdy = dFdy(sample)
+                let px_x = max(length(vec2(dsdx.x, dsdy.x)), 0.00001)
+                let px_y = max(length(vec2(dsdx.y, dsdy.y)), 0.00001)
+                // One loop over the supersample grid (4x4, 2x2, or the pixel centre),
+                // so alpha_at and its four curve-scan loops are inlined once. Unrolled
+                // into 21 calls they made Adreno 630's compiler spend ~3.5 s on each
+                // text program. Offsets match the unrolled ones: (i + 0.5) / grid - 0.5 px.
+                let grid = if self.aa_4x4 > 0.5 {4.0} else if self.aa_2x2 > 0.5 {2.0} else {1.0}
+                // 1/grid is exact (1, 1/2, 1/4): offsets and the average round
+                // exactly as the unrolled sums did, and the row index is exact
+                // (no division, which some GPUs approximate).
+                let inv_grid = if self.aa_4x4 > 0.5 {0.25} else if self.aa_2x2 > 0.5 {0.5} else {1.0}
+                // Each tap integrates its own 1/grid of the pixel, so the taps tile the pixel box.
+                let sub_px_x = max(px_x * inv_grid, 0.00001)
+                let sub_px_y = max(px_y * inv_grid, 0.00001)
+                var alpha_sum = 0.0
+                var sample_index = 0.0
+                loop {
+                    if sample_index >= grid * grid { break }
+                    let row = floor(sample_index * inv_grid)
+                    let col = sample_index - row * grid
+                    let u_off = (col + 0.5) * inv_grid - 0.5
+                    let v_off = (row + 0.5) * inv_grid - 0.5
+                    let offset = dsdx * u_off + dsdy * v_off
+                    alpha_sum = alpha_sum + self.alpha_at(sample + offset, sub_px_x, sub_px_y)
+                    sample_index = sample_index + 1.0
+                }
+                let alpha_base = clamp(alpha_sum * inv_grid * inv_grid, 0.0, 1.0)
+                let darken = clamp(max(px_x, px_y) * self.stem_darken, 0.0, self.stem_darken_max)
+                let edge_weight = clamp(1.0 - abs(alpha_base * 2.0 - 1.0), 0.0, 1.0)
+                let alpha = clamp(alpha_base + darken * edge_weight, 0.0, 1.0)
+                let color = self.get_color()
+                return vec4(color.rgb * color.a * alpha, color.a * alpha)
+            }
         }
     }
 }
@@ -446,6 +486,10 @@ pub struct DrawText {
     /// `GlyphRendering` policy (colour/bitmap glyphs still use the colour atlas).
     #[live(false)]
     pub force_slug: bool,
+
+    /// `aa_pad_px` as of the last `update_draw_vars`, read once per row, not per uniform lookup.
+    #[rust]
+    cached_aa_pad_px: f32,
 
     // Align the instance payload, not just the whole struct. Otherwise
     // DrawText can have trailing padding that derived shaders read as their
@@ -1576,9 +1620,45 @@ impl DrawText {
         align: Align,
         text: &str,
     ) -> Rc<LaidoutText> {
+        let (indent, spacing) = (first_row_indent_in_lpxs, first_row_min_line_spacing_below_in_lpxs);
+        self.layout_with(cx, true, indent, spacing, max_width_in_lpxs, wrap, align, text)
+    }
+
+    /// Like [`Self::layout`], but the font system keeps neither the layout nor the shapes of its
+    /// text: for a text that changes on every draw (a live readout), which would only fill the
+    /// caches. Missing-glyph font discovery (system fallback or lazy font load) can still
+    /// invalidate existing caches so glyphs stay accurate. Keep the result to draw it again.
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_uncached(
+        &self,
+        cx: &mut Cx,
+        first_row_indent_in_lpxs: f32,
+        first_row_min_line_spacing_below_in_lpxs: f32,
+        max_width_in_lpxs: Option<f32>,
+        wrap: bool,
+        align: Align,
+        text: &str,
+    ) -> Rc<LaidoutText> {
+        let (indent, spacing) = (first_row_indent_in_lpxs, first_row_min_line_spacing_below_in_lpxs);
+        self.layout_with(cx, false, indent, spacing, max_width_in_lpxs, wrap, align, text)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout_with(
+        &self,
+        cx: &mut Cx,
+        cached: bool,
+        first_row_indent_in_lpxs: f32,
+        first_row_min_line_spacing_below_in_lpxs: f32,
+        max_width_in_lpxs: Option<f32>,
+        wrap: bool,
+        align: Align,
+        text: &str,
+    ) -> Rc<LaidoutText> {
         let (fonts, pending_emoji) = self.text_style.font_family.ensure_fonts_for_text(cx, text);
         let laidout = self.layout_loaded(
             cx,
+            cached,
             first_row_indent_in_lpxs,
             first_row_min_line_spacing_below_in_lpxs,
             max_width_in_lpxs,
@@ -1593,6 +1673,7 @@ impl DrawText {
         let relayout = |cx: &mut Cx| {
             self.layout_loaded(
                 cx,
+                cached,
                 first_row_indent_in_lpxs,
                 first_row_min_line_spacing_below_in_lpxs,
                 max_width_in_lpxs,
@@ -1665,6 +1746,7 @@ impl DrawText {
     fn layout_loaded(
         &self,
         cx: &mut Cx,
+        cached: bool,
         first_row_indent_in_lpxs: f32,
         first_row_min_line_spacing_below_in_lpxs: f32,
         max_width_in_lpxs: Option<f32>,
@@ -1675,7 +1757,7 @@ impl DrawText {
         let fonts = cx.get_global::<Rc<RefCell<Fonts>>>().clone();
         let mut fonts = fonts.borrow_mut();
 
-        let laidout = fonts.get_or_layout(BorrowedLayoutParams {
+        let params = BorrowedLayoutParams {
             text,
             style: Style {
                 font_family_id: self.text_style.font_family.to_font_family_id(),
@@ -1702,7 +1784,12 @@ impl DrawText {
                 is_start_reserved: self.is_start_reserved,
                 following_room_in_lpxs: self.following_room_in_lpxs,
             },
-        });
+        };
+        let laidout = if cached {
+            fonts.get_or_layout(params)
+        } else {
+            fonts.get_or_layout(UncachedLayoutParams(params))
+        };
         drop(fonts);
         laidout
     }
@@ -1712,7 +1799,7 @@ impl DrawText {
             self.note_text_run(cx, origin_in_lpxs, text);
         }
         {
-            self.update_draw_vars(cx);
+            // An open batch ran update_draw_vars when it began, as for rasterized glyphs.
             if let Some(mut instances) = self.many_instances.take() {
                 self.glyph_depth = self.draw_depth;
                 for row in &text.rows {
@@ -1727,6 +1814,7 @@ impl DrawText {
                 note_glyph_uses(cx);
                 return;
             }
+            self.update_draw_vars(cx);
             let Some(mut instances) = cx.begin_many_aligned_instances(&mut self.draw_vars) else {
                 return;
             };
@@ -1805,6 +1893,9 @@ impl DrawText {
             self.draw_vars
                 .set_uniform(cx.cx, live_id!(slug_viewport_px), &viewport_px);
         }
+        drop(rasterizer);
+        drop(fonts);
+        self.cached_aa_pad_px = self.get_aa_pad_px(cx.cx);
     }
 
     fn draw_debug_row_guides(
@@ -1864,7 +1955,7 @@ impl DrawText {
             self.draw_captured_row(cx, origin_in_lpxs, row, out_instances);
             return;
         }
-        let aa_pad_in_lpxs = (self.get_aa_pad_px(cx.cx) / cx.current_dpi_factor() as f32).max(0.0);
+        let aa_pad_in_lpxs = (self.cached_aa_pad_px / cx.current_dpi_factor() as f32).max(0.0);
         for glyph in &row.glyphs {
             self.draw_glyph(
                 cx,
@@ -1903,7 +1994,7 @@ impl DrawText {
             &row.text,
             plain,
         );
-        let aa_pad_in_lpxs = (self.get_aa_pad_px(cx.cx) / cx.current_dpi_factor() as f32).max(0.0);
+        let aa_pad_in_lpxs = (self.cached_aa_pad_px / cx.current_dpi_factor() as f32).max(0.0);
         for (group, text, _) in row.glyph_clusters() {
             for glyph in group {
                 let origin = origin_in_lpxs + Size::from(glyph.origin_in_lpxs) * self.font_scale;
@@ -3026,6 +3117,72 @@ mod tests {
         let mut value = [0.0; 4];
         draw_vars.get_instance(cx, id, &mut value);
         value
+    }
+
+    #[test]
+    fn many_instances_batches_without_redundant_update_draw_vars() {
+        use crate::{draw_list_2d::{DrawList2d, DrawListExt}, makepad_platform::{Area, DrawPass}};
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut draw = cx.with_vm(|vm| {
+            crate::script_mod(vm);
+            DrawText::script_new_with_default(vm)
+        });
+        let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../widgets/resources");
+        draw.text_style.font_family = FontFamily {
+            id: LiveId(0xD7A1),
+            members: Rc::from([FontMemberDef {
+                resource_path: resources.join("IBMPlexSans-Text.ttf").to_string_lossy().into_owned(),
+                id: "IBMPlexSans-Text.ttf".into(),
+                ..Default::default()
+            }]),
+            diagnostic_role: "regular".into(),
+            diagnostic_set: "test".into(),
+            loaded_fonts_generation: Default::default(),
+        };
+        draw.text_style.font_size = 12.0;
+        let size = dvec2(200.0, 100.0);
+        let pass = DrawPass::new(&mut cx);
+        pass.set_size(&mut cx, size);
+        let mut list = DrawList2d::new(&mut cx);
+        // Three runs in one batch. `per_run_update` replays the update every run used to do.
+        let mut batch = |cx: &mut Cx, per_run_update: bool| {
+            let event = DrawEvent::default();
+            let mut cx_draw = CxDraw::new(cx, &event);
+            let mut cx = Cx2d::new(&mut cx_draw);
+            cx.begin_pass(&pass, None);
+            list.begin_always(&mut cx);
+            cx.begin_root_turtle(size, Layout::flow_down());
+            draw.begin_many_instances(&mut cx);
+            // A batch numbers its glyphs on from the last; start both batches at zero.
+            draw.char_index = 0.0;
+            let pad = draw.get_aa_pad_px(cx.cx);
+            assert_eq!(draw.cached_aa_pad_px, pad, "the batch caches aa_pad_px");
+            // update_draw_vars rewrites this slot; a run inside the batch must leave it.
+            draw.draw_vars.dyn_uniforms[0] = -7.0;
+            for (i, text) in ["Hello", "web", "text"].into_iter().enumerate() {
+                if per_run_update {
+                    draw.update_draw_vars(&mut cx);
+                }
+                draw.draw_abs(&mut cx, dvec2(10.0, 20.0 + 20.0 * i as f64), text);
+            }
+            let skipped = draw.draw_vars.dyn_uniforms[0] == -7.0;
+            draw.end_many_instances(&mut cx);
+            let Area::Instance(area) = draw.draw_vars.area else { panic!("the batch drew nothing") };
+            let item = &cx.draw_lists[area.draw_list_id].draw_items[area.draw_item_id];
+            let slots = item.kind.draw_call().unwrap().total_instance_slots;
+            let start = area.instance_offset;
+            let instances = item.instances.as_ref().unwrap()[start..start + area.instance_count * slots].to_vec();
+            cx.end_pass_sized_turtle();
+            list.end(&mut cx);
+            cx.end_pass(&pass);
+            (instances, pad, skipped)
+        };
+        let (before, before_pad, _) = batch(&mut cx, true);
+        let (after, after_pad, skipped) = batch(&mut cx, false);
+        assert!(skipped, "draw_text inside a batch ran update_draw_vars again");
+        assert!(!after.is_empty(), "the runs drew glyph instances");
+        assert_eq!(after, before, "the batch's instances changed without the per-run update");
+        assert_eq!((after_pad, before_pad), (1.0, 1.0), "the default aa_pad_px pads both");
     }
 
     #[test]

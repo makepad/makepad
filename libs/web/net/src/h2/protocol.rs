@@ -1,8 +1,9 @@
 //! HTTP/2 state owned by one socket worker. Each direction has its own HPACK
 //! context and its own connection and per-stream flow-control windows.
 mod headers;
+pub(crate) use headers::request as request_fields;
 
-use super::Failure;
+use super::{Failure, H2Profile};
 use crate::hpack::{Decoder, Encoder};
 use crate::{NetError, NetLimits, RawHttpRequest, RawHttpResponse};
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,8 +36,6 @@ const ENHANCE_YOUR_CALM: u32 = 11;
 const MAX_ID: u32 = 0x7fff_ffff;
 const INITIAL_WINDOW: u32 = 65535;
 const FRAME_SIZE: usize = 16384;
-const RECEIVE_STREAM_WINDOW: u32 = 2 * 1024 * 1024;
-const RECEIVE_CONNECTION_WINDOW: u32 = 10 * 1024 * 1024;
 // Batch credit for multiple frames while returning it well before the peer
 // could exhaust either receive window.
 const CREDIT_BATCH: u32 = 4 * FRAME_SIZE as u32;
@@ -82,6 +81,19 @@ fn write_frame(w: &mut impl Write, kind: u8, flags: u8, id: u32, payload: &[u8])
     w.write_all(payload)
 }
 
+fn priority_weight(req: &RawHttpRequest) -> u8 {
+    let urgency = crate::http::values(&req.headers, "priority")
+        .flat_map(|value| value.split(','))
+        .find_map(|member| member.trim().strip_prefix("u="));
+    match urgency {
+        Some("1") => 219,
+        Some("2") => 182,
+        Some("3") => 146,
+        Some("4" | "5" | "6" | "7") => 109,
+        _ => 255,
+    }
+}
+
 fn uint(bytes: &[u8]) -> u32 {
     u32::from_be_bytes(bytes[..4].try_into().unwrap())
 }
@@ -100,6 +112,7 @@ fn without_padding(flags: u8, payload: &[u8]) -> Result<&[u8], Fault> {
 }
 
 pub(super) struct Protocol {
+    profile: H2Profile,
     encoder: Encoder,
     decoder: Decoder,
     streams: BTreeMap<u32, Stream>,
@@ -121,9 +134,14 @@ pub(super) struct Protocol {
 
 impl Protocol {
     pub(super) fn new() -> Self {
+        Self::with_profile(H2Profile::Safari)
+    }
+
+    pub(super) fn with_profile(profile: H2Profile) -> Self {
         Self {
+            profile,
             encoder: Encoder::default(),
-            decoder: Decoder::default(),
+            decoder: Decoder::with_max_capacity(profile.header_table_size()),
             streams: BTreeMap::new(),
             uploads: BTreeSet::new(),
             last_upload: 0,
@@ -133,7 +151,7 @@ impl Protocol {
             block: None,
             peer_settings: false,
             peer_ack: false,
-            max_streams: usize::MAX,
+            max_streams: 100,
             max_frame: FRAME_SIZE,
             max_header_list: usize::MAX,
             send_window: INITIAL_WINDOW.into(),
@@ -145,7 +163,7 @@ impl Protocol {
     pub(super) fn preface(&mut self, w: &mut impl Write) -> Result<(), NetError> {
         w.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")?;
         let mut settings = Vec::new();
-        for (key, value) in [(2u16, 0u32), (3, 100), (4, RECEIVE_STREAM_WINDOW)] {
+        for (key, value) in self.profile.settings() {
             settings.extend_from_slice(&key.to_be_bytes());
             settings.extend_from_slice(&value.to_be_bytes());
         }
@@ -155,7 +173,7 @@ impl Protocol {
             WINDOW_UPDATE,
             0,
             0,
-            &(RECEIVE_CONNECTION_WINDOW - INITIAL_WINDOW).to_be_bytes(),
+            &(self.profile.receive_connection_window() - INITIAL_WINDOW).to_be_bytes(),
         )?;
         Ok(())
     }
@@ -165,7 +183,7 @@ impl Protocol {
     }
 
     pub(super) fn can_open(&self) -> bool {
-        self.peer_settings && !self.draining() && self.streams.len() < self.max_streams
+        !self.draining() && self.streams.len() < self.max_streams
     }
     pub(super) fn draining(&self) -> bool {
         self.last_goaway.is_some() || self.next_id > MAX_ID
@@ -185,7 +203,7 @@ impl Protocol {
             let _ = reply.send(Err(Failure::Unprocessed));
             return Ok(());
         }
-        let fields = match headers::request(&req, &limits, self.max_header_list) {
+        let fields = match headers::request_for_profile(&req, &limits, self.max_header_list, self.profile) {
             Ok(fields) => fields,
             Err(e) => {
                 let _ = reply.send(Err(Failure::Error(e)));
@@ -195,16 +213,26 @@ impl Protocol {
         let block = self.encoder.encode(&fields);
         let id = self.next_id;
         self.next_id += 2;
-        let mut chunks = block.chunks(self.max_frame).peekable();
-        let mut kind = HEADERS;
         let mut flags = if req.body.is_empty() { END_STREAM } else { 0 };
+        let priority = self.profile == H2Profile::Chromium;
+        let first_len = block.len().min(self.max_frame - if priority { 5 } else { 0 });
+        let (first, rest) = block.split_at(first_len);
+        if rest.is_empty() {
+            flags |= END_HEADERS;
+        }
+        if priority {
+            let weight = priority_weight(&req);
+            let mut payload = Vec::with_capacity(5 + first_len);
+            payload.extend_from_slice(&[0x80, 0, 0, 0, weight]);
+            payload.extend_from_slice(first);
+            write_frame(w, HEADERS, flags | PRIORITY_FLAG, id, &payload)?;
+        } else {
+            write_frame(w, HEADERS, flags, id, first)?;
+        }
+        let mut chunks = rest.chunks(self.max_frame).peekable();
         while let Some(chunk) = chunks.next() {
-            if chunks.peek().is_none() {
-                flags |= END_HEADERS;
-            }
-            write_frame(w, kind, flags, id, chunk)?;
-            kind = CONTINUATION;
-            flags = 0;
+            let flags = if chunks.peek().is_none() { END_HEADERS } else { 0 };
+            write_frame(w, CONTINUATION, flags, id, chunk)?;
         }
         if !req.body.is_empty() {
             self.uploads.insert(id);
@@ -395,13 +423,16 @@ impl Protocol {
             self.peer_ack = true;
             return Ok(());
         }
-        self.peer_settings = true;
+        if !self.peer_settings {
+            // The provisional limit only applies while the server preface is in flight.
+            self.max_streams = usize::MAX;
+            self.peer_settings = true;
+        }
         for param in payload.chunks_exact(6) {
             let key = u16::from_be_bytes([param[0], param[1]]);
             let value = uint(&param[2..]);
             match key {
-                // Use at most the default table capacity even if the peer permits more.
-                1 => self.encoder.set_max_size((value as usize).min(4096)),
+                1 => self.encoder.set_max_size((value as usize).min(self.profile.header_table_size())),
                 2 if value != 0 => return Err(Fault::Wire(PROTOCOL_ERROR, "server enabled push")),
                 3 => self.max_streams = value as usize,
                 4 => {

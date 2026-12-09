@@ -6,11 +6,14 @@
 //! transmitter that stops draining costs one bounded wait; from then on each byte costs one
 //! status read and is dropped (and counted) until the transmitter drains again.
 
-use crate::arch::x86_64::{cpuid, inb, outb, KLock};
+use crate::arch::x86_64::{cpuid, inb, outb, RankedKLock};
 use crate::mm::vmm;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use makepad_os_core::console_ring::try_tx_text;
 use makepad_os_core::hal::PageFlags;
+use makepad_os_core::lockdep::rank;
+use makepad_os_core::sync::LOCK_FLAG_NO_ALLOC;
 
 const COM1: u16 = 0x3F8;
 /// AMD FCH (Ryzen Embedded / Zen) DesignWare 8250 MMIO UART physical bases (4 KiB, 32-bit stride 4).
@@ -138,6 +141,20 @@ impl Uart {
         }
     }
 
+    /// One empty FIFO accepts sixteen wire bytes, including CR/LF expansion.
+    fn try_put_burst(&self, io: &impl PortIo, bytes: &[u8]) -> usize {
+        if io.read(self.base + REG_LSR) & LSR_THR_EMPTY == 0 {
+            return 0;
+        }
+        let mut room = 16;
+        try_tx_text(bytes, &PENDING_LF, |byte| {
+            if room == 0 { return false; }
+            io.write(self.base + REG_DATA, byte);
+            room -= 1;
+            true
+        })
+    }
+
     /// False without a UART: a floating port reads 0xFF, which would look like data forever.
     pub fn has_rx_byte(&self, io: &impl PortIo) -> bool {
         self.present() && io.read(self.base + REG_LSR) & LSR_DATA_READY != 0
@@ -149,7 +166,8 @@ static UART: Uart = Uart::new(COM1);
 static FCH_UART: Uart = Uart::new(0);
 static FCH_UART_VA: AtomicU64 = AtomicU64::new(0);
 /// Serialises whole frames and runs of text between cores.
-static LINE: KLock<()> = KLock::new(());
+static LINE: RankedKLock<(), { rank::UART_HW }, LOCK_FLAG_NO_ALLOC> = RankedKLock::new(());
+static PENDING_LF: AtomicBool = AtomicBool::new(false);
 
 /// 32-bit stride-4 MMIO view of an AMD FCH DesignWare 8250 UART.
 struct FchMmioPorts {
@@ -174,14 +192,20 @@ fn is_amd_cpu() -> bool {
         && ecx == u32::from_le_bytes(*b"cAMD")
 }
 
+fn is_hypervisor() -> bool {
+    let (_, _, ecx, _) = cpuid(1, 0);
+    ecx & (1 << 31) != 0
+}
+
 pub fn init() {
     UART.init(&Ports);
 }
 
 /// Probes AMD FCH MMIO UART0 (`0xFEDC_9000`) and UART1 (`0xFEDC_A000`) after `vmm::init` when
-/// legacy LPC COM1 (`0x3F8`) is absent on an AMD CPU. Safe no-op on Intel/QEMU or when COM1 exists.
+/// legacy LPC COM1 (`0x3F8`) is absent on bare-metal AMD silicon. Safe no-op on Intel,
+/// hypervisor guests (QEMU/KVM on an AMD host), or when COM1 exists.
 pub fn init_fch_mmio() -> bool {
-    if UART.present() || !is_amd_cpu() {
+    if UART.present() || !is_amd_cpu() || is_hypervisor() {
         return false;
     }
     for phys in [AMD_FCH_UART0_PHYS, AMD_FCH_UART1_PHYS] {
@@ -218,6 +242,8 @@ pub fn init_fch_mmio() -> bool {
         io.write(REG_LCR, 0x03); // 8N1
         io.write(REG_FCR, 0xC7); // FIFOs on and cleared
         io.write(REG_MCR, 0x0B); // DTR | RTS | OUT2
+        // Enable the FIFO for bursts, preserving any received firmware bytes.
+        io.write(REG_FCR, 0x01);
         FCH_UART_VA.store(va, Ordering::Release);
         FCH_UART.tx_stalled.store(false, Ordering::Relaxed);
         FCH_UART.present.store(true, Ordering::Release);
@@ -249,16 +275,15 @@ impl fmt::Write for RawWriter {
     }
 }
 
-/// Sends text; the console calls this with its own lock held.
-pub fn write_text(text: &[u8]) {
-    let _line = LINE.lock();
+/// Ship at most one FIFO without waiting behind a binary frame or a busy transmitter.
+pub fn try_write_text_nonblocking(bytes: &[u8]) -> usize {
+    let va = FCH_UART_VA.load(Ordering::Acquire);
+    if !UART.present() && va == 0 { return bytes.len(); }
+    let Some(_line) = LINE.try_lock() else { return 0 };
     if UART.present() {
-        UART.put_text(&Ports, text);
+        UART.try_put_burst(&Ports, bytes)
     } else {
-        let va = FCH_UART_VA.load(Ordering::Acquire);
-        if va != 0 {
-            FCH_UART.put_text(&FchMmioPorts { base_va: va }, text);
-        }
+        FCH_UART.try_put_burst(&FchMmioPorts { base_va: va }, bytes)
     }
 }
 

@@ -430,8 +430,11 @@ pub fn run_hostile_probe_suite(pal: &KernelPalTable, up: *mut Unit, crash_entry:
 }
 
 // ---------------------------------------------------------------------------------------------
-// Slice 2A: the network domain and its test program
+// Slice 2A..4B: x86-64 network, window manager, GPU compositor, and multi-VAS helpers
 // ---------------------------------------------------------------------------------------------
+#[cfg(target_arch = "x86_64")]
+mod x86_domains {
+use super::*;
 
 /// The network stack's domain: `main` and the stack's sources beside it.
 pub const NET_ROOT: &str = "/apps/makepad_net/src/main.rs";
@@ -614,7 +617,10 @@ pub(crate) fn wm_crash_cycle(up: *mut Unit, entry: u64, ordinal: usize) -> Resul
     });
     let joined = free();
     // The thread is gone whatever it did: its surfaces and statics can go.
+    #[cfg(target_arch = "x86_64")]
     let destroyed = crate::wm_bridge::destroy_domain_surfaces(base);
+    #[cfg(not(target_arch = "x86_64"))]
+    let destroyed = 0usize;
     let surfaces_gone = free();
     domain::destroy(base);
     let account = format!("statics at {base:#x}: free {at_start} -> {created} made -> {joined} joined -> {surfaces_gone} surfaces gone -> {} destroyed", free());
@@ -712,8 +718,14 @@ pub(crate) fn gpu_wm_crash_cycle(up: *mut Unit, entry: u64, ordinal: usize) -> R
         unsafe { jit::call_jit_in(ptr.0, base, entry, 0) }.map(|_| ()).map_err(|panic| (panic.kind, panic.message, panic.fault_addr))
     });
     let joined = free();
-    let surfaces = crate::wm_bridge::destroy_domain_surfaces(base);
-    let (buffers, kernels) = crate::nv_bridge::reclaim_domain_gpu(base);
+    #[cfg(target_arch = "x86_64")]
+    let (surfaces, buffers, kernels) = {
+        let s = crate::wm_bridge::destroy_domain_surfaces(base);
+        let (b, k) = crate::nv_bridge::reclaim_domain_gpu(base);
+        (s, b, k)
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let (surfaces, buffers, kernels) = (0usize, 0usize, 0usize);
     let reclaimed = free();
     domain::destroy(base);
     let account = format!("statics at {base:#x}: free {at_start} -> {joined} joined -> {reclaimed} surfaces and GPU reclaimed -> {} destroyed", free());
@@ -820,3 +832,7 @@ pub(crate) fn gpu_hostile_cycle(up: *mut Unit, entry: u64, ordinal: usize) -> Re
         Err(why) => Err(format!("hostile cycle {ordinal}: demo_gpu_hostile crashed: {why}")),
     }
 }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub use x86_domains::*;

@@ -8,24 +8,107 @@ use crate::session::TextureObj;
 use crate::types::*;
 use makepad_apple_sys::*;
 
+/// Raw `MTLPixelFormat` value (u64) supporting formats beyond `makepad_apple_sys::MTLPixelFormat`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MtlFmt(pub u64);
+
+impl MtlFmt {
+    pub const INVALID: Self = Self(0);
+    pub const R8_UNORM: Self = Self(10);
+    pub const R16_FLOAT: Self = Self(25);
+    pub const RG8_UNORM: Self = Self(30);
+    pub const R32_UINT: Self = Self(53);
+    pub const R32_SINT: Self = Self(54);
+    pub const R32_FLOAT: Self = Self(55);
+    pub const RG16_FLOAT: Self = Self(65);
+    pub const RGBA8_UNORM: Self = Self(70);
+    pub const RGBA8_UNORM_SRGB: Self = Self(71);
+    pub const RGBA8_SNORM: Self = Self(72);
+    pub const BGRA8_UNORM: Self = Self(80);
+    pub const BGRA8_UNORM_SRGB: Self = Self(81);
+    pub const RGB10A2_UNORM: Self = Self(90);
+    pub const RG11B10_FLOAT: Self = Self(92);
+    pub const RG32_FLOAT: Self = Self(105);
+    pub const RGBA16_FLOAT: Self = Self(115);
+    pub const RGBA32_UINT: Self = Self(123);
+    pub const RGBA32_SINT: Self = Self(124);
+    pub const RGBA32_FLOAT: Self = Self(125);
+    pub const BC5_RG_UNORM: Self = Self(142);
+    pub const BC7_RGBA_UNORM: Self = Self(152);
+    pub const ASTC_4X4_LDR: Self = Self(204);
+    pub const DEPTH16_UNORM: Self = Self(250);
+    pub const DEPTH32_FLOAT: Self = Self(252);
+    pub const DEPTH32_FLOAT_STENCIL8: Self = Self(260);
+
+    pub const fn has_stencil(self) -> bool {
+        self.0 == Self::DEPTH32_FLOAT_STENCIL8.0
+    }
+}
+
+impl std::fmt::Debug for MtlFmt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = match *self {
+            Self::INVALID => "Invalid",
+            Self::R8_UNORM => "R8Unorm",
+            Self::R16_FLOAT => "R16Float",
+            Self::RG8_UNORM => "RG8Unorm",
+            Self::R32_UINT => "R32Uint",
+            Self::R32_SINT => "R32Sint",
+            Self::R32_FLOAT => "R32Float",
+            Self::RG16_FLOAT => "RG16Float",
+            Self::RGBA8_UNORM => "RGBA8Unorm",
+            Self::RGBA8_UNORM_SRGB => "RGBA8Unorm_sRGB",
+            Self::RGBA8_SNORM => "RGBA8Snorm",
+            Self::BGRA8_UNORM => "BGRA8Unorm",
+            Self::BGRA8_UNORM_SRGB => "BGRA8Unorm_sRGB",
+            Self::RGB10A2_UNORM => "RGB10A2Unorm",
+            Self::RG11B10_FLOAT => "RG11B10Float",
+            Self::RG32_FLOAT => "RG32Float",
+            Self::RGBA16_FLOAT => "RGBA16Float",
+            Self::RGBA32_UINT => "RGBA32Uint",
+            Self::RGBA32_SINT => "RGBA32Sint",
+            Self::RGBA32_FLOAT => "RGBA32Float",
+            Self::BC5_RG_UNORM => "BC5_RGUnorm",
+            Self::BC7_RGBA_UNORM => "BC7_RGBAUnorm",
+            Self::ASTC_4X4_LDR => "ASTC_4x4_LDR",
+            Self::DEPTH16_UNORM => "Depth16Unorm",
+            Self::DEPTH32_FLOAT => "Depth32Float",
+            Self::DEPTH32_FLOAT_STENCIL8 => "Depth32Float_Stencil8",
+            Self(v) => return write!(f, "MtlFmt({v})"),
+        };
+        f.write_str(name)
+    }
+}
+
+relax_api::option_layouts! { MtlFmt }
+
 /// The Metal pixel format of a HAL format.
-pub fn mtl_format(f: u32) -> Option<MTLPixelFormat> {
+pub fn mtl_format(f: u32) -> Option<MtlFmt> {
     Some(match f {
-        format::RGBA8 => MTLPixelFormat::RGBA8Unorm,
-        format::BGRA8 => MTLPixelFormat::BGRA8Unorm,
-        format::R8 => MTLPixelFormat::R8Unorm,
-        format::RG8 => MTLPixelFormat::RG8Unorm,
-        format::RGBA16F => MTLPixelFormat::RGBA16Float,
-        format::RGBA32F => MTLPixelFormat::RGBA32Float,
-        // Metal's 24-bit depth is not on every GPU: both depth formats are 32-bit float
-        format::DEPTH32F | format::DEPTH24_STENCIL8 => MTLPixelFormat::Depth32Float,
-        format::R32F => MTLPixelFormat::R32Float,
-        format::RG16F => MTLPixelFormat::RG16Float,
-        format::R16F => MTLPixelFormat::R16Float,
-        format::R32UINT => MTLPixelFormat::R32Uint,
-        format::BC7 => MTLPixelFormat::BC7_RGBAUnorm,
-        format::BC5 => MTLPixelFormat::BC5_RGUnorm,
-        format::ASTC4X4 => MTLPixelFormat::ASTC_4x4_LDR,
+        format::RGBA8 => MtlFmt::RGBA8_UNORM,
+        format::RGBA8_SRGB => MtlFmt::RGBA8_UNORM_SRGB,
+        format::BGRA8 => MtlFmt::BGRA8_UNORM,
+        format::R8 => MtlFmt::R8_UNORM,
+        format::RG8 => MtlFmt::RG8_UNORM,
+        format::RGBA16F => MtlFmt::RGBA16_FLOAT,
+        format::RGBA32F => MtlFmt::RGBA32_FLOAT,
+        format::DEPTH32F => MtlFmt::DEPTH32_FLOAT,
+        format::DEPTH24_STENCIL8 => MtlFmt::DEPTH32_FLOAT_STENCIL8,
+        format::DEPTH16 => MtlFmt::DEPTH16_UNORM,
+        format::R32F => MtlFmt::R32_FLOAT,
+        format::RG16F => MtlFmt::RG16_FLOAT,
+        format::R16F => MtlFmt::R16_FLOAT,
+        format::RG32F => MtlFmt::RG32_FLOAT,
+        format::RGBA8_SNORM => MtlFmt::RGBA8_SNORM,
+        format::RGB10A2UNORM => MtlFmt::RGB10A2_UNORM,
+        format::RG11B10F => MtlFmt::RG11B10_FLOAT,
+        format::R32UINT => MtlFmt::R32_UINT,
+        format::R32SINT => MtlFmt::R32_SINT,
+        format::RGBA32UINT => MtlFmt::RGBA32_UINT,
+        format::RGBA32SINT => MtlFmt::RGBA32_SINT,
+        format::BC7 => MtlFmt::BC7_RGBA_UNORM,
+        format::BC5 => MtlFmt::BC5_RG_UNORM,
+        format::ASTC4X4 => MtlFmt::ASTC_4X4_LDR,
         _ => return None,
     })
 }
@@ -162,7 +245,7 @@ pub fn create_texture(device: ObjcId, t: &TextureObj, gen: u32, label: &str) -> 
             let _: () = msg_send![d, setArrayLength: t.depth as u64];
         }
         let _: () = msg_send![d, setMipmapLevelCount: t.mips as u64];
-        let _: () = msg_send![d, setPixelFormat: pixel];
+        let _: () = msg_send![d, setPixelFormat: pixel.0];
         let _: () = msg_send![d, setUsage: usage_bits];
     }
     let (texture, surface, surface_id): (ObjcId, Option<IOSurfaceRef>, IOSurfaceID) = if shared {

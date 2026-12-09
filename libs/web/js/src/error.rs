@@ -25,14 +25,23 @@ pub const MAX_STRING_BYTES: usize = 1 << 30;
 pub const MAX_BUFFER_BYTES: usize = u32::MAX as usize;
 
 impl Vm {
+    /// Built-ins cannot collect their Rust locals. Keep the interpreter's
+    /// transient allocation and post-abort recovery allowance when no JIT
+    /// storage is resident. JIT mappings and tables count at the nominal limit.
+    #[inline]
+    fn resident_jit_over_budget(&self, total: usize) -> bool {
+        self.heap.jit_bytes != 0 && total > self.budget.max_heap_bytes
+    }
+
     /// One step of a built-in's loop over data the script sized. It counts
     /// against the fuel like a loop back-edge. A built-in cannot collect (its
     /// locals are not roots), so what it allocates stays until it returns:
-    /// the loop also ends once the heap passes twice its budget.
+    /// the loop also bounds heap growth between safepoints.
     #[inline]
     pub fn tick(&mut self) -> JsResult<()> {
         self.charge_atoms();
-        if self.fuel == 0 || self.heap.allocated_bytes / 2 > self.budget.max_heap_bytes {
+        let total = self.heap.total_allocated_bytes();
+        if self.fuel == 0 || self.resident_jit_over_budget(total) || total / 2 > self.budget.max_heap_bytes {
             return Err(JsException::BudgetExceeded);
         }
         self.fuel -= 1;
@@ -73,7 +82,8 @@ impl Vm {
     pub fn check_alloc(&mut self, bytes: usize) -> JsResult<()> {
         self.charge_atoms();
         let limit = self.budget.max_heap_bytes;
-        if bytes > limit || self.heap.allocated_bytes.saturating_add(bytes) > limit.saturating_mul(2) {
+        let total = self.heap.total_allocated_bytes();
+        if bytes > limit || self.resident_jit_over_budget(total) || total.saturating_add(bytes) > limit.saturating_mul(2) {
             return Err(JsException::BudgetExceeded);
         }
         Ok(())
@@ -130,14 +140,16 @@ impl Vm {
     pub fn capture_stack(&self) -> String {
         let mut out = String::new();
         for frame in self.frames.iter().rev().take(STACK_TRACE_LIMIT) {
-            let name = self.atoms.to_rc(frame.code.name);
-            let name = if name.is_empty() { "<anonymous>" } else { &*name };
-            let file = self.heap.str(frame.code.source_name);
-            let line = frame.code.line_at(frame.pc.saturating_sub(1));
+            let code = self.heap.func(frame.func);
+            let name = self.atoms.to_rc(code.name);
+            let name = if !name.is_empty() { &*name } else if self.safari_compat { "global code" } else { "<anonymous>" };
+            let file = self.heap.str(code.source_name);
+            let line = code.line_at(frame.pc.saturating_sub(1) as usize);
             if !out.is_empty() {
                 out.push('\n');
             }
-            out.push_str(&format!("    at {name} ({file}:{line})"));
+            if self.safari_compat { out.push_str(&format!("{name}@{file}:{line}:1")); }
+            else { out.push_str(&format!("    at {name} ({file}:{line})")); }
         }
         out
     }
@@ -161,7 +173,7 @@ impl Vm {
     /// A new error object with an own `message` and its stack trace.
     pub fn new_error_with_proto(&mut self, proto: ObjId, name: &str, message: &str) -> ObjId {
         let trace = self.capture_stack();
-        let stack = if message.is_empty() {
+        let stack = if self.safari_compat { trace } else if message.is_empty() {
             format!("{name}\n{trace}")
         } else {
             format!("{name}: {message}\n{trace}")
@@ -190,8 +202,9 @@ impl Vm {
     /// `file:line` of the instruction the innermost script frame is running.
     pub fn script_location(&self) -> Option<String> {
         let frame = self.frames.last()?;
-        let file = self.heap.str(frame.code.source_name);
-        Some(format!("{file}:{}", frame.code.line_at(frame.pc.saturating_sub(1))))
+        let code = self.heap.func(frame.func);
+        let file = self.heap.str(code.source_name);
+        Some(format!("{file}:{}", code.line_at(frame.pc.saturating_sub(1) as usize)))
     }
 
     /// A TypeError whose message ends with where script was running:
@@ -199,6 +212,7 @@ impl Vm {
     /// non-function, a property of `null` or `undefined`), where the
     /// message is all a console line shows.
     pub fn located_type_error(&mut self, message: &str) -> JsException {
+        if self.safari_compat { return self.type_error(message); }
         match self.script_location() {
             Some(at) => self.type_error(&format!("{message} [{at}]")),
             None => self.type_error(message),

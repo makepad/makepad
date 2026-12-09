@@ -15,6 +15,7 @@ pub const SUBCH_HOST: u32 = 0;
 pub const SUBCH_3D: u32 = 0;
 pub const SUBCH_COMPUTE: u32 = 1;
 pub const SUBCH_COPY: u32 = 4;
+pub const SUBCH_NVENC: u32 = 5;
 
 pub const SECOP_INC: u32 = 1;
 pub const SECOP_NON_INC: u32 = 3;

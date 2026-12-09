@@ -2,6 +2,11 @@
 //! come from, and the driver that stands in when there is no kernel yet.
 
 use crate::supervisor::HostTransport;
+
+/// The driver on MakepadOS's own hypervisor (SVM+NPT, VMX+EPT, EL2): a [`Isolation::HardwareVm`]
+/// guest whose engine its `engine()` / `resources()` name for the status line.
+pub use crate::makepados_vm::MakepadOsVmBackend;
+pub use crate::softvm_backend::{HostMemoryBudget, SoftVmBackend, SoftVmLaunchConfig};
 use makepad_agent_vm_init::{run_guest, GuestConfig, GuestTransport};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -25,6 +30,8 @@ pub enum VmState {
 pub enum Isolation {
     /// A real VM behind the CPU's virtualization boundary.
     HardwareVm,
+    /// An AArch64 machine interpreted by the pure-Rust software VM.
+    SoftVm,
     /// No VM: the guest init runs as a thread of this process and what it
     /// starts are ordinary host processes. For looking at the UI and the
     /// protocol only.
@@ -35,6 +42,7 @@ impl Isolation {
     pub fn badge(self) -> &'static str {
         match self {
             Isolation::HardwareVm => "[EL2 HARDWARE VM]",
+            Isolation::SoftVm => "[PURE-RUST SOFT VM]",
             Isolation::PreviewNoIsolation => "[PREVIEW: NO VM KERNEL]",
         }
     }
@@ -264,6 +272,7 @@ mod tests {
     #[test]
     fn the_preview_is_labelled_and_runs_no_agents() {
         assert_eq!(Isolation::HardwareVm.badge(), "[EL2 HARDWARE VM]");
+        assert_eq!(Isolation::SoftVm.badge(), "[PURE-RUST SOFT VM]");
         assert_eq!(Isolation::PreviewNoIsolation.badge(), "[PREVIEW: NO VM KERNEL]");
         assert!(preview_allows("sh") && preview_allows("/bin/sh"));
         for agent in ["agy", "codex", "claude", "/usr/local/bin/codex", "bash -c claude", ""] {

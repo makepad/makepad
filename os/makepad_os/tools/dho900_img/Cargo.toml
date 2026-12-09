@@ -1,5 +1,8 @@
-# Standalone workspace: a host tool, built and tested from this directory.
+# Standalone workspace: a host tool, built and tested from this directory. `pkg/` (the signed
+# package format) is excluded so it can also join the repository workspace through the desktop
+# installer.
 [workspace]
+exclude = ["pkg"]
 
 [package]
 name = "makepad-os-dho900-img"
@@ -20,3 +23,5 @@ path = "src/main.rs"
 # Zero external crates, by rule.
 [dependencies]
 makepad-os-core = { path = "../../core" }
+makepad-os-rk3399-soc = { path = "../../drivers/rk3399_soc" }
+makepad-os-dho900-pkg = { path = "pkg" }

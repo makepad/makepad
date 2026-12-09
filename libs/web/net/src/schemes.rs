@@ -1,4 +1,4 @@
-use crate::{url::percent_bytes, NetError, NetLimits, Origin, RawHttpResponse, Url};
+use crate::{mime::MimeType, url::percent_bytes, NetError, NetLimits, Origin, RawHttpResponse, Url};
 use std::collections::HashMap;
 
 struct Blob {
@@ -56,7 +56,14 @@ impl BlobRegistry {
         if blob.data.len() > limit {
             return Err(NetError::ResponseTooLarge);
         }
-        Ok(response(blob.mime.clone(), blob.data.clone()))
+        Ok(RawHttpResponse {
+            status: 200,
+            headers: vec![
+                ("Content-Length".into(), blob.data.len().to_string()),
+                ("Content-Type".into(), blob.mime.clone()),
+            ],
+            body: blob.data.clone(),
+        })
     }
 }
 
@@ -73,22 +80,22 @@ fn data_url(url: &Url, limit: usize) -> Result<RawHttpResponse, NetError> {
         .split_once(',')
         .ok_or(NetError::InvalidDataUrl)?;
     let mut meta = meta.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n' | '\x0c'));
-    let base64 = meta
-        .rsplit_once(';')
-        .is_some_and(|(_, v)| v.trim_start().eq_ignore_ascii_case("base64"));
-    if base64 {
-        meta = meta.rsplit_once(';').unwrap().0.trim_end();
+    let mut base64 = false;
+    if meta.len() >= 6 && meta.as_bytes()[meta.len() - 6..].eq_ignore_ascii_case(b"base64") {
+        let prefix = meta[..meta.len() - 6].trim_end_matches(' ');
+        if let Some(before_semi) = prefix.strip_suffix(';') {
+            meta = before_semi;
+            base64 = true;
+        }
     }
-    let mime = if meta.starts_with(';') {
+    let candidate = if meta.starts_with(';') {
         format!("text/plain{meta}")
-    } else if meta.split(';').next().is_some_and(|m| {
-        m.split_once('/')
-            .is_some_and(|(t, s)| crate::http::token(t) && crate::http::token(s))
-    }) {
-        meta.into()
     } else {
-        "text/plain;charset=US-ASCII".into()
+        meta.to_owned()
     };
+    let mime = MimeType::parse(&candidate)
+        .map(|m| m.serialize())
+        .unwrap_or_else(|| "text/plain;charset=US-ASCII".into());
     let decoded = percent_bytes(data.as_bytes());
     let bytes = if base64 {
         let mut input = Vec::new();

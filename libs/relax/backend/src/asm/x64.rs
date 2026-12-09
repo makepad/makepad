@@ -8,6 +8,7 @@
 //! - Branches (jmp / jcc / call) to a label defined LATER or to a symbol always use the rel32
 //!   form (the assembler is single pass; no relaxation). A backward label within rel8 range
 //!   uses the short form, as LLVM does. `{disp32} jmp` in oracle sources forces LLVM's long form.
+//! - VMRUN, VMLOAD and VMSAVE also accept `[rax]` (AT&T `(%rax)`) for the implicit RAX operand.
 //! - EVEX (xmm16-31, zmm, opmask) is not supported.
 
 use super::{split_commas, Ctx, Encoder, FixKind, PReg, Tok, Value};
@@ -137,6 +138,43 @@ enum Op {
     R(R),
     M(M),
     I(Value),
+    /// Control register `cr0`..`cr15`.
+    Cr(u8),
+    /// Segment register (`es`=0, `cs`=1, `ss`=2, `ds`=3, `fs`=4, `gs`=5).
+    Sreg(u8),
+}
+
+fn parse_cr(s: &str) -> Option<u8> {
+    let l = s.to_ascii_lowercase();
+    let d = l.strip_prefix("cr")?;
+    let n = d.parse::<u8>().ok()?;
+    (n < 16 && d == n.to_string()).then_some(n)
+}
+
+fn parse_sreg(s: &str) -> Option<u8> {
+    Some(match s.to_ascii_lowercase().as_str() {
+        "es" => 0,
+        "cs" => 1,
+        "ss" => 2,
+        "ds" => 3,
+        "fs" => 4,
+        "gs" => 5,
+        _ => return None,
+    })
+}
+
+fn cr_of(t: &Tok) -> Option<u8> {
+    match t {
+        Tok::Ident(s) => parse_cr(s),
+        _ => None,
+    }
+}
+
+fn sreg_of(t: &Tok) -> Option<u8> {
+    match t {
+        Tok::Ident(s) => parse_sreg(s),
+        _ => None,
+    }
 }
 
 fn seg_prefix(s: &str) -> Option<u8> {
@@ -327,10 +365,22 @@ fn parse_intel(ctx: &Ctx, t: &[Tok]) -> Result<Op, String> {
             if let Some(r) = reg_of(&rest[0]) {
                 return Ok(Op::R(r));
             }
+            if let Some(cr) = cr_of(&rest[0]) {
+                return Ok(Op::Cr(cr));
+            }
+            if let Some(sr) = sreg_of(&rest[0]) {
+                return Ok(Op::Sreg(sr));
+            }
         }
         if rest.len() == 2 && rest[0].is(b'%') {
             if let Some(r) = reg_of(&rest[1]) {
                 return Ok(Op::R(r));
+            }
+            if let Some(cr) = cr_of(&rest[1]) {
+                return Ok(Op::Cr(cr));
+            }
+            if let Some(sr) = sreg_of(&rest[1]) {
+                return Ok(Op::Sreg(sr));
             }
         }
         return Ok(Op::I(parse_imm(ctx, rest)?));
@@ -388,6 +438,12 @@ fn parse_att(ctx: &Ctx, t: &[Tok], branch: bool) -> Result<Op, String> {
     if t.len() == 2 && t[0].is(b'%') {
         if let Some(r) = reg_of(&t[1]) {
             return Ok(Op::R(r));
+        }
+        if let Some(cr) = cr_of(&t[1]) {
+            return Ok(Op::Cr(cr));
+        }
+        if let Some(sr) = sreg_of(&t[1]) {
+            return Ok(Op::Sreg(sr));
         }
     }
     if t.len() == 1 {
@@ -543,7 +599,7 @@ fn rm_xb(rm: &Op) -> Result<(u8, u8), String> {
             let x = m.index.map_or(0, |(i, _)| i.n >> 3);
             Ok((x, b))
         }
-        Op::I(_) => Err("internal: immediate used as r/m".to_string()),
+        Op::I(_) | Op::Cr(_) | Op::Sreg(_) => Err("internal: non-r/m operand used as r/m".to_string()),
     }
 }
 
@@ -636,7 +692,7 @@ fn put_modrm(ctx: &mut Ctx, reg: u8, rm: &Op, tail: usize) -> Result<(), String>
                 }
             }
         }
-        Op::I(_) => return Err("internal: immediate used as r/m".to_string()),
+        Op::I(_) | Op::Cr(_) | Op::Sreg(_) => return Err("internal: non-r/m operand used as r/m".to_string()),
     }
     Ok(())
 }
@@ -857,6 +913,16 @@ fn mov(ctx: &mut Ctx, mn: &str, ops: &[Op], force_abs: bool) -> Result<(), Strin
     }
     let nb = |bits: u16| (bits != 8) as u8;
     match (&ops[0], &ops[1]) {
+        (Op::R(a), Op::Cr(cr)) if !a.vec && a.bits == 64 => gen(ctx, &f0f(0x20), *cr, &ops[0], &[]),
+        (Op::Cr(cr), Op::R(b)) if !b.vec && b.bits == 64 => gen(ctx, &f0f(0x22), *cr, &ops[1], &[]),
+        (Op::R(a), Op::Sreg(sr)) if !a.vec && a.bits != 8 => {
+            gen(ctx, &F { p66: a.bits == 16 && ctx.att, w: a.bits == 64, op: 0x8C, ..F::default() }, *sr, &ops[0], &[])
+        }
+        (Op::M(m), Op::Sreg(sr)) if m.size == 0 || m.size == 16 => gen(ctx, &f1(0x8C), *sr, &ops[0], &[]),
+        (Op::Sreg(sr), Op::R(b)) if *sr != 1 && !b.vec && b.bits != 8 => {
+            gen(ctx, &F { p66: b.bits == 16 && !ctx.att, w: b.bits == 64, op: 0x8E, ..F::default() }, *sr, &ops[1], &[])
+        }
+        (Op::Sreg(sr), Op::M(m)) if *sr != 1 && (m.size == 0 || m.size == 16) => gen(ctx, &f1(0x8E), *sr, &ops[1], &[]),
         (Op::R(a), Op::R(b)) if !a.vec && !b.vec => {
             same_size(a, b, mn)?;
             gen(ctx, &mk(a.bits, ops, 0, 0x88 + nb(a.bits)), b.enc(), &ops[0], &[])
@@ -1048,6 +1114,7 @@ fn simple(mn: &str) -> Option<&'static [u8]> {
         "cbw" => &[0x66, 0x98],
         "leave" => &[0xC9],
         "ret" | "retq" => &[0xC3],
+        "retfq" | "lretq" => &[0x48, 0xCB],
         "iret" | "iretd" => &[0xCF],
         "iretq" => &[0x48, 0xCF],
         "sahf" => &[0x9E],
@@ -1084,6 +1151,80 @@ fn simple(mn: &str) -> Option<&'static [u8]> {
         "xtest" => &[0x0F, 0x01, 0xD6],
         _ => return None,
     })
+}
+
+/// VMX and SVM have fixed operand sizes in 64-bit mode. Only VMREAD and VMWRITE
+/// have AT&T size-suffixed spellings, so handle these before generic suffix inference.
+fn vm_insn(ctx: &mut Ctx, mn: &str, ops: &[Op]) -> Result<bool, String> {
+    let mn = match mn {
+        "vmreadq" if ctx.att => "vmread",
+        "vmwriteq" if ctx.att => "vmwrite",
+        _ => mn,
+    };
+    match mn {
+        "vmxon" | "vmclear" | "vmptrld" => match ops {
+            [m @ Op::M(M { size: 0 | 64, .. })] => {
+                let pfx = match mn { "vmxon" => 0xF3, "vmclear" => 0x66, _ => 0 };
+                gen(ctx, &F { pfx, ..f0f(0xC7) }, 6, m, &[])?;
+            }
+            _ => return Err(bad(mn)),
+        },
+        "vmread" | "vmwrite" => {
+            // Both are 64-bit by default. The field selector is always ModRM.reg.
+            let [first, second] = ops else { return Err(bad(mn)) };
+            let (field, value, op) = if mn == "vmread" {
+                (second, first, 0x78)
+            } else {
+                (first, second, 0x79)
+            };
+            let Op::R(R { bits: 64, n, .. }) = field else { return Err(bad(mn)) };
+            if !matches!(value, Op::R(R { bits: 64, .. }) | Op::M(M { size: 0 | 64, .. })) {
+                return Err(bad(mn));
+            }
+            gen(ctx, &f0f(op), *n, value, &[])?;
+        }
+        "invept" | "invvpid" => match ops {
+            [Op::R(R { bits: 64, n, .. }), m @ Op::M(M { size: 0 | 128, .. })] => {
+                let op = if mn == "invept" { 0x80 } else { 0x81 };
+                gen(ctx, &F { pfx: 0x66, map: 2, op, ..F::default() }, *n, m, &[])?;
+            }
+            _ => return Err(bad(mn)),
+        },
+        _ => {
+            let op = match mn {
+                "vmlaunch" => 0xC2,
+                "vmresume" => 0xC3,
+                "vmxoff" => 0xC4,
+                "vmrun" => 0xD8,
+                "vmload" => 0xDA,
+                "vmsave" => 0xDB,
+                "stgi" => 0xDC,
+                "clgi" => 0xDD,
+                "invlpga" => 0xDF,
+                _ => return Ok(false),
+            };
+            // SVM's optional operands name registers implicit in the opcode.
+            let valid = match (mn, ops) {
+                (_, []) => true,
+                ("vmrun" | "vmload" | "vmsave", [Op::R(r)]) => *r == gpr(0, 64),
+                ("vmrun" | "vmload" | "vmsave", [Op::M(m)]) => {
+                    m.base == Some(gpr(0, 64))
+                        && m.index.is_none()
+                        && !m.rip
+                        && m.seg == 0
+                        && m.disp == Value::Const(0)
+                        && matches!(m.size, 0 | 64)
+                }
+                ("invlpga", [Op::R(addr), Op::R(asid)]) => *addr == gpr(0, 64) && *asid == gpr(1, 32),
+                _ => false,
+            };
+            if !valid {
+                return Err(bad(mn));
+            }
+            ctx.emit(&[0x0F, 0x01, op]);
+        }
+    }
+    Ok(true)
 }
 
 /// Integer / system instructions. Ok(false) when `mn` is not one of them.
@@ -1392,6 +1533,111 @@ fn int_insn(ctx: &mut Ctx, mn: &str, ops: &[Op]) -> Result<bool, String> {
                     gen(ctx, &F { pfx, w, ..f0f(map_op) }, n, m, &[])?
                 }
             }
+            _ => return Err(bad(mn)),
+        },
+        "in" => {
+            let att = ctx.att;
+            let is_dx = |o: &Op| match o {
+                Op::R(r) if !r.vec && r.n == 2 && r.bits == 16 => true,
+                Op::M(m) if att && m.seg == 0 && !m.rip && m.index.is_none() && m.disp == Value::Const(0) => {
+                    matches!(m.base, Some(r) if !r.vec && r.n == 2 && r.bits == 16)
+                }
+                _ => false,
+            };
+            match ops {
+                [Op::R(a), src] if !a.vec && !a.high && a.n == 0 && matches!(a.bits, 8 | 16 | 32) => {
+                    let dx = is_dx(src);
+                    let port_imm = if !dx {
+                        match src {
+                            Op::I(v) => {
+                                let k = konst(v)?;
+                                if !(0..=255).contains(&k) {
+                                    return Err(format!("port {} out of range for 8-bit immediate", k));
+                                }
+                                Some(k as u8)
+                            }
+                            _ => return Err(bad(mn)),
+                        }
+                    } else {
+                        None
+                    };
+                    let sp = take_pfx(ctx);
+                    if a.bits == 16 {
+                        ctx.emit_u8(0x66);
+                    }
+                    ctx.emit(&sp);
+                    if let Some(p) = port_imm {
+                        ctx.emit(&[if a.bits == 8 { 0xE4 } else { 0xE5 }, p]);
+                    } else {
+                        ctx.emit_u8(if a.bits == 8 { 0xEC } else { 0xED });
+                    }
+                }
+                _ => return Err(bad(mn)),
+            }
+        }
+        "out" => {
+            let att = ctx.att;
+            let is_dx = |o: &Op| match o {
+                Op::R(r) if !r.vec && r.n == 2 && r.bits == 16 => true,
+                Op::M(m) if att && m.seg == 0 && !m.rip && m.index.is_none() && m.disp == Value::Const(0) => {
+                    matches!(m.base, Some(r) if !r.vec && r.n == 2 && r.bits == 16)
+                }
+                _ => false,
+            };
+            match ops {
+                [dst, Op::R(a)] if !a.vec && !a.high && a.n == 0 && matches!(a.bits, 8 | 16 | 32) => {
+                    let dx = is_dx(dst);
+                    let port_imm = if !dx {
+                        match dst {
+                            Op::I(v) => {
+                                let k = konst(v)?;
+                                if !(0..=255).contains(&k) {
+                                    return Err(format!("port {} out of range for 8-bit immediate", k));
+                                }
+                                Some(k as u8)
+                            }
+                            _ => return Err(bad(mn)),
+                        }
+                    } else {
+                        None
+                    };
+                    let sp = take_pfx(ctx);
+                    if a.bits == 16 {
+                        ctx.emit_u8(0x66);
+                    }
+                    ctx.emit(&sp);
+                    if let Some(p) = port_imm {
+                        ctx.emit(&[if a.bits == 8 { 0xE6 } else { 0xE7 }, p]);
+                    } else {
+                        ctx.emit_u8(if a.bits == 8 { 0xEE } else { 0xEF });
+                    }
+                }
+                _ => return Err(bad(mn)),
+            }
+        }
+        "sgdt" | "sidt" | "lgdt" | "lidt" | "invlpg" => match ops {
+            [m @ Op::M(_)] => {
+                let n = match mn {
+                    "sgdt" => 0,
+                    "sidt" => 1,
+                    "lgdt" => 2,
+                    "lidt" => 3,
+                    _ => 7,
+                };
+                gen(ctx, &f0f(0x01), n, m, &[])?;
+            }
+            _ => return Err(bad(mn)),
+        },
+        "ltr" => match ops {
+            [Op::R(r)] if !r.vec && r.bits == 16 => gen(ctx, &f0f(0x00), 3, &ops[0], &[])?,
+            [m @ Op::M(mm)] if mm.size == 0 || mm.size == 16 => gen(ctx, &f0f(0x00), 3, m, &[])?,
+            _ => return Err(bad(mn)),
+        },
+        "str" => match ops {
+            [Op::R(r)] if !r.vec && r.bits != 8 => {
+                gen(ctx, &F { p66: r.bits == 16, w: r.bits == 64, ..f0f(0x00) }, 1, &ops[0], &[])?;
+            }
+            [m @ Op::M(mm)] if mm.size == 0 || mm.size == 16 => gen(ctx, &f0f(0x00), 1, m, &[])?,
             _ => return Err(bad(mn)),
         },
         "vstmxcsr" | "vldmxcsr" => match ops {
@@ -2168,11 +2414,14 @@ impl Encoder for X64 {
         for g in split_commas(ops) {
             parsed.push(if att { parse_att(ctx, g, branch)? } else { parse_intel(ctx, g)? });
         }
-        if att && mn != "enter" {
+        if att && !matches!(mn, "enter" | "invlpga") {
             parsed.reverse();
         }
         let first = dispatch(ctx, mn, &parsed);
         if let Ok(true) = first {
+            return Ok(());
+        }
+        if vm_insn(ctx, mn, &parsed)? {
             return Ok(());
         }
         if att {
@@ -2216,6 +2465,65 @@ impl Encoder for X64 {
     }
     fn code_fill(&self, n: usize) -> Vec<u8> {
         vec![0x90; n]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{assemble, Format, Kind, Piece, TargetArch};
+
+    #[test]
+    fn vmx_and_svm_encodings() {
+        let assemble_insn = |insn: &str, att| {
+            assemble(TargetArch::X64, Format::Elf, Kind::Global, &[Piece::Text(insn.into())], &[], att)
+        };
+        // Intel SDM vol. 3C, VMX Instruction Reference, and AMD APM vol. 3, appendix A.
+        let cases: &[(&str, &str, &[u8])] = &[
+            ("vmxon qword ptr [r12 + 8]", "vmxon 8(%r12)", &[0xF3, 0x41, 0x0F, 0xC7, 0x74, 0x24, 0x08]),
+            ("vmclear [r13]", "vmclear (%r13)", &[0x66, 0x41, 0x0F, 0xC7, 0x75, 0x00]),
+            ("vmptrld [rax]", "vmptrld (%rax)", &[0x0F, 0xC7, 0x30]),
+            ("vmxoff", "vmxoff", &[0x0F, 0x01, 0xC4]),
+            ("vmlaunch", "vmlaunch", &[0x0F, 0x01, 0xC2]),
+            ("vmresume", "vmresume", &[0x0F, 0x01, 0xC3]),
+            ("vmread rax, rcx", "vmreadq %rcx, %rax", &[0x0F, 0x78, 0xC8]),
+            ("vmread r9, rdx", "vmread %rdx, %r9", &[0x41, 0x0F, 0x78, 0xD1]),
+            ("vmread [rsp + 16], r10", "vmreadq %r10, 16(%rsp)", &[0x44, 0x0F, 0x78, 0x54, 0x24, 0x10]),
+            ("vmwrite rax, rsp", "vmwrite %rsp, %rax", &[0x0F, 0x79, 0xC4]),
+            ("vmwrite r10, rdx", "vmwriteq %rdx, %r10", &[0x44, 0x0F, 0x79, 0xD2]),
+            ("vmwrite rcx, [r12 + 8]", "vmwrite 8(%r12), %rcx", &[0x41, 0x0F, 0x79, 0x4C, 0x24, 0x08]),
+            ("invept r9, xmmword ptr [r12 + r10*4 + 16]", "invept 16(%r12,%r10,4), %r9",
+                &[0x66, 0x47, 0x0F, 0x38, 0x80, 0x4C, 0x94, 0x10]),
+            ("invvpid rcx, [rsi]", "invvpid (%rsi), %rcx", &[0x66, 0x0F, 0x38, 0x81, 0x0E]),
+            ("vmrun", "vmrun", &[0x0F, 0x01, 0xD8]),
+            ("vmrun rax", "vmrun %rax", &[0x0F, 0x01, 0xD8]),
+            ("vmrun [rax]", "vmrun (%rax)", &[0x0F, 0x01, 0xD8]),
+            ("vmload", "vmload", &[0x0F, 0x01, 0xDA]),
+            ("vmload rax", "vmload %rax", &[0x0F, 0x01, 0xDA]),
+            ("vmload [rax]", "vmload (%rax)", &[0x0F, 0x01, 0xDA]),
+            ("vmsave", "vmsave", &[0x0F, 0x01, 0xDB]),
+            ("vmsave rax", "vmsave %rax", &[0x0F, 0x01, 0xDB]),
+            ("vmsave [rax]", "vmsave (%rax)", &[0x0F, 0x01, 0xDB]),
+            ("stgi", "stgi", &[0x0F, 0x01, 0xDC]),
+            ("clgi", "clgi", &[0x0F, 0x01, 0xDD]),
+            ("invlpga", "invlpga", &[0x0F, 0x01, 0xDF]),
+            ("invlpga rax, ecx", "invlpga %rax, %ecx", &[0x0F, 0x01, 0xDF]),
+        ];
+        for &(intel, att, bytes) in cases {
+            for (source, att_syntax) in [(intel, false), (att, true)] {
+                let out = assemble_insn(source, att_syntax).unwrap_or_else(|e| panic!("{source}: {e}"));
+                assert_eq!(out.sections[0].bytes, bytes, "{source}");
+            }
+        }
+        for source in [
+            "vmxon rax", "vmclear dword ptr [rax]", "vmread rax, [rdx]", "vmread rax, edx",
+            "vmwrite [rax], rdx", "vmwrite rdx, xmm0", "invept rax, rdx", "invvpid rax, qword ptr [rdx]",
+            "vmrun rcx", "vmload [rax + 8]", "vmsave fs:[rax]", "invlpga rax, rcx",
+        ] {
+            assert!(assemble_insn(source, false).is_err(), "accepted {source}");
+        }
+        for source in ["vmreadl %rax, %rcx", "vmwritew %rax, %rcx", "invlpga %ecx, %rax", "vmrunq"] {
+            assert!(assemble_insn(source, true).is_err(), "accepted {source}");
+        }
     }
 }
 

@@ -2,105 +2,46 @@
 //! insertion, `insertAdjacent*`, attribute helpers, `DOMParser` and
 //! `XMLSerializer`, and the Proxy handler behind `el.style`, which reads and
 //! writes every property the cascade supports.
-use crate::custom_elements_js::{mutated, set_attr as ce_attr, upgrade_new};
+use crate::custom_elements_js::{mutated, upgrade_new};
 use crate::dom_bindings::{detach, insert};
 use crate::js_host::{accessor, arg, method, own, prop, with_host, HostClass, WebHost};
 use crate::shadow_js::node_id;
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{JsContext, JsValue, NativeCallback, ObjId, ObjectKind};
-use makepad_web_css::style::is_supported_property;
+use makepad_js::{JsContext, JsValue, NativeCallback, ObjId};
 use makepad_web_dom::{Dom, HtmlParser, Namespace, NodeId, ParseStep, MAX_TREE_DEPTH};
-use makepad_web_types::{Point, Rect};
 
-#[derive(Clone, Copy)]
-enum ScrollAlignment { Start, End, Center, Nearest }
+use crate::cssom_runtime::ScrollAlign;
 
-impl ScrollAlignment {
-    fn option(cx: &mut JsContext, options: JsValue, key: &str, default: Self) -> JsResult<Self> {
-        let value = prop(cx, options, key)?;
-        if value.is_undefined() { return Ok(default); }
-        match &*cx.to_string(value)? {
-            "start" => Ok(Self::Start), "end" => Ok(Self::End),
-            "center" => Ok(Self::Center), "nearest" => Ok(Self::Nearest),
-            _ => Err(cx.vm.type_error("Unknown scroll alignment")),
-        }
-    }
-
-    fn delta(self, start: f32, end: f32, port_start: f32, port_end: f32, reverse: bool) -> f32 {
-        let (before, after) = (start - port_start, end - port_end);
-        match self {
-            Self::Start => if reverse { after } else { before },
-            Self::End => if reverse { before } else { after },
-            Self::Center => (before + after) / 2.,
-            Self::Nearest if before < 0. && after < 0. => before.max(after),
-            Self::Nearest if before > 0. && after > 0. => before.min(after),
-            Self::Nearest => 0.,
-        }
+fn scroll_align_option(cx: &mut JsContext, options: JsValue, key: &str, default: ScrollAlign) -> JsResult<ScrollAlign> {
+    let value = prop(cx, options, key)?;
+    if value.is_undefined() { return Ok(default); }
+    match &*cx.to_string(value)? {
+        "start" => Ok(ScrollAlign::Start), "end" => Ok(ScrollAlign::End),
+        "center" => Ok(ScrollAlign::Center), "nearest" => Ok(ScrollAlign::Nearest),
+        _ => Err(cx.vm.type_error("Unknown scroll alignment")),
     }
 }
 
 fn scroll_into_view(cx: &mut JsContext, t: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    use crate::scroll::ScrollMove;
-    use makepad_web_css::{Direction, Overflow};
-    use ScrollAlignment::{End, Nearest, Start};
+    use ScrollAlign::{End, Nearest, Start};
     let options = arg(args, 0);
     let (block, inline, nearest_only, smooth) = if options.is_object() {
         let smooth = crate::web_apis::smooth_scroll_requested(cx, options)?;
-        let block = ScrollAlignment::option(cx, options, "block", Start)?;
+        let block = scroll_align_option(cx, options, "block", Start)?;
         let container = prop(cx, options, "container")?;
         let nearest_only = if container.is_undefined() { false } else {
             match &*cx.to_string(container)? {
                 "all" => false, "nearest" => true, _ => return Err(cx.vm.type_error("Unknown scroll container")),
             }
         };
-        (block, ScrollAlignment::option(cx, options, "inline", Nearest)?, nearest_only, smooth)
+        (block, scroll_align_option(cx, options, "inline", Nearest)?, nearest_only, smooth)
     } else {
         (if options.is_nullish() || cx.vm.truthy(options) { Start } else { End }, Nearest, false, false)
     };
     with_host(cx, |vm, h| {
-        let id = crate::tree_build::layout_id(h.node(vm, t, HostClass::Node)?);
-        h.ensure_layout_for_js();
-        let tree = &mut h.paint_tree;
-        let Some(target) = tree.index_of(id) else { return Ok(JsValue::UNDEFINED) };
-        let bounds = tree.nodes[target].border_box;
-        let delta = |r: Rect, port: Rect, rtl| Point::new(
-            inline.delta(r.x, r.right(), port.x, port.right(), rtl),
-            block.delta(r.y, r.bottom(), port.y, port.bottom(), false),
-        );
-        // Move inside-out, so the next enclosing port sees the target's new position.
-        let mut moves = Vec::new();
-        let mut include_viewport = true;
-        let mut current = target;
-        while let Some(parent) = tree.nodes[current].parent {
-            if tree.is_viewport_fixed(current) { include_viewport = false; break; }
-            current = parent;
-            let node = &tree.nodes[parent];
-            let style = &node.style.box_style;
-            if parent == 0 || !style.is_scroll_container() { continue; }
-            let Some(port_id) = node.id else { continue };
-            let old = node.scroll_offset;
-            let mut port = node.padding_box;
-            port.x += old.x;
-            port.y += old.y;
-            let rect = crate::observers_js::mapped_rect(tree, target, bounds, Some(parent));
-            let d = delta(rect, port, node.style.inherited.direction == Direction::Rtl);
-            let scrolls = |v| matches!(v, Overflow::Hidden | Overflow::Scroll | Overflow::Auto);
-            let offset = Point::new(old.x + if scrolls(style.overflow_x) { d.x } else { 0. },
-                                    old.y + if scrolls(style.overflow_y) { d.y } else { 0. });
-            moves.extend(ScrollMove::apply(tree, Some(port_id), offset));
-            if nearest_only { include_viewport = false; break; }
-        }
-        if include_viewport {
-            let rect = tree.bounding_client_rect(id).unwrap_or_default();
-            let port = Rect::new(0., 0., tree.viewport.width, tree.viewport.height);
-            let rtl = tree.nodes[0].style.inherited.direction == Direction::Rtl;
-            let d = delta(rect, port, rtl);
-            let old = tree.viewport_scroll;
-            moves.extend(ScrollMove::apply(tree, None, Point::new(old.x + d.x, old.y + d.y)));
-        }
-        let now = h.clock.now();
-        for movement in moves { h.finish_scroll(movement, smooth, now); }
+        let n = h.node(vm, t, HostClass::Node)?;
+        crate::cssom_runtime::scroll_node_into_view(h, n, block, inline, nearest_only, smooth, false);
         Ok(JsValue::UNDEFINED)
     })
 }
@@ -168,7 +109,8 @@ fn parent_child(cx: &mut JsContext, t: JsValue, a: &[JsValue], op: &str) -> JsRe
             _ => return Ok(()),
         };
         if op == "replaceChildren" {
-            while let Some(c) = h.page.dom.first_child(parent) { detach(h, c); }
+            crate::dom_bindings::replace_all_nodes(vm, h, parent, node, true)?;
+            return Ok(());
         }
         if let Some(node) = node { insert(vm, h, parent, node, before)?; }
         Ok(())
@@ -191,7 +133,7 @@ fn adjacent(h: &WebHost, el: NodeId, position: &str) -> Option<Option<(NodeId, O
 
 fn insert_adjacent(cx: &mut JsContext, t: JsValue, a: &[JsValue], kind: &str) -> JsResult<JsValue> {
     let position = cx.to_string(arg(a, 0))?.to_string();
-    let text = if kind == "element" { None } else { Some(cx.to_string(arg(a, 1))?.to_string()) };
+    let text = if kind == "element" { None } else if kind == "html" { Some(crate::trusted_types_js::verify_html(cx, arg(a, 1), "Element insertAdjacentHTML")?) } else { Some(cx.to_string(arg(a, 1))?.to_string()) };
     let value = with_host(cx, |vm, h| {
         let el = h.node(vm, t, HostClass::Node)?;
         let Some(place) = adjacent(h, el, &position) else {
@@ -224,7 +166,6 @@ fn insert_adjacent(cx: &mut JsContext, t: JsValue, a: &[JsValue], kind: &str) ->
             }
         };
         insert(vm, h, parent, node, before)?;
-        h.dirty.hints |= kind == "html";
         Ok(if kind == "element" { arg(a, 1) } else { JsValue::UNDEFINED })
     })?;
     mutated(cx, value)
@@ -235,29 +176,27 @@ fn attributes(cx: &mut JsContext, t: JsValue, a: &[JsValue], op: &str) -> JsResu
     let force = (op == "toggleAttribute" && a.len() > 1).then(|| cx.vm.truthy(a[1]));
     let value = with_host(cx, |vm, h| {
         let n = h.node(vm, t, HostClass::Node)?;
-        let attrs: Vec<(String, String)> = h.page.dom.element_data(n).map(|e| e.attrs.iter().map(|a| (a.name.clone(), a.value.clone())).collect()).unwrap_or_default();
         match op {
-            "hasAttributes" => Ok(JsValue::from_bool(!attrs.is_empty())),
+            "hasAttributes" => Ok(JsValue::from_bool(!h.attrs.snapshot(&h.page.dom, n).is_empty())),
             "toggleAttribute" => {
                 let raw = name.unwrap_or_default();
-                if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || matches!(c, '/' | '>' | '=' | '"' | '\'')) {
+                if !crate::attributes::valid_attr_name(&raw) {
                     return Err(h.dom_exception(vm, "InvalidCharacterError", "Invalid attribute name"));
                 }
-                let key = crate::elem_bindings::attr_name(&h.page.dom, n, &raw);
-                let has = h.page.dom.has_attr(n, &key);
+                let has = h.get_attr_qualified(n, &raw).is_some();
                 let want = force.unwrap_or(!has);
                 if want != has {
-                    ce_attr(h, n, &key, want.then_some(""));
-                    crate::elem_bindings::changed(h, n, &key);
+                    if want { h.set_attr_qualified(vm, n, &raw, "")?; }
+                    else { h.remove_attr_qualified(n, &raw); }
                 }
                 Ok(JsValue::from_bool(want))
             }
-            _ => {
+            "getAttributeNames" => {
+                let snap = h.attrs.snapshot(&h.page.dom, n);
                 let mark = vm.temp_roots.len();
-                let mut items=Vec::with_capacity(attrs.len());
-                let doc=h.owner_document(n);
-                for (key,_) in attrs {
-                    let v=if op=="getAttributeNames"{vm.new_string(&key)}else{h.attr_node(vm,doc,Some(n),key)?};
+                let mut items = Vec::with_capacity(snap.len());
+                for (_, _, _, qname, _) in snap {
+                    let v = vm.new_string(&qname);
                     vm.temp_roots.push(v);
                     items.push(v);
                 }
@@ -265,6 +204,7 @@ fn attributes(cx: &mut JsContext, t: JsValue, a: &[JsValue], op: &str) -> JsResu
                 vm.temp_roots.truncate(mark);
                 Ok(array)
             }
+            _ => crate::attributes::build_named_node_map(vm, h, n),
         }
     })?;
     if op == "toggleAttribute" { mutated(cx, value) } else { Ok(value) }
@@ -284,7 +224,7 @@ fn new_plain(cx: &mut JsContext, name: &'static str) -> JsResult<JsValue> {
     if cx.vm.native_new_target.is_undefined() { return Err(cx.vm.type_error(&format!("{name} requires new"))); }
     let fallback = with_host(cx, |_, h| Ok(h.protos[name]))?;
     let proto = cx.prototype_for_new(cx.vm.native_new_target, fallback)?;
-    Ok(JsValue::from_obj(cx.vm.alloc_object(Some(proto), ObjectKind::Ordinary)))
+    Ok(JsValue::from_obj(cx.vm.alloc_ordinary(Some(proto))))
 }
 
 fn unescape_xml(s: &str) -> String {
@@ -309,7 +249,7 @@ fn unescape_xml(s: &str) -> String {
 /// A small XML parser into `doc`: elements, attributes, text, CDATA and
 /// comments and processing instructions; declarations are skipped. Element
 /// case is kept. Iterative, and bounded by depth and the node limit.
-fn parse_xml(dom: &mut Dom, info: &mut crate::documents::Documents, doc: NodeId, src: &str, max_nodes: usize) -> Result<(), String> {
+pub(crate) fn parse_xml(dom: &mut Dom, info: &mut crate::documents::Documents, doc: NodeId, src: &str, max_nodes: usize) -> Result<(), String> {
     let mut stack: Vec<(NodeId, String)> = vec![(doc, String::new())];
     let (mut i, mut root_seen) = (0, false);
     let budget = |dom: &Dom| if dom.node_count() >= max_nodes { Err("DOM node limit exceeded".to_string()) } else { Ok(()) };
@@ -387,8 +327,17 @@ fn parse_xml(dom: &mut Dom, info: &mut crate::documents::Documents, doc: NodeId,
             }
             let (prefix,local)=name.split_once(':').map_or((None,name.as_str()),|(p,l)|(Some(p),l));
             let decl=prefix.map_or_else(||"xmlns".into(),|p|format!("xmlns:{p}"));
+            let mut cur = Some(parent);
+            let mut inherited_uri = None;
+            while let Some(el) = cur {
+                if let Some(v) = dom.get_attr(el, &decl) { inherited_uri = Some(v); break; }
+                cur = dom.parent(el).or_else(|| match dom.node(el).map(|n| &n.data) {
+                    Some(makepad_web_dom::NodeData::Fragment { host: Some(h) }) => Some(*h),
+                    _ => None,
+                });
+            }
             let uri=attrs.iter().find(|(k,_)|*k==decl).map(|(_,v)|v.as_str())
-                .or_else(||std::iter::once(parent).chain(dom.ancestors(parent)).find_map(|el|dom.get_attr(el,&decl)))
+                .or(inherited_uri)
                 .unwrap_or(if prefix==Some("xml") {"http://www.w3.org/XML/1998/namespace"}else{""}).to_owned();
             let ns = match uri.as_str() {
                 "http://www.w3.org/1999/xhtml" => Namespace::Html,
@@ -398,9 +347,20 @@ fn parse_xml(dom: &mut Dom, info: &mut crate::documents::Documents, doc: NodeId,
             budget(dom)?;
             let el = dom.create_element(ns,local);
             info.names.insert(el,(uri,prefix.map(str::to_owned)));
-            for (k, v) in &attrs { dom.set_attr(el, k, v); }
+            for (k, v) in &attrs {
+                let attr_ns = if k == "xmlns" || k.starts_with("xmlns:") {
+                    makepad_web_dom::AttrNamespace::Xmlns
+                } else if k.starts_with("xml:") {
+                    makepad_web_dom::AttrNamespace::Xml
+                } else if k.starts_with("xlink:") {
+                    makepad_web_dom::AttrNamespace::XLink
+                } else {
+                    makepad_web_dom::AttrNamespace::None
+                };
+                dom.set_attr_ns(el, attr_ns, k, v);
+            }
             dom.append_child(parent, el).map_err(|_| "bad element".to_string())?;
-            if !self_closing { stack.push((el, name)); }
+            if !self_closing { stack.push((dom.template_content(el).unwrap_or(el), name)); }
             i = j;
         }
     }
@@ -409,7 +369,7 @@ fn parse_xml(dom: &mut Dom, info: &mut crate::documents::Documents, doc: NodeId,
 }
 
 fn parse_from_string(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let source = cx.to_string(arg(a, 0))?.to_string();
+    let source = crate::trusted_types_js::verify_html(cx, arg(a, 0), "DOMParser parseFromString")?;
     let mime = cx.to_string(arg(a, 1))?.to_string();
     with_host(cx, |vm, h| {
         let xml = match mime.as_str() {
@@ -464,19 +424,11 @@ fn serialize_to_string(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResul
 /// camelCase name (`webkit`/`Webkit` prefixes included) or a dashed one.
 /// Custom properties and the cascade's internal longhands are not keys.
 fn css_name(key: &str) -> Option<String> {
-    if key == "cssFloat" { return Some("float".into()); }
-    if key.is_empty() || key.starts_with("--") || !key.is_ascii() { return None; }
-    let mut name = String::with_capacity(key.len() + 4);
-    for c in key.chars() {
-        if c.is_ascii_uppercase() { name.push('-'); name.push(c.to_ascii_lowercase()); } else { name.push(c); }
-    }
-    if let Some(rest) = name.strip_prefix("webkit-") { name = format!("-webkit-{rest}"); }
-    let internal = matches!(name.as_str(), "border-spacing-h" | "border-spacing-v");
-    (!internal && !name.starts_with("--") && is_supported_property(&name)).then_some(name)
+    crate::cssom_extra::css_prop_key(key)
 }
 
 pub(crate) fn build_style_handler(vm: &mut Vm) -> ObjId {
-    let handler = vm.alloc_object(None, ObjectKind::Ordinary);
+    let handler = vm.alloc_ordinary(None);
     method(vm, handler, "get", 3, |cx, _, a| {
         let target = a[0].as_obj().unwrap();
         let key = cx.to_property_key(a[1])?;
@@ -516,7 +468,7 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
         method(vm, p, "prepend", 0, |cx, t, a| parent_child(cx, t, a, "prepend"));
         method(vm, p, "replaceChildren", 0, |cx, t, a| parent_child(cx, t, a, "replaceChildren"));
     }
-    for p in [e, h.protos["Text"], h.protos["Comment"]] {
+    for p in [e, h.protos["CharacterData"], h.protos["DocumentType"]] {
         method(vm, p, "before", 0, |cx, t, a| parent_child(cx, t, a, "before"));
         method(vm, p, "after", 0, |cx, t, a| parent_child(cx, t, a, "after"));
         method(vm, p, "replaceWith", 0, |cx, t, a| parent_child(cx, t, a, "replaceWith"));

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Slice 1 layout: block and inline formatting contexts, flexbox and
 //! positioning, checked against hand-computed geometry. Text is measured
 //! with `FixedTextMeasurer`: at 16 px a character is 9.6 px wide and a line
@@ -88,9 +89,11 @@ fn build(engine: &StyleEngine, n: &N, parent: Option<&ComputedStyle>) -> LayoutI
             children: Vec::new(),
             table_span: makepad_web_layout::TableSpan::ONE,
             intrinsic_size: Some(Size::new(*w, *h)),
+            natural: None,
             image: Some(ImageHandle(7)),
             svg: None,
             canvas: None,
+            video: None,
             form: None,
             marker: None,
         },

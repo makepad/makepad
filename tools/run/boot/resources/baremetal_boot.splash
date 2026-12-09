@@ -1,0 +1,252 @@
+// Bare-metal MakepadOS GPU Galaxy Boot Screen shaders (Midgard Mali-T860 + Blackwell SM120 SASS).
+// Four lean, single-target RGBA8/BGRA8 pipelines (zero MRT, zero R16F/RGBA16F), each staying
+// within Mali-T860's 10 work-register (40 scalar lane) budget for high GPU occupancy.
+use mod.pod.*
+use mod.math.*
+use mod.shader.*
+
+{
+    // 1. Fullscreen deep-space nebula backdrop: centered polar coordinates, 2-octave rotating
+    //    spiral nebula dust sampling a 64x64 RGBA8 CPU-generated smooth value-noise lattice,
+    //    warm core bloom, radial vignette, and ember shift when failed.
+    boot_backdrop: {
+        blend_op: @Opaque
+        geom: vertex_buffer(vec2f)
+        viewport: uniform(vec2(1024.0, 600.0))
+        // (center_x_px, center_y_px, radius_px, reach)
+        galaxy: uniform(vec4(512.0, 288.0, 198.0, 0.35))
+        // (spin_rad, core_lit 0..1, fault 0..1, time_s)
+        anim: uniform(vec4(0.0, 0.25, 0.0, 0.0))
+        noise_tex: texture_2d(float)
+        v_rel: varying(vec2f)
+        v_uv: varying(vec2f)
+        vertex_pos: vertex_position(vec4f)
+        fb0: fragment_output(0, vec4f)
+        vertex: fn() {
+            let p = self.geom * self.viewport
+            self.v_rel = (p - self.galaxy.xy) / max(self.galaxy.z, 1.0)
+            self.v_uv = self.geom
+            self.vertex_pos = vec4(
+                self.geom.x * 2.0 - 1.0,
+                1.0 - self.geom.y * 2.0,
+                0.0,
+                1.0
+            )
+        }
+        fragment: fn() {
+            let cs = cos(self.anim.x)
+            let sn = sin(self.anim.x)
+            let q = vec2(
+                self.v_rel.x * cs + self.v_rel.y * sn,
+                self.v_rel.y * cs - self.v_rel.x * sn
+            )
+            let r2 = dot(q, q)
+            let r = sqrt(max(r2, 0.0001))
+            // Seamless C0 triangle-mirrored UV lookup into the 64x64 RGBA8 noise lattice
+            let u1 = abs(fract(q * 0.11 + vec2(0.5, 0.5)) * 2.0 - vec2(1.0)) * 0.96 + vec2(0.02)
+            let u2 = abs(fract(q * 0.27 + vec2(0.23, 0.71)) * 2.0 - vec2(1.0)) * 0.96 + vec2(0.02)
+            let n = self.noise_tex.sample(u1).x * 0.62 + self.noise_tex.sample(u2).y * 0.38
+            // Logarithmic 2-main + 2-faint spiral arms via double-angle rotation (zero atan2)
+            let inv_r2 = 1.0 / max(r2, 0.0001)
+            let c2a = (q.x * q.x - q.y * q.y) * inv_r2
+            let s2a = (2.0 * q.x * q.y) * inv_r2
+            let wind = 4.6 * log(max(r, 0.02) / 0.08)
+            let cw = cos(wind)
+            let sw = sin(wind)
+            let c2 = c2a * cw - s2a * sw
+            let s2 = s2a * cw + c2a * sw
+            let b = 0.5 + 0.5 * c2
+            let o = 1.0 - b
+            let o3 = o * o * o
+            let arms = max(b * b * b, o3 * o3 * 0.45)
+            let reach = max(self.galaxy.w, 0.18)
+            let inside = 1.0 - smoothstep(reach - 0.25, reach + 0.12, r)
+            // Inner spiral dust-lane absorption
+            let lb = 0.5 + 0.5 * (c2 * 0.724836 - s2 * 0.688921)
+            let lb3 = lb * lb * lb
+            let dust = lb3 * lb3 * lb * smoothstep(0.06, 0.20, r) * (1.0 - smoothstep(0.50, 0.95, r)) * (0.55 + 0.45 * n) * inside
+            // Spiral arm nebula glow + warm core bloom
+            let glow = exp(-r * 2.15) * (0.20 + 0.80 * arms) * (0.45 + 0.55 * n) * inside * 0.64
+            let arm_col = mix(vec3(1.0, 0.784, 0.565), vec3(0.373, 0.498, 1.0), smoothstep(0.05, 0.58, r)) * glow
+            let rc = r * 21.0
+            let core = (exp(-rc * rc) + 0.26 * exp(-r * 10.5)) * (0.16 + 0.84 * clamp(self.anim.y, 0.0, 1.0))
+            let core_col = mix(vec3(1.0, 0.957, 0.886), vec3(1.0, 0.745, 0.471), smoothstep(0.0, 0.16, r)) * core
+            var gal = (arm_col + core_col) * (1.0 - 0.72 * dust)
+            let fault = self.anim.z
+            let e = exp(-r * 4.0)
+            gal = mix(gal, gal * 0.35 + mix(vec3(1.0, 0.478, 0.361), vec3(1.0, 0.824, 0.769), e) * e * 0.62, fault)
+            // Deep obsidian space + subtle nebula haze + radial vignette
+            let vd = self.v_uv - vec2(0.5, 0.5)
+            let vig = 1.0 - clamp(dot(vd, vd) * 1.15, 0.0, 0.55)
+            let bg = vec3(0.031, 0.024, 0.059) + mix(vec3(0.068, 0.047, 0.155), vec3(0.155, 0.038, 0.055), fault) * exp(-0.85 * r2)
+            let out_rgb = clamp((bg + gal * (1.0 - smoothstep(1.15, 1.42, r))) * vig, vec3(0.0), vec3(1.0))
+            self.fb0 = vec4(out_rgb, 1.0)
+        }
+    }
+
+    // 2. Additive instanced galaxy stars: 8-float (32-byte, 16-byte aligned) instance layout
+    //    computed on the CPU thread; smooth circular core + radial halo + crisp 4-point flare.
+    boot_stars: {
+        blend_op: @Add
+        geom: vertex_buffer(vec2f)
+        center_px: instance(vec2(0.0))
+        half_size_px: instance(vec2(1.0))
+        color_rgb: instance(vec3(1.0))
+        core_sharpness: instance(0.5)
+        viewport: uniform(vec2(1024.0, 600.0))
+        v_local: varying(vec2f)
+        v_color_sharp: varying(vec4f)
+        vertex_pos: vertex_position(vec4f)
+        fb0: fragment_output(0, vec4f)
+        vertex: fn() {
+            let local = self.geom * 2.0 - vec2(1.0)
+            let p = self.center_px + local * self.half_size_px
+            self.v_local = local
+            self.v_color_sharp = vec4(self.color_rgb, self.core_sharpness)
+            self.vertex_pos = vec4(
+                p.x / self.viewport.x * 2.0 - 1.0,
+                1.0 - p.y / self.viewport.y * 2.0,
+                0.0,
+                1.0
+            )
+        }
+        fragment: fn() {
+            let l = self.v_local
+            let r2 = dot(l, l)
+            let r = sqrt(max(r2, 0.00001))
+            let edge = 1.0 - smoothstep(0.68, 1.0, r)
+            let sharp = clamp(self.v_color_sharp.w, 0.0, 1.0)
+            let core = exp(-r2 * mix(5.5, 14.0, sharp))
+            let halo = exp(-r * 3.5) * 0.28
+            let rx = exp(-abs(l.y) * 16.0) * max(0.0, 1.0 - abs(l.x))
+            let ry = exp(-abs(l.x) * 16.0) * max(0.0, 1.0 - abs(l.y))
+            let flare = (rx + ry) * sharp * 0.65
+            let intensity = (core + halo + flare) * edge
+            self.fb0 = vec4(self.v_color_sharp.rgb * intensity, 0.0)
+        }
+    }
+
+    // 3. Premultiplied circular progress ring + animated sweeping arc (mode 0)
+    //    and subtle rounded error/status card backdrop (mode 1).
+    boot_ring: {
+        blend_op: @Premul
+        geom: vertex_buffer(vec2f)
+        rect: instance(vec4(0.0))
+        // mode 0: (0.0, progress 0..1, sweep_phase 0..1, alpha)
+        // mode 1: (1.0, corner_radius_px, fault 0..1, alpha)
+        params: instance(vec4(0.0))
+        color: instance(vec4(0.616, 0.549, 1.0, 1.0))
+        viewport: uniform(vec2(1024.0, 600.0))
+        dpi: uniform(1.0)
+        v_pos: varying(vec2f)
+        v_size: varying(vec2f)
+        v_params: varying(vec4f)
+        v_color: varying(vec4f)
+        vertex_pos: vertex_position(vec4f)
+        fb0: fragment_output(0, vec4f)
+        vertex: fn() {
+            let local_px = self.geom * self.rect.zw
+            let p = self.rect.xy + local_px
+            self.v_pos = local_px
+            self.v_size = self.rect.zw
+            self.v_params = self.params
+            self.v_color = self.color
+            self.vertex_pos = vec4(
+                p.x / self.viewport.x * 2.0 - 1.0,
+                1.0 - p.y / self.viewport.y * 2.0,
+                0.0,
+                1.0
+            )
+        }
+        fragment: fn() {
+            let dp = max(self.dpi, 1.0)
+            let half = self.v_size * 0.5
+            let d = self.v_pos - half
+            if self.v_params.x < 0.5 {
+                let rad = min(half.x, half.y) - 4.0
+                let dist = abs(length(d) - rad)
+                let stroke = clamp((1.6 - dist) * dp + 0.5, 0.0, 1.0)
+                let glow = exp(-dist * 0.45) * 0.22
+                // Pure-ALU atan2(d.x, -d.y) / TAU in [0, 1), compatible with both Midgard & SM120 SASS
+                let ax = abs(d.y)
+                let ay = abs(d.x)
+                let z = min(ax, ay) / max(max(ax, ay), 0.0001)
+                let a0 = z / (1.0 + 0.28 * z * z)
+                let a1 = if ax < ay { 1.5707963 - a0 } else { a0 }
+                let a2 = if d.y > 0.0 { 3.1415927 - a1 } else { a1 }
+                let sa = if d.x < 0.0 { 0.0 - a2 } else { a2 }
+                let ang = fract(sa * 0.15915494 + 1.0)
+                let prog = clamp(self.v_params.y, 0.0, 1.0)
+                let filled = clamp((prog - ang) * 180.0 + 0.5, 0.0, 1.0) * step(0.002, prog)
+                let behind = fract(fract(self.v_params.z) - ang + 1.0)
+                let sw = clamp(1.0 - behind * 3.0, 0.0, 1.0)
+                let sw2 = sw * sw
+                let a = clamp((stroke * (0.12 + 0.62 * filled + 0.55 * sw2) + glow * (0.28 * filled + 0.65 * sw2)) * self.v_params.w, 0.0, 1.0)
+                let col = mix(self.v_color.rgb, vec3(0.945, 0.922, 1.0), sw2 * 0.75)
+                self.fb0 = vec4(col * a, a)
+            } else {
+                let rad_c = max(self.v_params.y, 4.0)
+                let q = abs(d) - half + vec2(rad_c)
+                let sd = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - rad_c
+                let inside = clamp(0.5 - sd * dp, 0.0, 1.0)
+                let border = clamp(1.0 - abs(sd + 0.6) * dp, 0.0, 1.0)
+                let bar = clamp((3.0 - self.v_pos.x) * dp, 0.0, 1.0) * inside * self.v_params.z
+                let fa = inside * 0.84 * self.v_params.w
+                let la = border * 0.28 * self.v_params.w
+                let ba = bar * 0.95 * self.v_params.w
+                var col = vec3(0.051, 0.039, 0.102) * fa
+                var a = fa
+                col = col * (1.0 - la) + vec3(0.925, 0.902, 1.0) * la
+                a = a * (1.0 - la) + la
+                col = col * (1.0 - ba) + self.v_color.rgb * ba
+                a = a * (1.0 - ba) + ba
+                self.fb0 = vec4(col, a)
+            }
+        }
+    }
+
+    // 4. Premultiplied SDF font glyph shader: exact dFdx/dFdy screen-space AA from boot.splash.
+    boot_glyph: {
+        ..mod.glyph_coverage.AtlasCoverage
+        blend_op: @Premul
+        geom: vertex_buffer(vec2f)
+        rect: instance(vec4(0.0))
+        uv: instance(vec4(0.0))
+        color: instance(vec4(1.0))
+        atlas_plane: instance(0.0)
+        color_glyph: instance(0.0)
+        viewport: uniform(vec2(1024.0, 600.0))
+        radius: uniform(8.0)
+        cutoff: uniform(0.25)
+        sdf_sharpness: uniform(1.0)
+        sdf_luma_bias: uniform(0.03)
+        grayscale_texture: texture_2d(float)
+        pos: varying(vec2f)
+        vertex_pos: vertex_position(vec4f)
+        fb0: fragment_output(0, vec4f)
+        vertex: fn() {
+            self.pos = self.geom
+            let p = self.rect.xy + self.geom * self.rect.zw
+            self.vertex_pos = vec4(
+                p.x / self.viewport.x * 2.0 - 1.0,
+                1.0 - p.y / self.viewport.y * 2.0,
+                0.0,
+                1.0
+            )
+        }
+        fragment: fn() {
+            // `uv` is in texels, so it stays right when the host's atlas grows
+            let t = mix(self.uv.xy, self.uv.zw, self.pos)
+            let tex_size = self.grayscale_texture.size()
+            let p = clamp(t, self.uv.xy + vec2(0.5), self.uv.zw - vec2(0.5)) / tex_size
+            if self.color_glyph > 0.5 {
+                let c = self.grayscale_texture.sample(p)
+                self.fb0 = vec4(c.rgb * c.a, c.a)
+            } else {
+                let scale = (length(dFdx(t)) + length(dFdy(t))) * 0.5
+                let coverage = self.sdf(scale, p, self.color)
+                self.fb0 = coverage * vec4(self.color.rgb * self.color.a, self.color.a)
+            }
+        }
+    }
+}

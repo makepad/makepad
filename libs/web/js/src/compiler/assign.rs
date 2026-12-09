@@ -3,7 +3,51 @@
 use super::expr::binary_opcode;
 use super::*;
 
+enum AssignPost {
+    Ident { name: Atom, op: Option<BinOp>, with: Option<u16>, strict_global: bool },
+    SuperMember { key: Atom, op: Option<BinOp> },
+    SuperIndex { op: Option<BinOp> },
+    Member { name: Atom, op: Option<BinOp> },
+    Index { key: ExprId, op: Option<BinOp> },
+    Logical { ident: Option<Atom>, store: Option<Op>, skip: usize, cleanup: u8 },
+    CondEnd(usize),
+}
+
 impl Compiler<'_> {
+    /// Compiles `id` whose result is discarded, emitting `IncLocal` / `DecLocal`
+    /// directly for `i++` / `i--` / `++i` / `--i` on plain initialized locals.
+    pub(super) fn expr_discard(&mut self, id: ExprId) -> CResult<()> {
+        let ast = self.ast;
+        match ast.expr(id) {
+            Expr::Update(inc, _prefix, target) => {
+                if let Expr::Ident(name) = ast.expr(*target) {
+                    self.validate_identifier(*name)?;
+                    if let Resolved::Local {
+                        slot,
+                        kind: BindingKind::Param | BindingKind::Var | BindingKind::Let | BindingKind::Function,
+                        check_tdz: false,
+                    } = self.chain.resolve(*name)
+                    {
+                        self.emit(if *inc { Op::IncLocal(slot) } else { Op::DecLocal(slot) });
+                        return Ok(());
+                    }
+                }
+                self.expr(id)?;
+                self.emit(Op::Pop);
+            }
+            Expr::Seq(items) => {
+                for &e in items {
+                    self.expr_discard(e)?;
+                }
+            }
+            _ => {
+                self.expr(id)?;
+                self.emit(Op::Pop);
+            }
+        }
+        Ok(())
+    }
+
     /// The dynamic-variable index of `name` when a `with` object or an
     /// `eval` variable environment in scope may bind it: such a reference
     /// is resolved once, before the value it takes is evaluated
@@ -47,10 +91,10 @@ impl Compiler<'_> {
             Expr::Member(obj, name) => {
                 self.expr(*obj)?;
                 self.emit(Op::Dup);
-                self.emit(Op::GetProp(*name));
+                self.emit_get_prop(*name);
                 save_old(self);
                 self.emit(step);
-                self.emit(Op::SetProp(*name));
+                self.emit_set_prop(*name);
             }
             Expr::Index(obj, key) => {
                 self.expr(*obj)?;
@@ -73,12 +117,16 @@ impl Compiler<'_> {
             Expr::SuperIndex(key) => {
                 self.compile_this();
                 self.expr(*key)?;
-                self.emit(Op::ToPropertyKey);
-                self.emit(Op::Dup2);
-                self.emit(Op::GetSuperElem);
+                self.emit(Op::GetSuperBase);
+                self.emit(Op::GetSuperElem(true));
                 save_old(self);
                 self.emit(step);
                 self.emit(Op::SetSuperElem);
+            }
+            Expr::Call(..) if !self.f().strict => {
+                self.expr(target)?;
+                self.emit(Op::Pop);
+                self.emit(Op::ThrowInvalidLhs);
             }
             _ => return self.err("Invalid left-hand side expression in increment or decrement"),
         }
@@ -86,91 +134,6 @@ impl Compiler<'_> {
             self.emit(Op::Pop);
             self.emit(Op::GetLocal(slot));
             self.chain.free_temp(slot);
-        }
-        Ok(())
-    }
-
-    pub(super) fn assign(&mut self, op: Option<BinOp>, target: ExprId, value: ExprId) -> CResult<()> {
-        let ast = self.ast;
-        match (ast.expr(target), op) {
-            (Expr::Ident(name), op) => {
-                // A reference a `with` object may hold is resolved once,
-                // before the right-hand side runs.
-                let with = self.with_reference(*name)?;
-                if let Some(i) = with {
-                    self.emit(Op::ResolveWith(i));
-                }
-                match (op, with) {
-                    (None, _) => self.expr_named(value, *name)?,
-                    (Some(op), with) => {
-                        match with {
-                            Some(i) => drop(self.emit(Op::GetResolved(i))),
-                            None => self.load_ident(*name)?,
-                        }
-                        self.expr(value)?;
-                        self.emit(binary_opcode(op));
-                    }
-                }
-                match with {
-                    Some(i) => drop(self.emit(Op::SetResolved(i))),
-                    None => self.store_ident(*name)?,
-                }
-            }
-            (Expr::SuperMember(_) | Expr::SuperIndex(_), op) => {
-                self.compile_this();
-                let (get, set) = match ast.expr(target) {
-                    Expr::SuperMember(k) => {
-                        if op.is_some() {
-                            self.emit(Op::Dup);
-                        }
-                        (Op::GetSuperProp(*k), Op::SetSuperProp(*k))
-                    }
-                    Expr::SuperIndex(k) => {
-                        self.expr(*k)?;
-                        self.emit(Op::ToPropertyKey);
-                        if op.is_some() {
-                            self.emit(Op::Dup2);
-                        }
-                        (Op::GetSuperElem, Op::SetSuperElem)
-                    }
-                    _ => unreachable!(),
-                };
-                if let Some(bin) = op {
-                    self.emit(get);
-                    self.expr(value)?;
-                    self.emit(binary_opcode(bin));
-                } else {
-                    self.expr(value)?;
-                }
-                self.emit(set);
-            }
-            (Expr::Member(obj, name), op) => {
-                self.expr(*obj)?;
-                if let Some(op) = op {
-                    self.emit(Op::Dup);
-                    self.emit(Op::GetProp(*name));
-                    self.expr(value)?;
-                    self.emit(binary_opcode(op));
-                } else {
-                    self.expr(value)?;
-                }
-                self.emit(Op::SetProp(*name));
-            }
-            (Expr::Index(obj, key), op) => {
-                self.expr(*obj)?;
-                self.expr(*key)?;
-                if let Some(op) = op {
-                    self.elem_key_once(*key);
-                    self.emit(Op::Dup2);
-                    self.emit(self.element_op(*key, false));
-                    self.expr(value)?;
-                    self.emit(binary_opcode(op));
-                } else {
-                    self.expr(value)?;
-                }
-                self.emit(self.element_op(*key, true));
-            }
-            _ => return self.err("Invalid left-hand side in assignment"),
         }
         Ok(())
     }
@@ -183,73 +146,231 @@ impl Compiler<'_> {
         }
     }
 
-    pub(super) fn logical_assign(&mut self, op: LogOp, target: ExprId, rhs: ExprId) -> CResult<()> {
-        let expr = self.ast.expr(target);
-        let (cleanup, store) = match expr {
-            Expr::Ident(n) => match self.with_reference(*n)? {
-                Some(i) => {
-                    self.emit(Op::ResolveWith(i));
-                    self.emit(Op::GetResolved(i));
-                    (1, Some(Op::SetResolved(i)))
+    /// Compiles any right-leaning chain of `Assign`, `LogicalAssign`, and `Cond`
+    /// iteratively in O(1) native stack, preserving left-to-right reference
+    /// resolution, short-circuiting, jump-patching order, and ECMA-262
+    /// `NamedEvaluation`.
+    pub(super) fn assign_chain(&mut self, mut cur: ExprId) -> CResult<()> {
+        let ast = self.ast;
+        let mut post = Vec::new();
+        let mut pending_name: Option<Atom> = None;
+
+        loop {
+            match ast.expr(cur) {
+                Expr::Cond(test, then, other) => {
+                    let (test, then, other) = (*test, *then, *other);
+                    pending_name = None;
+                    self.expr(test)?;
+                    let skip = self.emit(Op::JumpIfFalse(0));
+                    self.expr(then)?;
+                    let end = self.emit(Op::Jump(0));
+                    self.patch(skip);
+                    post.push(AssignPost::CondEnd(end));
+                    cur = other;
                 }
-                None => {
-                    self.load_ident(*n)?;
-                    (0, None)
+                Expr::Assign(op, target, value) => {
+                    let (op, target, value) = (*op, *target, *value);
+                    pending_name = None;
+                    match ast.expr(target) {
+                        Expr::Ident(name) => {
+                            let name = *name;
+                            // Resolve `with` bindings and strict-mode undeclared globals
+                            // before evaluating the RHS.
+                            let with = self.with_reference(name)?;
+                            let strict_global = op.is_none()
+                                && with.is_none()
+                                && self.f().strict
+                                && matches!(self.chain.resolve(name), Resolved::Global);
+                            if let Some(i) = with {
+                                self.emit(Op::ResolveWith(i));
+                            } else if strict_global {
+                                self.emit(Op::ResolveGlobal(name));
+                            }
+                            if op.is_some() {
+                                match with {
+                                    Some(i) => { self.emit(Op::GetResolved(i)); }
+                                    None => self.load_ident(name)?,
+                                }
+                            } else if !ast.parenthesized.contains(&target.0) {
+                                pending_name = Some(name);
+                            }
+                            post.push(AssignPost::Ident { name, op, with, strict_global });
+                        }
+                        Expr::SuperMember(key) => {
+                            let key = *key;
+                            self.compile_this();
+                            if op.is_some() {
+                                self.emit(Op::Dup);
+                                self.emit(Op::GetSuperProp(key));
+                            }
+                            post.push(AssignPost::SuperMember { key, op });
+                        }
+                        Expr::SuperIndex(key) => {
+                            let key = *key;
+                            self.compile_this();
+                            self.expr(key)?;
+                            self.emit(Op::GetSuperBase);
+                            if op.is_some() {
+                                self.emit(Op::GetSuperElem(true));
+                            }
+                            post.push(AssignPost::SuperIndex { op });
+                        }
+                        Expr::Member(obj, name) => {
+                            let (obj, name) = (*obj, *name);
+                            self.expr(obj)?;
+                            if op.is_some() {
+                                self.emit(Op::Dup);
+                                self.emit_get_prop(name);
+                            }
+                            post.push(AssignPost::Member { name, op });
+                        }
+                        Expr::Index(obj, key) => {
+                            let (obj, key) = (*obj, *key);
+                            self.expr(obj)?;
+                            self.expr(key)?;
+                            if op.is_some() {
+                                self.elem_key_once(key);
+                                self.emit(Op::Dup2);
+                                self.emit(self.element_op(key, false));
+                            }
+                            post.push(AssignPost::Index { key, op });
+                        }
+                        Expr::Call(..) if !self.f().strict => {
+                            self.expr(target)?;
+                            self.emit(Op::Pop);
+                            self.emit(Op::ThrowInvalidLhs);
+                            // Break (not return) so enclosing CondEnd / Logical jumps patch.
+                            break;
+                        }
+                        _ => return self.err("Invalid left-hand side in assignment"),
+                    }
+                    cur = value;
                 }
-            },
-            Expr::SuperMember(k) | Expr::Member(_, k) => {
-                let sup = matches!(expr, Expr::SuperMember(_));
-                if let Expr::Member(base, _) = expr {
-                    self.expr(*base)?;
-                } else {
-                    self.compile_this();
+                Expr::LogicalAssign(op, target, rhs) => {
+                    let (op, target, rhs) = (*op, *target, *rhs);
+                    let (cleanup, store, ident) = match ast.expr(target) {
+                        Expr::Ident(n) => {
+                            let n = *n;
+                            match self.with_reference(n)? {
+                                Some(i) => {
+                                    self.emit(Op::ResolveWith(i));
+                                    self.emit(Op::GetResolved(i));
+                                    (1, Some(Op::SetResolved(i)), Some(n))
+                                }
+                                None => {
+                                    self.load_ident(n)?;
+                                    (0, None, Some(n))
+                                }
+                            }
+                        }
+                        Expr::SuperMember(k) => {
+                            let k = *k;
+                            self.compile_this();
+                            self.emit(Op::Dup);
+                            self.emit(Op::GetSuperProp(k));
+                            (1, Some(Op::SetSuperProp(k)), None)
+                        }
+                        Expr::Member(base, k) => {
+                            let (base, k) = (*base, *k);
+                            self.expr(base)?;
+                            self.emit(Op::Dup);
+                            self.emit_get_prop(k);
+                            let set_op = self.alloc_ic(k).map_or(Op::SetProp(k), Op::SetPropIC);
+                            (1, Some(set_op), None)
+                        }
+                        Expr::SuperIndex(k) => {
+                            let k = *k;
+                            self.compile_this();
+                            self.expr(k)?;
+                            self.emit(Op::GetSuperBase);
+                            self.emit(Op::GetSuperElem(true));
+                            (3, Some(Op::SetSuperElem), None)
+                        }
+                        Expr::Index(base, k) => {
+                            let (base, k) = (*base, *k);
+                            self.expr(base)?;
+                            self.expr(k)?;
+                            self.elem_key_once(k);
+                            self.emit(Op::Dup2);
+                            self.emit(self.element_op(k, false));
+                            (2, Some(self.element_op(k, true)), None)
+                        }
+                        _ => return self.err("Invalid assignment target"),
+                    };
+                    self.emit(Op::Dup);
+                    let skip = self.emit(match op {
+                        LogOp::And => Op::JumpIfFalse(0),
+                        LogOp::Or => Op::JumpIfTrue(0),
+                        LogOp::Nullish => Op::JumpIfNotNullish(0),
+                    });
+                    self.emit(Op::Pop);
+                    pending_name = ident.filter(|_| !ast.parenthesized.contains(&target.0));
+                    post.push(AssignPost::Logical { ident, store, skip, cleanup });
+                    cur = rhs;
                 }
-                self.emit(Op::Dup);
-                self.emit(if sup { Op::GetSuperProp(*k) } else { Op::GetProp(*k) });
-                (1, Some(if sup { Op::SetSuperProp(*k) } else { Op::SetProp(*k) }))
+                _ => {
+                    match pending_name {
+                        Some(name) => self.expr_named(cur, name)?,
+                        None => self.expr(cur)?,
+                    }
+                    break;
+                }
             }
-            Expr::SuperIndex(k) | Expr::Index(_, k) => {
-                let sup = matches!(expr, Expr::SuperIndex(_));
-                if let Expr::Index(base, _) = expr {
-                    self.expr(*base)?;
-                } else {
-                    self.compile_this();
+        }
+
+        while let Some(step) = post.pop() {
+            match step {
+                AssignPost::CondEnd(end) => self.patch(end),
+                AssignPost::Ident { name, op, with, strict_global } => {
+                    if let Some(op) = op {
+                        self.emit(binary_opcode(op));
+                    }
+                    match with {
+                        Some(i) => { self.emit(Op::SetResolved(i)); }
+                        None if strict_global => { self.emit(Op::SetGlobalResolved(name)); }
+                        None => self.store_ident(name)?,
+                    }
                 }
-                self.expr(*k)?;
-                if sup {
-                    self.emit(Op::ToPropertyKey);
-                } else {
-                    self.elem_key_once(*k);
+                AssignPost::SuperMember { key, op } => {
+                    if let Some(bin) = op {
+                        self.emit(binary_opcode(bin));
+                    }
+                    self.emit(Op::SetSuperProp(key));
                 }
-                self.emit(Op::Dup2);
-                self.emit(if sup { Op::GetSuperElem } else { self.element_op(*k, false) });
-                (2, Some(if sup { Op::SetSuperElem } else { self.element_op(*k, true) }))
+                AssignPost::SuperIndex { op } => {
+                    if let Some(bin) = op {
+                        self.emit(binary_opcode(bin));
+                    }
+                    self.emit(Op::SetSuperElem);
+                }
+                AssignPost::Member { name, op } => {
+                    if let Some(bin) = op {
+                        self.emit(binary_opcode(bin));
+                    }
+                    self.emit_set_prop(name);
+                }
+                AssignPost::Index { key, op } => {
+                    if let Some(bin) = op {
+                        self.emit(binary_opcode(bin));
+                    }
+                    self.emit(self.element_op(key, true));
+                }
+                AssignPost::Logical { ident, store, skip, cleanup } => {
+                    if let Some(store) = store {
+                        self.emit(store);
+                    } else if let Some(n) = ident {
+                        self.store_ident(n)?;
+                    }
+                    let end = self.emit(Op::Jump(0));
+                    self.patch(skip);
+                    for _ in 0..cleanup {
+                        self.emit(Op::Swap);
+                        self.emit(Op::Pop);
+                    }
+                    self.patch(end);
+                }
             }
-            _ => return self.err("Invalid assignment target"),
-        };
-        self.emit(Op::Dup);
-        let skip = self.emit(match op {
-            LogOp::And => Op::JumpIfFalse(0),
-            LogOp::Or => Op::JumpIfTrue(0),
-            LogOp::Nullish => Op::JumpIfNotNullish(0),
-        });
-        self.emit(Op::Pop);
-        match expr {
-            Expr::Ident(n) => self.expr_named(rhs, *n)?,
-            _ => self.expr(rhs)?,
         }
-        if let Some(store) = store {
-            self.emit(store);
-        } else if let Expr::Ident(n) = expr {
-            self.store_ident(*n)?;
-        }
-        let end = self.emit(Op::Jump(0));
-        self.patch(skip);
-        for _ in 0..cleanup {
-            self.emit(Op::Swap);
-            self.emit(Op::Pop);
-        }
-        self.patch(end);
         Ok(())
     }
 }

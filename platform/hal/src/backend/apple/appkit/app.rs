@@ -1435,19 +1435,24 @@ fn command(sid: u32, cmd: OsCmd) {
     }
 }
 
-/// The Dock icon of an unbundled app (RGBA8 rows). A bundle that names its own icon
-/// (CFBundleIconFile / CFBundleIconName) keeps it: the runtime icon is ignored there.
+/// The Dock icon of an unbundled app (RGBA8 rows, straight alpha as PNGs decode). A bundle that
+/// names its own icon (CFBundleIconFile / CFBundleIconName) keeps it: the runtime icon is ignored
+/// there. The platform layer sends at most 256 px a side; a bigger icon from another HAL client
+/// is shown at the same 128 points, its bitmap kept at the size it came in.
 fn set_application_icon(w: u32, h: u32, rgba: &[u8]) {
-    let (width, height) = (w as usize, h as usize);
-    if width == 0 || height == 0 || rgba.len() < width * height * 4 {
+    let Some(rgba) = rgba_len(w, h).and_then(|len| rgba.get(..len)) else {
         return;
-    }
+    };
     if bundle_has_icon() {
         eprintln!("makepad-hal: the bundle's own icon stays (runtime app icon ignored)");
         return;
     }
+    // Sized in points for a 2x screen, at most 128 (the Dock's largest), its aspect kept: an
+    // image of 1024 points has AppKit draw a 2048 px backing store (16 MB) of it.
+    let pt_per_px = 0.5 * (256.0 / w.max(h) as f64).min(1.0);
+    let size = NSSize { width: w as f64 * pt_per_px, height: h as f64 * pt_per_px };
     unsafe {
-        let Some(ns_image) = nsimage_from_rgba(w, h, rgba, NSSize { width: width as f64, height: height as f64 }) else {
+        let Some(ns_image) = nsimage_with_bitmap(w, h, size, |bitmap| premultiply(rgba, bitmap)) else {
             return;
         };
         let ns_app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
@@ -1456,39 +1461,59 @@ fn set_application_icon(w: u32, h: u32, rgba: &[u8]) {
     }
 }
 
-/// An NSImage (+1 retained) of `w` x `h` RGBA8 rows, shown at `size` points.
+/// The byte count of `w` x `h` RGBA8 rows: None for an empty image or one that overflows.
+fn rgba_len(w: u32, h: u32) -> Option<usize> {
+    (w as usize).checked_mul(h as usize)?.checked_mul(4).filter(|&len| len > 0)
+}
+
+/// Straight-alpha RGBA8 into the premultiplied bitmap AppKit takes (`out`), rounded.
+fn premultiply(rgba: &[u8], out: &mut [u8]) {
+    for (o, p) in out.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
+        let a = p[3] as u32;
+        let pm = |c: u8| ((c as u32 * a + 127) / 255) as u8;
+        o.copy_from_slice(&[pm(p[0]), pm(p[1]), pm(p[2]), p[3]]);
+    }
+}
+
+/// An NSImage (+1 retained) of `w` x `h` RGBA8 rows, copied as they are into AppKit's
+/// premultiplied bitmap, shown at `size` points.
 pub(super) unsafe fn nsimage_from_rgba(w: u32, h: u32, rgba: &[u8], size: NSSize) -> Option<ObjcId> {
-    let (width, height) = (w as usize, h as usize);
-    if width == 0 || height == 0 || rgba.len() < width * height * 4 {
+    let rgba = rgba.get(..rgba_len(w, h)?)?;
+    nsimage_with_bitmap(w, h, size, |bitmap| bitmap.copy_from_slice(rgba))
+}
+
+/// An NSImage (+1 retained) of a `w` x `h` premultiplied RGBA8 bitmap that `fill` writes (its
+/// rows, `w * 4` bytes each), shown at `size` points. None when AppKit gives no bitmap.
+unsafe fn nsimage_with_bitmap(w: u32, h: u32, size: NSSize, fill: impl FnOnce(&mut [u8])) -> Option<ObjcId> {
+    let len = rgba_len(w, h)?;
+    let bitmap_rep: ObjcId = msg_send![class!(NSBitmapImageRep), alloc];
+    let bitmap_rep: ObjcId = msg_send![bitmap_rep,
+        initWithBitmapDataPlanes: std::ptr::null_mut::<*mut u8>()
+        pixelsWide: w as i64
+        pixelsHigh: h as i64
+        bitsPerSample: 8i64
+        samplesPerPixel: 4i64
+        hasAlpha: YES
+        isPlanar: NO
+        colorSpaceName: str_to_nsstring("NSDeviceRGBColorSpace")
+        bytesPerRow: w as i64 * 4
+        bitsPerPixel: 32i64
+    ];
+    if bitmap_rep == nil {
         return None;
     }
-    {
-        let bitmap_rep: ObjcId = msg_send![class!(NSBitmapImageRep), alloc];
-        let bitmap_rep: ObjcId = msg_send![bitmap_rep,
-            initWithBitmapDataPlanes: std::ptr::null_mut::<*mut u8>()
-            pixelsWide: width as i64
-            pixelsHigh: height as i64
-            bitsPerSample: 8i64
-            samplesPerPixel: 4i64
-            hasAlpha: YES
-            isPlanar: NO
-            colorSpaceName: str_to_nsstring("NSDeviceRGBColorSpace")
-            bytesPerRow: (width * 4) as i64
-            bitsPerPixel: 32i64
-        ];
-        if bitmap_rep == nil {
-            return None;
-        }
-        let bitmap_data: *mut u8 = msg_send![bitmap_rep, bitmapData];
-        if !bitmap_data.is_null() {
-            std::ptr::copy_nonoverlapping(rgba.as_ptr(), bitmap_data, width * height * 4);
-        }
-        let ns_image: ObjcId = msg_send![class!(NSImage), alloc];
-        let ns_image: ObjcId = msg_send![ns_image, initWithSize: size];
-        let () = msg_send![ns_image, addRepresentation: bitmap_rep];
+    let bitmap_data: *mut u8 = msg_send![bitmap_rep, bitmapData];
+    if bitmap_data.is_null() {
         let () = msg_send![bitmap_rep, release];
-        Some(ns_image)
+        return None;
     }
+    // the rep allocated `bytesPerRow` x `pixelsHigh` bytes for the null planes above
+    fill(std::slice::from_raw_parts_mut(bitmap_data, len));
+    let ns_image: ObjcId = msg_send![class!(NSImage), alloc];
+    let ns_image: ObjcId = msg_send![ns_image, initWithSize: size];
+    let () = msg_send![ns_image, addRepresentation: bitmap_rep];
+    let () = msg_send![bitmap_rep, release];
+    Some(ns_image)
 }
 
 // ------------------------------------------------------------------ frame pacing
@@ -2024,5 +2049,23 @@ fn activate_through_dock() {
         let _: BOOL = msg_send![dock, activateWithOptions: NSApplicationActivationOptions::NSApplicationActivateIgnoringOtherApps];
         let me: ObjcId = msg_send![class!(NSRunningApplication), currentApplication];
         let () = msg_send![me, activateWithOptions: NSApplicationActivationOptions::NSApplicationActivateIgnoringOtherApps];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{premultiply, rgba_len};
+
+    /// AppKit takes a premultiplied bitmap: the straight-alpha Dock icon (as PNGs decode and the
+    /// platform's box filter writes it) is premultiplied on its way in, and a size whose byte
+    /// count is empty or overflows is refused before anything is read.
+    #[test]
+    fn the_dock_icon_is_premultiplied_and_its_size_checked() {
+        let mut out = [0u8; 12];
+        premultiply(&[255, 0, 0, 128, 200, 100, 50, 255, 200, 100, 50, 0], &mut out);
+        assert_eq!(out, [128, 0, 0, 128, 200, 100, 50, 255, 0, 0, 0, 0], "half red, opaque, transparent");
+        assert_eq!(rgba_len(256, 128), Some(256 * 128 * 4));
+        assert_eq!(rgba_len(0, 5), None, "an empty icon");
+        assert_eq!(rgba_len(u32::MAX, u32::MAX), None, "a byte count that overflows");
     }
 }

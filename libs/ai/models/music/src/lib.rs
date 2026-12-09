@@ -25,6 +25,7 @@ pub mod music3_reference;
 pub mod music3_rvq;
 pub mod music3_vocoder;
 pub mod music3_weights;
+pub mod mrt3;
 pub mod ace;
 pub mod ace_dit;
 pub mod ace_pipeline;

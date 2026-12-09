@@ -41,12 +41,12 @@ impl JsContext<'_> {
         let triple = [value, method, JsValue::from_i32(hint)];
         let bytes = std::mem::size_of_val(&triple);
         self.vm.check_alloc(bytes)?;
-        let ObjectKind::Array { elements, len, .. } = &mut self.vm.heap.obj_mut(list).kind else { unreachable!("resource list") };
-        let Some(next) = len.checked_add(triple.len() as u32) else {
+        let a = self.vm.heap.array_mut(list).expect("resource list");
+        let Some(next) = a.len.checked_add(triple.len() as u32) else {
             return Err(self.vm.range_error("Invalid array length"));
         };
-        elements.extend(triple);
-        *len = next;
+        a.elements.extend(triple);
+        a.len = next;
         self.vm.heap.note_alloc(bytes);
         Ok(())
     }
@@ -58,7 +58,7 @@ impl JsContext<'_> {
         let list = self.vm.stack[list_at].as_obj().expect("resource list");
         let (value, tag) = loop {
             self.vm.tick()?;
-            let ObjectKind::Array { elements, .. } = &mut self.vm.heap.obj_mut(list).kind else { unreachable!() };
+            let elements = &mut self.vm.heap.array_mut(list).expect("resource list").elements;
             let flags = elements[0].as_int().unwrap_or(0);
             let set_flags = |elements: &mut Vec<JsValue>, flags: i32| elements[0] = JsValue::from_i32(flags);
             let pending_await = flags & NEEDS_AWAIT != 0 && flags & HAS_AWAITED == 0;
@@ -94,9 +94,9 @@ impl JsContext<'_> {
                 // The fallback's throw is the rejection of what is awaited.
                 (_, Err(e)) => crate::builtins::disposable::rejected(self, e)?,
             };
-            if let ObjectKind::Array { elements, .. } = &mut self.vm.heap.obj_mut(list).kind {
-                let flags = elements[0].as_int().unwrap_or(0);
-                elements[0] = JsValue::from_i32(flags | HAS_AWAITED);
+            if let Some(a) = self.vm.heap.array_mut(list) {
+                let flags = a.elements[0].as_int().unwrap_or(0);
+                a.elements[0] = JsValue::from_i32(flags | HAS_AWAITED);
             }
             break (awaited, 2);
         };

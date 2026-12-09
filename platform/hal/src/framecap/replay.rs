@@ -296,6 +296,7 @@ impl Replayer {
                     damage_since: 0,
                     // the views side by side, as captured
                     view_rects: w.put_rects(&p.view_rects),
+                    ..Default::default()
                 };
                 w.pass(pass);
                 let n = if pi == cut.pass { cut.draws.min(p.draws.len as usize) } else { p.draws.len as usize };

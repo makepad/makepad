@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use makepad_js::{regexp, JsRuntime, ObjectKind};
+use makepad_js::{regexp, JsRuntime};
 
 const ASSERTIONS: &str = r#"
     function eq(actual, expected) {
@@ -352,8 +352,8 @@ fn gc_stress_proxy_and_revocation_reclaims_target() {
         if expected == 0 { eval(&mut rt, "pair.revoke()"); }
         rt.collect_garbage(None);
         rt.with_context(None, |cx| {
-            let ObjectKind::WeakMap(entries) = &cx.vm.heap.obj(wm).kind else { unreachable!() };
-            assert_eq!(entries.len(), expected, "target and handler reachability");
+            let len = cx.vm.weak_map_len(wm).expect("WeakMap");
+            assert_eq!(len, expected, "target and handler reachability");
             Ok(())
         }).unwrap();
     }

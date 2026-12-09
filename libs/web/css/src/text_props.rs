@@ -4,6 +4,7 @@
 //! (CSS Text 3 §6.1), `letter-spacing`, `word-spacing` (CSS Text 3 §8) and `tab-size`
 //! (CSS Text 3 §4.2), `text-shadow` (CSS Text Decoration 3 §4) and the legacy line clamp:
 //! `-webkit-line-clamp` with `-webkit-box-orient` (CSS Overflow 4 §5.3).
+#![forbid(unsafe_code)]
 
 use crate::shorthand::{ident_in, ident_tok, kw, parse_lp, set_inh, single, Builder, Longhand};
 use crate::style::{BoxStyle, Display, InheritedStyle, PropId};
@@ -121,28 +122,18 @@ pub struct LineClamp {
     pub ellipsis: Option<Arc<str>>,
 }
 
-/// `none | auto | [<integer [1,inf]> || <block-ellipsis>]`, where the block ellipsis is
-/// `auto | no-ellipsis | <string>`.
-fn parse_line_clamp(v: &[Token]) -> Option<Option<LineClamp>> {
-    if ident_in(v, &["none"]) {
-        return Some(None);
-    }
-    let (mut lines, mut auto, mut ellipsis) = (None, 0, None);
-    for c in split_components(v) {
-        match c {
-            [Token::Number { value, is_integer: true, .. }] if *value >= 1.0 && lines.is_none() => lines = Some(*value as u32),
-            [Token::Ident(w)] if w.eq_ignore_ascii_case("auto") => auto += 1,
-            [Token::Ident(w)] if w.eq_ignore_ascii_case("no-ellipsis") && ellipsis.is_none() => ellipsis = Some(None),
-            [Token::String(s)] if ellipsis.is_none() => ellipsis = Some(Some(Arc::from(s.as_str()))),
-            _ => return None,
-        }
-    }
-    // One `auto` beside a count is the ellipsis; alone, or first of two, it is the count.
-    let valid = match (lines, auto, &ellipsis) {
-        (Some(_), 0, _) | (Some(_), 1, None) | (None, 1, _) | (None, 2, None) => true,
-        _ => false,
-    };
-    valid.then(|| Some(LineClamp { lines, ellipsis: ellipsis.unwrap_or_else(|| Some(Arc::from("\u{2026}"))) }))
+/// `line-clamp` as the layout reads it (CSS Overflow 4 §5.2); the grammar
+/// lives in [`crate::overflow_props`]. `None` is invalid, `Some(None)` is `none`.
+fn parse_line_clamp(v: &[Token]) -> Option<Option<(LineClamp, bool)>> {
+    use crate::overflow_props::ClampEllipsis as E;
+    Some(crate::overflow_props::parse_line_clamp_spec(v)?.map(|s| {
+        let ellipsis = match s.ellipsis {
+            E::Ellipsis => Some(Arc::from("\u{2026}")),
+            E::NoEllipsis => None,
+            E::Text(t) => Some(Arc::from(t.as_str())),
+        };
+        (LineClamp { lines: s.lines, ellipsis }, s.legacy)
+    }))
 }
 
 impl BoxStyle {
@@ -175,6 +166,45 @@ const STYLES: [(&str, DecorationStyle); 5] = [
 
 const LINES: [&str; 5] = ["underline", "overline", "line-through", "none", "blink"];
 
+fn marker_css(text: &str) -> String {
+    use std::fmt::Write;
+    let mut css = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '\x01'..='\x1f' | '\x7f' => { let _ = write!(css, "\\{:x} ", c as u32); }
+            '"' | '\\' => { css.push('\\'); css.push(c); }
+            '\0' => css.push('�'),
+            _ => css.push(c),
+        }
+    }
+    css.push('"');
+    css
+}
+
+impl Builder<'_> {
+    /// Resolve the clamp from its independently cascading longhands after all declarations.
+    pub(crate) fn resolve_line_clamp(&mut self) {
+        use PropId::{BlockEllipsis, Continue};
+        let ext = self.bx.ext.as_deref();
+        match ext.and_then(|e| e.extra(Continue)) {
+            Some("collapse" | "discard") => {
+                let marker = match ext.and_then(|e| e.extra(BlockEllipsis)) {
+                    Some("ellipsis") => Some(Arc::from("…")),
+                    Some(css) => match crate::tokenize(css).as_slice() {
+                        [Token::String(s)] => Some(Arc::from(s.as_str())),
+                        _ => None,
+                    },
+                    None => None,
+                };
+                let lines = self.bx.std_line_clamp.as_ref().and_then(|c| c.lines).or(self.bx.line_clamp);
+                self.bx.std_line_clamp = Some(LineClamp { lines, ellipsis: marker });
+            }
+            Some("-webkit-legacy") => {}
+            _ => self.bx.std_line_clamp = None,
+        }
+    }
+}
+
 impl Builder<'_> {
     pub(crate) fn apply_text_props(&mut self, id: PropId, v: &[Token]) -> bool {
         let ctx = self.ctx;
@@ -200,35 +230,65 @@ impl Builder<'_> {
                     self.bx.text_underline_offset = Some(o);
                 }
             }
-            PropId::TextWrap => {
-                let table = [
-                    ("wrap", TextWrap::Wrap),
-                    ("nowrap", TextWrap::NoWrap),
-                    ("balance", TextWrap::Balance),
-                    ("pretty", TextWrap::Wrap),
-                    ("stable", TextWrap::Wrap),
-                ];
-                let Some(w) = kw(v, &table) else { return false };
-                set_inh!(self, text_wrap, w);
-            }
             PropId::Hyphens => {
                 let table = [("none", Hyphens::None), ("manual", Hyphens::Manual), ("auto", Hyphens::Auto)];
                 let Some(h) = kw(v, &table) else { return false };
                 set_inh!(self, hyphens, h);
             }
             PropId::LetterSpacing | PropId::WordSpacing => {
-                let px = if ident_in(v, &["normal"]) { Some(0.0) } else { single(v).and_then(|c| parse_length(c, &ctx)) };
-                let Some(px) = px.filter(|px| px.is_finite()) else { return false };
-                if id == PropId::LetterSpacing { set_inh!(self, letter_spacing, px) } else { set_inh!(self, word_spacing, px) }
+                if ident_in(v, &["normal"]) {
+                    if id == PropId::LetterSpacing {
+                        set_inh!(self, letter_spacing, 0.0);
+                        if self.inherited.ext.as_ref().is_some_and(|e| e.letter_spacing_lp.is_some()) {
+                            let mut e = (**self.inherited.ext.as_ref().unwrap()).clone();
+                            e.letter_spacing_lp = None;
+                            set_inh!(self, ext, Some(Arc::new(e)));
+                        }
+                    } else {
+                        set_inh!(self, word_spacing, 0.0);
+                        if self.inherited.ext.as_ref().is_some_and(|e| e.word_spacing_lp.is_some()) {
+                            let mut e = (**self.inherited.ext.as_ref().unwrap()).clone();
+                            e.word_spacing_lp = None;
+                            set_inh!(self, ext, Some(Arc::new(e)));
+                        }
+                    }
+                    return true;
+                }
+                let Some(lp) = single(v).and_then(|c| parse_length_percentage(c, &ctx)) else { return false };
+                let px = match &lp {
+                    crate::LengthPercentage::Px(v) => if v.is_nan() { 0.0 } else { *v },
+                    other => other.resolve(ctx.font_size),
+                };
+                let lp_opt = match &lp {
+                    crate::LengthPercentage::Px(_) => None,
+                    _ => Some(lp),
+                };
+                if id == PropId::LetterSpacing {
+                    set_inh!(self, letter_spacing, px);
+                    if lp_opt.is_some() || self.inherited.ext.as_ref().is_some_and(|e| e.letter_spacing_lp.is_some()) {
+                        let mut e = self.inherited.ext.as_deref().cloned().unwrap_or_default();
+                        e.letter_spacing_lp = lp_opt;
+                        set_inh!(self, ext, Some(Arc::new(e)));
+                    }
+                } else {
+                    set_inh!(self, word_spacing, px);
+                    if lp_opt.is_some() || self.inherited.ext.as_ref().is_some_and(|e| e.word_spacing_lp.is_some()) {
+                        let mut e = self.inherited.ext.as_deref().cloned().unwrap_or_default();
+                        e.word_spacing_lp = lp_opt;
+                        set_inh!(self, ext, Some(Arc::new(e)));
+                    }
+                }
             }
             PropId::TabSize => {
                 let Some(c) = single(v) else { return false };
-                let size = match c {
-                    [Token::Number { .. }] => parse_number(c, &ctx).map(TabSize::Spaces),
-                    _ => parse_length(c, &ctx).map(TabSize::Px),
-                };
-                let valid = |size: &TabSize| matches!(size, TabSize::Spaces(n) | TabSize::Px(n) if n.is_finite() && *n >= 0.0);
-                let Some(size) = size.filter(valid) else { return false };
+                let literal_neg = matches!(c, [Token::Number { value, .. } | Token::Dimension { value, .. }] if *value < 0.0);
+                if literal_neg {
+                    return false;
+                }
+                let size = parse_number(c, &ctx)
+                    .map(|n| TabSize::Spaces(if n.is_nan() { 0.0 } else { n.max(0.0) }))
+                    .or_else(|| parse_length(c, &ctx).map(|n| TabSize::Px(if n.is_nan() { 0.0 } else { n.max(0.0) })));
+                let Some(size) = size else { return false };
                 set_inh!(self, tab_size, size);
             }
             PropId::WebkitLineClamp => {
@@ -241,7 +301,18 @@ impl Builder<'_> {
                 (self.bx.line_clamp, self.bx.std_line_clamp) = (lines, None);
             }
             PropId::LineClamp => {
-                let Some(clamp) = parse_line_clamp(v) else { return false };
+                let Some(parsed) = parse_line_clamp(v) else { return false };
+                let legacy = parsed.as_ref().is_some_and(|(_, l)| *l);
+                let clamp = parsed.map(|(c, _)| c);
+                let marker = clamp.as_ref().and_then(|c| c.ellipsis.as_deref()).map(|s| {
+                    if s == "…" { "ellipsis".to_owned() } else { marker_css(s) }
+                });
+                if clamp.is_some() || self.bx.ext.is_some() {
+                    let ext = self.bx.ext.get_or_insert_with(Default::default);
+                    let cont = if legacy { "-webkit-legacy" } else { "collapse" };
+                    ext.set_extra(PropId::Continue, clamp.as_ref().map(|_| cont.to_owned()));
+                    ext.set_extra(PropId::BlockEllipsis, marker);
+                }
                 (self.bx.std_line_clamp, self.bx.line_clamp) = (clamp, None);
             }
             PropId::WebkitBoxOrient => {
@@ -261,7 +332,15 @@ impl Builder<'_> {
     pub(crate) fn copy_text_props(&mut self, id: PropId, sb: &BoxStyle, si: &InheritedStyle) {
         match id {
             PropId::WebkitLineClamp => self.bx.line_clamp = sb.line_clamp,
-            PropId::LineClamp => self.bx.std_line_clamp = sb.std_line_clamp.clone(),
+            PropId::LineClamp => {
+                self.bx.std_line_clamp = sb.std_line_clamp.clone();
+                for id in [PropId::Continue, PropId::BlockEllipsis] {
+                    let value = sb.ext.as_deref().and_then(|e| e.extra(id)).map(str::to_owned);
+                    if value.is_some() || self.bx.ext.is_some() {
+                        self.bx.ext.get_or_insert_with(Default::default).set_extra(id, value);
+                    }
+                }
+            }
             PropId::WebkitBoxOrient => self.bx.box_orient_vertical = sb.box_orient_vertical,
             PropId::LetterSpacing => set_inh!(self, letter_spacing, si.letter_spacing),
             PropId::WordSpacing => set_inh!(self, word_spacing, si.word_spacing),
@@ -290,7 +369,7 @@ rebased!(
     color, font_family, font_size, font_weight, font_italic, line_height, text_align, white_space, text_transform,
     text_indent, overflow_wrap, word_break, visibility, cursor, pointer_events, list_style_type, border_collapse,
     border_spacing_h, border_spacing_v, text_wrap, hyphens, color_scheme, letter_spacing, word_spacing, tab_size, quotes,
-    accent_color, caret_color, text_shadow, direction, root_font_size,
+    accent_color, caret_color, text_shadow, direction, root_font_size, root_line_height, root_font_ahem, ext,
 );
 
 /// `text-decoration: <line> || <style> || <color> || <thickness>`; an
@@ -354,4 +433,25 @@ mod tests {
         }
         assert_eq!(TabSize::Spaces(8.0).stop(0.0), None, "a font whose space has no width");
     }
+}
+
+/// The right-hand marker drives the single-marker paint fallback.
+pub(crate) fn text_overflow(v: &[Token]) -> Option<(crate::TextOverflow, Option<String>, Option<String>)> {
+    use crate::TextOverflow;
+    let marker = |t: &[Token]| match t {
+        [Token::String(s)] => Some((crate::tokenizer::serialize(t), Some(s.clone()))),
+        [Token::Ident(s)] if s.eq_ignore_ascii_case("clip") => Some(("clip".to_owned(), None)),
+        [Token::Ident(s)] if s.eq_ignore_ascii_case("ellipsis") => Some(("ellipsis".to_owned(), None)),
+        _ => None,
+    };
+    let mut parts = crate::values::components(v);
+    let (left, string) = marker(parts.next()?)?;
+    let second = parts.next();
+    let (right, string) = match second {
+        Some(t) => marker(t)?,
+        None => (left.clone(), string),
+    };
+    if parts.next().is_some() { return None; }
+    let kind = if left == "clip" && right == "clip" { TextOverflow::Clip } else { TextOverflow::Ellipsis };
+    Some((kind, string, second.filter(|_| kind != TextOverflow::Clip).map(|_| format!("{left} {right}"))))
 }

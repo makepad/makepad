@@ -391,11 +391,11 @@ pub mod mmu {
     pub const MEMATTR_STRICT_NC: u8 = 0x44;
 
     /// Default 64-bit `AS_MEMATTR` value:
-    /// - index 0: `0x48` (Normal Non-Cacheable / DMA32 CPU-coherent)
+    /// - index 0: `0x44` (strict Non-Cacheable Inner+Outer for CPU-shared DMA/descriptors/varyings/FB)
     /// - index 1: `0x88` (Normal WB-RW-Alloc / GPU-cached)
-    /// - index 2: `0x48` (Normal Non-Cacheable)
-    /// - index 3: `0x48` (Normal Non-Cacheable)
-    pub const MEMATTR_DEFAULT: u64 = 0x0000_0000_4848_8848;
+    /// - index 2: `0x44` (strict Non-Cacheable)
+    /// - index 3: `0x44` (strict Non-Cacheable)
+    pub const MEMATTR_DEFAULT: u64 = 0x0000_0000_4444_8844;
 
     #[inline]
     pub const fn irq_page_fault(as_nr: u32) -> u32 {

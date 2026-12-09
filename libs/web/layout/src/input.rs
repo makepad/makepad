@@ -1,8 +1,9 @@
+#![forbid(unsafe_code)]
 //! The styled tree layout reads. The caller builds it from its document, so
 //! this crate never depends on the DOM.
 
 use makepad_web_css::ComputedStyle;
-use makepad_web_types::{CanvasHandle, FormControlKind, ImageHandle, Size, SvgHandle};
+use makepad_web_types::{CanvasHandle, FormControlKind, ImageHandle, Size, SvgHandle, VideoHandle};
 
 /// The caller's key for a node; it comes back in the layout output and in
 /// hit-test results.
@@ -38,6 +39,16 @@ pub struct MarkerInput {
     pub from_content: bool,
 }
 
+/// The natural dimensions of a replaced picture (CSS Images 3 §5.1).
+/// Either axis can be absent, even when the picture supplies an aspect ratio.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NaturalDims {
+    pub width: Option<f32>,
+    pub height: Option<f32>,
+    /// Width divided by height, finite and positive when present.
+    pub ratio: Option<f32>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum LayoutInputNode {
     Element {
@@ -50,9 +61,12 @@ pub enum LayoutInputNode {
         table_span: TableSpan,
         /// The natural size of a replaced element (an image's pixel size).
         intrinsic_size: Option<Size>,
+        /// When present, layout uses these dimensions. Paint still receives `intrinsic_size`.
+        natural: Option<NaturalDims>,
         image: Option<ImageHandle>,
         svg: Option<SvgHandle>,
         canvas: Option<CanvasHandle>,
+        video: Option<VideoHandle>,
         /// A form control drawn by the renderer; its children are not laid out.
         form: Option<FormControlKind>,
         /// The marker of a `display: list-item` element; `None` draws none.
@@ -77,9 +91,11 @@ impl LayoutInputNode {
             children,
             table_span: TableSpan::ONE,
             intrinsic_size: None,
+            natural: None,
             image: None,
             svg: None,
             canvas: None,
+            video: None,
             form: None,
             marker: None,
         }

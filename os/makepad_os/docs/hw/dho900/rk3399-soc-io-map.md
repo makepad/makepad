@@ -1,8 +1,8 @@
 ---
 doc_id: dho900.rk3399-soc-io-map
 platform: dho900
-last_verified: 2026-12-06
-revision: 1
+last_verified: 2026-12-07
+revision: 2
 confidence: COMMUNITY-RE
 upstream_baseline: "MakepadOS b15883ea72, DHO924S board drivers"
 applies_to: "Rigol DHO924S with RK3399 and XC7Z015"
@@ -117,9 +117,17 @@ The boot watchdog starts at its longest range during calibration. Read its curre
 
 ## Display and USB host
 
-VOPB at 0xff8f0000 drives HDMI; VOPL at 0xff900000 drives the JD9365 panel through DSI at 0xff960000. Set window base, stride, mode and full timings, then write REG_CFG_DONE at offset zero. Shadow state is latched at frame start. The panel is 1024×600, four DSI lanes, RGB888, video burst, 68 MHz pixel clock. H front/sync/back are 20/20/20, V are 30/4/10. Configure D-PHY and LP commands, apply the board panel table, issue DCS sleep-out then display-on, switch to video before enabling the backlight.
+VOPB at 0xff900000 drives HDMI; VOPL at 0xff8f0000 drives the JD9365 panel through DSI at 0xff960000. Set window base, stride, mode and full timings, then write REG_CFG_DONE at offset zero. Shadow state is latched at frame start. The panel is 1024×600, four DSI lanes, RGB888, video burst, 68 MHz pixel clock. H front/sync/back are 20/20/20, V are 30/4/10. Configure D-PHY and LP commands, apply the board panel table, issue DCS sleep-out then display-on, switch to video before enabling the backlight.
 
-HDMI at 0xff940000 uses byte registers at four-byte spacing. Read HPD and EDID through DDC, choose an advertised mode, set frame composer, then the board-specific TMDS PHY. CEA VIC 16 uses 148.5 MHz. Mali-T860 MP4 at 0xff9a0000 reports product 0x0860. Reset, wait for reset-complete, power L2 then tiler/shaders selected by PRESENT masks, and wait for READY before enabling work.
+HDMI at 0xff940000 uses byte registers at four-byte spacing. Read HPD and EDID through DDC, choose an advertised mode, set frame composer, then the board-specific TMDS PHY. CEA VIC 16 uses 148.5 MHz.
+
+[DT-VERIFIED] HDMI power, clocks and resets. The DW-HDMI sits in power domain PD_HDCP, a child of PD_VIO. Power it up with PMU_PWRDN_CON (PMU +0x14) bit 24 and wait for PMU_PWRDN_ST (+0x18) bit 24 to read 0; take it out of bus idle with PMU_BUS_IDLE_REQ (+0x60) bit 22 and wait for bit 22 to clear in both the idle status (+0x64) and acknowledge (+0x68). PD_VIO is bit 20 and PD_VO bit 21; the VIO, VOPB and VOPL bus-idle bits are 17, 18 and 19. In CRU_CLKGATE_CON11, clk_hdmi_sfr is bit 0, clk_hdmi_cec bit 1 and aclk/hclk/pclk_hdcp_pre bits 3–5 (bit 6 is clk_vop0_pwm, not an HDMI clock). In CRU_CLKGATE_CON29, pclk_hdmi_ctrl is bit 6, pclk_vio_grf bit 12 and the PD_HDCP NoC/AHB/APB clocks lie in bits 3–11; ungate the whole low field 0x1fff. Make no HDMI register access until PD_VIO and PD_HDCP are powered, the four bus-idle bits are clear, CLKGATE_CON11 & 0x39 is 0 and CLKGATE_CON29 bits 6 and 12 are 0: an access to an unpowered or unclocked block stalls the bus. CRU_SOFTRST_CON17 bits 2, 6 and 8 reset VOPB's axi, ahb and dclk (VOPL's are 3, 7 and 9); pulse them before VOPB is first programmed. GRF_SOC_CON20 (GRF +0x6250) bit 6 selects the VOP feeding HDMI: 0 is VOPB.
+
+[DT-VERIFIED] The HDMI DDC pins GPIO4_C0/C1 are shared with I2C3 (0xff130000). In GRF_GPIO4C_IOMUX (GRF +0xe028) function 3 routes them to the DW-HDMI DDC master and function 1 to I2C3; GPIO4_C2's PWM0 field at bits 5:4 must be preserved. The DDC master carries only register-style transfers (E-DDC/EDID), so DDC/CI is refused on it; DDC/CI would need the pins on I2C3. I2C5 (0xff140000) is on GPIO3_B2/B3, not on these pins.
+
+[UNKNOWN] The board's TMDS PHY settings. The PHY is I2C slave 0x69 behind the core's PHY I2C master: write the register to PHY_I2CM_ADDRESS, start operation 0x01 (read) and wait for done or error in IH_I2CMPHY_STAT0; the 16-bit value is PHY_I2CM_DATAI_1 (high byte) and PHY_I2CM_DATAI_0 (low byte). Until registers 0x05, 0x06, 0x09, 0x0e, 0x10, 0x13, 0x15 and 0x19 are read back from a running board at 74.25 and 148.5 MHz, the board table stays empty: a sink is detected and its EDID logged, and VOPB, VPLL and the PHY are left alone. The kernel logs the power, clock and routing state with those registers when HDMI detection starts. [HDMI bring-up](../../../kernel/src/arch/arm64/dho900_display.rs)
+
+Mali-T860 MP4 at 0xff9a0000 reports product 0x0860. Reset, wait for reset-complete, power L2 then tiler/shaders selected by PRESENT masks, and wait for READY before enabling work.
 
 DWC3 at 0xfe800000 is OTG, 0xfe900000 hosts the front USB-A port. Read GSNPSID, reset core and PHY interfaces, configure UTMI+ 16-bit and PIPE, then GCTL port capability [13:12] = 1. Discover xHCI capability length, halt/reset it, wait for CNR clear and power ports. Acknowledge only observed change bits in PORTSC.
 
@@ -613,8 +621,8 @@ Offsets and masks below are hexadecimal. Within each device the register names f
 
 | Symbol | Value |
 |---|---|
-| VOPB_BASE | 0xff8f0000 |
-| VOPL_BASE | 0xff900000 |
+| VOPL_BASE | 0xff8f0000 |
+| VOPB_BASE | 0xff900000 |
 | REG_CFG_DONE | 0x0 |
 | VERSION_INFO | 0x4 |
 | SYS_CTRL | 0x8 |
@@ -791,6 +799,8 @@ Offsets and masks below are hexadecimal. Within each device the register names f
 | PHY_I2CM_ADDRESS | 0x3021 |
 | PHY_I2CM_DATAO_1 | 0x3022 |
 | PHY_I2CM_DATAO_0 | 0x3023 |
+| PHY_I2CM_DATAI_1 | 0x3024 |
+| PHY_I2CM_DATAI_0 | 0x3025 |
 | PHY_I2CM_OPERATION | 0x3026 |
 | MC_CLKDIS | 0x4001 |
 | MC_SWRSTZ | 0x4002 |
@@ -812,6 +822,7 @@ Offsets and masks below are hexadecimal. Within each device the register names f
 | I2CM_DONE | 0x2 |
 | I2CM_OP_READ | 0x1 |
 | I2CM_OP_READ_EXT | 0x2 |
+| PHY_I2CM_OP_READ | 0x1 |
 | PHY_I2CM_OP_WRITE | 0x10 |
 | CONF0_TXPWRON | 0x8 |
 | CONF0_ENHPDRXSENSE | 0x4 |
@@ -1084,3 +1095,4 @@ The TSADC conversion below pairs a decimal sensor code with degrees Celsius. Int
 ## Revision Log
 
 - 2026-12-06 · r1 · Distilled host, thermal, DMA, storage and display contracts from the clean-room drivers.
+- 2026-12-07 · r2 · Fixed the swapped VOPB/VOPL bases; added HDMI power domain PD_HDCP, its clock gates and VOPB resets, the DDC pin sharing with I2C3, and the TMDS PHY read-back.

@@ -9,7 +9,7 @@ use {
         num::Zero,
         rasterizer::{self, RasterizedGlyph, Rasterizer},
         selection::{Cursor, CursorPosition, Selection},
-        shaper::{self, Direction, ShapedGlyph, ShapedText},
+        shaper::{self, Direction, ShapedGlyph, ShapedText, Shaper},
         substr::Substr,
     },
     fxhash::FxHashMap,
@@ -487,10 +487,35 @@ impl Layouter {
     }
 
     pub fn get_or_layout(&mut self, params: impl LayoutParams) -> Rc<LaidoutText> {
+        if !params.is_cached() {
+            return self.layout_uncached(params);
+        }
         let result = self.get_or_layout_uncounted(params);
         if self.recorded_glyphs.is_some() || RECORD_ALL.load(std::sync::atomic::Ordering::Relaxed) {
             self.note_glyphs(&result);
         }
+        result
+    }
+
+    /// Lays `params` out, keeping neither the layout nor the shapes of its text: for a text that
+    /// changes on every draw (a live readout), which would only fill the caches with texts no one
+    /// asks for again.
+    pub fn layout_uncached(&mut self, params: impl LayoutParams) -> Rc<LaidoutText> {
+        let params = params.to_owned();
+        let family = self.get_or_load_font_family(params.style.font_family_id);
+        // The family's fonts, with a shaper that keeps nothing.
+        let settings = shaper::Settings { cache_size: 0 };
+        #[cfg(any(target_arch = "wasm32", test))]
+        let shaper = Shaper::new_with_web_fallback(settings, self.loader.web_fallback().clone());
+        #[cfg(not(any(target_arch = "wasm32", test)))]
+        let shaper = Shaper::new(settings);
+        let shaper = Rc::new(RefCell::new(shaper));
+        let family = FontFamily::new(family.id(), shaper, family.fonts().into(), family.diagnostics().clone());
+        let result = Rc::new(
+            LayoutContext::new(Rc::new(family), params.text, params.style, params.options).layout_multiline(),
+        );
+        self.check_missing(&result);
+        self.note_glyphs(&result);
         result
     }
 
@@ -1485,6 +1510,37 @@ pub trait LayoutParams {
     fn text(&self) -> &str;
     fn style(&self) -> &Style;
     fn options(&self) -> &LayoutOptions;
+    /// Whether [`Layouter::get_or_layout`] keeps the layout (see [`UncachedLayoutParams`]).
+    fn is_cached(&self) -> bool {
+        true
+    }
+}
+
+/// Params that [`Layouter::get_or_layout`] lays out with [`Layouter::layout_uncached`], for
+/// callers that reach the layouter only through it.
+#[derive(Clone, Copy, Debug)]
+pub struct UncachedLayoutParams<P>(pub P);
+
+impl<P: LayoutParams> LayoutParams for UncachedLayoutParams<P> {
+    fn to_owned(self) -> OwnedLayoutParams {
+        self.0.to_owned()
+    }
+
+    fn text(&self) -> &str {
+        self.0.text()
+    }
+
+    fn style(&self) -> &Style {
+        self.0.style()
+    }
+
+    fn options(&self) -> &LayoutOptions {
+        self.0.options()
+    }
+
+    fn is_cached(&self) -> bool {
+        false
+    }
 }
 
 impl Eq for dyn LayoutParams + '_ {}
@@ -2889,6 +2945,60 @@ mod tests {
         assert!(cut.rows[0].width_in_lpxs <= max_width);
         // What follows a row before the last one can go on the next row.
         assert!(!layout_with_room(2, 15.0).is_truncated);
+    }
+
+    #[test]
+    fn layouter_layout_uncached_does_not_grow_cache_or_shaper_cache() {
+        use super::UncachedLayoutParams;
+        let mut layouter = real_font_layouter();
+        // A miss asks the closure first, so this tells whether the family's shaper kept `text`.
+        let shaper_kept = |layouter: &mut Layouter, text: &str| {
+            let mut missed = false;
+            let family = layouter.get_or_load_font_family(LATIN_FAMILY.into());
+            family.get_or_shape_with(text.into(), |_, _| {
+                missed = true;
+                None
+            });
+            !missed
+        };
+        fn params(text: &str, options: LayoutOptions) -> BorrowedLayoutParams<'_> {
+            BorrowedLayoutParams { text, style: get_test_style(LATIN_FAMILY), options }
+        }
+        let line = "120.0 FPS · 8.3 ms · max 9.1 ms (0)";
+        let narrow = LayoutOptions { max_rows: Some(1), ellipsis: true, ..wrapping_options(60.0) };
+        let direct = layouter.layout_uncached(params(line, LayoutOptions::default()));
+        // How DrawText gets there: through `get_or_layout`, by units, fitted rows and an ellipsis.
+        let wrapped = layouter.get_or_layout(UncachedLayoutParams(params(line, narrow)));
+        assert!(wrapped.is_truncated && ends_with_ellipsis(&wrapped), "the wrapped path ran");
+        let kept = (layouter.cached_results.len(), layouter.cache_lru_order.len(), layouter.cache_bytes());
+        assert_eq!(kept, (0, 0, 0), "no layout was kept");
+        for text in [line, "120.0 ", "…"] {
+            assert!(!shaper_kept(&mut layouter, text), "the family's shaper kept {text:?}");
+        }
+
+        let other = "60.0 FPS";
+        layout_text(&mut layouter, LATIN_FAMILY, other, LayoutOptions::default());
+        assert!(shaper_kept(&mut layouter, other), "the probe sees what a cached layout shapes");
+        let cached = layout_text(&mut layouter, LATIN_FAMILY, line, LayoutOptions::default());
+        let glyphs = |text: &LaidoutText| -> Vec<_> {
+            text.rows.iter().flat_map(|row| row.glyphs.iter().map(|g| (g.font.id(), g.id))).collect()
+        };
+        assert_eq!(glyphs(&direct), glyphs(&cached), "uncached lays out the glyphs the cache would");
+        assert_eq!(direct.size_in_lpxs.width, cached.size_in_lpxs.width);
+        assert_eq!(layouter.cached_results.len(), 2, "the cached path still keeps its layouts");
+
+        // Pre-existing cached entries stay intact and cache bytes do not grow across many uncached calls.
+        let before_bytes = layouter.cache_bytes();
+        let before_lru = layouter.cache_lru_order.len();
+        for i in 0..120 {
+            let unique = format!("99.{i:03} FPS · 10.0 ms · max 12.0 ms ({i})");
+            let laidout = layouter.layout_uncached(params(&unique, LayoutOptions::default()));
+            assert!(!laidout.rows.is_empty());
+            assert!(!shaper_kept(&mut layouter, &unique));
+        }
+        assert_eq!(layouter.cached_results.len(), 2);
+        assert_eq!(layouter.cache_lru_order.len(), before_lru);
+        assert_eq!(layouter.cache_bytes(), before_bytes);
     }
 
     // -----------------------------------------------------------------------

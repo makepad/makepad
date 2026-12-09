@@ -18,7 +18,7 @@
 
 use crate::drv::{DmaMem, Mmio};
 use crate::hal::HalError;
-use crate::usb::{DeviceDesc, SetupPacket, UsbSpeed};
+use crate::usb::{decode_string_desc_ascii, DeviceDesc, EndpointDesc, SetupPacket, SsEpCompanionDesc, UsbSpeed};
 use core::fmt;
 
 // -------------------------------------------------------------------------------------------------
@@ -610,6 +610,48 @@ impl UsbError {
     }
 }
 
+/// Opaque identifier for an active isochronous stream opened via [`UsbDeviceCap::open_isoch_stream`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IsochStreamId(pub u16);
+
+/// Configuration for an isochronous endpoint stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IsochStreamConfig {
+    /// Base `wMaxPacketSize & 0x7FF`.
+    pub max_packet: u16,
+    /// SuperSpeed `bMaxBurst` or High-Speed additional transactions per microframe (`0..=15`).
+    pub max_burst: u8,
+    /// SuperSpeed Isoch `Mult` (`0..=2`); MUST be `0` on USB 2.0.
+    pub mult: u8,
+    /// Max ESIT Payload in bytes (`0` => compute from `max_packet` / `max_burst` / `mult`).
+    pub bytes_per_interval: u16,
+    /// Raw `bInterval` from `EndpointDesc`.
+    pub interval: u8,
+    /// Packets in circular DMA slab (power of 2, `8..=64`).
+    pub ring_packets: u8,
+    /// `true` for Isoch IN, `false` for Isoch OUT.
+    pub dir_in: bool,
+}
+
+/// Completion status of an isochronous packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IsochStatus {
+    Ok,
+    ShortPacket,
+    MissedService,
+    Underrun,
+    Overrun,
+    BusError(u8),
+}
+
+/// Metadata returned with each completed isochronous packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IsochPacketMeta {
+    pub len: u16,
+    pub mfindex: u16,
+    pub status: IsochStatus,
+}
+
 /// Capability-scoped, `#![no_std]` safe USB device interface for hotplugged USB class drivers.
 ///
 /// A driver holding a `UsbDeviceCap` talks exclusively to its single bound USB device through
@@ -646,6 +688,64 @@ pub trait UsbDeviceCap {
 
     /// Clears a HALT/STALL condition and resets the data toggle on endpoint `ep`.
     fn reset_endpoint(&mut self, ep: u8) -> Result<(), UsbError>;
+
+    // --- class-compliant extensions (backward-compatible defaults) ---
+
+    /// Switches `interface` to alternate setting `alt` and reconfigures its endpoints in the HC.
+    fn set_interface(&mut self, _interface: u8, _alt: u8) -> Result<(), UsbError> {
+        Err(UsbError::PermissionDenied)
+    }
+
+    /// Writes `data` to interrupt OUT endpoint `ep` (bit 7 clear).
+    fn interrupt_out(&mut self, _ep: u8, _data: &[u8], _timeout_ms: u32) -> Result<usize, UsbError> {
+        Err(UsbError::PermissionDenied)
+    }
+
+    /// Opens and primes an isochronous IN or OUT streaming ring on endpoint `ep`.
+    fn open_isoch_stream(&mut self, _ep: u8, _cfg: IsochStreamConfig) -> Result<IsochStreamId, UsbError> {
+        Err(UsbError::PermissionDenied)
+    }
+
+    /// Stops and tears down an active isochronous stream.
+    fn close_isoch_stream(&mut self, _stream: IsochStreamId) -> Result<(), UsbError> {
+        Err(UsbError::PermissionDenied)
+    }
+
+    /// Polls the next completed isochronous IN packet into `dst`.
+    fn isoch_poll_in(&mut self, _stream: IsochStreamId, _dst: &mut [u8]) -> Result<IsochPacketMeta, UsbError> {
+        Err(UsbError::PermissionDenied)
+    }
+
+    /// Submits one isochronous OUT packet (`frame_id: None` schedules ASAP via SIA).
+    fn isoch_submit_out(&mut self, _stream: IsochStreamId, _src: &[u8], _frame_id: Option<u16>) -> Result<(), UsbError> {
+        Err(UsbError::PermissionDenied)
+    }
+
+    /// Configures endpoints for the currently active alternate setting (called automatically by
+    /// `set_interface`, or directly for Alt 0 endpoints on attach).
+    fn configure_endpoints(&mut self, _eps: &[(EndpointDesc, Option<SsEpCompanionDesc>)]) -> Result<(), UsbError> {
+        Err(UsbError::PermissionDenied)
+    }
+
+    /// Reads string descriptor `index` (English US LANGID `0x0409`) and decodes UTF-16LE to ASCII.
+    fn get_string_ascii(&mut self, index: u8, out: &mut [u8]) -> Result<usize, UsbError> {
+        if index == 0 {
+            return Err(UsbError::InvalidArg);
+        }
+        let mut raw = [0u8; 255];
+        let got = self.control_transfer(SetupPacket::get_string_descriptor(index, 0x0409, raw.len() as u16), &mut raw, 1000)?;
+        decode_string_desc_ascii(&raw[..got], out).ok_or(UsbError::Io)
+    }
+
+    /// Current 14-bit xHCI microframe index (`MFINDEX`, 125 us ticks).
+    fn mfindex(&self) -> u16 {
+        0
+    }
+
+    /// `true` while the bound USB device is still attached and reachable.
+    fn is_connected(&self) -> bool {
+        true
+    }
 }
 
 impl<T: UsbDeviceCap + ?Sized> UsbDeviceCap for &mut T {
@@ -672,6 +772,36 @@ impl<T: UsbDeviceCap + ?Sized> UsbDeviceCap for &mut T {
     }
     fn reset_endpoint(&mut self, ep: u8) -> Result<(), UsbError> {
         (**self).reset_endpoint(ep)
+    }
+    fn set_interface(&mut self, interface: u8, alt: u8) -> Result<(), UsbError> {
+        (**self).set_interface(interface, alt)
+    }
+    fn interrupt_out(&mut self, ep: u8, data: &[u8], timeout_ms: u32) -> Result<usize, UsbError> {
+        (**self).interrupt_out(ep, data, timeout_ms)
+    }
+    fn open_isoch_stream(&mut self, ep: u8, cfg: IsochStreamConfig) -> Result<IsochStreamId, UsbError> {
+        (**self).open_isoch_stream(ep, cfg)
+    }
+    fn close_isoch_stream(&mut self, stream: IsochStreamId) -> Result<(), UsbError> {
+        (**self).close_isoch_stream(stream)
+    }
+    fn isoch_poll_in(&mut self, stream: IsochStreamId, dst: &mut [u8]) -> Result<IsochPacketMeta, UsbError> {
+        (**self).isoch_poll_in(stream, dst)
+    }
+    fn isoch_submit_out(&mut self, stream: IsochStreamId, src: &[u8], frame_id: Option<u16>) -> Result<(), UsbError> {
+        (**self).isoch_submit_out(stream, src, frame_id)
+    }
+    fn configure_endpoints(&mut self, eps: &[(EndpointDesc, Option<SsEpCompanionDesc>)]) -> Result<(), UsbError> {
+        (**self).configure_endpoints(eps)
+    }
+    fn get_string_ascii(&mut self, index: u8, out: &mut [u8]) -> Result<usize, UsbError> {
+        (**self).get_string_ascii(index, out)
+    }
+    fn mfindex(&self) -> u16 {
+        (**self).mfindex()
+    }
+    fn is_connected(&self) -> bool {
+        (**self).is_connected()
     }
 }
 
@@ -1049,5 +1179,13 @@ mod tests {
         assert_eq!(mock.bulk_out(0x82, b"x", 10), Err(UsbError::InvalidArg));
         assert_eq!(mock.control_transfer(SetupPacket::new(0x80, 6, 0, 0, 8), &mut [0u8; 4], 10), Err(UsbError::InvalidArg));
         assert_eq!(mock.interrupt_in(0x81, &mut [0u8; 8], 10), Err(UsbError::Timeout));
+
+        // Verify UsbDeviceCap remains object-safe (`dyn UsbDeviceCap + Send`) and default methods work cleanly.
+        let mut boxed: alloc::boxed::Box<dyn UsbDeviceCap + Send> = alloc::boxed::Box::new(mock);
+        assert!(boxed.is_connected());
+        assert_eq!(boxed.mfindex(), 0);
+        assert_eq!(boxed.set_interface(0, 1), Err(UsbError::PermissionDenied));
+        assert_eq!(boxed.interrupt_out(0x01, b"x", 10), Err(UsbError::PermissionDenied));
+        assert_eq!(boxed.get_string_ascii(0, &mut [0u8; 8]), Err(UsbError::InvalidArg));
     }
 }

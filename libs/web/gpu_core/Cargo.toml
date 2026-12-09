@@ -1,0 +1,12 @@
+[package]
+name = "makepad-web-gpu-core"
+version = "0.1.0"
+edition = "2021"
+description = "Safe HAL-backed 3D GPU service implementing GpuBackend/GpuDevice with quotas, zero-init, index validation, and swapchain export"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+makepad-web-types = { path = "../types" }
+makepad-web-gpu-shader = { path = "../gpu_shader" }
+makepad-hal = { path = "../../../platform/hal", version = "1.0.0" }
+makepad-shader = { path = "../../../platform/shader", version = "1.0.0" }

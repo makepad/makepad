@@ -42,29 +42,54 @@ global_asm!(
         mrs x0, CurrentEL
         cmp x0, #(2 << 2)
         b.ne 99f
-        mov x0, #(1 << 31)
+        // RW=1 (AArch64 EL1), preserve APK/API if set, clear TGE and EL2/S2 traps.
+        // On CPUs without FEAT_E2H0 (Apple M4 / ARMv9.2+), E2H (bit 34) is RES1 and stays 1.
+        mrs x0, hcr_el2
+        and x0, x0, #(3 << 40)
+        orr x0, x0, #(1 << 31)
         msr hcr_el2, x0
+        isb
+        mrs x1, hcr_el2
+        msr cntvoff_el2, xzr
+        tbz x1, #34, 96f
+        // E2H == 1 (VHE layout)
+        mov x0, #0xc03
+        msr cnthctl_el2, x0
+        mov x0, #(3 << 20)
+        mrs x2, id_aa64pfr1_el1
+        ubfx x2, x2, #24, #4
+        cbz x2, 95f
+        orr x0, x0, #(3 << 24)
+    95: msr cptr_el2, x0
+        b 97f
+    96: // E2H == 0 (non-VHE layout)
         mov x0, #3
         msr cnthctl_el2, x0
-        msr cntvoff_el2, xzr
         mov x0, #0x33ff
         msr cptr_el2, x0
-        msr hstr_el2, xzr
+    97: // HSTR_EL2 is UNDEFINED on AArch64-only EL1 CPUs (Apple Silicon).
         mrs x0, id_aa64pfr0_el1
-        ubfx x0, x0, #24, #4
+        ubfx x2, x0, #4, #4
+        cmp x2, #2
+        b.ne 94f
+        msr hstr_el2, xzr
+    94: ubfx x0, x0, #24, #4
         cbz x0, 98f
         mrs x0, S3_4_C12_C9_5
         orr x0, x0, #0xf
         msr S3_4_C12_C9_5, x0
         isb
-    98:
-        msr vttbr_el2, xzr
+    98: msr vttbr_el2, xzr
         ldr x0, ={sctlr_off}
-        msr sctlr_el1, x0
-        mov x0, #0x3c5
+        tbz x1, #34, 93f
+        msr S3_5_C1_C0_0, x0
+        b 92f
+    93: msr sctlr_el1, x0
+    92: mov x0, #0x3c5
         msr spsr_el2, x0
         adr x0, 99f
         msr elr_el2, x0
+        isb
         eret
     99:
         ldr x0, ={sctlr_off}
@@ -310,8 +335,9 @@ mkp_boot_high:
     isb
     mov x0, x19
     mov x1, x20
-    cbnz x22, {apple_main}
-    bl {main}
+    cbz x22, 9f
+    b {apple_main}
+9:  bl {main}
 .Lbad_boot_address:
 10: wfi
     b 10b

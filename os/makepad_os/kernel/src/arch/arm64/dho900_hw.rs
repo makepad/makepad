@@ -21,18 +21,22 @@ use dho900_input::{
     uart::{Dw8250, UART0_BASE},
     GpioBus as InputGpioBus, I2cBus as InputI2cBus, I2cError, Pin as InputPin, UartBus,
 };
+use super::sched_arm64::KMutex;
 use makepad_os_core::{
     abi::{PciAddr, PciBar, PciDeviceDesc, VirtioInputEvent, VA_MMIO_BASE},
     drv::{Clock, DmaMem, Mmio},
-    sync::TicketSpinLock,
+    lockdep::rank,
+    sync::RankedIrqSpinLock,
 };
 use makepad_os_rk3399_soc::{
-    cru_grf::{hiword, Grf, PinFunc, CRU_BASE, CRU_CLKGATE_CON0, CRU_CLKSEL_CON0, CRU_SOFTRST_CON0, GRF_BASE, PMU_BASE},
+    cru_grf::{configure_pcie_clocks, hiword, Cru, Grf, PinFunc, PllId, CRU_BASE, CRU_CLKGATE_CON0, CRU_CLKSEL_CON0, CRU_SOFTRST_CON0, GRF_BASE, PMU_BASE},
     gpio::{Gpio, Pin as SocPin},
     i2c::{I2c, I2cBus as SocI2cBus, CLKDIV as I2C_CLKDIV, I2C2_BASE},
-    mmio::{poll_until, MmioSpace},
+    mmio::MmioSpace,
+    pmu::{IDLE_GPU, PD_GPU},
     SocError,
 };
+use makepad_os_mali::{GpuAlloc, GpuBuf, MaliDevice, GPU_BASE as MALI_GPU_BASE};
 use rk3399_display::mali_t860::{Mali, GPU_BASE};
 use rk3399_pcie_xdma::{
     pcie_rc::{client as pcie_client, APB_BASE, AXI_BASE, GRF_BASE as PCIE_GRF_BASE, MEM_BASE, XDMA_DEVICE, XDMA_VENDOR},
@@ -228,9 +232,17 @@ struct AcqEngine {
     errors: u64,
 }
 
-static ACQ: TicketSpinLock<Option<AcqEngine>> = TicketSpinLock::new(None);
-static LIVE_WAVE: TicketSpinLock<([u16; 1024], usize, u64)> = TicketSpinLock::new(([32768; 1024], 0, 0));
+static ACQ: KMutex<Option<AcqEngine>, { rank::KMUTEX_HW_BUS }> = KMutex::new(None);
+static LIVE_WAVE: RankedIrqSpinLock<([u16; 1024], usize, u64), super::Arm64, { rank::IRQ_DEV }> = RankedIrqSpinLock::new(([32768; 1024], 0, 0));
 static LAST_ACQ_NS: AtomicU64 = AtomicU64::new(0);
+static USER_OWNS_HW: AtomicBool = AtomicBool::new(false);
+
+/// Hand off front-panel UART0 and Zynq FPGA/XDMA ownership to the resident userspace app
+/// (`makepad-dso` / `makepad-jit`) so the kernel stops racing on UART0 RX/TX and XDMA C2H while
+/// still polling FT5422 touch into the shared `pal.input_poll_events` ring.
+pub fn release_to_userspace() {
+    USER_OWNS_HW.store(true, Ordering::Release);
+}
 
 pub fn copy_live_ch1(out: &mut [u16; 1024]) -> (usize, u64) {
     let g = LIVE_WAVE.lock();
@@ -272,13 +284,13 @@ impl InputRing {
     }
 }
 
-static INPUT_RING: TicketSpinLock<InputRing> = TicketSpinLock::new(InputRing::new());
+static INPUT_RING: RankedIrqSpinLock<InputRing, super::Arm64, { rank::IRQ_DEV }> = RankedIrqSpinLock::new(InputRing::new());
 
 pub fn poll_input_events(out: &mut [VirtioInputEvent]) -> usize {
     INPUT_RING.lock().drain(out)
 }
 
-fn push_input_event(ev: VirtioInputEvent) {
+pub(super) fn push_input_event(ev: VirtioInputEvent) {
     INPUT_RING.lock().push(ev);
 }
 
@@ -347,7 +359,7 @@ impl ScopeUiState {
     }
 }
 
-static UI_STATE: TicketSpinLock<ScopeUiState> = TicketSpinLock::new(ScopeUiState::new());
+static UI_STATE: RankedIrqSpinLock<ScopeUiState, super::Arm64, { rank::IRQ_DEV }> = RankedIrqSpinLock::new(ScopeUiState::new());
 
 pub fn snapshot_ui_state() -> ScopeUiState {
     let mut g = UI_STATE.lock();
@@ -358,10 +370,10 @@ pub fn snapshot_ui_state() -> ScopeUiState {
 
 // --- Hardware Driver Handles --------------------------------------------------------------------
 
-static PANEL: TicketSpinLock<Option<FrontPanel<Dw8250<KernelMmio>>>> = TicketSpinLock::new(None);
-static TOUCH: TicketSpinLock<Option<Ft5422<SocI2c2Adapter>>> = TicketSpinLock::new(None);
+static PANEL: KMutex<Option<FrontPanel<Dw8250<KernelMmio>>>, { rank::KMUTEX_HW_BUS }> = KMutex::new(None);
+static TOUCH: KMutex<Option<Ft5422<SocI2c2Adapter>>, { rank::KMUTEX_HW_BUS }> = KMutex::new(None);
 static LAST_POLL_NS: AtomicU64 = AtomicU64::new(0);
-static PCI_EP: TicketSpinLock<Option<EndpointBars>> = TicketSpinLock::new(None);
+static PCI_EP: KMutex<Option<EndpointBars>, { rank::KMUTEX_HW_BUS }> = KMutex::new(None);
 static PCIE_UP: AtomicBool = AtomicBool::new(false);
 
 pub fn pci_device_count() -> u32 {
@@ -509,7 +521,9 @@ fn init_front_panel() {
         let mut st = UI_STATE.lock();
         st.mcu_ver = ver.unwrap_or(0);
         st.chrome_dirty = true;
-        sync_panel_leds(&mut panel, &st);
+        let snap = *st;
+        drop(st);
+        sync_panel_leds(&mut panel, &snap);
     }
     let led_mask = panel.leds.0;
     *PANEL.lock() = Some(panel);
@@ -524,10 +538,14 @@ fn init_touchscreen() {
     let g10 = io.read32(CRU_BASE + CRU_CLKGATE_CON0 + 10 * 4);
     let g22 = io.read32(CRU_BASE + CRU_CLKGATE_CON0 + 22 * 4);
     let g23 = io.read32(CRU_BASE + CRU_CLKGATE_CON0 + 23 * 4);
-    let cs61 = io.read32(CRU_BASE + CRU_CLKSEL_CON0 + 61 * 4);
-    // Ungate I2C2 pclk (CON22 bit 9) and sclk (CON10 bit 2, already ungated; also ungate CON22 bits 8..13 & CON23).
+    // Ungate I2C2 and GPIO4 (touch IRQ and reset).
     io.write32(CRU_BASE + CRU_CLKGATE_CON0 + 22 * 4, hiword(0x3f00, 0));
     io.write32(CRU_BASE + CRU_CLKGATE_CON0 + 10 * 4, hiword(0xffff, 0));
+    io.write32(CRU_BASE + CRU_CLKGATE_CON0 + 31 * 4, hiword(1 << 5, 0));
+    let i2c2_clk = CRU_BASE + CRU_CLKSEL_CON0 + 62 * 4;
+    io.write32(i2c2_clk, hiword(0x007f, 3));
+    io.write32(i2c2_clk, hiword(0x0080, 0x0080)); // GPLL / 4 = 200 MHz
+    let cs62 = io.read32(i2c2_clk);
 
     // Pinmux: GPIO2_A0 (0) = i2c2_sda (func 2), GPIO2_A1 (1) = i2c2_scl (func 2).
     // GPIO4_A6 (6) = TOUCH_IRQ (input, func 0), GPIO4_A7 (7) = TOUCH_RESET (output, func 0).
@@ -539,11 +557,9 @@ fn init_touchscreen() {
     let gpio = Gpio::new(io);
     gpio.set_input(SocPin { bank: 4, index: 6 });
 
-    let clkdiv_before = io.read32(I2C2_BASE + I2C_CLKDIV);
     let mut i2c = I2c::new(io, I2C2_BASE);
-    if clkdiv_before == 0 {
-        let _ = i2c.init(200_000_000, 100_000);
-    }
+    let _ = i2c.init(200_000_000, 100_000);
+    let clkdiv = io.read32(I2C2_BASE + I2C_CLKDIV);
     let mut ft = Ft5422::new(SocI2c2Adapter(i2c), Transform::IDENTITY);
     // Try direct read first (controller may already be awake from Linux); reset if NACK/zero.
     let mut probe_direct = || -> Result<(u8, u8, u8), I2cError> {
@@ -566,8 +582,8 @@ fn init_touchscreen() {
     match info {
         Ok((chip, fw, vend, did_reset)) => {
             kprintln!(
-                "[touch] FT5422 I2C2@0x38 LIVE: chip={:#x} fw={:#x} vendor={:#x} reset={} clkdiv={:#x} cs61={:#x}",
-                chip, fw, vend, did_reset, clkdiv_before, cs61
+                "[touch] FT5422 I2C2@0x38 LIVE: chip={:#x} fw={:#x} vendor={:#x} reset={} clkdiv={:#x} cs62={:#x}",
+                chip, fw, vend, did_reset, clkdiv, cs62
             );
             {
                 let mut st = UI_STATE.lock();
@@ -578,11 +594,93 @@ fn init_touchscreen() {
         }
         Err(e) => {
             kprintln!(
-                "[touch] FT5422 probe failed: {:?} (clkdiv={:#x} cs61={:#x} g10={:#x} g22={:#x} g23={:#x})",
-                e, clkdiv_before, cs61, g10, g22, g23
+                "[touch] FT5422 probe failed: {:?} (clkdiv={:#x} cs62={:#x} g10={:#x} g22={:#x} g23={:#x})",
+                e, clkdiv, cs62, g10, g22, g23
             );
         }
     }
+}
+
+struct KernelGpuAlloc;
+
+impl GpuAlloc for KernelGpuAlloc {
+    fn alloc_gpu(&mut self, size: usize, align: usize) -> Option<GpuBuf> {
+        let align = align.max(4096);
+        let order = mm_heap::order_for(size.max(4096), align);
+        let bytes = 4096usize << order;
+        let pa = mm_heap::alloc_frames_below(order, 1 << 32)?;
+        let Ok(va) = mmu::map_dma_nc(pa, bytes as u64) else {
+            mm_heap::free_frames(pa, order);
+            return None;
+        };
+        // SAFETY: freshly allocated exclusive Normal-NC DMA32 buffer.
+        unsafe { core::ptr::write_bytes(va as *mut u8, 0, bytes) };
+        unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
+        Some(GpuBuf { va, pa, len: bytes })
+    }
+
+    fn free_gpu(&mut self, buf: GpuBuf) {
+        if buf.va == 0 || buf.pa == 0 || buf.len == 0 {
+            return;
+        }
+        let order = mm_heap::order_for(buf.len, 4096);
+        mmu::unmap_dma_nc(buf.va, buf.len as u64);
+        mm_heap::free_frames(buf.pa, order);
+    }
+
+    fn read_buf(&self, buf: &GpuBuf, offset: usize, dst: &mut [u8]) {
+        if offset.saturating_add(dst.len()) > buf.len {
+            return;
+        }
+        unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
+        // SAFETY: bounds checked against Normal-NC DMA32 buffer.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (buf.va + offset as u64) as *const u8,
+                dst.as_mut_ptr(),
+                dst.len(),
+            );
+        }
+    }
+
+    fn write_buf(&mut self, buf: &GpuBuf, offset: usize, src: &[u8]) {
+        if offset.saturating_add(src.len()) > buf.len {
+            return;
+        }
+        // SAFETY: bounds checked against Normal-NC DMA32 buffer.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                src.as_ptr(),
+                (buf.va + offset as u64) as *mut u8,
+                src.len(),
+            );
+        }
+        unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
+    }
+}
+
+/// Fast (< 1 ms) RK3399 PD_GPU power-on + clock ungate for userspace Mali-T860 (`hal_mali`).
+pub fn init_gpu_power_only() -> bool {
+    let io = soc_mmio();
+    io.write32(CRU_BASE + CRU_CLKGATE_CON0 + 13 * 4, hiword(0x0007, 0));
+    io.write32(CRU_BASE + CRU_CLKGATE_CON0 + 30 * 4, hiword(0x0f00, 0));
+    io.write32(CRU_BASE + CRU_SOFTRST_CON0 + 10 * 4, hiword(0x000f, 0));
+    // PD_GPU on and the GPU bus out of idle, serialized with every other PMU change.
+    super::rk3399_boot::pmu_power_up_and_unidle(PD_GPU, IDLE_GPU)
+}
+
+/// Fast (< 10 us) UART0 clock + GPIO2_C0/C1 pinmux setup for userspace `dho900_bridge`.
+fn init_front_panel_pins() {
+    let io = soc_mmio();
+    io.write32(CRU_BASE + CRU_CLKGATE_CON0 + 9 * 4, hiword(0x0007, 0));
+    io.write32(CRU_BASE + CRU_CLKGATE_CON0 + 22 * 4, hiword(0x0001, 0));
+    io.write32(CRU_BASE + CRU_CLKSEL_CON0 + 33 * 4, hiword(0x0300, 0x0200));
+    let grf = Grf::new(io);
+    let _ = grf.set_iomux(2, 16, PinFunc(1));
+    let _ = grf.set_iomux(2, 17, PinFunc(1));
+    let mut uart = Dw8250::new(KernelMmio::new(UART0_BASE));
+    uart.init(BAUD);
+    uart.m.w32(dho900_input::uart::reg::IER_DLH, 0);
 }
 
 fn init_mali_gpu() {
@@ -591,54 +689,94 @@ fn init_mali_gpu() {
     let idle_st0 = io.read32(PMU_BASE + 0x64);
     let g13 = io.read32(CRU_BASE + CRU_CLKGATE_CON0 + 13 * 4);
     let g24 = io.read32(CRU_BASE + CRU_CLKGATE_CON0 + 24 * 4);
+    let rst10 = io.read32(CRU_BASE + CRU_SOFTRST_CON0 + 10 * 4);
 
-    // Power on PD_GPU (PMU_PWRDN_CON bit 15) and exit GPU bus idle (bit 11).
-    io.modify32(PMU_BASE + 0x14, 1 << 15, 0);
-    let pwr_ok = poll_until(&io, 20_000, || io.read32(PMU_BASE + 0x18) & (1 << 15) == 0).is_ok();
-    io.modify32(PMU_BASE + 0x60, 1 << 11, 0);
-    let idle_ok = poll_until(&io, 20_000, || (io.read32(PMU_BASE + 0x64) | io.read32(PMU_BASE + 0x68)) & (1 << 11) == 0).is_ok();
-    // Ungate GPU clocks (CRU_CLKGATE_CON13 bit 0..3 and CON24 bit 0..3).
-    io.write32(CRU_BASE + CRU_CLKGATE_CON0 + 13 * 4, hiword(0x0007, 0));
-    io.write32(CRU_BASE + CRU_CLKGATE_CON0 + 24 * 4, hiword(0x0007, 0));
+    let ok = init_gpu_power_only();
+    let pwr_ok = io.read32(PMU_BASE + 0x18) & (1 << 15) == 0;
+    let idle_ok = (io.read32(PMU_BASE + 0x64) | io.read32(PMU_BASE + 0x68)) & (1 << 0) == 0;
+    kprintln!(
+        "[gpu] pre-init pwr={} idle={} pwrdn={:#x}->{:#x} idle_st={:#x}->{:#x} g13={:#x}->{:#x} g30={:#x} rst10={:#x}",
+        pwr_ok,
+        idle_ok,
+        pwrdn_st0,
+        io.read32(PMU_BASE + 0x18),
+        idle_st0,
+        io.read32(PMU_BASE + 0x64),
+        g13,
+        io.read32(CRU_BASE + CRU_CLKGATE_CON0 + 13 * 4),
+        io.read32(CRU_BASE + CRU_CLKGATE_CON0 + 30 * 4),
+        rst10
+    );
+    let _ = g24;
 
-    if !pwr_ok || !idle_ok {
-        kprintln!(
-            "[gpu] PD_GPU power-up incomplete: pwr_ok={} idle_ok={} pwrdn_st={:#x}->{:#x} idle_st={:#x}->{:#x} g13={:#x} g24={:#x}",
-            pwr_ok, idle_ok, pwrdn_st0, io.read32(PMU_BASE + 0x18), idle_st0, io.read32(PMU_BASE + 0x64), g13, g24
-        );
+    if !ok {
         return;
     }
-    let mali = Mali::new(KernelMmio::new(GPU_BASE));
+    let _ = Mali::new(KernelMmio::new(GPU_BASE));
     let clock = KernelClock;
-    match mali.power_on(&clock) {
-        Ok(info) => {
+    match MaliDevice::init(KernelMmio::new(MALI_GPU_BASE), &clock, KernelGpuAlloc) {
+        Ok(mut dev) => {
+            let info = dev.info;
             kprintln!(
-                "[gpu] Mali-T860 LIVE: id={:#x} r{}p{} shaders={} (mask {:#x}) l2={:#x} tiler={:#x} as={:#x} js={:#x}",
+                "[gpu] Mali-T860 LIVE: id={:#x} r{}p{} shaders={} (mask {:#x}) l2={:#x} tiler={:#x} as={:#x} js={:#x} va={}b pa={}b",
                 info.gpu_id, info.revision.0, info.revision.1, info.shader_cores(),
-                info.shader_present, info.l2_present, info.tiler_present, info.as_present, info.js_present
+                info.shader_present, info.l2_present, info.tiler_present, info.as_present, info.js_present,
+                info.va_bits(), info.pa_bits()
             );
-            let mut st = UI_STATE.lock();
-            st.gpu_id = info.gpu_id;
-            st.chrome_dirty = true;
+            {
+                let mut st = UI_STATE.lock();
+                st.gpu_id = info.gpu_id;
+                st.chrome_dirty = true;
+            }
+            match dev.probe_write_value(&clock) {
+                Ok(()) => kprintln!("[gpu] SILICON PROOF 1 PASS: WRITE_VALUE zeroed 0xDEAD_BEEF_CAFE_BABE through 4-level LPAE MMU!"),
+                Err(e) => {
+                    let mm = &dev.mmio;
+                    kprintln!(
+                        "[gpu] SILICON PROOF 1 FAIL: {:?} | GPU_STAT={:#x} GPU_IRQ={:#x} JOB_IRQ={:#x} MMU_IRQ={:#x} AS0_TT={:#x} AS0_MA={:#x} AS0_ST={:#x} JS2_HD={:#x} JS2_CFG={:#x} JS2_ST={:#x}",
+                        e,
+                        mm.r32(makepad_os_mali::regs::gpu::GPU_STATUS),
+                        mm.r32(makepad_os_mali::regs::gpu::GPU_IRQ_RAWSTAT),
+                        mm.r32(makepad_os_mali::regs::job::JOB_IRQ_RAWSTAT),
+                        mm.r32(makepad_os_mali::regs::mmu::MMU_IRQ_RAWSTAT),
+                        mm.r64(makepad_os_mali::regs::mmu::as_reg(0, makepad_os_mali::regs::mmu::AS_TRANSTAB_LO)),
+                        mm.r64(makepad_os_mali::regs::mmu::as_reg(0, makepad_os_mali::regs::mmu::AS_MEMATTR_LO)),
+                        mm.r32(makepad_os_mali::regs::mmu::as_reg(0, makepad_os_mali::regs::mmu::AS_STATUS)),
+                        mm.r64(makepad_os_mali::regs::job::js_reg(2, makepad_os_mali::regs::job::JS_HEAD_LO)),
+                        mm.r32(makepad_os_mali::regs::job::js_reg(2, makepad_os_mali::regs::job::JS_CONFIG)),
+                        mm.r32(makepad_os_mali::regs::job::js_reg(2, makepad_os_mali::regs::job::JS_STATUS)),
+                    );
+                }
+            }
+            // Leave Mali powered on and AS0 clean for makepad-jit (`hal_mali`) once `[net]` is live;
+            // never run experimental MFBD/shader probes or power-off in early boot.
         }
         Err(e) => {
-            kprintln!("[gpu] Mali-T860 power_on err: {:?} (pwrdn_st={:#x} g13={:#x} g24={:#x})", e, io.read32(PMU_BASE + 0x18), g13, g24);
+            kprintln!("[gpu] Mali-T860 init err: {:?} (pwrdn_st={:#x} g13={:#x} g24={:#x})", e, io.read32(PMU_BASE + 0x18), g13, g24);
         }
     }
 }
 
-fn init_pcie_fpga() {
+fn init_pcie_fpga_inner(start_kernel_acq: bool) {
     let io = soc_mmio();
     let pwrdn = io.read32(PMU_BASE + 0x18);
     let idle = io.read32(PMU_BASE + 0x64);
-    let g12 = io.read32(CRU_BASE + CRU_CLKGATE_CON0 + 12 * 4);
-    let g20 = io.read32(CRU_BASE + CRU_CLKGATE_CON0 + 20 * 4);
+    let cs17 = CRU_BASE + CRU_CLKSEL_CON0 + 17 * 4;
+    let cs18 = CRU_BASE + CRU_CLKSEL_CON0 + 18 * 4;
+    let g12 = CRU_BASE + CRU_CLKGATE_CON0 + 12 * 4;
+    let g20 = CRU_BASE + CRU_CLKGATE_CON0 + 20 * 4;
+    let npll_hz = Cru::new(&io).pll_status(PllId::Npll).hz;
+    let cs17_before = io.read32(cs17);
+    let cs18_before = io.read32(cs18);
+    configure_pcie_clocks(&io);
     let rst8 = io.read32(CRU_BASE + CRU_SOFTRST_CON0 + 8 * 4);
-    kprintln!("[pcie] pre-probe: pmu_pwrdn={:#x} idle={:#x} g12={:#x} g20={:#x} rst8={:#x}", pwrdn, idle, g12, g20, rst8);
-
-    // Ungate PCIe clocks: CON12 bits 1..3 (pciephy_ref / pcie_pm) and CON20 bits 0..3 (aclk/perf/hclk/pm).
-    io.write32(CRU_BASE + CRU_CLKGATE_CON0 + 12 * 4, hiword(0x000e, 0));
-    io.write32(CRU_BASE + CRU_CLKGATE_CON0 + 20 * 4, hiword(0x000f, 0));
+    kprintln!(
+        "[pcie] pre-probe: npll_hz={} cs17={:#x}->{:#x} cs18={:#x}->{:#x} pmu_pwrdn={:#x} idle={:#x} g12={:#x} g20={:#x} rst8={:#x}",
+        npll_hz, cs17_before, io.read32(cs17), cs18_before, io.read32(cs18), pwrdn, idle, io.read32(g12), io.read32(g20), rst8
+    );
+    if !(594_000_000..=606_000_000).contains(&npll_hz) {
+        kprintln!("[pcie] WARNING: NPLL={} Hz (expected 600 MHz for 100 MHz PHY refclk)", npll_hz);
+    }
 
     let apb = KernelMmio::new(APB_BASE);
     let axi = KernelMmio::new(AXI_BASE);
@@ -651,10 +789,6 @@ fn init_pcie_fpga() {
         let st1 = rc.apb.r32(pcie_client::BASIC_STATUS1);
         let dbg0 = rc.apb.r32(pcie_client::DEBUG_OUT_0);
         kprintln!("[pcie] existing RC state: BASIC_STATUS1={:#x} DEBUG_OUT_0={:#x}", st1, dbg0);
-        if st1 & pcie_client::LINK_STATUS_MASK == pcie_client::LINK_STATUS_UP {
-            // Re-run clean bring_up so ATU + BARs + inbound RAM window are 100% under our control.
-            kprintln!("[pcie] link was up; re-initialising RC cleanly for MakepadOS ATU/BARs");
-        }
     }
 
     match rc.bring_up() {
@@ -663,7 +797,11 @@ fn init_pcie_fpga() {
             kprintln!("[pcie] link UP: Gen{} x{}", info.gen, info.lanes);
         }
         Err(e) => {
-            kprintln!("[pcie] bring_up failed: {:?}", e);
+            kprintln!(
+                "[pcie] bring_up failed: {:?} grf_st1={:#x} cs17={:#x} cs18={:#x} g12={:#x} g20={:#x} rst8={:#x}",
+                e, io.read32(PCIE_GRF_BASE + 0xe2a4), io.read32(cs17), io.read32(cs18),
+                io.read32(g12), io.read32(g20), io.read32(CRU_BASE + CRU_SOFTRST_CON0 + 8 * 4)
+            );
         }
     }
     if link_info.is_none() {
@@ -678,6 +816,10 @@ fn init_pcie_fpga() {
             );
             *PCI_EP.lock() = Some(bars);
             PCIE_UP.store(true, Ordering::Release);
+
+            if !start_kernel_acq {
+                return;
+            }
 
             if bars.vendor == XDMA_VENDOR && bars.device == XDMA_DEVICE && bars.bar0 >= MEM_BASE && bars.bar1 >= MEM_BASE {
                 let xdma_opt = match Xdma::probe(KernelMmio::new(bars.bar0)) {
@@ -776,15 +918,37 @@ fn init_pcie_fpga() {
     }
 }
 
+static HW_READY: AtomicBool = AtomicBool::new(false);
+
 pub fn init() {
     init_front_panel();
     init_touchscreen();
     init_mali_gpu();
-    init_pcie_fpga();
+    init_pcie_fpga_inner(true);
     LAST_POLL_NS.store(timer::monotonic_ns(), Ordering::Release);
+    HW_READY.store(true, Ordering::Release);
 }
 
-fn handle_panel_event(ev: PanelEvent, st: &mut ScopeUiState, led_dirty: &mut bool) {
+/// Fast peripheral bring-up when booting directly into a userspace app (`/sys/makepad-jit.elf`):
+/// skips redundant kernel Mali init/probe, slow UART0 baud probing, and kernel XDMA capture.
+pub fn init_for_app() {
+    USER_OWNS_HW.store(true, Ordering::Release);
+    init_front_panel_pins();
+    init_touchscreen();
+    init_pcie_fpga_inner(false);
+    LAST_POLL_NS.store(timer::monotonic_ns(), Ordering::Release);
+    HW_READY.store(true, Ordering::Release);
+}
+
+/// Waits until `init()` or `init_for_app()` has populated `PCI_EP` and `TOUCH`.
+pub fn wait_ready() {
+    while !HW_READY.load(Ordering::Acquire) {
+        super::sched_arm64::yield_if_requested();
+    }
+}
+
+fn handle_panel_event(ev: PanelEvent, st: &mut ScopeUiState, led_dirty: &mut bool) -> u64 {
+    let mut chirp_ms = 0;
     match ev {
         PanelEvent::Key { key, down: true } => {
             match key {
@@ -801,11 +965,11 @@ fn handle_panel_event(ev: PanelEvent, st: &mut ScopeUiState, led_dirty: &mut boo
                     st.trig_y = 0;
                     *led_dirty = true;
                     st.set_event_label("AUTO RESET");
-                    super::rk3399_boot::chirp(15);
+                    chirp_ms = 15;
                 }
                 Key::Power => {
                     st.set_event_label("PWR CANCEL");
-                    super::rk3399_boot::chirp(12);
+                    chirp_ms = 12;
                 }
                 _ => st.set_event_label("PANEL KEY"),
             }
@@ -838,6 +1002,7 @@ fn handle_panel_event(ev: PanelEvent, st: &mut ScopeUiState, led_dirty: &mut boo
         }
         _ => {}
     }
+    chirp_ms
 }
 
 fn handle_touch_event(ev: TouchEvent, st: &mut ScopeUiState, led_dirty: &mut bool) {
@@ -948,33 +1113,35 @@ fn run_one_capture(eng: &mut AcqEngine, verbose: bool) -> bool {
 
 /// Polls front-panel UART0, FT5422 touchscreen, and live XDMA C2H FPGA acquisition without blocking Ethernet OTA.
 pub fn poll() {
+    if !HW_READY.load(Ordering::Acquire) {
+        return;
+    }
     let now = timer::monotonic_ns();
     if now.saturating_sub(LAST_POLL_NS.load(Ordering::Relaxed)) < 4_000_000 {
         return;
     }
     LAST_POLL_NS.store(now, Ordering::Relaxed);
 
+    let user_owns = USER_OWNS_HW.load(Ordering::Acquire);
     let mut led_dirty = false;
-    // 1. Poll front-panel MCU (keys, knobs, auto-cancel power).
-    if let Some(panel) = PANEL.lock().as_mut() {
-        let mut evs: Vec<PanelEvent> = Vec::new();
-        panel.poll(&mut |e| {
-            panel_to_virtio(&e, &mut push_input_event);
-            evs.push(e);
-        });
-        if !evs.is_empty() {
-            let mut st = UI_STATE.lock();
-            for e in evs {
-                handle_panel_event(e, &mut st, &mut led_dirty);
-            }
-            if led_dirty {
-                sync_panel_leds(panel, &st);
-                led_dirty = false;
-            }
+    // 1. Poll front-panel MCU (keys, knobs, auto-cancel power) only while the kernel owns HW;
+    //    once userspace (`makepad-dso`) starts, it owns UART0 directly via `__mkp_dho900_panel_*`.
+    if !user_owns {
+        let mut evs = Vec::new();
+        if let Some(panel) = PANEL.lock().as_mut() {
+            panel.poll(&mut |e| {
+                panel_to_virtio(&e, &mut push_input_event);
+                evs.push(e);
+            });
+        }
+        for e in evs {
+            let chirp_ms = handle_panel_event(e, &mut UI_STATE.lock(), &mut led_dirty);
+            if chirp_ms != 0 { super::rk3399_boot::chirp(chirp_ms); }
         }
     }
 
-    // 2. Poll FT5422 touchscreen when TOUCH_IRQ is low (or actively touching).
+    // 2. Poll FT5422 touchscreen when TOUCH_IRQ is low (or actively touching). Always stays active
+    //    so `pal.input_poll_events` streams multi-touch events into `makepad-dso` / `hal_mali`.
     if let Some(ft) = TOUCH.lock().as_mut() {
         let mut g = SocGpioAdapter;
         let touching_now = UI_STATE.lock().touch_active;
@@ -983,17 +1150,27 @@ pub fn poll() {
             let _ = ft.on_irq(&mut |e| evs.push(e), &mut push_input_event);
             if !evs.is_empty() {
                 let mut st = UI_STATE.lock();
-                for e in evs {
-                    handle_touch_event(e, &mut st, &mut led_dirty);
+                if user_owns {
+                    for e in evs {
+                        st.touch_active = !matches!(e, TouchEvent::Up { .. });
+                    }
+                } else {
+                    for e in evs {
+                        handle_touch_event(e, &mut st, &mut led_dirty);
+                    }
                 }
             }
         }
     }
 
+    if user_owns {
+        return;
+    }
+
     if led_dirty {
         if let Some(panel) = PANEL.lock().as_mut() {
-            let st = UI_STATE.lock();
-            sync_panel_leds(panel, &st);
+            let snap = *UI_STATE.lock();
+            sync_panel_leds(panel, &snap);
         }
     }
 

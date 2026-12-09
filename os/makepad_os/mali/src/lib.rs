@@ -96,6 +96,8 @@ pub enum MaliError {
     PowerTimeout { unit: &'static str },
     MmuFault(&'static str),
     JobFault(MaliFaultInfo),
+    /// A slot failed to hard-stop. DMA ownership cannot be returned to callers.
+    GpuHung(MaliFaultInfo),
     WriteValueMismatch { observed: u64 },
 }
 
@@ -110,5 +112,24 @@ pub fn poll(clock: &impl Clock, timeout_ns: u64, step_ns: u64, mut cond: impl Fn
             return cond();
         }
         clock.wait(step_ns);
+    }
+}
+
+/// Poll frequently during a short job and sleep between probes for longer jobs.
+pub fn poll_backoff(
+    clock: &impl Clock,
+    timeout_ns: u64,
+    spin_ns: u64,
+    fast_step_ns: u64,
+    slow_step_ns: u64,
+    mut cond: impl FnMut() -> bool,
+) -> bool {
+    let start = clock.now_ns();
+    loop {
+        if cond() { return true; }
+        let elapsed = clock.now_ns().wrapping_sub(start);
+        if elapsed >= timeout_ns { return cond(); }
+        let step = if elapsed < spin_ns { fast_step_ns } else { slow_step_ns };
+        clock.wait(step.min(timeout_ns - elapsed));
     }
 }

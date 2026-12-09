@@ -32,7 +32,7 @@ test -f "$ELF" || { echo "ERROR: $ELF not found" >&2; exit 2; }
       if (fn ~ /switch_context|fpu_save|fpu_restore/) { saves++; next }
       print "FORBIDDEN (state save outside the context switch) in " fn " " line; bad++; next
     }
-    vmx = (m ~ /^(verr|verw|vmcall|vmlaunch|vmresume|vmxoff|vmxon|vmread|vmwrite|vmptrld|vmptrst|vmclear|vmfunc|vmrun|vmload|vmsave|vmmcall)$/)
+    vmx = (m ~ /^(verr|verw|vmcall|vmlaunch|vmresume|vmxoff|vmxon|vmreadq?|vmwriteq?|vmptrld|vmptrst|vmclear|vmfunc|vmrun|vmload|vmsave|vmmcall|invept|invvpid)$/)
     if (m ~ /^f/ || m ~ /^(emms|ldmxcsr|stmxcsr|xsave|xrstor|xgetbv|xsetbv)/ || (m ~ /^v/ && !vmx) ||
         line ~ /%[xyz]mm[0-9]/ || line ~ /%mm[0-7]/ || line ~ /%st/ || line ~ /%k[0-7]/ ||
         line ~ /[^a-z0-9_%][xyz]mm[0-9]/ || line ~ /[^a-z0-9_%]mm[0-7]([^0-9a-z_]|$)/ || line ~ /[^a-z0-9_]st\(/) {

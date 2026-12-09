@@ -1,195 +1,84 @@
-//! `calc()` and the CSS Values 4 math functions.
+//! `calc()` and the CSS Values 4/5 math functions.
+#![forbid(unsafe_code)]
+
+pub use crate::calc_types::{CalcNode, MathFn, RoundStrategy};
+pub(crate) use crate::calc_types::{
+    extremum_f64, hypot_f64, modulo_f64, progress_f64, sign_f64, CalcType, CalcUnit,
+};
 
 use crate::tokenizer::Token;
-use crate::values::{unit_to_px, LengthCtx, LengthPercentage};
-use std::sync::Arc;
+use crate::values::{unit_extras, unit_to_px_f64, LengthCtx};
 
-const MAX_CALC_DEPTH: usize = 32;
+pub(crate) use crate::calc_parse_units::{
+    angle_degrees_f64, parse_angle, parse_angle_ctx, parse_angle_percentage, parse_flex, parse_integer, parse_length,
+    parse_length_percentage, parse_number, parse_number_or_percentage, parse_number_with_pct_base, parse_resolution,
+    parse_time, resolution_dppx_f64, time_seconds_f64,
+};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RoundStrategy { Nearest, Up, Down, ToZero }
+pub(crate) const MAX_CALC_DEPTH: usize = 32;
 
-impl RoundStrategy {
-    fn apply(self, a: f32, step: f32) -> f32 {
-        let b = step.abs();
-        if b == 0.0 || b.is_nan() || (a.is_infinite() && b.is_infinite()) {
-            return f32::NAN;
-        }
-        if b.is_infinite() && a.is_finite() {
-            return match self {
-                Self::Up if a > 0.0 => f32::INFINITY,
-                Self::Down if a < 0.0 => f32::NEG_INFINITY,
-                _ => 0.0f32.copysign(a),
-            };
-        }
-        if a.is_infinite() || a % b == 0.0 {
-            return a;
-        }
-        let q = f64::from(a) / f64::from(b);
-        let n = match self {
-            Self::Nearest => if q - q.floor() < 0.5 { q.floor() } else { q.ceil() },
-            Self::Up => q.ceil(),
-            Self::Down => q.floor(),
-            Self::ToZero => q.trunc(),
-        };
-        (n * f64::from(b)) as f32
-    }
-}
-
-fn modulo(a: f32, b: f32) -> f32 {
-    let r = a % b;
-    if b.is_infinite() && a.is_sign_negative() != b.is_sign_negative() {
-        f32::NAN
-    } else if r == 0.0 {
-        0.0f32.copysign(b)
-    } else if r.is_sign_negative() != b.is_sign_negative() {
-        r + b
+pub(crate) fn clean_f64(v: f32) -> f64 {
+    if v.is_finite() {
+        format!("{v}").parse::<f64>().unwrap_or(f64::from(v))
     } else {
-        r
-    }
-}
-
-fn sign(v: f32) -> f32 {
-    if v == 0.0 { v } else { v.signum() }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MathFn { Sqrt, Pow, Log, Exp, Sin, Cos, Tan, Asin, Acos, Atan, Atan2 }
-
-impl MathFn {
-    fn eval(self, a: f32, b: f32) -> f32 {
-        if a.is_nan() || b.is_nan() { return f32::NAN; }
-        match self {
-            Self::Sqrt => a.sqrt(),
-            Self::Pow if a.abs() == 1.0 && b.is_infinite() => f32::NAN,
-            Self::Pow => a.powf(b),
-            Self::Log if b == 1.0 || b < 0.0 => f32::NAN,
-            Self::Log => a.ln() / b.ln(),
-            Self::Exp => a.exp(),
-            Self::Sin => a.sin(),
-            Self::Cos => a.cos(),
-            Self::Tan => a.tan(),
-            Self::Asin => a.asin().to_degrees(),
-            Self::Acos => a.acos().to_degrees(),
-            Self::Atan => a.atan().to_degrees(),
-            Self::Atan2 => a.atan2(b).to_degrees(),
-        }
-    }
-}
-
-fn extremum(a: f32, b: f32, min: bool) -> f32 {
-    if a.is_nan() || b.is_nan() { f32::NAN } else if min { a.min(b) } else { a.max(b) }
-}
-
-fn hypot(a: f32, b: f32) -> f32 {
-    if a.is_nan() || b.is_nan() { f32::NAN } else { a.hypot(b) }
-}
-
-/// Relative units are already pixels. Only the percentage base is still open.
-#[derive(Clone, Debug, PartialEq)]
-pub enum CalcNode {
-    Value { px: f32, percent: f32 },
-    Sum(Vec<CalcNode>),
-    Scale(Box<CalcNode>, f32),
-    Min(Vec<CalcNode>),
-    Max(Vec<CalcNode>),
-    Hypot(Vec<CalcNode>),
-    Abs(Box<CalcNode>),
-    Sign(Box<CalcNode>),
-    Mod(Box<CalcNode>, Box<CalcNode>),
-    Rem(Box<CalcNode>, Box<CalcNode>),
-    Round(RoundStrategy, Box<CalcNode>, Box<CalcNode>),
-    Math(MathFn, Box<CalcNode>, Box<CalcNode>),
-    /// Each factor after the first either multiplies or divides the running value.
-    Product(Vec<(CalcNode, bool)>),
-}
-
-impl CalcNode {
-    pub fn resolve(&self, base: f32) -> f32 {
-        match self {
-            Self::Value { px, percent } => px + base * percent / 100.0,
-            Self::Sum(v) => v.iter().map(|n| n.resolve(base)).sum(),
-            Self::Scale(n, k) => n.resolve(base) * k,
-            Self::Min(v) => v.iter().fold(f32::INFINITY, |s, n| extremum(s, n.resolve(base), true)),
-            Self::Max(v) => v.iter().fold(f32::NEG_INFINITY, |s, n| extremum(s, n.resolve(base), false)),
-            Self::Hypot(v) => v.iter().fold(0.0, |h, n| hypot(h, n.resolve(base))),
-            Self::Abs(n) => n.resolve(base).abs(),
-            Self::Sign(n) => sign(n.resolve(base)),
-            Self::Mod(a, b) => modulo(a.resolve(base), b.resolve(base)),
-            Self::Rem(a, b) => a.resolve(base) % b.resolve(base),
-            Self::Round(s, a, b) => s.apply(a.resolve(base), b.resolve(base)),
-            Self::Math(f, a, b) => f.eval(a.resolve(base), b.resolve(base)),
-            Self::Product(v) => v.iter().fold(1.0, |s, (n, div)| {
-                if *div { s / n.resolve(base) } else { s * n.resolve(base) }
-            }),
-        }
-    }
-
-    pub fn has_percent(&self) -> bool {
-        match self {
-            Self::Value { percent, .. } => *percent != 0.0,
-            Self::Sum(v) | Self::Min(v) | Self::Max(v) | Self::Hypot(v) => v.iter().any(Self::has_percent),
-            Self::Scale(n, _) | Self::Abs(n) | Self::Sign(n) => n.has_percent(),
-            Self::Mod(a, b) | Self::Rem(a, b) | Self::Round(_, a, b) | Self::Math(_, a, b) =>
-                a.has_percent() || b.has_percent(),
-            Self::Product(v) => v.iter().any(|(n, _)| n.has_percent()),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CalcUnit { Number, Length, Percent, LengthPercent, Angle }
-
-impl CalcUnit {
-    fn combine(self, rhs: Self) -> Option<Self> {
-        use CalcUnit::*;
-        match (self, rhs) {
-            (a, b) if a == b => Some(a),
-            (Length | Percent | LengthPercent, Length | Percent | LengthPercent) => Some(LengthPercent),
-            _ => None,
-        }
+        f64::from(v)
     }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum CalcVal {
     // Percentages are in pct (100 means 100%). Other units are in val.
-    Lin { val: f32, pct: f32, unit: CalcUnit },
-    Node(CalcNode),
+    Lin { val: f32, pct: f32, unit: CalcUnit, pct_used: bool },
+    Node(CalcNode, CalcUnit, bool),
 }
 
-// A mixed percentage may occur inside a number-valued subexpression, e.g.
-// 1px * sign(20% - 1px). Keep that intermediate type until the whole function
-// has been checked. Only length-percentage trees can escape the parser.
-struct Expr { unit: CalcUnit, terms: CalcNode }
+#[derive(Clone)]
+struct Expr {
+    ty: CalcType,
+    terms: CalcNode,
+    /// Exact f64 scalar when no unresolved layout percentage is inside `terms`.
+    exact: Option<f64>,
+}
 
 impl Expr {
-    fn scalar(v: f32, unit: CalcUnit) -> Self {
-        let (px, percent) = if unit == CalcUnit::Percent { (0.0, v) } else { (v, 0.0) };
-        Self { unit, terms: CalcNode::Value { px, percent } }
+    fn scalar(v: f64, ty: CalcType) -> Self {
+        let vf = v as f32;
+        let (px, percent) = if ty.is_pure_percent() { (0.0, vf) } else { (vf, 0.0) };
+        let exact = if ty.pct_hint.is_some() { None } else { Some(v) };
+        Self { ty, terms: CalcNode::Value { px, percent }, exact }
     }
 
-    fn magnitude(&self) -> Option<f32> {
-        match (&self.terms, self.unit) {
-            (CalcNode::Value { percent, .. }, CalcUnit::Percent) => Some(*percent),
-            (_, CalcUnit::LengthPercent) => None,
-            (CalcNode::Value { px, .. }, _) => Some(*px),
-            _ => None,
+    fn magnitude(&self) -> Option<f64> {
+        if self.ty.pct_hint.is_some() {
+            None
+        } else {
+            self.exact
         }
     }
 
-    fn scale(self, k: f32) -> Self {
-        if let Some(v) = self.magnitude() { return Self::scalar(v * k, self.unit); }
+    fn scale(self, k: f64) -> Self {
+        if k == 1.0 {
+            return self;
+        }
+        if let Some(v) = self.magnitude() {
+            return Self::scalar(v * k, self.ty);
+        }
+        let kf = k as f32;
         let terms = match self.terms {
-            CalcNode::Value { px, percent } => CalcNode::Value { px: px * k, percent: percent * k },
-            CalcNode::Scale(n, prev) => CalcNode::Scale(n, prev * k),
-            n => CalcNode::Scale(Box::new(n), k),
+            CalcNode::Value { px, percent } => CalcNode::Value { px: px * kf, percent: percent * kf },
+            CalcNode::Scale(n, prev) => CalcNode::Scale(n, prev * kf),
+            n => CalcNode::Scale(Box::new(n), kf),
         };
-        Self { terms, ..self }
+        Self { ty: self.ty, terms, exact: None }
     }
 
-    fn add(self, rhs: Self, sign: f32) -> Option<Self> {
-        let unit = self.unit.combine(rhs.unit)?;
+    fn add(self, rhs: Self, sign: f64) -> Option<Self> {
+        let ty = self.ty.combine(rhs.ty)?;
+        if ty.pct_hint.is_none() {
+            if let (Some(a), Some(b)) = (self.magnitude(), rhs.magnitude()) {
+                return Some(Self::scalar(a + b * sign, ty));
+            }
+        }
         let terms = match (self.terms, rhs.scale(sign).terms) {
             (CalcNode::Value { px, percent }, CalcNode::Value { px: p, percent: q }) =>
                 CalcNode::Value { px: px + p, percent: percent + q },
@@ -199,41 +88,68 @@ impl Expr {
                 CalcNode::Sum(terms)
             }
         };
-        Some(Self { unit, terms })
+        Some(Self { ty, terms, exact: None })
     }
 
     fn product(self, rhs: Self, div: bool) -> Option<Self> {
-        use CalcUnit::*;
-        let unit = match (self.unit, rhs.unit, div) {
-            (u, Number, _) => u,
-            (Number, u, false) => u,
-            (Length, Length, true) | (Angle, Angle, true) => Number,
-            _ => return None,
-        };
-        if let Some(b) = rhs.magnitude() {
-            if div && b == 0.0 { return None; }
-            if let Some(a) = self.magnitude() {
-                return Some(Self::scalar(if div { a / b } else { a * b }, unit));
-            }
-            if rhs.unit == Number && !matches!(self.terms, CalcNode::Product(_)) {
-                return Some(self.scale(if div { 1.0 / b } else { b }));
+        let ty = self.ty.product(rhs.ty, div)?;
+        // Never scalar-fold products that create pct^2 (e.g. `10% * 10%` later divided by `1px`).
+        let can_fold_pct = ty.pct == 0 || (self.ty.pct == 0) != (rhs.ty.pct == 0);
+        if ty.pct_hint.is_none() && can_fold_pct {
+            if let (Some(a), Some(b)) = (self.magnitude(), rhs.magnitude()) {
+                return Some(Self::scalar(if div { a / b } else { a * b }, ty));
             }
         }
-        if !div && self.unit == Number {
-            if let Some(a) = self.magnitude() { return Some(rhs.scale(a)); }
+        if let Some(b) = rhs.magnitude() {
+            if rhs.ty.pct == 0 && !matches!(self.terms, CalcNode::Product(_)) {
+                let mut scaled = self.scale(if div { 1.0 / b } else { b });
+                scaled.ty = ty;
+                if ty.pct_hint.is_some() {
+                    scaled.exact = None;
+                }
+                return Some(scaled);
+            }
+        }
+        if !div {
+            if let Some(a) = self.magnitude() {
+                if self.ty.pct == 0 && !matches!(rhs.terms, CalcNode::Product(_)) {
+                    let mut scaled = rhs.scale(a);
+                    scaled.ty = ty;
+                    if ty.pct_hint.is_some() {
+                        scaled.exact = None;
+                    }
+                    return Some(scaled);
+                }
+            }
         }
         let mut factors = match self.terms {
             CalcNode::Product(v) => v,
             n => vec![(n, false)],
         };
         factors.push((rhs.terms, div));
-        Some(Self { unit, terms: CalcNode::Product(factors) })
+        Some(Self { ty, terms: CalcNode::Product(factors), exact: None })
     }
 
     fn finish(self) -> Option<CalcVal> {
+        let unit = self.ty.to_unit()?;
+        let pct_used = self.ty.pct_used;
+        if let Some(v) = self.exact {
+            let vf = v as f32;
+            let (val, pct) = if unit == CalcUnit::Percent { (0.0, vf) } else { (vf, 0.0) };
+            return Some(CalcVal::Lin { val, pct, unit, pct_used });
+        }
         match self.terms {
-            CalcNode::Value { px: val, percent: pct } => Some(CalcVal::Lin { val, pct, unit: self.unit }),
-            n if matches!(self.unit, CalcUnit::Length | CalcUnit::Percent | CalcUnit::LengthPercent) => Some(CalcVal::Node(n)),
+            CalcNode::Value { px: val, percent: pct } if unit == CalcUnit::Number && pct != 0.0 => {
+                Some(CalcVal::Node(CalcNode::Value { px: val, percent: pct }, unit, pct_used))
+            }
+            CalcNode::Value { px: val, percent: pct } => Some(CalcVal::Lin { val, pct, unit, pct_used }),
+            n if matches!(unit, CalcUnit::Length | CalcUnit::Percent | CalcUnit::LengthPercent | CalcUnit::Angle | CalcUnit::AnglePercent | CalcUnit::Number) => {
+                if unit == CalcUnit::Number && !n.has_percent() {
+                    Some(CalcVal::Lin { val: n.resolve(0.0), pct: 0.0, unit, pct_used })
+                } else {
+                    Some(CalcVal::Node(n, unit, pct_used))
+                }
+            }
             _ => None,
         }
     }
@@ -244,6 +160,7 @@ struct CalcParser<'a> {
     pos: usize,
     depth: usize,
     ctx: &'a LengthCtx,
+    allow_size: bool,
 }
 
 impl<'a> CalcParser<'a> {
@@ -262,7 +179,6 @@ impl<'a> CalcParser<'a> {
                 Some(Token::Delim('-')) => -1.0,
                 _ => break,
             };
-            // `+` and `-` need whitespace on both sides (Values 4 §10.1).
             let ws = |i: usize| self.t.get(i) == Some(&Token::Whitespace);
             if self.pos == 0 || !ws(self.pos - 1) || !ws(self.pos + 1) {
                 return None;
@@ -290,11 +206,74 @@ impl<'a> CalcParser<'a> {
         Some(acc)
     }
 
-    /// Parses the comma-separated sums up to the closing parenthesis.
     fn parse_args(&mut self) -> Option<Vec<Expr>> {
         let mut args = Vec::new();
         loop {
             args.push(self.parse_sum()?);
+            self.skip_ws();
+            match self.t.get(self.pos) {
+                Some(Token::Comma) => self.pos += 1,
+                None => return Some(args),
+                Some(Token::RightParen) => {
+                    self.pos += 1;
+                    return Some(args);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_calc_mix_args(&mut self) -> Option<Vec<(Expr, Option<f64>)>> {
+        let mut items = Vec::new();
+        loop {
+            let val = self.parse_sum()?;
+            self.skip_ws();
+            let weight = match self.t.get(self.pos) {
+                Some(Token::Percentage(p)) => {
+                    let w = clean_f64(*p);
+                    if !(0.0..=100.0).contains(&w) { return None; }
+                    self.pos += 1;
+                    Some(w)
+                }
+                Some(Token::Function(_)) => {
+                    let w_expr = self.parse_value()?;
+                    if !w_expr.ty.is_pure_percent() { return None; }
+                    let w = w_expr.magnitude()?;
+                    Some(w.clamp(0.0, 100.0))
+                }
+                _ => None,
+            };
+            items.push((val, weight));
+            self.skip_ws();
+            match self.t.get(self.pos) {
+                Some(Token::Comma) => self.pos += 1,
+                None => return Some(items),
+                Some(Token::RightParen) => {
+                    self.pos += 1;
+                    return Some(items);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_clamp_args(&mut self) -> Option<Vec<Option<Expr>>> {
+        let mut args = Vec::new();
+        loop {
+            self.skip_ws();
+            if matches!(self.t.get(self.pos), Some(Token::Ident(s)) if s.eq_ignore_ascii_case("none")) {
+                let save = self.pos;
+                self.pos += 1;
+                self.skip_ws();
+                if matches!(self.t.get(self.pos), Some(Token::Comma | Token::RightParen) | None) {
+                    args.push(None);
+                } else {
+                    self.pos = save;
+                    args.push(Some(self.parse_sum()?));
+                }
+            } else {
+                args.push(Some(self.parse_sum()?));
+            }
             self.skip_ws();
             match self.t.get(self.pos) {
                 Some(Token::Comma) => self.pos += 1,
@@ -313,31 +292,85 @@ impl<'a> CalcParser<'a> {
         let tok = self.t.get(self.pos)?;
         self.pos += 1;
         match tok {
-            Token::Number { value, .. } => Some(Expr::scalar(*value, CalcUnit::Number)),
-            Token::Percentage(v) => Some(Expr::scalar(*v, CalcUnit::Percent)),
+            Token::Number { value, .. } => Some(Expr::scalar(clean_f64(*value), CalcType::NUMBER)),
+            Token::Percentage(v) => Some(Expr::scalar(clean_f64(*v), CalcType::PERCENT)),
             Token::Dimension { value, unit, .. } => {
-                if let Some(px) = unit_to_px(*value, unit, self.ctx) {
-                    Some(Expr::scalar(px, CalcUnit::Length))
+                let cv = clean_f64(*value);
+                if let Some(px) = unit_to_px_f64(cv, unit, self.ctx) {
+                    Some(Expr::scalar(px, CalcType::LENGTH))
+                } else if let Some(deg) = angle_degrees_f64(cv, unit) {
+                    Some(Expr::scalar(deg, CalcType::ANGLE))
+                } else if let Some(sec) = time_seconds_f64(cv, unit) {
+                    Some(Expr::scalar(sec, CalcType::TIME))
+                } else if unit.eq_ignore_ascii_case("fr") {
+                    Some(Expr::scalar(cv, CalcType::FLEX))
                 } else {
-                    Some(Expr::scalar(angle_degrees(*value, unit)?, CalcUnit::Angle))
+                    Some(Expr::scalar(resolution_dppx_f64(cv, unit)?, CalcType::RESOLUTION))
                 }
             }
+            Token::Ident(name) if self.allow_size && name.eq_ignore_ascii_case("size") => {
+                Some(Expr { ty: CalcType::LENGTH, terms: CalcNode::Size, exact: None })
+            }
             Token::Ident(name) => Some(Expr::scalar(match name.to_ascii_lowercase().as_str() {
-                "pi" => std::f32::consts::PI,
-                "e" => std::f32::consts::E,
-                "infinity" => f32::INFINITY,
-                "-infinity" => f32::NEG_INFINITY,
-                "nan" => f32::NAN,
+                "pi" => std::f64::consts::PI,
+                "e" => std::f64::consts::E,
+                "infinity" => f64::INFINITY,
+                "-infinity" => f64::NEG_INFINITY,
+                "nan" => f64::NAN,
                 _ => return None,
-            }, CalcUnit::Number)),
+            }, CalcType::NUMBER)),
             Token::LeftParen | Token::Function(_) if self.depth < MAX_CALC_DEPTH => {
                 let name = match tok {
                     Token::Function(s) => s.to_ascii_lowercase(),
                     _ => "calc".to_owned(),
                 };
                 self.depth += 1;
+                if name == "random" {
+                    let fn_at = self.pos - 1;
+                    self.skip_ws();
+                    let sharing = crate::random_fn::take_sharing(self.t, fn_at, &mut self.pos)?;
+                    let args = self.parse_args()?;
+                    self.depth -= 1;
+                    let anon = || format!("ua-anon-{}", crate::tokenizer::serialize(&self.t[fn_at..self.pos]));
+                    return random_expr(args, &sharing, anon);
+                }
                 self.skip_ws();
+                if matches!(name.as_str(), "sibling-index" | "sibling-count") {
+                    if matches!(self.t.get(self.pos), Some(Token::RightParen)) {
+                        self.pos += 1;
+                    } else if self.t.get(self.pos).is_some() {
+                        return None;
+                    }
+                    self.depth -= 1;
+                    let ex = unit_extras();
+                    let counts = crate::TreeCountCtx {
+                        sibling_index: ex.sibling_index.unwrap_or(1),
+                        sibling_count: ex.sibling_count.unwrap_or(1),
+                    };
+                    return Some(Expr::scalar(crate::resolve_tree_count_fn(&name, counts)?, CalcType::NUMBER));
+                }
+                if name == "calc-mix" {
+                    let items = self.parse_calc_mix_args()?;
+                    self.depth -= 1;
+                    return eval_calc_mix(items);
+                }
+                if name == "clamp" {
+                    let args = self.parse_clamp_args()?;
+                    self.depth -= 1;
+                    if args.len() != 3 { return None; }
+                    let mut it = args.into_iter();
+                    let lo = it.next()?;
+                    let mid = it.next()??; // middle argument cannot be `none`
+                    let hi = it.next()?;
+                    return match (lo, hi) {
+                        (None, None) => Some(mid),
+                        (None, Some(h)) => aggregate("min", vec![mid, h]),
+                        (Some(l), None) => aggregate("max", vec![l, mid]),
+                        (Some(l), Some(h)) => aggregate("max", vec![l, aggregate("min", vec![mid, h])?]),
+                    };
+                }
                 let mut strategy = RoundStrategy::Nearest;
+                let mut progress_clamp = true;
                 if name == "round" {
                     if let Some(Token::Ident(s)) = self.t.get(self.pos) {
                         let keyword = match s.to_ascii_lowercase().as_str() {
@@ -355,73 +388,177 @@ impl<'a> CalcParser<'a> {
                             self.pos += 1;
                         }
                     }
+                } else if name == "progress" {
+                    if let Some(Token::Ident(s)) = self.t.get(self.pos) {
+                        if s.eq_ignore_ascii_case("no-clamp") {
+                            progress_clamp = false;
+                            self.pos += 1;
+                            self.skip_ws();
+                        }
+                    }
                 }
                 let args = self.parse_args()?;
                 self.depth -= 1;
-                function(&name, args, strategy)
+                function(&name, args, strategy, progress_clamp)
             }
             _ => None,
         }
     }
 }
 
-fn aggregate(name: &str, args: Vec<Expr>) -> Option<Expr> {
-    let unit = args.iter().try_fold(args.first()?.unit, |u, a| u.combine(a.unit))?;
-    if unit != CalcUnit::LengthPercent && args.iter().all(|a| a.magnitude().is_some()) {
+/// `random( <random-value-sharing>?, min, max, step? )` (CSS Values 5 §10.6).
+fn random_expr(mut args: Vec<Expr>, sharing: &crate::random_fn::RandomSharing, anon: impl FnOnce() -> String) -> Option<Expr> {
+    if !(2..=3).contains(&args.len()) {
+        return None;
+    }
+    let ty = args.iter().try_fold(args[0].ty, |u, a| u.combine(a.ty))?;
+    ty.to_unit()?;
+    let ua = matches!(sharing.scope, crate::random_fn::RandomScope::Auto | crate::random_fn::RandomScope::Property
+        | crate::random_fn::RandomScope::PropertyIndex).then(anon);
+    let u = crate::random_fn::base_value(sharing, unit_extras().random_element, ua.as_deref());
+    let step = if args.len() == 3 { args.pop() } else { None };
+    let (hi, lo) = (args.pop()?, args.pop()?);
+    let step_mag = step.as_ref().map(Expr::magnitude);
+    if let (Some(a), Some(b), false) = (lo.magnitude(), hi.magnitude(), matches!(step_mag, Some(None))) {
+        return Some(Expr::scalar(crate::random_fn::random_value(a, b, step_mag.flatten(), u), ty));
+    }
+    // Unresolved percentages: interpolate the typed sums (a step needs the used value).
+    let mut out = lo.scale(1.0 - u).add(hi.scale(u), 1.0)?;
+    out.ty = ty;
+    Some(out)
+}
+
+fn aggregate(name: &str, mut args: Vec<Expr>) -> Option<Expr> {
+    let ty = args.iter().try_fold(args.first()?.ty, |u, a| u.combine(a.ty))?;
+    // Single-argument `min(x)` / `max(x)` simplifies directly to `x` (CSS Values 4 §10.8).
+    if args.len() == 1 && matches!(name, "min" | "max") {
+        let mut one = args.pop()?;
+        one.ty = ty;
+        return Some(one);
+    }
+    // CSS Values 4 §10.8: multi-arg `min()`/`max()` over pure percentages cannot be folded
+    // before used-value time because the percentage basis may be negative.
+    let pure_pct_minmax = matches!(name, "min" | "max") && ty.is_pure_percent() && args.len() > 1;
+    if ty.pct_hint.is_none() && !pure_pct_minmax && args.iter().all(|a| a.magnitude().is_some()) {
         let vs = args.iter().filter_map(Expr::magnitude);
         let v = match name {
-            "hypot" => vs.fold(0.0, hypot),
-            _ => vs.reduce(|a, b| extremum(a, b, name == "min"))?,
+            "hypot" => vs.fold(0.0, hypot_f64),
+            _ => vs.reduce(|a, b| extremum_f64(a, b, name == "min"))?,
         };
-        return Some(Expr::scalar(v, unit));
+        return Some(Expr::scalar(v, ty));
     }
-    let nodes = args.into_iter().map(|a| a.terms).collect();
+    let nodes: Vec<CalcNode> = args
+        .into_iter()
+        .map(|a| {
+            // Preserve `-0.0` sign bit on pure `0%` inside multi-arg `min()`/`max()` so
+            // computed serialization emits `0%` instead of `0px` (while `resolve()` & `PartialEq` stay identical).
+            if pure_pct_minmax && matches!(a.terms, CalcNode::Value { px: 0.0, percent: 0.0 }) {
+                CalcNode::Value { px: 0.0, percent: -0.0 }
+            } else {
+                a.terms
+            }
+        })
+        .collect();
     let terms = match name { "min" => CalcNode::Min(nodes), "max" => CalcNode::Max(nodes), _ => CalcNode::Hypot(nodes) };
-    Some(Expr { unit, terms })
+    Some(Expr { ty, terms, exact: None })
+}
+
+fn eval_calc_mix(items: Vec<(Expr, Option<f64>)>) -> Option<Expr> {
+    if items.is_empty() {
+        return None;
+    }
+    let first_ty = items[0].0.ty;
+    let combined_ty = items.iter().try_fold(first_ty, |u, (e, _)| u.combine(e.ty))?;
+    let explicit_sum: f64 = items.iter().filter_map(|(_, w)| *w).sum();
+    let missing_cnt = items.iter().filter(|(_, w)| w.is_none()).count();
+    let default_w = if missing_cnt > 0 { (100.0 - explicit_sum).max(0.0) / missing_cnt as f64 } else { 0.0 };
+    let weights: Vec<f64> = items.iter().map(|(_, w)| w.unwrap_or(default_w)).collect();
+    let total_w: f64 = weights.iter().sum();
+    if total_w == 0.0 {
+        return Some(Expr::scalar(0.0, first_ty));
+    }
+    let denom = total_w.max(100.0);
+    let mut acc: Option<Expr> = None;
+    for ((expr, _), w) in items.into_iter().zip(weights) {
+        if w == 0.0 {
+            continue;
+        }
+        let scaled = expr.scale(w / denom);
+        acc = match acc {
+            None => Some(scaled),
+            Some(prev) => Some(prev.add(scaled, 1.0)?),
+        };
+    }
+    let mut out = acc.unwrap_or_else(|| Expr::scalar(0.0, combined_ty));
+    if out.ty.pct_hint.is_none() && combined_ty.pct_hint.is_some() {
+        out.ty = combined_ty;
+    }
+    Some(out)
 }
 
 /// Whether `name` is a math function `function` evaluates.
 pub(crate) fn is_math_function(name: &str) -> bool {
-    const NAMES: &[&str] = &["calc", "-webkit-calc", "-moz-calc", "min", "max", "clamp", "hypot", "abs", "sign", "round", "mod",
-        "rem", "sqrt", "pow", "log", "exp", "sin", "cos", "tan", "asin", "acos", "atan", "atan2"];
+    const NAMES: &[&str] = &["calc", "-webkit-calc", "-moz-calc", "calc-mix", "min", "max", "clamp", "hypot", "abs", "sign", "round", "mod",
+        "rem", "sqrt", "pow", "log", "exp", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "progress",
+        "sibling-index", "sibling-count", "random"];
     NAMES.iter().any(|k| name.eq_ignore_ascii_case(k))
 }
 
-fn function(name: &str, mut args: Vec<Expr>, strategy: RoundStrategy) -> Option<Expr> {
-    use CalcUnit::*;
+fn function(name: &str, mut args: Vec<Expr>, strategy: RoundStrategy, progress_clamp: bool) -> Option<Expr> {
     let n = args.len();
     match (name, n) {
         ("calc" | "-webkit-calc" | "-moz-calc", 1) => return args.pop(),
         ("min" | "max" | "hypot", _) => return aggregate(name, args),
-        ("clamp", 3) => {
-            let hi = args.pop()?;
-            let mid = args.pop()?;
-            args.push(aggregate("min", vec![mid, hi])?);
-            return aggregate("max", args);
+        ("progress", 3) => {
+            let to = args.pop()?;
+            let from = args.pop()?;
+            let val = args.pop()?;
+            let unified = val.ty.combine(from.ty)?.combine(to.ty)?;
+            unified.to_unit()?;
+            let out_ty = CalcType { pct_hint: unified.pct_hint, pct_used: unified.pct_used, ..CalcType::NUMBER };
+            if unified.pct_hint.is_none() {
+                if let (Some(v), Some(f), Some(t)) = (val.magnitude(), from.magnitude(), to.magnitude()) {
+                    return Some(Expr::scalar(progress_f64(v, f, t, progress_clamp), out_ty));
+                }
+            }
+            // Dynamic percentage progress: `(val - from) / (to - from)` clamped if needed.
+            let num = val.add(from.clone(), -1.0)?;
+            let den = to.add(from, -1.0)?;
+            let mut ratio = num.product(den, true)?;
+            ratio.ty = out_ty;
+            if progress_clamp {
+                let lo = Expr::scalar(0.0, CalcType::NUMBER);
+                let hi = Expr::scalar(1.0, CalcType::NUMBER);
+                return aggregate("max", vec![lo, aggregate("min", vec![ratio, hi])?]);
+            }
+            return Some(ratio);
         }
         ("abs" | "sign", 1) => {
             let a = args.pop()?;
-            let unit = if name == "sign" { Number } else { a.unit };
+            let ty = if name == "sign" {
+                CalcType { pct_hint: a.ty.pct_hint, pct_used: a.ty.pct_used, ..CalcType::NUMBER }
+            } else {
+                a.ty
+            };
             if let Some(v) = a.magnitude() {
-                return Some(Expr::scalar(if name == "sign" { sign(v) } else { v.abs() }, unit));
+                return Some(Expr::scalar(if name == "sign" { sign_f64(v) } else { v.abs() }, ty));
             }
             let a = Box::new(a.terms);
             let terms = if name == "sign" { CalcNode::Sign(a) } else { CalcNode::Abs(a) };
-            return Some(Expr { unit, terms });
+            return Some(Expr { ty, terms, exact: None });
         }
         ("round" | "mod" | "rem", 2) | ("round", 1) => {
-            let b = if n == 2 { args.pop()? } else { Expr::scalar(1.0, Number) };
+            let b = if n == 2 { args.pop()? } else { Expr::scalar(1.0, CalcType::NUMBER) };
             let a = args.pop()?;
-            if name == "round" && a.unit != b.unit { return None; }
-            let unit = a.unit.combine(b.unit)?;
-            if a.unit == b.unit {
+            let ty = a.ty.combine(b.ty)?;
+            if ty.pct_hint.is_none() {
                 if let (Some(x), Some(y)) = (a.magnitude(), b.magnitude()) {
                     let v = match name {
-                        "round" => strategy.apply(x, y),
-                        "mod" => modulo(x, y),
+                        "round" => strategy.apply_f64(x, y),
+                        "mod" => modulo_f64(x, y),
                         _ => x % y,
                     };
-                    return Some(Expr::scalar(v, unit));
+                    return Some(Expr::scalar(v, ty));
                 }
             }
             let (x, y) = (Box::new(a.terms), Box::new(b.terms));
@@ -430,36 +567,54 @@ fn function(name: &str, mut args: Vec<Expr>, strategy: RoundStrategy) -> Option<
                 "mod" => CalcNode::Mod(x, y),
                 _ => CalcNode::Rem(x, y),
             };
-            return Some(Expr { unit, terms });
+            return Some(Expr { ty, terms, exact: None });
         }
         _ => {}
     }
     let b = match (name, n) {
         (_, 2) => args.pop()?,
-        ("log", 1) => Expr::scalar(std::f32::consts::E, Number),
-        (_, 1) => Expr::scalar(0.0, Number),
+        ("log", 1) => Expr::scalar(std::f64::consts::E, CalcType::NUMBER),
+        (_, 1) => Expr::scalar(0.0, CalcType::NUMBER),
         _ => return None,
     };
     let mut a = args.pop()?;
-    let (f, unit) = match (name, n, a.unit, b.unit) {
-        ("sqrt", 1, Number, _) => (MathFn::Sqrt, Number),
-        ("pow", 2, Number, Number) => (MathFn::Pow, Number),
-        ("log", 1 | 2, Number, Number) => (MathFn::Log, Number),
-        ("exp", 1, Number, _) => (MathFn::Exp, Number),
-        ("sin" | "cos" | "tan", 1, Angle | Number, _) => {
-            if a.unit == Angle { a = a.scale(std::f32::consts::PI / 180.0); }
-            (match name { "sin" => MathFn::Sin, "cos" => MathFn::Cos, _ => MathFn::Tan }, Number)
+    let pct_used = a.ty.pct_used || b.ty.pct_used;
+    let pct_hint = match (a.ty.pct_hint, b.ty.pct_hint) {
+        (Some(x), Some(y)) if x != y => return None,
+        (x, y) => x.or(y),
+    };
+    let num_ty = CalcType { pct_hint, pct_used, ..CalcType::NUMBER };
+    let ang_ty = CalcType { pct_hint, pct_used, ..CalcType::ANGLE };
+    let (f, ty) = match name {
+        "sqrt" if n == 1 && a.ty.is_number() => (MathFn::Sqrt, num_ty),
+        "pow" if n == 2 && a.ty.is_number() && b.ty.is_number() => (MathFn::Pow, num_ty),
+        "log" if (n == 1 || n == 2) && a.ty.is_number() && b.ty.is_number() => (MathFn::Log, num_ty),
+        "exp" if n == 1 && a.ty.is_number() => (MathFn::Exp, num_ty),
+        "sin" | "cos" | "tan" if n == 1 && (a.ty.is_number() || a.ty.is_angle()) => {
+            if a.ty.angle == 1 { a = a.scale(std::f64::consts::PI / 180.0); }
+            (match name { "sin" => MathFn::Sin, "cos" => MathFn::Cos, _ => MathFn::Tan }, num_ty)
         }
-        ("asin", 1, Number, _) => (MathFn::Asin, Angle),
-        ("acos", 1, Number, _) => (MathFn::Acos, Angle),
-        ("atan", 1, Number, _) => (MathFn::Atan, Angle),
-        ("atan2", 2, u, v) if u == v => (MathFn::Atan2, Angle),
+        "asin" if n == 1 && a.ty.is_number() => (MathFn::Asin, ang_ty),
+        "acos" if n == 1 && a.ty.is_number() => (MathFn::Acos, ang_ty),
+        "atan" if n == 1 && a.ty.is_number() => (MathFn::Atan, ang_ty),
+        "atan2" if n == 2 && a.ty.combine(b.ty).is_some() => (MathFn::Atan2, ang_ty),
         _ => return None,
     };
-    if let (Some(x), Some(y)) = (a.magnitude(), b.magnitude()) {
-        return Some(Expr::scalar(f.eval(x, y), unit));
+    if a.ty.pct_hint.is_none() && b.ty.pct_hint.is_none() {
+        if let (Some(x), Some(y)) = (a.magnitude(), b.magnitude()) {
+            return Some(Expr::scalar(f.eval_f64(x, y), ty));
+        }
     }
-    Some(Expr { unit, terms: CalcNode::Math(f, Box::new(a.terms), Box::new(b.terms)) })
+    Some(Expr { ty, terms: CalcNode::Math(f, Box::new(a.terms), Box::new(b.terms)), exact: None })
+}
+
+/// Parse an entire sizing calculation. A bare number (including zero) has the wrong type.
+pub(crate) fn size_sum(t: &[Token], ctx: &LengthCtx, allow_size: bool) -> Option<CalcNode> {
+    let mut parser = CalcParser { t, pos: 0, depth: 0, ctx, allow_size };
+    let value = parser.parse_sum()?;
+    parser.skip_ws();
+    (parser.pos == t.len() && matches!(value.ty.to_unit()?,
+        CalcUnit::Length | CalcUnit::Percent | CalcUnit::LengthPercent)).then_some(value.terms)
 }
 
 /// Evaluates a component that is one math function.
@@ -467,73 +622,12 @@ pub(crate) fn parse_calc(c: &[Token], ctx: &LengthCtx) -> Option<CalcVal> {
     if !matches!(c.first(), Some(Token::Function(_))) {
         return None;
     }
-    let mut p = CalcParser { t: c, pos: 0, depth: 0, ctx };
+    let mut p = CalcParser { t: c, pos: 0, depth: 0, ctx, allow_size: false };
     let v = p.parse_value()?;
     if p.pos < c.len() {
         return None;
     }
     v.finish()
-}
-
-pub(crate) fn parse_length_percentage(c: &[Token], ctx: &LengthCtx) -> Option<LengthPercentage> {
-    match c {
-        [Token::Number { value, .. }] if *value == 0.0 => Some(LengthPercentage::Px(0.0)),
-        [Token::Dimension { value, unit, .. }] => {
-            unit_to_px(*value, unit, ctx).map(LengthPercentage::Px)
-        }
-        [Token::Percentage(v)] => Some(LengthPercentage::Percent(*v)),
-        [Token::Function(_), ..] => match parse_calc(c, ctx)? {
-            CalcVal::Lin { unit: CalcUnit::Length, val, .. } => Some(LengthPercentage::Px(val)),
-            CalcVal::Lin { unit: CalcUnit::Percent, pct, .. } => Some(LengthPercentage::Percent(pct)),
-            CalcVal::Lin { unit: CalcUnit::LengthPercent, val, pct } =>
-                Some(LengthPercentage::Calc(Arc::new(CalcNode::Value { px: val, percent: pct }))),
-            CalcVal::Lin { .. } => None,
-            CalcVal::Node(n) => Some(LengthPercentage::Calc(Arc::new(n))),
-        },
-        _ => None,
-    }
-}
-
-/// A length without a percentage part, in pixels.
-pub(crate) fn parse_length(c: &[Token], ctx: &LengthCtx) -> Option<f32> {
-    match parse_length_percentage(c, ctx)? {
-        LengthPercentage::Px(v) => Some(v),
-        _ => None,
-    }
-}
-
-pub(crate) fn parse_number(c: &[Token], ctx: &LengthCtx) -> Option<f32> {
-    match c {
-        [Token::Number { value, .. }] => Some(*value),
-        [Token::Function(_), ..] => match parse_calc(c, ctx)? {
-            CalcVal::Lin { val, unit: CalcUnit::Number, .. } => Some(val),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn angle_degrees(value: f32, unit: &str) -> Option<f32> {
-    match unit.to_ascii_lowercase().as_str() {
-        "deg" => Some(value),
-        "rad" => Some(value.to_degrees()),
-        "grad" => Some(value * 0.9),
-        "turn" => Some(value * 360.0),
-        _ => None,
-    }
-}
-
-/// An angle in degrees.
-pub(crate) fn parse_angle(c: &[Token]) -> Option<f32> {
-    match c {
-        [Token::Dimension { value, unit, .. }] => angle_degrees(*value, unit),
-        [Token::Number { value, .. }] if *value == 0.0 => Some(0.0),
-        [Token::Function(_), ..] => match parse_calc(c, &LengthCtx::default())? {
-            CalcVal::Lin { unit: CalcUnit::Angle, val, .. } => Some(val),
-            _ => None,
-        },
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -551,9 +645,9 @@ mod tests {
             ("sin(30deg)", 0.5), ("cos(pi)", -1.0), ("tan(0)", 0.0), ("sqrt(16)", 4.0),
             ("pow(2, 10)", 1024.0), ("sign(-3px)", -1.0), ("sign(0px)", 0.0), ("exp(0)", 1.0),
             ("log(e)", 1.0), ("log(8, 2)", 3.0), ("calc(PI)", std::f32::consts::PI),
+            ("progress(100px, 0px, 100px)", 1.0), ("progress(50px, 0px, 100px)", 0.5),
         ] {
-            let got = parse_number(&tokenize(css), &ctx);
-            assert!(got.is_some_and(|v| (v - expected).abs() < 1e-5), "{css}: {got:?}");
+            assert!(parse_number(&tokenize(css), &ctx).is_some_and(|v| (v - expected).abs() < 1e-5), "{css}");
         }
         for (css, expected) in [
             ("atan2(1, 1)", 45.0), ("atan2(1px, -1px)", 135.0), ("asin(1)", 90.0),
@@ -562,30 +656,30 @@ mod tests {
         ] {
             assert_eq!(parse_angle(&tokenize(css)), Some(expected), "{css}");
         }
-        for (css, expected) in [("round(up, 7px, 5px)", 10.0), ("hypot(3px, 4px)", 5.0), ("abs(-3px)", 3.0)] {
+        for (css, expected) in [
+            ("round(up, 7px, 5px)", 10.0), ("hypot(3px, 4px)", 5.0), ("abs(-3px)", 3.0),
+            ("clamp(none, 30px, 33px)", 30.0), ("clamp(40px, 30px, none)", 40.0),
+        ] {
             assert_eq!(parse_length(&tokenize(css), &ctx), Some(expected), "{css}");
         }
         assert!(crate::validate_declaration("transform", "rotate(calc(45deg * 2)) skewX(atan2(1, 1))").is_some());
         assert!(crate::validate_declaration("background-image", "linear-gradient(calc(45deg + 45deg), red, blue)").is_some());
         assert_eq!(parse_number(&tokenize("calc(-INFINITY)"), &ctx), Some(f32::NEG_INFINITY));
         assert!(parse_number(&tokenize("min(nan, infinity)"), &ctx).unwrap().is_nan());
-        for css in ["calc(1px + 1)", "calc(1px * 1px)", "calc(1px / 0px)", "calc(1deg + 0px)",
-            "pow(1px, 2)", "sin(10%)", "sqrt(1, 2)", "round(1px)", "round(1px, 2%)", "atan2(1px, 1deg)"] {
+        assert!(parse_number(&tokenize("calc(1px / 0px)"), &ctx).unwrap().is_infinite());
+        for css in ["calc(1px + 1)", "calc(1px * 1px)", "calc(1deg + 0px)",
+            "pow(1px, 2)", "sin(10%)", "sqrt(1, 2)", "round(1px)", "atan2(1px, 1deg)"] {
             assert!(parse_calc(&tokenize(css), &ctx).is_none(), "{css}");
         }
-    }
-
-    #[test]
-    fn math_with_layout_percentages_and_nesting() {
-        let ctx = LengthCtx::default();
+        assert!(parse_length(&tokenize("round(1px, 2%)"), &ctx).is_none());
+        assert!(parse_length_percentage(&tokenize("round(1px, 2%)"), &ctx).is_some());
         for (css, small, large) in [
             ("abs(25% - 5px)", 2.5, 5.0), ("calc(3px * sign(25% - 5px))", -3.0, 3.0),
             ("mod(25% - 5px, 4px)", 1.5, 1.0), ("rem(25% - 5px, 4px)", -2.5, 1.0),
             ("round(25% - 1px, 5% + 1px)", 1.5, 9.0), ("calc(50% * sign(25% - 5px))", -5.0, 20.0),
         ] {
             let lp = parse_length_percentage(&tokenize(css), &ctx).unwrap();
-            assert!(lp.has_percent(), "{css}");
-            assert_eq!((lp.resolve(10.0), lp.resolve(40.0)), (small, large), "{css}");
+            assert!(lp.has_percent() && (lp.resolve(10.0), lp.resolve(40.0)) == (small, large), "{css}");
         }
         for n in [MAX_CALC_DEPTH, MAX_CALC_DEPTH + 1] {
             let css = format!("{}1{}", "calc(".repeat(n), ")".repeat(n));

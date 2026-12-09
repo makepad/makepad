@@ -100,6 +100,8 @@ pub struct FnEntry {
     cached_o2: AtomicBool,
     /// O3 code is installed (built or linked): O2 builds must not replace it
     pub o3: AtomicBool,
+    /// An installed non-profiled O3 body that may still graduate through PGO.
+    pub(crate) o3_baseline: AtomicBool,
     /// its installed code is baseline code (note_base) that has not kept running yet (base_running)
     pub base_code: AtomicBool,
     /// SPEC-V: the body was built (and may run) without a clean borrow-check verdict: baseline code,
@@ -508,6 +510,10 @@ pub(crate) mod settle_rebuild;
 /// old_bodies, coro_*, spec_cached, the unwind/unpin/cycle/core-path memos, const_failed, cache,
 /// front, ctfe_fn_bodies, query_errors, reload_*, closure_owners.
 pub struct Unit {
+    /// Private snapshot identity decoder. It has no native code, symbols or runtime registration.
+    pub(crate) staging: bool,
+    pub hydrate: std::sync::Arc<HydrateGate>,
+    pub(crate) hydrate_fail_stub: u64,
     /// the run's session: never replaced (a settle rebuild replaces `prog`), so any thread reads it
     /// without a front read (`unit_session`)
     pub session: std::sync::Arc<crate::Session>,
@@ -691,6 +697,19 @@ pub struct Unit {
     /// This unit's std cfg, not the session target: proc macros share the session
     /// but compile native core/std and must keep the native runtime helpers.
     pub(crate) web_target: bool,
+    /// Bare-metal AOT kernel target: strictly target-only CTFE (never executes host JIT
+    /// initializers), symbolic foreign symbols, target allocator and panic handler.
+    pub(crate) aot_target: bool,
+    /// Root crate of an AOT kernel build (for locating `#[global_allocator]` / `#[panic_handler]`).
+    pub(crate) aot_root_crate: Option<u32>,
+    /// Auto-loaded `#![no_std]` integer-only `compiler_builtins` crate for AOT kernels.
+    pub(crate) aot_builtins_crate: Option<u32>,
+    /// Target `#[panic_handler]` function definition for AOT kernels.
+    pub(crate) aot_panic_handler: Option<DefId>,
+    /// Optional target `#[alloc_error_handler]` function definition for AOT kernels.
+    pub(crate) aot_alloc_error_handler: Option<DefId>,
+    /// Synthetic non-zero sentinel addresses for `ForeignFn` / `ForeignStatic` in AOT CTFE.
+    pub(crate) aot_foreign_addrs: relax_session::sync::Mutex<crate::fxhash::HashMap<u64, String>>,
     // memory
     exec_base: u64,
     pub(crate) exec_size: u64,
@@ -849,6 +868,29 @@ static TLS_USED: AtomicU32 = AtomicU32::new(TLS_FIRST_FREE);
 /// program's first HashMap read an Option that was neither. A run's end starts it over, as static
 /// TLS's (os::tls); the threads that stay meet the next run with a fresh block (`fresh_thread`).
 static TLS_NEXT: AtomicU32 = AtomicU32::new(TLS_FIRST_FREE);
+
+/// A rejected snapshot can return its dynamic TLS suffix only if no other
+/// unit has reserved bytes after it. TLS_USED remains a safe high-water mark.
+#[derive(Default)]
+pub(crate) struct UnpublishedSnapshotTls(Option<std::ops::Range<u32>>);
+
+impl UnpublishedSnapshotTls {
+    pub(crate) fn reserve(&mut self, u: &mut Unit, size: u32, align: u32) -> Option<u32> {
+        let start = u.snapshot_tls_block(size, align)?;
+        self.0 = Some(start..start + size);
+        Some(start)
+    }
+
+    pub(crate) fn publish(mut self) { self.0 = None; }
+}
+
+impl Drop for UnpublishedSnapshotTls {
+    fn drop(&mut self) {
+        if let Some(r) = &self.0 {
+            let _ = TLS_NEXT.compare_exchange(r.end, r.start, Ordering::AcqRel, Ordering::Relaxed);
+        }
+    }
+}
 
 /// Thread-local blocks no thread uses (zeroed), for the next thread's `rt_tls_block`.
 static SPARE_TLS_BLOCKS: crate::stack::Spares<u64> = crate::stack::Spares::new();
@@ -2540,6 +2582,14 @@ thread_local! {
 
 static TIER_UNIT: std::sync::atomic::AtomicPtr<Unit> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
+#[cfg(test)]
+pub(crate) unsafe fn clear_runtime_unit_for_test(expected: *mut Unit) {
+    let _ = TIER_UNIT.compare_exchange(expected, std::ptr::null_mut(), Ordering::SeqCst, Ordering::SeqCst);
+    if UNIT == expected {
+        UNIT = std::ptr::null_mut();
+    }
+}
+
 // Protected in queue -> active order: a popped job stays pinned through snapshot, codegen
 // and install (including unwinding). T_QUEUED also means already tiered, so it cannot be
 // used as the settle pin. The unit lock alone does not cover off-lock O3 work.
@@ -2552,6 +2602,9 @@ static TIER_ACTIVE: relax_session::sync::Mutex<Vec<u32>> = relax_session::sync::
 /// rt_hot's queue (rule I-CALL: atomics only): a Treiber stack of slots through their tier records'
 /// link words; the T_COUNTING -> T_QUEUED CAS puts a slot in it at most once.
 static TIER_INBOX: crate::lockfree::IdStack = crate::lockfree::IdStack::new();
+/// Monotonic even generator (`>= T_TRANSIENT_MIN`) for unique off-owner transient tokens in
+/// `tier_rec[3]` (even: queue/recount, odd `| 1`: unfinal). Eliminates ABA across live patches.
+static TIER_TOK: AtomicU64 = AtomicU64::new(T_TRANSIENT_MIN);
 
 /// Queue activity generation, sampled by periodic housekeeping to detect idle work.
 static TIER_GEN: AtomicU64 = AtomicU64::new(0);
@@ -2827,6 +2880,22 @@ static STARTUP_COMPILES: AtomicU64 = AtomicU64::new(0);
 // present +23% with three). Admission follows demand, not speculative work.
 // A speculative tail can keep COMPILE_LAST fresh long after the hot loop starts: no O3 build,
 // missing-RIR reconstruction included, waits for it.
+pub(crate) static DEMAND_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SETTLE_SWEEP_ACTIVE: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) struct SettleSweepGuard;
+
+impl SettleSweepGuard {
+    pub(crate) fn enter() -> Self {
+        SETTLE_SWEEP_ACTIVE.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for SettleSweepGuard {
+    fn drop(&mut self) { SETTLE_SWEEP_ACTIVE.fetch_sub(1, Ordering::Relaxed); }
+}
+
 static DEMAND_COMPILES: AtomicU64 = AtomicU64::new(0);
 
 static DEMAND_LAST: AtomicU64 = AtomicU64::new(0);
@@ -2952,6 +3021,7 @@ static STARTUP_CACHED: relax_session::sync::Mutex<Vec<(usize, Vec<u32>, u8)>> =
 
 pub static FIRST_PRESENT_NS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static FIRST_PRESENT: AtomicBool = AtomicBool::new(false);
+static STARTUP_AWAITS_PRESENT: AtomicBool = AtomicBool::new(false);
 
 /// A program that never presents a frame (a test harness, a program without makepad-platform: tests,
 /// benches, CLI tools): its startup ends where its main starts (startup_main), and from there on it
@@ -3372,6 +3442,24 @@ struct LeafLowering {
     func: std::sync::Arc<relax_backend::rir::Func>,
 }
 
+/// Code-only fronts publish the complete decoded directory at attachment. Reads of the
+/// empty front (including diagnostics) leave it available for that one publication.
+#[derive(Default)]
+struct FrontSlotKeys(std::sync::OnceLock<crate::conc::SlotKeys<FnKey>>);
+
+impl FrontSlotKeys {
+    fn for_write(&self) -> &crate::conc::SlotKeys<FnKey> {
+        self.0.get_or_init(crate::conc::SlotKeys::new)
+    }
+
+    fn insert(&self, id: u32, key: FnKey) { self.for_write().insert(id, key); }
+    fn get(&self, id: &u32) -> Option<FnKey> { self.0.get()?.get(id) }
+
+    fn mem_stats(&self, deep: impl Fn(&u32, &FnKey) -> usize) -> (usize, usize) {
+        self.0.get().map_or((0, 0), |keys| keys.mem_stats(deep))
+    }
+}
+
 pub struct FrontShared {
     leaf_lowerings: relax_session::sync::Mutex<crate::fxhash::HashMap<u32, LeafLowering>>,
     // Updated under the map lock, including eviction and retirement.
@@ -3399,7 +3487,7 @@ pub struct FrontShared {
     /// SPEC-V: the stored owner verdicts looked up so far, by (epoch, owner) (Unit::stored_owner_verdict)
     stored_owner: crate::conc::MemoMap<(u64, DefId), Option<crate::borrowck::lazy::StoredVerdict>>,
     /// slot -> key (the fns table moves when it grows)
-    slot_keys: crate::conc::SlotKeys<FnKey>,
+    slot_keys: FrontSlotKeys,
     /// checked bodies with the collect epoch they were checked at
     ahead: crate::conc::ShardMap<AheadKey, (u64, std::sync::Arc<Body>)>,
     /// Claims and the publish/take handoff share one short lock. No type checking under it.
@@ -3448,7 +3536,7 @@ impl FrontShared {
             linked_start: AtomicBool::new(false),
             owner_verdicts: Default::default(),
             stored_owner: Default::default(),
-            slot_keys: crate::conc::SlotKeys::new(),
+            slot_keys: FrontSlotKeys::default(),
             ahead: Default::default(),
             inprog: Default::default(),
             built: crate::conc::MemoMap::with_bits(16),
@@ -4074,6 +4162,7 @@ pub(crate) unsafe fn reset_statics() {
     reset(&TIER_UNIT, std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()));
     reset(&TIER_ACTIVE, relax_session::sync::Mutex::new(Vec::new()));
     reset(&TIER_INBOX, crate::lockfree::IdStack::new());
+    reset(&TIER_TOK, AtomicU64::new(T_TRANSIENT_MIN));
     reset(&AWAIT_VERDICT, relax_session::sync::Mutex::new(Vec::new()));
     reset(&SWEPT, AtomicU64::new(u64::MAX));
     reset(&SWEEP_STATE, relax_session::sync::Mutex::new(SweepState { unit: 0, patches: 0, epoch: 0, flagged: Vec::new(), cleared: Vec::new() }));
@@ -4114,6 +4203,9 @@ pub(crate) unsafe fn reset_statics() {
     reset(&SAMPLER_ACTIVITY, std::sync::Mutex::new(None));
     reset(&TIER1_STATS, relax_session::sync::Mutex::new(None));
     reset(&STARTUP_COMPILES, AtomicU64::new(0));
+    reset(&SETTLE_SWEEP_ACTIVE, AtomicU32::new(0));
+    reset(&DEMAND_TOTAL, AtomicU64::new(0));
+    o3_baseline::reset_statics();
     reset(&DEMAND_COMPILES, AtomicU64::new(0));
     reset(&W0_IDLING, AtomicBool::new(false));
     reset(&TIER_QUEUED, AtomicU64::new(0));
@@ -4132,6 +4224,7 @@ pub(crate) unsafe fn reset_statics() {
     reset(&FIRST_PRESENT_NS, AtomicU64::new(0));
     reset(&QUIET_START_NS, AtomicU64::new(0));
     reset(&FIRST_PRESENT, AtomicBool::new(false));
+    reset(&STARTUP_AWAITS_PRESENT, AtomicBool::new(false));
     reset(&HEADLESS, AtomicBool::new(false));
     reset(&LIVE_STARTUP_DONE, AtomicBool::new(false));
     reset(&FIRST_TEST_PASS, AtomicBool::new(false));
@@ -4232,6 +4325,14 @@ pub(crate) unsafe fn reset_statics() {
 // The implementation, by concern. After the macros above, which these modules use. Statics stay
 // here, at the paths tools/run/fixture/process_statics.tsv names and `reset_statics` restores.
 mod ahead;
+pub mod o3_baseline;
+pub use o3_baseline::{O3BaselineConfig, o3_baseline_counts, set_o3_baseline_config, set_o3_baseline_probes};
+
+pub(crate) fn live_tier_queues() -> ([usize; 2], [usize; 2]) {
+    let queued = queue::counts();
+    let active = queue::running();
+    ([queued[1], queued[2]], [active[1], active[2]])
+}
 pub use ahead::*;
 mod code_mem;
 pub use code_mem::*;
@@ -4251,6 +4352,9 @@ mod lower_ahead;
 pub use lower_ahead::*;
 mod model;
 pub use model::*;
+mod hydrate;
+pub use hydrate::*;
+pub use crate::cache::code_snap::{LoadedCodeSnap, load_code_snapshot};
 mod o2;
 pub use o2::*;
 mod optimize;
@@ -4263,6 +4367,12 @@ mod sampler;
 pub use sampler::*;
 mod split_front;
 pub use split_front::*;
+#[derive(Debug, PartialEq, Eq)]
+pub enum CodeSnapWriteOutcome {
+    Recorded,
+    Skipped(String),
+}
+
 mod startup;
 pub use startup::*;
 #[cfg(test)]

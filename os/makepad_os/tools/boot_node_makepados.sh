@@ -1,0 +1,306 @@
+#!/usr/bin/env bash
+# Stages a self-contained `\EFI\makepados\` UEFI one-shot boot bundle for bare-metal x86_64
+# testing on a Linux host WITHOUT touching `/boot/efi`, GRUB, EFI variables, or rebooting.
+#
+#   boot_node_makepados.sh [--dry-run] [--out-dir <dir>] [--ip 192.0.2.10/24] [--gw 192.0.2.1]
+#                          [--watchdog-secs 120] [--desklink | --no-desklink]
+#                          [--fleet-dir <dir>] [--selftest] [--esp-dev /dev/nvme0n1] [--esp-part 1]
+#
+# Safety design (zero USB stick, zero brick):
+#   1. All files live under `\EFI\makepados\`: ZERO Linux/Arch/GRUB/Windows ESP files are touched.
+#   2. `BOOTX64.EFI` loads `makepados.elf`, `makepad-jit`, `store.img`, and `makepados.net` from
+#      its own `\EFI\makepados\` directory first (falling back to `\`).
+#   3. The UEFI entry is created with `efibootmgr --create-only` so `BootOrder` stays Linux-first,
+#      and invoked strictly once via `efibootmgr --bootnext <XXXX>` (UEFI clears BootNext before
+#      executing `BOOTX64.EFI`).
+#   4. `makepados.net` carries `watchdog_secs=<N>` which arms both the kernel TSC timer and the
+#      AMD FCH SP5100 TCO hardware watchdog (+15 s grace). Any timeout, panic, or `ota reboot`
+#      drops the machine straight back into Linux automatically.
+#
+# This script is ALWAYS non-destructive (`--dry-run` is the default and only mode): it builds
+# and verifies the bundle into `--out-dir`, prints exact SHA-256 digests and sizes, and prints
+# the exact operator-executed commands for staging, one-shot `BootNext` boot, and UDP OTA loop.
+set -euo pipefail
+umask 077
+
+ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
+OS="$ROOT/os/makepad_os"
+WM="$OS/wm"
+DESK="$OS/desklink"
+fail() { echo "boot_node_makepados: $*" >&2; exit 1; }
+usage() {
+  cat >&2 <<'EOF'
+usage: boot_node_makepados.sh [--dry-run] [--out-dir <dir>] [--ip <a.b.c.d/prefix>]
+                              [--gw <a.b.c.d>] [--watchdog-secs <N>]
+                              [--desklink | --no-desklink] [--fleet-dir <dir>]
+                              [--viewer-ip <a.b.c.d>] [--node-name <name>]
+                              [--selftest] [--esp-dev /dev/nvme0n1] [--esp-part 1]
+                              [--node-host <host>] [--max-bundle-mb <N>]
+EOF
+  exit 2
+}
+
+DRY_RUN=1
+OUT_DIR=""
+IP_CIDR="192.0.2.10/24"
+GW_IP="192.0.2.1"
+WATCHDOG_SECS="120"
+DESKLINK=1
+FLEET_DIR=""
+VIEWER_IP="192.0.2.1"
+NODE_NAME="makepados"
+SELFTEST=0
+ESP_DEV="/dev/nvme0n1"
+ESP_PART="1"
+NODE_HOST="192.0.2.10"
+MAX_BUNDLE_MB=145
+STORE_MB=""
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dry-run) DRY_RUN=1; shift ;;
+    --out-dir) [ "$#" -ge 2 ] || usage; OUT_DIR="$2"; shift 2 ;;
+    --ip) [ "$#" -ge 2 ] || usage; IP_CIDR="$2"; shift 2 ;;
+    --gw) [ "$#" -ge 2 ] || usage; GW_IP="$2"; shift 2 ;;
+    --watchdog-secs) [ "$#" -ge 2 ] || usage; WATCHDOG_SECS="$2"; shift 2 ;;
+    --desklink) DESKLINK=1; shift ;;
+    --no-desklink) DESKLINK=0; shift ;;
+    --fleet-dir) [ "$#" -ge 2 ] || usage; FLEET_DIR="$2"; shift 2 ;;
+    --viewer-ip) [ "$#" -ge 2 ] || usage; VIEWER_IP="$2"; shift 2 ;;
+    --node-name) [ "$#" -ge 2 ] || usage; NODE_NAME="$2"; shift 2 ;;
+    --selftest) SELFTEST=1; shift ;;
+    --esp-dev) [ "$#" -ge 2 ] || usage; ESP_DEV="$2"; shift 2 ;;
+    --esp-part) [ "$#" -ge 2 ] || usage; ESP_PART="$2"; shift 2 ;;
+    --node-host) [ "$#" -ge 2 ] || usage; NODE_HOST="$2"; shift 2 ;;
+    --max-bundle-mb) [ "$#" -ge 2 ] || usage; MAX_BUNDLE_MB="$2"; shift 2 ;;
+    --store-mb) [ "$#" -ge 2 ] || usage; STORE_MB="$2"; shift 2 ;;
+    -h|--help) usage ;;
+    *) usage ;;
+  esac
+done
+
+case "$WATCHDOG_SECS" in ''|*[!0-9]*) fail "--watchdog-secs $WATCHDOG_SECS: must be 0..=3600" ;; esac
+if [ "$WATCHDOG_SECS" -gt 3600 ]; then fail "--watchdog-secs $WATCHDOG_SECS: exceeds 3600"; fi
+case "$MAX_BUNDLE_MB" in ''|*[!0-9]*) fail "--max-bundle-mb $MAX_BUNDLE_MB: not a number" ;; esac
+
+SHA=()
+if command -v sha256sum >/dev/null; then
+  SHA=(sha256sum)
+elif command -v shasum >/dev/null; then
+  SHA=(shasum -a 256)
+else
+  fail "neither sha256sum nor shasum is on PATH"
+fi
+
+if [ -z "$OUT_DIR" ]; then
+  OUT_DIR="$(mktemp -d /tmp/makepados_node_bundle.XXXXXXXX)"
+else
+  mkdir -p "$OUT_DIR"
+fi
+OUT_DIR="$(cd "$OUT_DIR" && pwd -P)"
+case "$OUT_DIR/" in
+  /boot/*|/dev/*) fail "refusing to stage directly into $OUT_DIR; stage into a regular temp/work folder first" ;;
+esac
+
+BUNDLE_DIR="$OUT_DIR/EFI/makepados"
+mkdir -p "$BUNDLE_DIR"
+
+# --- Build kernel, UEFI loader, JIT image, and makepad-kvm host tool -----------------------------
+if [ "$SELFTEST" = 1 ]; then
+  KERNEL_TARGET="$OS/kernel/target"
+  (cd "$OS/kernel" && cargo build --release --target x86_64-unknown-none --features selftest --target-dir "$KERNEL_TARGET")
+else
+  KERNEL_TARGET="$OS/kernel/target/production"
+  (cd "$OS/kernel" && cargo build --release --target x86_64-unknown-none --target-dir "$KERNEL_TARGET")
+fi
+(cd "$OS/boot"     && cargo build --release --target x86_64-unknown-uefi --target-dir "$OS/boot/target")
+(cd "$OS/kvm_run"  && cargo build --release --target-dir "$OS/kvm_run/target")
+(cd "$OS/jit_host" && cargo build --release --target x86_64-unknown-linux-gnu --target-dir "$OS/jit_host/target")
+
+KERNEL="$KERNEL_TARGET/x86_64-unknown-none/release/makepados"
+EFI="$OS/boot/target/x86_64-unknown-uefi/release/BOOTX64.efi"
+JIT="$OS/jit_host/target/x86_64-unknown-linux-gnu/release/makepad-jit"
+VMM="$OS/kvm_run/target/release/makepad-kvm"
+if [ ! -x "$VMM" ]; then
+  VMM="$(find "$OS/kvm_run/target" -maxdepth 3 -type f -name makepad-kvm -path '*/release/*' | head -n 1)"
+fi
+for f in "$KERNEL" "$EFI" "$JIT" "$VMM"; do test -f "$f" || fail "missing build output $f"; done
+
+# --- Build store.img -----------------------------------------------------------------------------
+STORE="$BUNDLE_DIR/store.img"
+rm -f "$STORE"
+if [ -z "$STORE_MB" ]; then
+  if [ "$DESKLINK" = 1 ]; then
+    STORE_MB=24
+  else
+    STORE_MB=16
+  fi
+fi
+"$VMM" disk create "$STORE" "$STORE_MB"
+"$VMM" disk format "$STORE" >/dev/null
+"$VMM" disk pack-std "$STORE" "$ROOT/libs/relax/compiler/std"
+
+if [ "$DESKLINK" = 1 ]; then
+  "$VMM" disk put "$STORE" /apps/host_api/src/lib.rs "$WM/domain/host_api.rs"
+  for f in surface input font8x16; do
+    "$VMM" disk put "$STORE" "/apps/host_api/src/$f.rs" "$WM/src/$f.rs"
+  done
+  "$VMM" disk put "$STORE" /apps/makepad_wm/src/main.rs "$WM/domain/main.rs"
+  for f in font8x16 surface input compositor; do
+    "$VMM" disk put "$STORE" "/apps/makepad_wm/src/$f.rs" "$WM/src/$f.rs"
+  done
+  for app in demo_live demo_input; do
+    "$VMM" disk put "$STORE" "/apps/$app/src/main.rs" "$WM/domain/$app.rs"
+  done
+  for module in tcp crypto tls13; do
+    "$VMM" disk put "$STORE" "/apps/makepad_net/src/$module.rs" "$OS/net/src/$module.rs"
+  done
+  "$VMM" disk put "$STORE" /apps/makepad_net/src/main.rs "$OS/net/domain/main.rs"
+  for module in encoder h264_ipcm wire fleet_auth server; do
+    "$VMM" disk put "$STORE" "/apps/desklink_srv/src/$module.rs" "$DESK/src/$module.rs"
+  done
+  "$VMM" disk put "$STORE" /apps/desklink_srv/src/main.rs "$DESK/domain/main.rs"
+
+  GUEST_FLEET=""
+  if [ -n "$FLEET_DIR" ]; then
+    for req in root.pub id.key id.cred; do
+      [ -f "$FLEET_DIR/$req" ] || fail "--fleet-dir $FLEET_DIR missing $req"
+    done
+    GUEST_FLEET="$FLEET_DIR"
+  else
+    command -v python3 >/dev/null && command -v openssl >/dev/null || fail "python3 and openssl are required to mint ephemeral dev fleet credentials (or pass --fleet-dir)"
+    GUEST_FLEET="$OUT_DIR/dev_fleet/guest"
+    VIEWER_FLEET="$OUT_DIR/dev_fleet/viewer"
+    rm -rf "$OUT_DIR/dev_fleet"
+    mkdir -p "$OUT_DIR/dev_fleet"
+    python3 -I - "$OUT_DIR/dev_fleet" "$NODE_NAME" "$VIEWER_IP" <<'PY'
+import ipaddress, os, pathlib, subprocess, sys, time
+directory = pathlib.Path(sys.argv[1])
+node_name = sys.argv[2]
+viewer_ip = sys.argv[3]
+viewer_hex = ipaddress.IPv4Address(viewer_ip).packed.hex()
+
+def openssl(*args, data=None):
+    return subprocess.run(["openssl", *args], input=data, stdout=subprocess.PIPE, check=True).stdout
+
+def tlv(data, tag):
+    if data[0] != tag:
+        raise ValueError(f"expected ASN.1 tag {tag}")
+    size, offset = data[1], 2
+    if size & 128:
+        count = size & 127
+        size = int.from_bytes(data[offset:offset+count], "big")
+        offset += count
+    return data[offset:offset+size], data[offset+size:]
+
+def key(name):
+    pem = directory / (name + ".pem")
+    openssl("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", pem)
+    der = openssl("ec", "-in", pem, "-outform", "DER")
+    body, _ = tlv(der, 48)
+    _, body = tlv(body, 2)
+    scalar, _ = tlv(body, 4)
+    spki, _ = tlv(openssl("ec", "-in", pem, "-pubout", "-outform", "DER"), 48)
+    _, spki = tlv(spki, 48)
+    bits, _ = tlv(spki, 3)
+    return bits[1:], scalar
+
+root, _ = key("root")
+expiry = int(time.time()) + 7 * 86400
+for folder, name, role, bound in [("guest", node_name, "node", "-"), ("viewer", "dev-viewer", "device", viewer_hex)]:
+    public, scalar = key(folder)
+    path = directory / folder
+    path.mkdir()
+    fields = [name, role, str(expiry), bound, public.hex()]
+    signature = openssl("dgst", "-sha256", "-sign", directory/"root.pem", data=("mkid1 cred|"+"|".join(fields)).encode())
+    body, _ = tlv(signature, 48)
+    r, rest = tlv(body, 2)
+    s, rest = tlv(rest, 2)
+    assert not rest
+    raw = b"".join(int.from_bytes(n, "big").to_bytes(32, "big") for n in (r, s))
+    (path/"root.pub").write_text(root.hex()+"\n")
+    (path/"id.key").write_text((public+scalar).hex()+"\n")
+    os.chmod(path/"id.key", 0o600)
+    (path/"id.cred").write_text(".".join(["mkid1", *fields, raw.hex()])+"\n")
+PY
+  fi
+  for name in root.pub id.key id.cred; do
+    "$VMM" disk put "$STORE" "/etc/fleet/$name" "$GUEST_FLEET/$name"
+  done
+  if [ -f "$GUEST_FLEET/revoked" ]; then
+    "$VMM" disk put "$STORE" /etc/fleet/revoked "$GUEST_FLEET/revoked"
+  fi
+else
+  cat > "$OUT_DIR/hello_live.rs" <<'EOF'
+fn main() {
+    let values: Vec<u32> = (1..=6).collect();
+    let sum: u32 = values.iter().map(|value| value * 2).sum();
+    println!("hello_live v1: {}", sum);
+}
+EOF
+  "$VMM" disk put "$STORE" /apps/hello_live/src/main.rs "$OUT_DIR/hello_live.rs"
+fi
+
+# --- Stage remaining files into EFI/makepados/ ---------------------------------------------------
+cp -f "$EFI" "$BUNDLE_DIR/BOOTX64.EFI"
+cp -f "$KERNEL" "$BUNDLE_DIR/makepados.elf"
+cp -f "$JIT" "$BUNDLE_DIR/makepad-jit"
+printf 'ip=%s gw=%s watchdog_secs=%s\n' "$IP_CIDR" "$GW_IP" "$WATCHDOG_SECS" > "$BUNDLE_DIR/makepados.net"
+
+# Validate bundle total size against ESP headroom.
+TOTAL_BYTES=0
+echo "=== MakepadOS UEFI Bundle (dry_run=$DRY_RUN) ==="
+echo "bundle_dir: $BUNDLE_DIR"
+echo "net_cfg:    $(cat "$BUNDLE_DIR/makepados.net")"
+echo "mode:       $([ "$DESKLINK" = 1 ] && echo "desklink+wm+net" || echo "hello_live") ($([ "$SELFTEST" = 1 ] && echo "selftest" || echo "production") kernel)"
+echo ""
+echo "=== Staged Files & SHA-256 ==="
+for f in BOOTX64.EFI makepados.elf makepad-jit store.img makepados.net; do
+  p="$BUNDLE_DIR/$f"
+  sz="$(wc -c < "$p" | tr -d ' ')"
+  TOTAL_BYTES=$((TOTAL_BYTES + sz))
+  digest="$("${SHA[@]}" "$p" | cut -d ' ' -f 1)"
+  printf '  %-16s %10s bytes  sha256=%s\n' "$f" "$sz" "$digest"
+done
+TOTAL_MIB=$(( (TOTAL_BYTES + 1048575) / 1048576 ))
+echo "total_size: ${TOTAL_BYTES} bytes (~${TOTAL_MIB} MiB; limit=${MAX_BUNDLE_MB} MiB)"
+if [ "$TOTAL_MIB" -gt "$MAX_BUNDLE_MB" ]; then
+  fail "bundle (~${TOTAL_MIB} MiB) exceeds --max-bundle-mb ${MAX_BUNDLE_MB} MiB"
+fi
+
+NODE_IP="${IP_CIDR%%/*}"
+cat <<EOF
+
+=== Non-Destructive Operator Plan (NOT executed; --dry-run) ===
+
+1. Copy the staged directory onto ${NODE_HOST}'s existing ESP (touches ZERO Arch/GRUB/Windows files):
+   rsync -av --delete "$BUNDLE_DIR/" root@${NODE_HOST}:/boot/efi/EFI/makepados/
+
+2. Verify SHA-256 on ${NODE_HOST} and confirm Arch Linux BootOrder is unchanged:
+   ssh ${NODE_HOST} 'sudo sha256sum /boot/efi/EFI/makepados/* && efibootmgr -v'
+
+3. Create ONE non-BootOrder UEFI entry (if not already present — --create-only leaves BootOrder untouched!):
+   ssh ${NODE_HOST} 'sudo efibootmgr --create-only --disk ${ESP_DEV} --part ${ESP_PART} --label "MakepadOS" --loader "\\EFI\\makepados\\BOOTX64.EFI"'
+
+4. Trigger a SINGLE one-shot boot into MakepadOS (UEFI clears BootNext before BOOTX64.EFI runs):
+   # Replace XXXX with the 4-digit hex BootNum printed for "MakepadOS" in step 3:
+   ssh ${NODE_HOST} 'sudo efibootmgr --bootnext XXXX && sudo systemctl reboot'
+
+5. Automated UDP OTA & Desklink verification loop (from the Mac or a peer on the target LAN):
+   # a) Wait for kernel UDP safe-mode responder (also feeds watchdog_secs=${WATCHDOG_SECS}):
+   "$VMM" ota --to ${NODE_IP}:9000 --timeout-ms 1000 --retries 30 ping
+
+   # b) Read live console / prior pstore crash log over UDP:
+   "$VMM" ota --to ${NODE_IP}:9000 read-console
+   "$VMM" ota --to ${NODE_IP}:9000 read-pstore
+
+   # c) Watch & drive MakepadOS live via Desklink TLS 1.3 (port 8790):
+   #    (Set MAKEPAD_FLEET_DIR to your Mac's fleet dir, or "$OUT_DIR/dev_fleet/viewer" for dev creds)
+   MAKEPAD_FLEET_DIR="${FLEET_DIR:-$OUT_DIR/dev_fleet/viewer}" cargo run --release -p makepad-app-desklink -- ${NODE_IP}:8790
+
+   # d) Hot-swap kernel without rebooting (zero-reboot kexec loop):
+   "$VMM" ota --to ${NODE_IP}:9000 kexec "$BUNDLE_DIR/makepados.elf"
+
+   # e) Cleanly return ${NODE_HOST} to Arch Linux (or let watchdog_secs=${WATCHDOG_SECS} auto-reboot):
+   "$VMM" ota --to ${NODE_IP}:9000 reboot
+EOF

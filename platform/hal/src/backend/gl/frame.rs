@@ -38,8 +38,10 @@ pub(super) struct PassJob {
     pub uint_colors: u32,
     pub depth_stencil: bool,
     pub load: [u8; 5],
+    pub stencil_load: u8,
     pub clear: [[f32; 4]; 4],
     pub clear_depth: f32,
+    pub clear_stencil: u32,
     pub viewport: [i32; 4],
     /// the views side by side (`Pass::view_rects`), each the viewport of its draws; empty: one view
     pub views: Vec<[i32; 4]>,
@@ -52,7 +54,8 @@ pub(super) struct PassJob {
 pub(super) struct DrawJob {
     pub program: Arc<PipeState>,
     pub vb: Option<Arc<BufObj>>,
-    pub ib: Arc<BufObj>,
+    pub ib: Option<Arc<BufObj>>,
+    pub non_indexed: bool,
     pub index_u32: bool,
     pub index: [u32; 2],
     /// (binding, offset, length) in the frame's uniform bytes
@@ -70,6 +73,8 @@ pub(super) struct DrawJob {
     pub depth_write: bool,
     pub depth_greater: bool,
     pub cull: CullMode,
+    pub render_state: Option<RenderStateDesc>,
+    pub ext: Option<DrawExt>,
     /// (view, scissor) per draw call: the draw's scissor, in a partial repaint cut to each damaged
     /// rect it touches, or once per view of the pass clipped to that view's rect
     pub scissors: Vec<(usize, [i32; 4])>,
@@ -391,7 +396,8 @@ impl GlBackend {
         let mut prepared = Vec::new();
         // the pass block per view, laid out once per declared size
         let mut pass_sizes: Vec<(u32, Vec<(u32, u32)>)> = Vec::new();
-        for d in draws {
+        for (draw_idx, d) in draws.iter().enumerate() {
+            let ext = crate::buffers::draw_ext_for(view.arena, pass.draw_exts, draw_idx as u32);
             let Some(cull) = Draw::cull_mode(d.flags) else {
                 s.stats.draws += 1;
                 s.bad();
@@ -408,7 +414,7 @@ impl GlBackend {
                 for id in read_ids(view.arena, d.tex).filter(|i| !i.is_none()) { s.ledger.touch(Kind::Texture, id.index, id.gen, s.frame, now); }
                 continue;
             }
-            match self.prepare(s, pass, &pviews, &mut pass_sizes, d, cull, view.arena, pick, &colors, &depth, target_size, damage.as_deref().zip(mask), check, now, deps) {
+            match self.prepare(s, pass, &pviews, &mut pass_sizes, d, ext, cull, view.arena, pick, &colors, &depth, target_size, damage.as_deref().zip(mask), check, now, deps) {
                 Ok(Some(p)) => if !p.scissors.is_empty() { prepared.push(p) },
                 Ok(None) => s.stats.skipped_draws += 1,
                 Err(e) => {
@@ -422,13 +428,13 @@ impl GlBackend {
         if retained {
             if s.stats.skipped_draws == skipped_before { self.damage_base.insert(base, (Arc::downgrade(&colors[0].1), s.frame)); } else { self.damage_base.remove(&base); }
         }
-        let mips = if pick { Vec::new() } else { colors.iter().filter(|(_, c)| c.desc.mips > 1).map(|(_, c)| c.clone()).collect() };
+        let mips = if pick { Vec::new() } else { colors.iter().filter(|(i, c)| pass.color_mip[*i] == 0 && c.desc.mips > 1).map(|(_, c)| c.clone()).collect() };
         let mut attachments = [(0, 0); 5];
         let mut attachment_objs = [const { None }; 5];
         let mut uint_colors = 0;
         for (i, c) in colors {
             attachments[i] = (c.key, pass.layer[i]);
-            if c.desc.format == format::R32UINT { uint_colors |= 1 << i; }
+            if matches!(c.desc.format, format::R32UINT | format::RGBA32UINT) { uint_colors |= 1 << i; }
             attachment_objs[i] = Some(c);
         }
         let depth_stencil = depth.as_ref().is_some_and(|d| d.desc.format == format::DEPTH24_STENCIL8);
@@ -438,14 +444,14 @@ impl GlBackend {
             self.win.insert(s.id, target.index, Tex { gen: target.gen, obj: window.as_ref().unwrap().clone() });
         }
         Ok((PassJob { attachments, _attachment_objs: attachment_objs, uint_colors, depth_stencil,
-            load: pass.load, clear: pass.clear, clear_depth: pass.clear_depth,
+            load: pass.load, stencil_load: pass.effective_stencil_load(), clear: pass.clear, clear_depth: pass.clear_depth, clear_stencil: pass.clear_stencil,
             viewport: [v[0] as i32, v[1] as i32, v[2].round() as i32, v[3].round() as i32],
             views: if viewed { pviews.iter().map(|pv| { let r = pv.rect; [r[0] as i32, r[1] as i32, r[2].round() as i32, r[3].round() as i32] }).collect() } else { Vec::new() },
             mips, draws: prepared, damage }, window))
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn prepare(&mut self, s: &mut Session, pass: &Pass, pviews: &[exec::PassView], pass_sizes: &mut Vec<(u32, Vec<(u32, u32)>)>, d: &Draw, cull: CullMode, arena: &[u8], pick: bool, colors: &[(usize, Arc<TexObj>)], depth: &Option<Arc<TexObj>>,
+    fn prepare(&mut self, s: &mut Session, pass: &Pass, pviews: &[exec::PassView], pass_sizes: &mut Vec<(u32, Vec<(u32, u32)>)>, d: &Draw, ext: Option<DrawExt>, cull: CullMode, arena: &[u8], pick: bool, colors: &[(usize, Arc<TexObj>)], depth: &Option<Arc<TexObj>>,
         target_size: [u32; 2], damage: Option<(&[[i32; 4]], u32)>, check: &UniformCheck, now: u64, deps: &mut Vec<LentRef>) -> Result<Option<DrawJob>, String> {
         for id in read_ids(arena, d.tex).chain(read_ids(arena, d.pick_tex)) {
             match exec::lent_state(s, s.id, id) {
@@ -469,11 +475,17 @@ impl GlBackend {
         let buf_map = self.buf.session(sid);
         let buffer = |id: Id| buf_map.and_then(|m| m.get(id.index)).filter(|b| b.gen == id.gen).map(|b| b.obj.clone());
         let vb = if d.vb.is_none() { None } else { Some(buffer(d.vb).ok_or("missing vertex buffer")?) };
-        let ib = buffer(d.ib).ok_or("missing index buffer")?;
+        let non_indexed = d.flags & Draw::NON_INDEXED != 0;
         let index_u32 = d.flags & Draw::INDEX_U32 != 0;
-        if (d.index[0] as u64 + d.index[1] as u64) * if index_u32 { 4 } else { 2 } > ib.size {
-            return Err("index range exceeds buffer".into());
-        }
+        let ib = if non_indexed {
+            None
+        } else {
+            let idx = buffer(d.ib).ok_or("missing index buffer")?;
+            if (d.index[0] as u64 + d.index[1] as u64) * if index_u32 { 4 } else { 2 } > idx.size {
+                return Err("index range exceeds buffer".into());
+            }
+            Some(idx)
+        };
 
         // instances: the source and the first instance in it
         let stride = program.desc.instance_stride * 4;
@@ -509,7 +521,7 @@ impl GlBackend {
         let mut buffers = Vec::new();
         for (slot, size) in linked.block_sizes.iter().skip(5).enumerate() {
             if size.is_none() { continue; }
-            let id = d.ubufs.get(slot).copied().unwrap_or(Id::NONE);
+            let id = if slot < 4 { d.ubufs[slot] } else { ext.map_or(Id::NONE, |e| id_at(arena, e.ubufs_extra, slot - 4)) };
             buffers.push(((5 + slot) as u32, buffer(id).ok_or("missing custom uniform buffer")?));
         }
 
@@ -614,8 +626,9 @@ impl GlBackend {
         for id in [d.vb, d.ib, d.inst.id].into_iter().chain(d.ubufs).filter(|i| !i.is_none()) {
             s.ledger.touch(Kind::Buffer, id.index, id.gen, s.frame, now);
         }
-        Ok(Some(DrawJob { program, vb, ib, index_u32, index: d.index, blocks, buffers, textures, twins, pick: pick_words, instances, stride,
-            ranges, blend, depth_write: depth.is_some() && d.flags & Draw::DEPTH_WRITE != 0, depth_greater: d.flags & Draw::DEPTH_GREATER != 0, cull, scissors, pass_block, draw_buffers }))
+        let render_state = program.render_state;
+        Ok(Some(DrawJob { program, vb, ib, non_indexed, index_u32, index: d.index, blocks, buffers, textures, twins, pick: pick_words, instances, stride,
+            ranges, blend, depth_write: depth.is_some() && d.flags & Draw::DEPTH_WRITE != 0, depth_greater: d.flags & Draw::DEPTH_GREATER != 0, cull, render_state, ext, scissors, pass_block, draw_buffers }))
     }
 }
 
@@ -713,9 +726,22 @@ impl Renderer {
                         (gl.glClearBufferfv)(sys::COLOR, i as i32, p.clear[i].as_ptr());
                     }
                 }
-                if depth && p.load[4] == pass_load::CLEAR {
-                    if p.depth_stencil { (gl.glClearBufferfi)(sys::DEPTH_STENCIL, 0, p.clear_depth, 0) }
-                    else { (gl.glClearBufferfv)(sys::DEPTH, 0, &p.clear_depth) }
+                if depth {
+                    let clear_d = p.load[4] == pass_load::CLEAR;
+                    let clear_s = p.depth_stencil && p.stencil_load == pass_load::CLEAR;
+                    if clear_d && clear_s {
+                        (gl.glStencilMaskSeparate)(sys::FRONT, 0xff);
+                        (gl.glStencilMaskSeparate)(sys::BACK, 0xff);
+                        (gl.glClearBufferfi)(sys::DEPTH_STENCIL, 0, p.clear_depth, p.clear_stencil as i32);
+                    } else {
+                        if clear_d { (gl.glClearBufferfv)(sys::DEPTH, 0, &p.clear_depth); }
+                        if clear_s {
+                            (gl.glStencilMaskSeparate)(sys::FRONT, 0xff);
+                            (gl.glStencilMaskSeparate)(sys::BACK, 0xff);
+                            let sv = p.clear_stencil as i32;
+                            (gl.glClearBufferiv)(sys::STENCIL, 0, &sv);
+                        }
+                    }
                 }
             };
             match &p.damage {
@@ -776,6 +802,26 @@ impl Renderer {
                 (gl.glBindBufferRange)(sys::UNIFORM_BUFFER, binding, self.uniform_arena, at as isize, len as isize);
             }
         };
+        let gl_cmp = |c: u8| match c {
+            0 => sys::NEVER, 1 => sys::LESS, 2 => sys::EQUAL, 3 => sys::LEQUAL,
+            4 => sys::GREATER, 5 => sys::NOTEQUAL, 6 => sys::GEQUAL, _ => sys::ALWAYS,
+        };
+        let gl_sop = |o: u8| match o {
+            0 => sys::KEEP, 1 => sys::ZERO, 2 => sys::REPLACE, 3 => sys::INVERT,
+            4 => sys::INCR, 5 => sys::DECR, 6 => sys::INCR_WRAP, 7 => sys::DECR_WRAP, _ => sys::KEEP,
+        };
+        let gl_bf = |f: u8| match f {
+            0 => sys::ZERO, 1 => sys::ONE, 2 => sys::SRC_COLOR, 3 => sys::ONE_MINUS_SRC_COLOR,
+            4 => sys::SRC_ALPHA, 5 => sys::ONE_MINUS_SRC_ALPHA, 6 => sys::DST_COLOR, 7 => sys::ONE_MINUS_DST_COLOR,
+            8 => sys::DST_ALPHA, 9 => sys::ONE_MINUS_DST_ALPHA, 10 => sys::SRC_ALPHA_SATURATE,
+            11 => sys::CONSTANT_COLOR, 12 => sys::ONE_MINUS_CONSTANT_COLOR, _ => sys::ONE,
+        };
+        let gl_bop = |o: u8| match o {
+            1 => sys::FUNC_SUBTRACT, 2 => sys::FUNC_REVERSE_SUBTRACT, 3 => sys::MIN, 4 => sys::MAX, _ => sys::FUNC_ADD,
+        };
+        let topo = d.render_state.map_or(sys::TRIANGLES, |rs| match rs.topology {
+            0 => sys::POINTS, 1 => sys::LINES, 2 => sys::LINE_STRIP, 4 => sys::TRIANGLE_STRIP, _ => sys::TRIANGLES,
+        });
         unsafe {
             if bound.program != program.name {
                 (gl.glUseProgram)(program.name);
@@ -789,47 +835,101 @@ impl Renderer {
                 (gl.glDrawBuffers)(n, list.as_ptr());
                 bound.draw_buffers = Some(d.draw_buffers);
             }
-            if bound.blend != Some(d.blend) {
-                match d.blend {
-                    Some(bits) => {
-                        (gl.glEnable)(sys::BLEND);
-                        let op = if bits & pipeline_blend::MAX != 0 { sys::MAX } else { sys::FUNC_ADD };
-                        let dest = if bits & pipeline_blend::ADD != 0 { sys::ONE } else { sys::ONE_MINUS_SRC_ALPHA };
-                        (gl.glBlendFuncSeparate)(sys::ONE, dest, sys::ONE, dest);
-                        (gl.glBlendEquationSeparate)(op, op);
-                    }
-                    None => (gl.glDisable)(sys::BLEND),
+            if let Some(rs) = d.render_state {
+                let cm = rs.color_write_mask[0];
+                (gl.glColorMask)((cm & 1 != 0) as u8, (cm & 2 != 0) as u8, (cm & 4 != 0) as u8, (cm & 8 != 0) as u8);
+                if rs.blend_enable[0] != 0 {
+                    let [sc, dc, oc, sa, da, oa] = rs.blend_params[0];
+                    (gl.glEnable)(sys::BLEND);
+                    (gl.glBlendFuncSeparate)(gl_bf(sc), gl_bf(dc), gl_bf(sa), gl_bf(da));
+                    (gl.glBlendEquationSeparate)(gl_bop(oc), gl_bop(oa));
+                } else {
+                    (gl.glDisable)(sys::BLEND);
                 }
-                bound.blend = Some(d.blend);
-            }
-            if bound.depth_greater != Some(d.depth_greater) {
-                (gl.glDepthFunc)(if d.depth_greater { sys::GREATER } else { sys::LEQUAL });
-                bound.depth_greater = Some(d.depth_greater);
-            }
-            if bound.depth_write != Some(d.depth_write) {
-                (gl.glDepthMask)(d.depth_write as u8);
-                bound.depth_write = Some(d.depth_write);
-            }
-            if bound.cull != Some(d.cull) {
-                let was_enabled = matches!(bound.cull, Some(CullMode::Back | CullMode::Front));
-                match d.cull {
-                    CullMode::None => {
-                        if bound.cull.is_none() || was_enabled {
-                            (gl.glDisable)(sys::CULL_FACE);
-                        }
-                    }
-                    CullMode::Back | CullMode::Front => {
-                        if !was_enabled {
-                            (gl.glEnable)(sys::CULL_FACE);
-                        }
-                        let face = if d.cull == CullMode::Front { sys::FRONT } else { sys::BACK };
-                        if self.cull_face != face {
-                            (gl.glCullFace)(face);
-                            self.cull_face = face;
-                        }
-                    }
+                if let Some(e) = d.ext.filter(|e| e.flags & draw_ext_flags::HAS_BLEND_COLOR != 0) {
+                    (gl.glBlendColor)(e.blend_color[0], e.blend_color[1], e.blend_color[2], e.blend_color[3]);
                 }
-                bound.cull = Some(d.cull);
+                if rs.state_flags & render_state_flags::DEPTH_TEST != 0 { (gl.glEnable)(sys::DEPTH_TEST); } else { (gl.glDisable)(sys::DEPTH_TEST); }
+                (gl.glDepthFunc)(gl_cmp(rs.depth_compare));
+                (gl.glDepthMask)((rs.state_flags & render_state_flags::DEPTH_WRITE != 0) as u8);
+                if rs.state_flags & render_state_flags::STENCIL_TEST != 0 {
+                    let sref = d.ext.filter(|e| e.flags & draw_ext_flags::HAS_STENCIL_REF != 0).map_or(0, |e| e.stencil_ref as i32);
+                    (gl.glEnable)(sys::STENCIL_TEST);
+                    (gl.glStencilFuncSeparate)(sys::FRONT, gl_cmp(rs.stencil_front[0]), sref, rs.stencil_read_mask as u32);
+                    (gl.glStencilOpSeparate)(sys::FRONT, gl_sop(rs.stencil_front[1]), gl_sop(rs.stencil_front[2]), gl_sop(rs.stencil_front[3]));
+                    (gl.glStencilMaskSeparate)(sys::FRONT, rs.stencil_write_mask as u32);
+                    (gl.glStencilFuncSeparate)(sys::BACK, gl_cmp(rs.stencil_back[0]), sref, rs.stencil_read_mask as u32);
+                    (gl.glStencilOpSeparate)(sys::BACK, gl_sop(rs.stencil_back[1]), gl_sop(rs.stencil_back[2]), gl_sop(rs.stencil_back[3]));
+                    (gl.glStencilMaskSeparate)(sys::BACK, rs.stencil_write_mask as u32);
+                } else {
+                    (gl.glDisable)(sys::STENCIL_TEST);
+                }
+                // GLSL dialect flips clip-space Y, so CW/CCW is inverted relative to standard winding.
+                (gl.glFrontFace)(if rs.front_face == 1 { sys::CCW } else { sys::CW });
+                match rs.cull {
+                    0 => (gl.glDisable)(sys::CULL_FACE),
+                    1 => { (gl.glEnable)(sys::CULL_FACE); (gl.glCullFace)(sys::FRONT); self.cull_face = sys::FRONT; }
+                    _ => { (gl.glEnable)(sys::CULL_FACE); (gl.glCullFace)(sys::BACK); self.cull_face = sys::BACK; }
+                }
+                let slope = f32::from_bits(rs.depth_bias_slope_bits);
+                if rs.depth_bias != 0 || slope != 0.0 {
+                    (gl.glEnable)(sys::POLYGON_OFFSET_FILL);
+                    (gl.glPolygonOffset)(slope, rs.depth_bias as f32);
+                } else {
+                    (gl.glDisable)(sys::POLYGON_OFFSET_FILL);
+                }
+                if let Some(e) = d.ext.filter(|e| e.flags & draw_ext_flags::HAS_DEPTH_RANGE != 0) {
+                    (gl.glDepthRangef)(e.depth_range[0], e.depth_range[1]);
+                } else {
+                    (gl.glDepthRangef)(0.0, 1.0);
+                }
+                bound.blend = None;
+                bound.depth_greater = None;
+                bound.depth_write = None;
+                bound.cull = None;
+            } else {
+                if bound.blend != Some(d.blend) {
+                    match d.blend {
+                        Some(bits) => {
+                            (gl.glEnable)(sys::BLEND);
+                            let op = if bits & pipeline_blend::MAX != 0 { sys::MAX } else { sys::FUNC_ADD };
+                            let dest = if bits & pipeline_blend::ADD != 0 { sys::ONE } else { sys::ONE_MINUS_SRC_ALPHA };
+                            (gl.glBlendFuncSeparate)(sys::ONE, dest, sys::ONE, dest);
+                            (gl.glBlendEquationSeparate)(op, op);
+                        }
+                        None => (gl.glDisable)(sys::BLEND),
+                    }
+                    bound.blend = Some(d.blend);
+                }
+                if bound.depth_greater != Some(d.depth_greater) {
+                    (gl.glDepthFunc)(if d.depth_greater { sys::GREATER } else { sys::LEQUAL });
+                    bound.depth_greater = Some(d.depth_greater);
+                }
+                if bound.depth_write != Some(d.depth_write) {
+                    (gl.glDepthMask)(d.depth_write as u8);
+                    bound.depth_write = Some(d.depth_write);
+                }
+                if bound.cull != Some(d.cull) {
+                    let was_enabled = matches!(bound.cull, Some(CullMode::Back | CullMode::Front));
+                    match d.cull {
+                        CullMode::None => {
+                            if bound.cull.is_none() || was_enabled {
+                                (gl.glDisable)(sys::CULL_FACE);
+                            }
+                        }
+                        CullMode::Back | CullMode::Front => {
+                            if !was_enabled {
+                                (gl.glEnable)(sys::CULL_FACE);
+                            }
+                            let face = if d.cull == CullMode::Front { sys::FRONT } else { sys::BACK };
+                            if self.cull_face != face {
+                                (gl.glCullFace)(face);
+                                self.cull_face = face;
+                            }
+                        }
+                    }
+                    bound.cull = Some(d.cull);
+                }
             }
             for (binding, at, len) in &d.blocks {
                 bind_block(*binding, *at, *len);
@@ -888,16 +988,22 @@ impl Renderer {
                     program.geometry_on = false;
                 }
             }
-            let index_buffer = buffer(&d.ib);
-            (gl.glBindBuffer)(sys::ELEMENT_ARRAY_BUFFER, index_buffer);
-            self.binds += u64::from(index_buffer != 0);
+            if let Some(ib) = &d.ib {
+                let index_buffer = buffer(ib);
+                (gl.glBindBuffer)(sys::ELEMENT_ARRAY_BUFFER, index_buffer);
+                self.binds += u64::from(index_buffer != 0);
+            }
             let (inst_buffer, first) = d.instances.as_ref().map_or((0, 0), |(b, first)| (buffer(b), *first));
             (gl.glBindBuffer)(sys::ARRAY_BUFFER, inst_buffer);
             self.binds += u64::from(inst_buffer != 0);
             let (index_type, width) = if d.index_u32 { (sys::UNSIGNED_INT, 4) } else { (sys::UNSIGNED_SHORT, 2) };
             let mut block_view = None;
             for (vi, [x, y, w, h]) in &d.scissors {
-                if let Some([vx, vy, vw, vh]) = views.get(*vi).filter(|_| bound.view != Some(*vi)) {
+                if let Some(e) = d.ext.filter(|e| e.flags & draw_ext_flags::HAS_VIEWPORT != 0) {
+                    let vp = e.viewport_override;
+                    (gl.glViewport)(vp[0] as i32, vp[1] as i32, vp[2].round() as i32, vp[3].round() as i32);
+                    bound.view = None;
+                } else if let Some([vx, vy, vw, vh]) = views.get(*vi).filter(|_| bound.view != Some(*vi)) {
                     (gl.glViewport)(*vx, *vy, *vw, *vh);
                     bound.view = Some(*vi);
                 }
@@ -919,7 +1025,11 @@ impl Renderer {
                         (gl.glUniform1i)(program.inst_base, base as i32);
                         self.binds += 1;
                     }
-                    (gl.glDrawElementsInstanced)(sys::TRIANGLES, d.index[1] as i32, index_type, (d.index[0] as usize * width) as *const _, *count as i32);
+                    if d.non_indexed {
+                        (gl.glDrawArraysInstanced)(topo, d.index[0] as i32, d.index[1] as i32, *count as i32);
+                    } else {
+                        (gl.glDrawElementsInstanced)(topo, d.index[1] as i32, index_type, (d.index[0] as usize * width) as *const _, *count as i32);
+                    }
                 }
             }
             (gl.glBindBuffer)(sys::ARRAY_BUFFER, 0);

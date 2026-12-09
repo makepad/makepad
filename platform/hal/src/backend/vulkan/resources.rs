@@ -28,8 +28,26 @@ pub fn vk_format(f: u32) -> Option<vk::Format> {
         format::BC7 => vk::Format::BC7_UNORM_BLOCK,
         format::BC5 => vk::Format::BC5_UNORM_BLOCK,
         format::ASTC4X4 => vk::Format::ASTC_4X4_UNORM_BLOCK,
+        format::RG32F => vk::Format::R32G32_SFLOAT,
+        format::RGBA8_SNORM => vk::Format::R8G8B8A8_SNORM,
+        format::RGB10A2UNORM => vk::Format::A2B10G10R10_UNORM_PACK32,
+        format::RG11B10F => vk::Format::B10G11R11_UFLOAT_PACK32,
+        format::R32SINT => vk::Format::R32_SINT,
+        format::RGBA32UINT => vk::Format::R32G32B32A32_UINT,
+        format::RGBA32SINT => vk::Format::R32G32B32A32_SINT,
+        format::DEPTH16 => vk::Format::D16_UNORM,
         _ => return None,
     })
+}
+
+pub(super) fn format_features(dev: &Device, hal_fmt: u32) -> vk::FormatFeatureFlags {
+    if let Some(p) = dev.formats.get(hal_fmt as usize) {
+        p.optimal_tiling_features
+    } else if let Some(vk_fmt) = vk_format(hal_fmt) {
+        unsafe { dev.instance.get_physical_device_format_properties(dev.physical, vk_fmt) }.optimal_tiling_features
+    } else {
+        vk::FormatFeatureFlags::empty()
+    }
 }
 
 /// The fragment density maps of render targets another owner made (an XR runtime's foveated
@@ -145,7 +163,7 @@ impl Image {
             || desc.depth > dev.properties.limits.max_image_array_layers {
             return Err("invalid texture dimensions or mip count".into());
         }
-        let features = dev.formats[desc.format as usize].optimal_tiling_features;
+        let features = format_features(&dev, desc.format);
         let mut needed = if samples == vk::SampleCountFlags::TYPE_1 { vk::FormatFeatureFlags::SAMPLED_IMAGE } else { vk::FormatFeatureFlags::empty() };
         if desc.usage & usage::STORAGE != 0 { needed |= vk::FormatFeatureFlags::STORAGE_IMAGE; }
         if format::is_depth(desc.format) { needed |= vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT; }

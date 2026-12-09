@@ -12,7 +12,7 @@ impl Protocol {
         // Flow control counts the padding and pad-length octet, including
         // DATA already in flight when we reset a stream.
         self.received_credit += payload.len() as u32;
-        if self.received_credit > RECEIVE_CONNECTION_WINDOW {
+        if self.received_credit > self.profile.receive_connection_window() {
             return Err(Fault::Wire(
                 FLOW_CONTROL_ERROR,
                 "connection receive window exceeded",
@@ -34,7 +34,7 @@ impl Protocol {
             );
         };
         stream.received_credit += payload.len() as u32;
-        if stream.received_credit > RECEIVE_STREAM_WINDOW {
+        if stream.received_credit > self.profile.receive_stream_window() {
             return self.reset(
                 w,
                 id,
@@ -109,9 +109,13 @@ impl Protocol {
                 fragment = &fragment[4..];
             } else {
                 if flags & PRIORITY_FLAG != 0 {
-                    fragment = fragment
-                        .get(5..)
-                        .ok_or(Fault::Wire(FRAME_SIZE_ERROR, "missing HEADERS priority"))?;
+                    if fragment.len() < 5 {
+                        return Err(Fault::Wire(FRAME_SIZE_ERROR, "missing HEADERS priority"));
+                    }
+                    if (uint(fragment) & MAX_ID) == id {
+                        return Err(Fault::Wire(PROTOCOL_ERROR, "stream depends on itself"));
+                    }
+                    fragment = &fragment[5..];
                 }
                 if let Some(stream) = self.streams.get_mut(&id) {
                     stream.saw_response_frame = true;
@@ -169,10 +173,15 @@ impl Protocol {
         let trailers = stream.response.is_some();
         let size = fields
             .iter()
-            .map(|(k, v)| k.len() + v.len() + 32)
-            .sum::<usize>();
-        stream.limits.max_head_bytes -= size;
-        stream.limits.max_headers -= fields.len();
+            .fold(0usize, |acc, (k, v)| acc.saturating_add(k.len()).saturating_add(v.len()).saturating_add(32));
+        let (Some(rem_bytes), Some(rem_headers)) = (
+            stream.limits.max_head_bytes.checked_sub(size),
+            stream.limits.max_headers.checked_sub(fields.len()),
+        ) else {
+            return self.reset(w, id, CANCEL, NetError::HeadersTooLarge);
+        };
+        stream.limits.max_head_bytes = rem_bytes;
+        stream.limits.max_headers = rem_headers;
         let section = match headers::response(fields, trailers) {
             Ok(section) => section,
             Err(error) => return self.reset(w, id, PROTOCOL_ERROR, error),
@@ -199,14 +208,6 @@ impl Protocol {
                 );
             }
             return Ok(());
-        }
-        if status == 205 && section.length.is_some_and(|length| length != 0) {
-            return self.reset(
-                w,
-                id,
-                PROTOCOL_ERROR,
-                NetError::InvalidHttp("205 with nonempty content"),
-            );
         }
         stream.content_length = if stream.head_request || matches!(status, 204 | 205 | 304) {
             Some(0)

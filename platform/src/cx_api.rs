@@ -1060,6 +1060,11 @@ impl Cx {
             return Ok(Rc::new(data));
         }
 
+        #[cfg(makepad_os)]
+        if let Ok(data) = std::fs::read(format!("/resources/{path}")) {
+            return Ok(Rc::new(data));
+        }
+
         Err(format!("Dependency not loaded {}", path))
     }
 
@@ -1075,6 +1080,11 @@ impl Cx {
 
         #[cfg(target_os = "android")]
         if let Some(data) = crate::os::hal::read_asset(path) {
+            return Ok(Rc::new(data));
+        }
+
+        #[cfg(makepad_os)]
+        if let Ok(data) = std::fs::read(format!("/resources/{path}")) {
             return Ok(Rc::new(data));
         }
 

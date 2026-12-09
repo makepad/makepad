@@ -1,31 +1,26 @@
 //! The kernel console: every line `kprintln!` formats goes to the serial line, to a RAM ring
 //! and, until the image takes the screen, to the boot framebuffer as 8x16 text.
 //!
-//! No sink can hold the kernel up. The serial line bounds its own waits (`serial`), the ring
-//! is memory, and the screen is only ever written: text never scrolls (a scroll would read the
-//! write-combining framebuffer back, or copy megabytes per line). At the last row the cursor
-//! wraps to row 0; the row it enters is cleared, and the row after it carries a marker bar, so
-//! the newest line is always the one just above the bar.
-//!
-//! The screen belongs to the console from boot until the image is handed the framebuffer
-//! through PAL; from then on the console is quiet there. The fatal path takes the screen back
-//! without asking anyone, shows the panic and, on real hardware, holds it for a while before
-//! the reset.
-//!
-//! Cost per line: its bytes to each sink, one text row of pixel writes for the row it opens
-//! and 128 pixel writes per character, on the core that prints. The Hard-RT core prints
-//! nothing while it is in RT mode.
+//! Writers publish fixed-sized chunks. A sleeping mutex serialises the RAM ring and
+//! GOP drawing, and a separate queue feeds the serial FIFO. The terminal owner
+//! can draw through its own framebuffer view even if a normal sink holder stopped.
 
 use super::font8x16::{GLYPH_HEIGHT, GLYPH_WIDTH};
 use super::gop::{self, Framebuffer};
 use super::serial;
-use crate::arch::x86_64::{KLock, RacyCell};
+use crate::arch::x86_64::{percpu, time, RacyCell};
+use crate::arch::CurrentArch;
+use crate::sched::mutex::{KMutex, KMutexGuard};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use makepad_os_core::console_ring::{acquire_fatal_sink, FatalConsoleState, LockFreeConsoleRing, CHUNK_RING_ONLY, CONSOLE_SLOT_BYTES};
+use makepad_os_core::hal::Arch;
+use makepad_os_core::lockdep::{self, rank};
 use core::fmt;
 
 /// The RAM ring keeps this much of the newest console text.
 pub const RING_LEN: usize = 64 << 10;
 /// One formatted line reaches the sinks in pieces of at most this many bytes.
-pub const LINE_MAX: usize = 256;
+pub const LINE_MAX: usize = CONSOLE_SLOT_BYTES;
 /// How long a panic stays on a real machine's screen before the reset.
 #[cfg(not(feature = "selftest"))]
 const FATAL_HOLD_US: u64 = 10_000_000;
@@ -113,12 +108,21 @@ pub struct Screen {
 impl Screen {
     /// Takes the whole surface: cleared, cursor on row 0, the marker on row 1.
     pub fn new(fb: Framebuffer) -> Option<Self> {
+        Self::with_colors(fb, fb.pack(208, 208, 208), fb.pack(0, 0, 0), fb.pack(64, 160, 255))
+    }
+
+    fn new_for_fatal(fb: Framebuffer) -> Option<Self> {
+        Self::with_colors(fb, fb.pack(255, 255, 255), fb.pack(96, 0, 0), fb.pack(255, 208, 0))
+    }
+
+    fn with_colors(fb: Framebuffer, fg: u32, bg: u32, marker: u32) -> Option<Self> {
         let grid = ConsoleGrid::new(fb.width, fb.height)?;
-        let mut screen = Self { fb, grid, owned: true, fg: fb.pack(208, 208, 208), bg: fb.pack(0, 0, 0), marker: fb.pack(64, 160, 255) };
+        let mut screen = Self { fb, grid, owned: true, fg, bg, marker };
         screen.clear();
         Some(screen)
     }
 
+    #[cfg(feature = "selftest")]
     pub fn owned(&self) -> bool {
         self.owned
     }
@@ -187,6 +191,7 @@ impl Screen {
 
     /// Takes the surface back for a panic, whoever draws on it: cleared to a colour of its
     /// own, cursor on row 0.
+    #[cfg(feature = "selftest")]
     pub fn reclaim(&mut self) {
         self.owned = true;
         self.fg = self.fb.pack(255, 255, 255);
@@ -201,65 +206,115 @@ struct Console {
     screen: Option<Screen>,
 }
 
-/// Serialises whole lines between cores. The state sits beside the lock, not inside it: the
-/// fatal path writes without the lock when it cannot have it.
-static LOCK: KLock<()> = KLock::new(());
+static CONSOLE_RING: LockFreeConsoleRing = LockFreeConsoleRing::new();
+static SERIAL_RING: LockFreeConsoleRing = LockFreeConsoleRing::new();
+static SINKS: KMutex<(), { rank::KMUTEX_CONSOLE }> = KMutex::new(());
 static CONSOLE: RacyCell<Console> = RacyCell::new(Console { ring: TextRing::new(), screen: None });
 
-impl Console {
-    fn emit(&mut self, bytes: &[u8]) {
-        serial::write_text(bytes);
-        self.ring.push(bytes);
-        if let Some(screen) = &mut self.screen {
-            screen.write(bytes);
+const FATAL_OWNER_NONE: u32 = u32::MAX;
+const FATAL_OWNER_EARLY: u32 = u32::MAX - 1;
+const FATAL_LOCK_TIMEOUT_NS: u64 = 100_000_000;
+const FATAL_LOCK_MAX_SPINS: usize = 10_000_000;
+static FATAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static FATAL_OWNER: AtomicU32 = AtomicU32::new(FATAL_OWNER_NONE);
+static FATAL_HAS_CONSOLE: AtomicBool = AtomicBool::new(false);
+static FATAL_SCREEN: RacyCell<Option<Screen>> = RacyCell::new(None);
+static FATAL_SCREEN_READY: AtomicBool = AtomicBool::new(false);
+static FATAL_WRITE_ACTIVE: AtomicBool = AtomicBool::new(false);
+const FATAL: FatalConsoleState<'static> = FatalConsoleState {
+    active: &FATAL_ACTIVE, owner: &FATAL_OWNER, has_console: &FATAL_HAS_CONSOLE,
+    screen_ready: &FATAL_SCREEN_READY, writing: &FATAL_WRITE_ACTIVE,
+};
+
+fn drain_pending_under_sinks(_guard: &KMutexGuard<'_, (), { rank::KMUTEX_CONSOLE }>) {
+    let console = unsafe { &mut *CONSOLE.get() };
+    let mut scratch = [0; LINE_MAX];
+    while !FATAL_ACTIVE.load(Ordering::Acquire) {
+        let Some((len, flags)) = CONSOLE_RING.try_pop_chunk(&mut scratch) else { break };
+        let bytes = &scratch[..len];
+        let ring_only = flags & CHUNK_RING_ONLY != 0;
+        if !ring_only { SERIAL_RING.push_chunk(bytes); }
+        console.ring.push(bytes);
+        if !ring_only && !FATAL_ACTIVE.load(Ordering::Acquire) {
+            if let Some(screen) = &mut console.screen { screen.write(bytes); }
         }
     }
 }
 
-/// Collects formatted text into pieces of at most `LINE_MAX` bytes, so a line reaches the
-/// serial line under one lock hold and text of any length loses nothing.
-struct LineWriter<'a> {
-    console: &'a mut Console,
-    buf: [u8; LINE_MAX],
-    len: usize,
-}
+// The selftest times the short operations which mask IRQs. Sampling them under
+// one outer IRQ token keeps preemption out of the elapsed TSC interval.
+#[cfg(feature = "selftest")]
+static IRQ_PROBE_CORE: AtomicU32 = AtomicU32::new(u32::MAX);
+#[cfg(feature = "selftest")]
+static MAX_IRQ_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-impl LineWriter<'_> {
-    fn flush(&mut self) {
-        self.console.emit(&self.buf[..self.len]);
-        self.len = 0;
-    }
-}
-
-impl fmt::Write for LineWriter<'_> {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        let mut rest = s.as_bytes();
-        while !rest.is_empty() {
-            if self.len == LINE_MAX {
-                self.flush();
-            }
-            let n = rest.len().min(LINE_MAX - self.len);
-            self.buf[self.len..self.len + n].copy_from_slice(&rest[..n]);
-            self.len += n;
-            rest = &rest[n..];
+#[inline(always)]
+fn irq_section<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(feature = "selftest")]
+    {
+        let target = IRQ_PROBE_CORE.load(Ordering::Relaxed);
+        if target != u32::MAX && percpu::core_id_checked() == Some(target) {
+            let saved = CurrentArch::disable_irqs();
+            let start = CurrentArch::read_timestamp_ticks();
+            let result = f();
+            let elapsed = CurrentArch::read_timestamp_ticks().wrapping_sub(start);
+            MAX_IRQ_TICKS.fetch_max(elapsed, Ordering::Relaxed);
+            CurrentArch::restore_irqs(saved);
+            return result;
         }
-        Ok(())
+    }
+    f()
+}
+
+#[cfg(feature = "selftest")]
+pub fn measure_print_irq_off_ns(f: impl FnOnce()) -> u64 {
+    MAX_IRQ_TICKS.store(0, Ordering::Relaxed);
+    IRQ_PROBE_CORE.store(percpu::core_id(), Ordering::Release);
+    f();
+    IRQ_PROBE_CORE.store(u32::MAX, Ordering::Release);
+    time::ticks_to_ns(MAX_IRQ_TICKS.load(Ordering::Relaxed))
+}
+
+pub fn print(args: fmt::Arguments<'_>) {
+    if FATAL_ACTIVE.load(Ordering::Acquire) { return; }
+    CONSOLE_RING.print(args);
+    if irq_section(lockdep::can_drain_console_now::<CurrentArch>) {
+        try_drain_serial(64);
     }
 }
 
-/// Formats to every sink, whole and never interleaved with another core's text.
-pub fn print(args: fmt::Arguments) {
-    let _lock = LOCK.lock();
-    let mut line = LineWriter { console: unsafe { &mut *CONSOLE.get() }, buf: [0; LINE_MAX], len: 0 };
-    let _ = fmt::Write::write_fmt(&mut line, args);
-    line.flush();
+pub fn try_drain_serial(max_bytes: usize) {
+    if FATAL_ACTIVE.load(Ordering::Acquire) { return; }
+    // Legacy callers may mask IRQs directly without a lockdep entry. Once GOP is
+    // available, leave their chunks queued until a caller with IRQs enabled drains.
+    let can_paint = crate::arch::x86_64::rflags() & crate::arch::x86_64::RFLAGS_IF != 0 || gop::framebuffer().is_none();
+    if can_paint && irq_section(|| lockdep::can_acquire_mutex_now::<CurrentArch>(rank::KMUTEX_CONSOLE)) {
+        if let Some(guard) = irq_section(|| SINKS.try_lock()) {
+            drain_pending_under_sinks(&guard);
+        }
+    }
+    if irq_section(lockdep::can_drain_console_now::<CurrentArch>) {
+        SERIAL_RING.try_drain(max_bytes, |b| irq_section(|| serial::try_write_text_nonblocking(b)));
+    }
 }
 
-/// Starts drawing on the boot framebuffer, beginning with what was printed before it was
-/// known. Called once, on the boot core.
+pub fn flush_serial_bounded(max_ns: u64) {
+    let start = time::monotonic_ns();
+    loop {
+        try_drain_serial(256);
+        if (CONSOLE_RING.is_empty() && SERIAL_RING.is_empty()) || FATAL_ACTIVE.load(Ordering::Acquire)
+            || time::tsc_khz() == 0 || time::monotonic_ns().saturating_sub(start) >= max_ns {
+            return;
+        }
+        CurrentArch::pause();
+    }
+}
+
 pub fn attach_framebuffer() {
+    let guard = SINKS.lock();
+    drain_pending_under_sinks(&guard);
+    if FATAL_ACTIVE.load(Ordering::Acquire) { return; }
     let Some(mut screen) = gop::framebuffer().and_then(Screen::new) else { return };
-    let _lock = LOCK.lock();
     let console = unsafe { &mut *CONSOLE.get() };
     let (older, newer) = console.ring.text();
     screen.write(older);
@@ -267,57 +322,76 @@ pub fn attach_framebuffer() {
     console.screen = Some(screen);
 }
 
-/// The screen goes to someone else (the image, through PAL): the console clears it and stays
-/// off it from here on.
 pub fn release_framebuffer() {
-    let _lock = LOCK.lock();
+    let guard = SINKS.lock();
+    drain_pending_under_sinks(&guard);
+    if FATAL_ACTIVE.load(Ordering::Acquire) { return; }
     if let Some(screen) = unsafe { &mut (*CONSOLE.get()).screen } {
         screen.release();
     }
 }
 
-/// Runs `f` on the ring's text, oldest part first.
 pub fn with_ring<R>(f: impl FnOnce(&[u8], &[u8]) -> R) -> R {
-    let _lock = LOCK.lock();
+    let guard = SINKS.lock();
+    drain_pending_under_sinks(&guard);
     let (older, newer) = unsafe { &*CONSOLE.get() }.ring.text();
     f(older, newer)
 }
 
-/// Bytes the console was ever given.
 #[cfg(feature = "selftest")]
 pub fn ring_written() -> u64 {
-    let _lock = LOCK.lock();
+    let guard = SINKS.lock();
+    drain_pending_under_sinks(&guard);
     unsafe { &*CONSOLE.get() }.ring.written()
 }
 
-/// The kernel is ending: takes the screen back, whoever holds it and whatever the lock's
-/// state (the core that panicked may hold it itself).
+#[cfg(feature = "selftest")]
+pub fn fatal_active() -> bool { FATAL_ACTIVE.load(Ordering::Acquire) }
+
+fn fatal_caller_id() -> u32 {
+    percpu::core_id_checked().unwrap_or(FATAL_OWNER_EARLY)
+}
+
+fn acquire_sinks_for_fatal() -> bool {
+    let timed = time::tsc_khz() != 0;
+    let start = time::monotonic_ns();
+    let mut spins = 0;
+    acquire_fatal_sink(|| SINKS.try_acquire_fatal(), || SINKS.rank_held_on_current_cpu(), || {
+        if timed {
+            if time::monotonic_ns().saturating_sub(start) >= FATAL_LOCK_TIMEOUT_NS { return false; }
+        } else if spins == FATAL_LOCK_MAX_SPINS {
+            return false;
+        }
+        spins += 1;
+        crate::mm::vmm::service_shootdown_if_pending();
+        CurrentArch::pause();
+        true
+    })
+}
+
 pub fn fatal_begin() {
-    let _lock = LOCK.try_lock();
-    if let Some(screen) = unsafe { &mut (*CONSOLE.get()).screen } {
-        screen.reclaim();
-    }
+    FATAL.begin(fatal_caller_id, acquire_sinks_for_fatal, || {
+        let Some(screen) = gop::framebuffer().and_then(Screen::new_for_fatal) else { return false };
+        // Only the terminal owner initialises this cell, before publishing ready.
+        unsafe { *FATAL_SCREEN.get() = Some(screen) };
+        true
+    });
 }
 
-/// Fatal text for the ring and, when `on_screen`, the screen. The serial line is the
-/// caller's (`serial::RawWriter`).
 pub fn fatal_write(text: &str, on_screen: bool) {
-    let _lock = LOCK.try_lock();
-    let console = unsafe { &mut *CONSOLE.get() };
-    console.ring.push(text.as_bytes());
-    if let Some(screen) = console.screen.as_mut().filter(|_| on_screen) {
-        screen.write(text.as_bytes());
-    }
+    if text.is_empty() { return; }
+    let bytes = text.as_bytes();
+    FATAL.write(fatal_caller_id, on_screen,
+        || { CONSOLE_RING.push_chunk_with_flags(bytes, CHUNK_RING_ONLY); },
+        // The terminal owner holds a permanent SINKS lease and excludes re-entry.
+        || unsafe { (*CONSOLE.get()).ring.push(bytes) },
+        || { if let Some(screen) = unsafe { &mut *FATAL_SCREEN.get() } { screen.write(bytes); } },
+    );
 }
 
-/// Keeps a panic readable on a real machine's screen before the reset. Returns at once under
-/// a hypervisor (nobody watches that screen, and the run should end) and without a screen.
 #[cfg(not(feature = "selftest"))]
 pub fn fatal_hold() {
-    use crate::arch::x86_64::{cpuid, time};
-    let on_screen = unsafe { &*CONSOLE.get() }.screen.as_ref().is_some_and(Screen::owned);
-    // CPUID.1:ECX[31] is set by every hypervisor and clear on real hardware.
-    if on_screen && cpuid(1, 0).2 & (1 << 31) == 0 {
+    if FATAL_SCREEN_READY.load(Ordering::Acquire) && crate::arch::x86_64::cpuid(1, 0).2 & (1 << 31) == 0 {
         time::delay_us(FATAL_HOLD_US);
     }
 }

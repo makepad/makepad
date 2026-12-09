@@ -478,10 +478,17 @@ impl<'a> FastGen<'a> {
 
     fn tls_block_ip0(&mut self) {
         self.a.e(MRS_SLOT_BASE | IP0 as u32);
-        self.a.e(AND_SLOT_BASE);
+        if MASK_SLOT_BASE {
+            self.a.e(AND_SLOT_BASE);
+        }
         let none = if TLS_TWO_LOAD {
             self.ldr_reloc(IP1, Reloc::TlsKey);
             Some(tls_two_loads(&mut self.a))
+        } else if TLS_BYTE_OFFSET {
+            self.ldr_reloc(IP1, Reloc::TlsKey);
+            // ldr x16, [x16, w17, sxtw]
+            self.a.e(0xF860_C800 | (IP1 as u32) << 16 | (IP0 as u32) << 5 | IP0 as u32);
+            None
         } else {
             let at = (self.a.pos() * 4) as u32;
             self.a.e(LDRX | (IP0 as u32) << 5 | IP0 as u32);
@@ -2008,7 +2015,9 @@ mod tests {
             let imm = of(RelocKind::A64MovzMovk);
             assert!(imm.contains(&Reloc::Sym(Sym::new(0))) && imm.contains(&Reloc::Sym(Sym::new(1))), "domain offsets in movz / movk: {imm:?}");
             assert!(of(RelocKind::Pool64).contains(&Reloc::Sym(Sym::new(1).plus(-8))), "an address before its symbol keeps the pool word");
-            assert_eq!(of(RelocKind::A64LdrUImm12X).contains(&Reloc::TlsKey), !TLS_TWO_LOAD);
+            let uses_uimm12x = !TLS_TWO_LOAD && !TLS_BYTE_OFFSET;
+            assert_eq!(of(RelocKind::A64LdrUImm12X).contains(&Reloc::TlsKey), uses_uimm12x);
+            assert_eq!(of(RelocKind::Pool64).contains(&Reloc::TlsKey), !uses_uimm12x);
             assert!(body.frame_size > 0, "the domain base has its frame word");
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             super::super::tests::run_domain_leaf(args, body, Env { syms: values.as_ptr() as u64, sym_class: classes.as_ptr() as u64, ..Env::standalone(true) });

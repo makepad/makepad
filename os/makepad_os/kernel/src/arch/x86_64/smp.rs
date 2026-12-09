@@ -12,7 +12,7 @@ use super::{apic, cpuid, gdt, idt, init_cpu_state, reload_cr3, time};
 use crate::mm::{self, vmm};
 use crate::sched;
 use core::arch::global_asm;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use makepad_os_core::abi::{BootInfo, BOOT_FLAG_DISABLE_SMT, BOOT_FLAG_KVM, BOOT_FLAG_NO_LOW_PAGES, PHYS_AP_MAILBOX, PHYS_AP_TRAMPOLINE, PHYS_LOW_RESERVED_END};
 use makepad_os_core::acpi::{self, MadtInfo};
 use makepad_os_core::hal::CoreRole;
@@ -27,45 +27,56 @@ const AP_STACK_SIZE: usize = 64 << 10;
 // and never writes memory once paging is on: the identity map it runs from is read+execute.
 // The GDT descriptors already carry the Accessed bit for the same reason (loading a segment
 // would otherwise write it).
+//
+// The 16-bit real-mode (0x8000..0x8026) and 32-bit protected-mode (0x8026..0x8060) preamble is
+// stored as a documented, self-tested machine-code constant (matching `kexec.rs`'s trampoline
+// pattern) so Relax's 64-bit assembler stays strictly 64-bit while assembling the `.code64`
+// tail (`ap_tramp_lm64` + GDT + GDTR) natively.
+#[allow(dead_code)]
+pub(crate) const AP_TRAMPOLINE_16_32: [u8; 96] = [
+    // .code16 @ 0x8000..0x8026 (38 bytes)
+    0xFA,                                           // cli
+    0xFC,                                           // cld
+    0x31, 0xC0,                                     // xorw %ax, %ax
+    0x8E, 0xD8,                                     // movw %ax, %ds
+    0xE4, 0x92,                                     // inb $0x92, %al
+    0x0C, 0x02,                                     // orb $0x02, %al
+    0x24, 0xFE,                                     // andb $0xFE, %al
+    0xE6, 0x92,                                     // outb %al, $0x92
+    0x66, 0x0F, 0x01, 0x16, 0xA0, 0x80,             // lgdtl ap_tramp_gdt_ptr (0x80A0)
+    0x0F, 0x20, 0xC0,                               // movl %cr0, %eax
+    0x66, 0x83, 0xC8, 0x01,                         // orl $1, %eax
+    0x0F, 0x22, 0xC0,                               // movl %eax, %cr0
+    0x66, 0xEA, 0x26, 0x80, 0x00, 0x00, 0x08, 0x00, // ljmpl $0x08, $0x8026 (ap_tramp_pm32)
+    // .code32 @ 0x8026..0x8060 (58 bytes)
+    0x66, 0xB8, 0x10, 0x00,                         // movw $0x10, %ax
+    0x8E, 0xD8,                                     // movw %ax, %ds
+    0x8E, 0xC0,                                     // movw %ax, %es
+    0x8E, 0xD0,                                     // movw %ax, %ss
+    0x0F, 0x20, 0xE0,                               // movl %cr4, %eax
+    0x0D, 0xA0, 0x00, 0x00, 0x00,                   // orl $0xA0, %eax
+    0x0F, 0x22, 0xE0,                               // movl %eax, %cr4
+    0xA1, 0x00, 0x8F, 0x00, 0x00,                   // movl 0x8F00, %eax (ApBootMailbox::pml4_phys)
+    0x0F, 0x22, 0xD8,                               // movl %eax, %cr3
+    0xB9, 0x80, 0x00, 0x00, 0xC0,                   // movl $0xC0000080, %ecx
+    0x0F, 0x32,                                     // rdmsr
+    0x0D, 0x00, 0x09, 0x00, 0x00,                   // orl $0x900, %eax
+    0x0F, 0x30,                                     // wrmsr
+    0xB8, 0x33, 0x00, 0x01, 0x80,                   // movl $0x80010033, %eax
+    0x0F, 0x22, 0xC0,                               // movl %eax, %cr0
+    0xEA, 0x60, 0x80, 0x00, 0x00, 0x18, 0x00,       // ljmpl $0x18, $0x8060 (ap_tramp_lm64)
+];
+
+/// Expected byte length of the `.code64` tail (`ap_tramp_lm64..ap_trampoline_end`), placing
+/// `ap_tramp_gdt` at `0x8080` and `ap_tramp_gdt_ptr` at `0x80A0`.
+const AP_TRAMPOLINE_64_TAIL_LEN: usize = 70;
+
 global_asm!(
     r#"
     .pushsection .rodata.ap_trampoline, "a"
     .balign 16
-    .global ap_trampoline_start
+    .global ap_tramp_lm64
     .global ap_trampoline_end
-    .code16
-ap_trampoline_start:
-    cli
-    cld
-    xorw %ax, %ax
-    movw %ax, %ds
-    inb $0x92, %al
-    orb $0x02, %al
-    andb $0xFE, %al
-    outb %al, $0x92
-    lgdtl ap_tramp_gdt_ptr - ap_trampoline_start + 0x8000
-    movl %cr0, %eax
-    orl $1, %eax
-    movl %eax, %cr0
-    ljmpl $0x08, $(ap_tramp_pm32 - ap_trampoline_start + 0x8000)
-    .code32
-ap_tramp_pm32:
-    movw $0x10, %ax
-    movw %ax, %ds
-    movw %ax, %es
-    movw %ax, %ss
-    movl %cr4, %eax
-    orl $0xA0, %eax
-    movl %eax, %cr4
-    movl 0x8F00, %eax
-    movl %eax, %cr3
-    movl $0xC0000080, %ecx
-    rdmsr
-    orl $0x900, %eax
-    wrmsr
-    movl $0x80010033, %eax
-    movl %eax, %cr0
-    ljmpl $0x18, $(ap_tramp_lm64 - ap_trampoline_start + 0x8000)
     .code64
 ap_tramp_lm64:
     movq 0x8F08, %rsp
@@ -82,16 +93,15 @@ ap_tramp_gdt:
     .quad 0x00AF9B000000FFFF
 ap_tramp_gdt_ptr:
     .word 31
-    .long ap_tramp_gdt - ap_trampoline_start + 0x8000
+    .long ap_tramp_gdt - ap_tramp_lm64 + 0x8060
 ap_trampoline_end:
-    .code64
     .popsection
 "#,
     options(att_syntax)
 );
 
 extern "C" {
-    static ap_trampoline_start: u8;
+    static ap_tramp_lm64: u8;
     static ap_trampoline_end: u8;
 }
 
@@ -105,6 +115,16 @@ struct ApBootMailbox {
     ap_ready: u32,     // +0x20
 }
 
+const _: () = {
+    assert!(PHYS_AP_TRAMPOLINE == 0x8000);
+    assert!(PHYS_AP_MAILBOX == 0x8F00);
+    assert!(core::mem::offset_of!(ApBootMailbox, pml4_phys) == 0x00);
+    assert!(core::mem::offset_of!(ApBootMailbox, ap_stack_top) == 0x08);
+    assert!(core::mem::offset_of!(ApBootMailbox, ap_entry_va) == 0x10);
+    assert!(core::mem::offset_of!(ApBootMailbox, ap_core_id) == 0x18);
+    assert!(core::mem::offset_of!(ApBootMailbox, ap_ready) == 0x20);
+};
+
 static BARRIER_RELEASED: AtomicBool = AtomicBool::new(false);
 static SMP_READY_COUNT: AtomicU32 = AtomicU32::new(0);
 static SMP_DONE: AtomicBool = AtomicBool::new(false);
@@ -112,6 +132,69 @@ static SMP_DONE: AtomicBool = AtomicBool::new(false);
 /// True once every core runs on the final page tables: from here on TLB shootdowns are sent.
 pub fn smp_done() -> bool {
     SMP_DONE.load(Ordering::Acquire)
+}
+
+static SHUTDOWN_HALT: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN_PARKED_MASK: AtomicU64 = AtomicU64::new(0);
+
+pub fn shutdown_halt_requested() -> bool {
+    SHUTDOWN_HALT.load(Ordering::Acquire)
+}
+
+/// Halts the calling core permanently in kernel text (no CR3 switch or low-memory stub).
+pub fn park_this_core_forever() -> ! {
+    super::cli();
+    apic::timer_mask();
+    if let Some(id) = percpu::core_id_checked() {
+        if id < 64 {
+            SHUTDOWN_PARKED_MASK.fetch_or(1u64 << id, Ordering::AcqRel);
+        }
+    }
+    super::halt_forever()
+}
+
+/// Parks every other online core (OsJit, ParkedSibling, and HardRt) before `dev::quiesce()`.
+/// Works from any calling core (not only core 0). Returns `(parked, expected)`.
+pub fn park_other_cores_for_halt(timeout_ns: u64) -> (u32, u32) {
+    if !smp_done() {
+        return (0, 0);
+    }
+    let me = percpu::core_id();
+    SHUTDOWN_HALT.store(true, Ordering::Release);
+    let mut expected_mask = 0u64;
+    for core in 0..percpu::cpu_count() {
+        if core == me {
+            continue;
+        }
+        let c = cpu(core);
+        if !c.online.load(Ordering::Acquire) {
+            continue;
+        }
+        if core < 64 {
+            expected_mask |= 1u64 << core;
+        }
+        // Ask Hard-RT loops to stop cooperatively AND send VEC_HALT to every other online core
+        // (Hard-RT cores run with IF=1; already-halted/faulted cores bound out cleanly).
+        c.rt_stop_requested.store(true, Ordering::Release);
+        apic::send_ipi(core, idt::VEC_HALT);
+    }
+    let expected = expected_mask.count_ones();
+    if expected == 0 {
+        return (0, 0);
+    }
+    let deadline = time::monotonic_ns().saturating_add(timeout_ns);
+    loop {
+        // Unblock any AP spinning in `vmm::flush_tlb_range_non_rt` with IF=0 if caller has IF=0.
+        crate::mm::vmm::service_shootdown();
+        let parked_mask = SHUTDOWN_PARKED_MASK.load(Ordering::Acquire) & expected_mask;
+        if parked_mask == expected_mask {
+            return (expected, expected);
+        }
+        if time::monotonic_ns() >= deadline {
+            return (parked_mask.count_ones(), expected);
+        }
+        core::hint::spin_loop();
+    }
 }
 
 fn mailbox() -> *mut ApBootMailbox {
@@ -257,10 +340,17 @@ pub fn bring_up(bi: &BootInfo) {
     percpu::set_cpu_count(count);
 
     if count > 1 {
-        // Copy the trampoline to its fixed low page, through the direct map.
-        let (start, end) = (&raw const ap_trampoline_start as usize, &raw const ap_trampoline_end as usize);
-        assert!(end - start <= (PHYS_AP_MAILBOX - PHYS_AP_TRAMPOLINE) as usize, "AP trampoline overruns its mailbox");
-        unsafe { core::ptr::copy_nonoverlapping(start as *const u8, mm::phys_to_virt(PHYS_AP_TRAMPOLINE), end - start) };
+        // Copy the 16/32-bit preamble + natively assembled 64-bit tail to its fixed low page.
+        let (tail_start, tail_end) = (&raw const ap_tramp_lm64 as usize, &raw const ap_trampoline_end as usize);
+        let tail_len = tail_end - tail_start;
+        assert_eq!(tail_len, AP_TRAMPOLINE_64_TAIL_LEN, "AP trampoline 64-bit tail layout shifted");
+        let total = AP_TRAMPOLINE_16_32.len() + tail_len;
+        assert!(total <= (PHYS_AP_MAILBOX - PHYS_AP_TRAMPOLINE) as usize, "AP trampoline overruns its mailbox");
+        unsafe {
+            let dst = mm::phys_to_virt(PHYS_AP_TRAMPOLINE);
+            core::ptr::copy_nonoverlapping(AP_TRAMPOLINE_16_32.as_ptr(), dst, AP_TRAMPOLINE_16_32.len());
+            core::ptr::copy_nonoverlapping(tail_start as *const u8, dst.add(AP_TRAMPOLINE_16_32.len()), tail_len);
+        }
     }
 
     let mut started = 1u32;

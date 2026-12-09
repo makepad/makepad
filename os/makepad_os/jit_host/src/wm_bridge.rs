@@ -27,12 +27,14 @@
 //! any of these paths.
 
 use crate::ipc::{self, MpscChannel};
+#[path = "clipboard_bridge.rs"]
+pub mod clipboard_bridge;
 use makepad_os_core::abi::{KernelPalTable, PixelFormat, PAL_MAP_DECOMMIT, PAL_MAP_FIXED, PAL_PROT_READ, PAL_PROT_WRITE};
 use makepad_os_std_shim as shim;
 use relax_compiler::domain;
 use crate::nv_bridge::{self, WmComposeOp, WmSrc, WM_OP_BLIT_CHROME, WM_OP_BLIT_SURFACE, WM_OP_FILL};
 use std::cell::RefCell;
-use std::sync::atomic::{fence, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 // --- the C ABI, as `os/makepad_os/wm/src/surface.rs` has it -----------------------------------
@@ -170,8 +172,8 @@ pub const MAX_SURFACES: usize = 32;
 /// Events a surface's queue holds; a full queue drops its oldest.
 const EVENT_QUEUE: usize = 64;
 const TITLE_MAX: usize = 64;
-/// The largest width or height of a surface.
-const MAX_DIM: u32 = 2048;
+/// The largest width or height of a surface (supports up to 4K bare-metal monitors).
+const MAX_DIM: u32 = 4096;
 const PAGE: usize = 4096;
 /// The addresses each buffer of a slot has: the largest surface, `MAX_DIM` x `MAX_DIM`.
 const SLOT_SPAN: usize = MAX_DIM as usize * MAX_DIM as usize * 4;
@@ -280,8 +282,42 @@ fn pool() -> MutexGuard<'static, Pool> {
     SURFACES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+static FRAME_ACTIVE: AtomicBool = AtomicBool::new(false);
+
 fn frame() -> MutexGuard<'static, Frame> {
     FRAME.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Mirrors the current UEFI GOP framebuffer into `COMPOSITED_FB` and wakes `mkp_wm_wait_frame`
+/// readers when `wm_bridge` is initialized (used by `Direct3dChannel` / `FirmwarePresenter` so
+/// Desk Link streams GPU-rendered frames seamlessly without adding overhead when WM is inactive).
+pub(crate) fn mirror_gop_if_active() {
+    if !FRAME_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let table = pal();
+    {
+        let mut st = frame();
+        if st.fb == 0 || !st.gop_ok {
+            return;
+        }
+        let (w, h) = (st.width as usize, st.height as usize);
+        let stride = st.gop_stride as usize;
+        for y in 0..h {
+            let src_row = (table.fb_va as *const u32).wrapping_add(y * stride);
+            let dst_row = (st.fb as *mut u32).wrapping_add(y * w);
+            for x in 0..w {
+                let raw = unsafe { src_row.add(x).read_volatile() };
+                unsafe { dst_row.add(x).write(from_gop(raw, st.rgbx)) };
+            }
+        }
+        let seq = st.snapshot.frame_seq + 1;
+        st.snapshot.frame_seq = seq;
+        st.snapshot.built_ns = (table.monotonic_ns)();
+        st.snapshot.dirty = WmRect { x: 0, y: 0, w: st.width, h: st.height };
+        FRAME_WORD.fetch_add(1, Ordering::SeqCst);
+    }
+    (table.futex_wake)(FRAME_WORD.as_ptr(), u32::MAX);
 }
 
 fn bump(word: &AtomicU32) {
@@ -395,6 +431,7 @@ pub fn init(table: &'static KernelPalTable) -> Result<(), String> {
             st.gop_stride = fb.stride_pixels;
             st.snapshot.width = fb.width;
             st.snapshot.height = fb.height;
+            FRAME_ACTIVE.store(true, Ordering::Release);
         }
     }
     INPUT_TO_WM.clear();
@@ -405,7 +442,7 @@ pub fn init(table: &'static KernelPalTable) -> Result<(), String> {
         }
         ARENA.store(arena, Ordering::Release);
     }
-    let symbols: [(&'static str, usize); 23] = [
+    let symbols: [(&'static str, usize); 27] = [
         ("mkp_wm_screen_info", mkp_wm_screen_info as *const () as usize),
         ("mkp_wm_surface_create", mkp_wm_surface_create as *const () as usize),
         ("mkp_wm_surface_resize", mkp_wm_surface_resize as *const () as usize),
@@ -429,6 +466,10 @@ pub fn init(table: &'static KernelPalTable) -> Result<(), String> {
         ("mkp_wm_surface_commit_gpu", mkp_wm_surface_commit_gpu as *const () as usize),
         ("mkp_wm_gpu_present_scene", mkp_wm_gpu_present_scene as *const () as usize),
         ("mkp_wm_gpu_stats", mkp_wm_gpu_stats as *const () as usize),
+        ("mkp_wm_take_event_bytes", mkp_wm_take_event_bytes as *const () as usize),
+        ("mkp_wm_clipboard_set", mkp_wm_clipboard_set as *const () as usize),
+        ("mkp_wm_clipboard_read", mkp_wm_clipboard_read as *const () as usize),
+        ("mkp_wm_set_keyboard_layout", mkp_wm_set_keyboard_layout as *const () as usize),
     ];
     for (name, addr) in symbols {
         if !shim::register_host_symbol(name, addr) {
@@ -488,10 +529,12 @@ pub fn destroy_domain_surfaces(owner: u64) -> usize {
         let mut pool = pool();
         for (at, s) in pool.slots.iter_mut().enumerate() {
             if s.id != 0 && s.owner == owner {
+                let sid = s.id;
                 decommit_buffers(s.front, s.back, s.map_len);
                 n += 1;
                 *s = FREE;
                 EVENT_SEQ[at].fetch_add(1, Ordering::SeqCst);
+                clipboard_bridge::clear_surface(sid);
             }
         }
     }
@@ -708,6 +751,7 @@ extern "C" fn mkp_wm_surface_destroy(surface_id: u32) -> i32 {
         EVENT_SEQ[at].fetch_add(1, Ordering::SeqCst);
         (pal().futex_wake)(EVENT_SEQ[at].as_ptr(), u32::MAX);
     }
+    clipboard_bridge::clear_surface(surface_id);
     bump_work();
     0
 }
@@ -782,6 +826,13 @@ extern "C" fn mkp_wm_dispatch_event(surface_id: u32, ev: *const WmInputEvent) ->
         return -EINVAL;
     }
     let ev = unsafe { ev.read() };
+    if ev.kind == 5 {
+        if ev.a != 0 {
+            clipboard_bridge::set_focused_surface(Some(surface_id));
+        } else if clipboard_bridge::focused_surface() == Some(surface_id) {
+            clipboard_bridge::set_focused_surface(None);
+        }
+    }
     let at = {
         let mut pool = pool();
         let Some(at) = find(&pool, surface_id) else { return -ENOENT };
@@ -1237,6 +1288,34 @@ extern "C" fn mkp_wm_gpu_stats(out: *mut WmGpuStats) -> i32 {
     };
     unsafe { out.write_unaligned(stats) };
     0
+}
+
+extern "C" fn mkp_wm_take_event_bytes(surface_id: u32, payload_id: u32, dst: *mut u8, cap: usize) -> i64 {
+    if cap > 0 && dst.is_null() { return -i64::from(EINVAL); }
+    if let Err(e) = find_owned(&pool(), surface_id) { return i64::from(e); }
+    let out = if cap == 0 { &mut [][..] } else { unsafe { std::slice::from_raw_parts_mut(dst, cap) } };
+    clipboard_bridge::take_event_bytes(surface_id, payload_id, out)
+}
+
+extern "C" fn mkp_wm_clipboard_set(slot: u32, data: *const u8, len: usize) -> i32 {
+    if len > 0 && data.is_null() { return -EINVAL; }
+    let slice = if len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(data, len) } };
+    let rc = clipboard_bridge::clipboard_set(slot, slice);
+    if rc == 0 {
+        crate::vm_bridge::host_clipboard_changed(slot, slice);
+    }
+    rc
+}
+
+extern "C" fn mkp_wm_clipboard_read(slot: u32, surface_id: u32, dst: *mut u8, cap: usize) -> i64 {
+    if cap > 0 && dst.is_null() { return -i64::from(EINVAL); }
+    if let Err(e) = find_owned(&pool(), surface_id) { return i64::from(e); }
+    let out = if cap == 0 { &mut [][..] } else { unsafe { std::slice::from_raw_parts_mut(dst, cap) } };
+    clipboard_bridge::clipboard_read(slot, surface_id, false, out)
+}
+
+extern "C" fn mkp_wm_set_keyboard_layout(layout_id: u32) -> i32 {
+    clipboard_bridge::set_keyboard_layout(layout_id)
 }
 
 /// The screen shows the composited frame everywhere outside the cursor; else the first pixel

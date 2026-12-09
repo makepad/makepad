@@ -10,6 +10,14 @@ license = "MIT OR Apache-2.0"
 description = "MakepadOS micro-HAL kernel"
 publish = false
 
+# The USB class-device host (`src/dev/usb_class.rs`): a library so both architectures' kernels
+# share it and its tests run on the host (`cargo test --lib`).
+[lib]
+name = "makepad_os_usb_class"
+path = "src/dev/usb_class.rs"
+doctest = false
+bench = false
+
 [[bin]]
 name = "makepados"
 path = "src/main.rs"
@@ -17,7 +25,17 @@ test = false
 bench = false
 
 [dependencies]
-makepad-os-core = { path = "../core", features = ["phys-mmio"] }
+makepad-os-core = { path = "../core", features = ["phys-mmio", "alloc"] }
+makepad-os-driver-usb-hid = { path = "../drivers/usb_hid" }
+makepad-os-driver-usb-midi = { path = "../drivers/usb_midi" }
+makepad-os-driver-usb-cdc-acm = { path = "../drivers/usb_cdc_acm" }
+makepad-os-driver-usb-msc = { path = "../drivers/usb_msc" }
+makepad-os-driver-usb-cdc-net = { path = "../drivers/usb_cdc_net" }
+makepad-os-driver-usb-audio = { path = "../drivers/usb_audio" }
+makepad-os-driver-usb-video = { path = "../drivers/usb_video" }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+makepad-os-driver-intel-nic = { path = "../drivers/intel_nic" }
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 makepad-os-rk3399-soc = { path = "../drivers/rk3399_soc" }
@@ -25,6 +43,17 @@ makepad-os-driver-rk3399-display = { path = "../drivers/rk3399_display" }
 makepad-os-driver-dho900-input = { path = "../drivers/dho900_input" }
 makepad-os-driver-rk3399-pcie-xdma = { path = "../drivers/rk3399_pcie_xdma" }
 makepad-os-driver-dho900-fpga = { path = "../drivers/dho900_fpga" }
+makepad-os-mali = { path = "../mali" }
+makepad-os-driver-rk3399-net-usb = { path = "../drivers/rk3399_net_usb" }
+# Apple Silicon bring-up (`arch/arm64/apple_hw.rs`): DART faults, RTKit, SMC and the framebuffer.
+makepad-os-driver-apple-dart = { path = "../drivers/apple_dart" }
+makepad-os-driver-apple-rtkit = { path = "../drivers/apple_rtkit" }
+makepad-os-driver-apple-smc = { path = "../drivers/apple_smc" }
+makepad-os-driver-apple-hid-display = { path = "../drivers/apple_hid_display" }
+# The staged bring-up (`arch/arm64/apple_bringup.rs`): PCIe with Ethernet and xHCI, and ANS2.
+makepad-os-driver-apple-pcie = { path = "../drivers/apple_pcie" }
+makepad-os-driver-apple-bcm57762 = { path = "../drivers/apple_bcm57762" }
+makepad-os-driver-apple-ans-nvme = { path = "../drivers/apple_ans_nvme" }
 
 [features]
 default = []

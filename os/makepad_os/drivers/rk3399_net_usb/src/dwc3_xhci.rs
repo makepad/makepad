@@ -6,7 +6,8 @@
 //! and PIPE interfaces with their suspend features off, select host mode, then halt and reset
 //! the xHCI side and power the ports. From there `makepad_os_core::xhci::Controller` runs the
 //! USB stack ([`Dwc3::into_xhci`]); [`Hotplug`] is a light connect / disconnect detector for when
-//! the full stack does not own the ports (early boot, diagnostics).
+//! the full stack does not own the ports (early boot, diagnostics). Before a kexec,
+//! [`Dwc3::quiesce_mmio`] stops the xHCI side by its registers alone.
 
 use crate::mmio::poll;
 use makepad_os_core::drv::{Clock, DmaAlloc, Mmio};
@@ -26,12 +27,19 @@ pub mod g {
 }
 
 pub mod bits {
+    /// GSBUSCFG0: the AXI master may use INCR4, INCR8 and INCR16 bursts (bits 1..=3).
+    pub const GSBUSCFG0_INCR_MASK: u32 = 0xff;
+    pub const GSBUSCFG0_INCR4_8_16: u32 = 0x0e;
     pub const GCTL_DSBLCLKGTNG: u32 = 1 << 0;
+    /// The SOF interval follows the PHY's ITP sync: steady microframes for isochronous streams.
+    pub const GCTL_SOFITPSYNC: u32 = 1 << 10;
     pub const GCTL_CORESOFTRESET: u32 = 1 << 11;
     pub const GCTL_PRTCAPDIR_MASK: u32 = 3 << 12;
     pub const GCTL_PRTCAP_HOST: u32 = 1 << 12;
     pub const GCTL_PRTCAP_DEVICE: u32 = 2 << 12;
     pub const GCTL_PRTCAP_OTG: u32 = 3 << 12;
+    /// A USB 2 port reset is retried after a missed chirp: devices that enumerate late still come up.
+    pub const GCTL_U2RSTECN: u32 = 1 << 16;
     pub const GUSB2_PHYIF_16: u32 = 1 << 3;
     pub const GUSB2_SUSPHY: u32 = 1 << 6;
     pub const GUSB2_ENBLSLPM: u32 = 1 << 8;
@@ -74,6 +82,12 @@ pub struct HostInfo {
     pub hci_version: u16,
     pub max_slots: u8,
     pub max_ports: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostInitOptions {
+    /// Keep the SuperSpeed PIPE suspended when the SoC routes the port through its USB2 PHY.
+    pub keep_u3_susphy: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,6 +138,10 @@ impl<M: Mmio> Dwc3<M> {
 
     /// DWC3 core in host mode, xHCI halted and reset, every port powered.
     pub fn init_host(&mut self, clock: &impl Clock) -> Result<HostInfo, UsbError> {
+        self.init_host_with(clock, HostInitOptions::default())
+    }
+
+    pub fn init_host_with(&mut self, clock: &impl Clock, opts: HostInitOptions) -> Result<HostInfo, UsbError> {
         let id = self.m.r32(g::GSNPSID);
         if id >> 16 != SNPSID_USB3 {
             return Err(UsbError::NotDwc3 { snpsid: id });
@@ -138,10 +156,11 @@ impl<M: Mmio> Dwc3<M> {
         clock.wait(100 * MS);
         self.rmw(g::GCTL, |v| v & !bits::GCTL_CORESOFTRESET);
 
-        // UTMI+ 16 bit, no PHY suspend, no L1 sleep; PIPE without suspend.
+        // UTMI+ 16 bit, no USB2 PHY suspend or L1 sleep.
         self.rmw(g::GUSB2PHYCFG, |v| (v & !(bits::GUSB2_SUSPHY | bits::GUSB2_ENBLSLPM | bits::GUSB2_USBTRDTIM_MASK)) | bits::GUSB2_PHYIF_16 | bits::GUSB2_USBTRDTIM_16);
-        self.rmw(g::GUSB3PIPECTL, |v| v & !bits::GUSB3_SUSPHY);
+        self.rmw(g::GUSB3PIPECTL, |v| if opts.keep_u3_susphy { v | bits::GUSB3_SUSPHY } else { v & !bits::GUSB3_SUSPHY });
         self.rmw(g::GCTL, |v| (v & !(bits::GCTL_PRTCAPDIR_MASK | bits::GCTL_DSBLCLKGTNG)) | bits::GCTL_PRTCAP_HOST);
+        self.configure_axi_bursts();
 
         let caplen = self.m.r32(cap::CAPLENGTH);
         let p1 = self.m.r32(cap::HCSPARAMS1);
@@ -168,6 +187,21 @@ impl<M: Mmio> Dwc3<M> {
         clock.wait(20 * MS);
         self.info = Some(info);
         Ok(info)
+    }
+
+    /// The bus settings bulk and isochronous DMA need on the RK3399: INCR4/8/16 AXI bursts in
+    /// GSBUSCFG0 (the other bits kept), and in GCTL the SOF/ITP sync and the USB 2 reset retry.
+    /// `init_host` calls it; calling it again changes nothing.
+    pub fn configure_axi_bursts(&self) {
+        self.rmw(g::GSBUSCFG0, |v| (v & !bits::GSBUSCFG0_INCR_MASK) | bits::GSBUSCFG0_INCR4_8_16);
+        self.rmw(g::GCTL, |v| v | bits::GCTL_SOFITPSYNC | bits::GCTL_U2RSTECN);
+    }
+
+    /// Stops the xHCI side by its registers alone (run off, halted, reset): afterwards it holds
+    /// no address of ours and raises no interrupt. For a kexec, with the thread that drives the
+    /// controller parked. True when both the halt and the reset were confirmed.
+    pub fn quiesce_mmio(m: &impl Mmio, clock: &impl Clock) -> bool {
+        xhci::halt_controller(m, clock)
     }
 
     /// Hands the controller to MakepadOS's USB stack (keyboards, mice, hubs).
@@ -275,6 +309,57 @@ mod tests {
         assert!(s.writes().contains(&(CAPLEN + op::USBCMD, CMD_HCRST)), "xHCI reset");
         assert_eq!((s.get(d.portsc_reg(0)) & PORT_PP, s.get(d.portsc_reg(1)) & PORT_PP), (PORT_PP, PORT_PP), "ports powered");
         assert!(clock.now.get() >= 220 * MS);
+    }
+
+    #[test]
+    fn host_mode_bring_up_keep_u3_susphy_preserves_pipe_suspend() {
+        let s = dwc3();
+        let mut d = Dwc3::new(s.clone());
+        let info = d.init_host_with(&FakeClock::default(), HostInitOptions { keep_u3_susphy: true }).unwrap();
+        assert_ne!(s.get(g::GUSB3PIPECTL) & bits::GUSB3_SUSPHY, 0);
+        assert_eq!(s.get(g::GCTL) & (bits::GCTL_PRTCAPDIR_MASK | bits::GCTL_CORESOFTRESET), bits::GCTL_PRTCAP_HOST);
+        assert!(s.writes().contains(&(CAPLEN + op::USBCMD, CMD_HCRST)));
+        assert_eq!(s.get(CAPLEN + op::USBCMD) & CMD_HCRST, 0);
+        assert_eq!(s.get(g::GSBUSCFG0) & bits::GSBUSCFG0_INCR_MASK, bits::GSBUSCFG0_INCR4_8_16);
+        assert_eq!(info.max_ports, 2);
+        for port in 0..info.max_ports {
+            assert_ne!(s.get(d.portsc_reg(port)) & PORT_PP, 0);
+        }
+    }
+
+    #[test]
+    fn dwc3_rk3399_axi_burst_and_quiesce_ok() {
+        let s = dwc3();
+        // Firmware left an undefined-length burst on and an unrelated high bit set.
+        s.set(g::GSBUSCFG0, 0x0100_0001);
+        let mut d = Dwc3::new(s.clone());
+        let clock = FakeClock::default();
+        d.init_host(&clock).unwrap();
+        assert_eq!(s.get(g::GSBUSCFG0), 0x0100_000e, "INCR4/8/16 bursts on, other bits kept");
+        let gctl = s.get(g::GCTL);
+        assert_eq!(gctl & (bits::GCTL_SOFITPSYNC | bits::GCTL_U2RSTECN), bits::GCTL_SOFITPSYNC | bits::GCTL_U2RSTECN, "GCTL host flags");
+        assert_eq!(gctl & bits::GCTL_PRTCAPDIR_MASK, bits::GCTL_PRTCAP_HOST, "still host mode");
+        d.configure_axi_bursts();
+        assert_eq!((s.get(g::GSBUSCFG0), s.get(g::GCTL)), (0x0100_000e, gctl), "idempotent");
+
+        // The stack ran the controller; a kexec stops it by its registers alone.
+        s.set(CAPLEN + op::USBCMD, CMD_RUN | 1 << 2);
+        s.set(CAPLEN + op::USBSTS, 0);
+        let before = s.writes().len();
+        assert!(Dwc3::<RegSim>::quiesce_mmio(&s, &clock), "halt and reset confirmed");
+        let cmds: Vec<u32> = s.writes()[before..].iter().filter(|w| w.0 == CAPLEN + op::USBCMD).map(|w| w.1).collect();
+        assert_eq!(cmds, vec![0, CMD_HCRST], "run and interrupts off, then the reset");
+        assert_ne!(s.get(CAPLEN + op::USBSTS) & STS_HCH, 0, "halted");
+        assert_eq!(s.get(CAPLEN + op::USBCMD) & CMD_HCRST, 0, "reset done");
+
+        // A controller that never halts is reported, so the caller can cut it off instead.
+        let stuck = RegSim::new();
+        stuck.set(cap::CAPLENGTH, CAPLEN);
+        stuck.set(CAPLEN + op::USBCMD, CMD_RUN);
+        assert!(!Dwc3::<RegSim>::quiesce_mmio(&stuck, &clock), "no HCH: not quiet");
+        let gone = RegSim::new();
+        gone.set(cap::CAPLENGTH, u32::MAX);
+        assert!(!Dwc3::<RegSim>::quiesce_mmio(&gone, &clock), "a removed controller reads all ones");
     }
 
     #[test]

@@ -2,7 +2,7 @@
 use super::{methods, MethodDef};
 use crate::atom::Atom;
 use crate::error::{JsException, JsResult};
-use crate::object::{IterKind, ObjectKind, PropFlags};
+use crate::object::{ArrayIterData, IterKind, ObjectKind, PropFlags};
 use crate::value::{JsValue, ObjId};
 use crate::vm::{JsContext, Vm};
 
@@ -40,7 +40,8 @@ pub(crate) fn result(vm: &mut Vm, value: JsValue, done: bool) -> JsValue {
 fn array_iter(cx: &mut JsContext<'_>, this: JsValue, kind: IterKind) -> JsResult<JsValue> {
     let target = Some(cx.to_object(this)?);
     let proto = cx.vm.realm.array_iter_proto;
-    Ok(JsValue::from_obj(cx.vm.alloc_object(Some(proto), ObjectKind::ArrayIterator { target, index: 0, kind })))
+    let iter = ObjectKind::ArrayIterator(Box::new(ArrayIterData { target, index: 0, kind }));
+    Ok(JsValue::from_obj(cx.vm.alloc_object(Some(proto), iter)))
 }
 
 fn values(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
@@ -57,21 +58,22 @@ fn entries(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsV
 
 fn array_next(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
     let iter = this.as_obj().ok_or_else(|| cx.vm.type_error("Incompatible array iterator receiver"))?;
-    let ObjectKind::ArrayIterator { target, index, kind } = cx.vm.heap.obj(iter).kind else {
+    let ObjectKind::ArrayIterator(data) = &cx.vm.heap.obj(iter).kind else {
         return Err(cx.vm.type_error("Incompatible array iterator receiver"));
     };
-    let Some(target) = target else { return Ok(result(cx.vm, JsValue::UNDEFINED, true)) };
+    let Some(target) = data.target else { return Ok(result(cx.vm, JsValue::UNDEFINED, true)) };
+    let (index, kind) = (data.index, data.kind);
     let receiver = cx.root(JsValue::from_obj(target));
     let len = match super::typed_array::iterated_length(cx, target)? {
         Some(len) => len,
         None => cx.length_of(receiver)?,
     };
-    let ObjectKind::ArrayIterator { target: slot, index: cursor, .. } = &mut cx.vm.heap.obj_mut(iter).kind else { unreachable!() };
+    let ObjectKind::ArrayIterator(data) = &mut cx.vm.heap.obj_mut(iter).kind else { unreachable!() };
     if index >= len {
-        *slot = None;
+        data.target = None;
         return Ok(result(cx.vm, JsValue::UNDEFINED, true));
     }
-    *cursor = index + 1;
+    data.index = index + 1;
     let i = JsValue::number(index as f64);
     let value = match kind {
         IterKind::Keys => i,
@@ -96,13 +98,30 @@ fn string_next(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult
     let ObjectKind::StringIterator { string, byte_offset } = cx.vm.heap.obj(iter).kind else {
         return Err(cx.vm.type_error("Incompatible string iterator receiver"));
     };
+    if let Some(units) = cx.vm.heap.ill_formed.get(&string.0).cloned() {
+        let Some(&hi) = units.get(byte_offset) else {
+            return Ok(result(cx.vm, JsValue::UNDEFINED, true));
+        };
+        let step = if crate::wtf16::is_high_surrogate(hi)
+            && units.get(byte_offset + 1).is_some_and(|&lo| crate::wtf16::is_low_surrogate(lo))
+        { 2 } else { 1 };
+        if let ObjectKind::StringIterator { byte_offset, .. } = &mut cx.vm.heap.obj_mut(iter).kind {
+            *byte_offset += step;
+        }
+        let value = cx.vm.new_string_utf16(&units[byte_offset..byte_offset + step]);
+        return Ok(result(cx.vm, value, false));
+    }
     let Some(ch) = cx.vm.str_of(string)[byte_offset..].chars().next() else {
         return Ok(result(cx.vm, JsValue::UNDEFINED, true));
     };
     if let ObjectKind::StringIterator { byte_offset, .. } = &mut cx.vm.heap.obj_mut(iter).kind {
         *byte_offset += ch.len_utf8();
     }
-    let value = cx.vm.new_string(ch.encode_utf8(&mut [0; 4]));
+    let value = if (ch as u32) < 128 {
+        cx.vm.ascii_char_val(ch as u8)
+    } else {
+        cx.vm.new_string(ch.encode_utf8(&mut [0; 4]))
+    };
     Ok(result(cx.vm, value, false))
 }
 

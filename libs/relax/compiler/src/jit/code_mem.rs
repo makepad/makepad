@@ -234,6 +234,8 @@ pub struct CodeTables {
     /// start, trailer address and length; ascending): parsed when a frame of that code
     /// unwinds. `image_keeps` pins every contributing mapping.
     pub(super) image_unwind: Vec<(u64, u64, u32)>,
+    // CRC and verification state of immutable snapshot trailers (0 unchecked, 1 valid, 2 invalid).
+    image_unwind_crc: crate::fxhash::HashMap<u64, (u32, AtomicU8)>,
     pub(super) image_keeps: Vec<std::sync::Arc<PcFiles>>,
     /// glue that calls out with a frame record (lazy and hot entries, `enter`, the TLS slow path,
     /// register-block trampolines): (start, len, fp - sp at its call, name)
@@ -345,7 +347,7 @@ impl CodeTables {
         true
     }
 
-    pub(super) fn install_prelinked_batch(&mut self, batch: &crate::cache::PrelinkBatch, all_survived: bool, fns: &crate::conc::AppendVec<FnEntry>) {
+    pub(crate) fn install_prelinked_batch(&mut self, batch: &crate::cache::PrelinkBatch, all_survived: bool, fns: &crate::conc::AppendVec<FnEntry>) {
         if batch.slots.is_empty() { return; }
         let now_ms = crate::clock::ms_since_start() as u32;
         let base_seq = self.next_install;
@@ -378,7 +380,9 @@ impl CodeTables {
             if !all_survived { refs += s.refs_meta.len as usize; }
             if s.o3 { inlined += (s.inlined.1 - s.inlined.0) as usize; }
             // Ordinary trailers have one entry. A joined trailer ends in the part header.
-            if let Some(&magic) = s.trailer.last() {
+            if batch.pre_split_trailers {
+                trailers += usize::from(!s.trailer.is_empty()) + usize::from(s.part_trailer.is_some());
+            } else if let Some(&magic) = s.trailer.last() {
                 trailers += 1 + usize::from(magic == relax_backend::rir::UNWIND_MAGIC_PART as u8);
             }
         }
@@ -429,7 +433,18 @@ impl CodeTables {
             self.insert_entry(k, (s.at, s.len, s.id), super::startup::image_code_kind(s),
                 (base_seq + img_idx as u32, now_ms), m, inlined);
             if !batch.sandbox_free && matches!(fns[s.id as usize].key, FnKey::Sandbox(_)) { self.twins.insert(s.at); }
-            self.add_image_trailers_in_kept(s.at, s.len, s.trailer, &s.pc, &mut last_keep);
+            if batch.pre_split_trailers {
+                if !s.trailer.is_empty() {
+                    self.add_snapshot_trailer(s.at, s.trailer, s.trailer_crc32);
+                }
+                if let Some((off, bytes)) = s.part_trailer {
+                    self.add_snapshot_trailer(s.at + u64::from(off), bytes, s.part_trailer_crc32);
+                    self.note_part_in_kept(s.at, off);
+                }
+                self.keep_mapping(&s.pc, &mut last_keep);
+            } else {
+                self.add_image_trailers_in_kept(s.at, s.len, s.trailer, &s.pc, &mut last_keep);
+            }
             if keeping { self.note_digest(s.at, s.digest.clone(), crate::gate::DigestOrigin::StartupImage); }
         }
     }
@@ -667,16 +682,32 @@ impl CodeTables {
                 self.add_image_unwind_in_kept(at + off as u64, p);
                 self.note_part_in_kept(at, off);
             }
-            if let PcBytes::Mapped(_, keep) = &pc_map.0 {
-                let ptr = std::sync::Arc::as_ptr(keep);
-                if ptr != *last_keep {
-                    if !self.image_keeps.iter().any(|old| std::sync::Arc::ptr_eq(old, keep)) {
-                        self.image_keeps.push(keep.clone());
-                    }
-                    *last_keep = ptr;
+            self.keep_mapping(pc_map, last_keep);
+        }
+    }
+
+    fn keep_mapping(&mut self, map: &PcMap, last: &mut *const PcFiles) {
+        if let Some(keep) = map.files() {
+            let ptr = std::sync::Arc::as_ptr(keep);
+            if ptr != *last {
+                if !self.image_keeps.iter().any(|old| std::sync::Arc::ptr_eq(old, keep)) {
+                    self.image_keeps.push(keep.clone());
                 }
+                *last = ptr;
             }
         }
+    }
+
+    fn add_snapshot_trailer(&mut self, at: u64, bytes: &'static [u8], checksum: Option<u32>) {
+        self.add_image_unwind_in_kept(at, bytes);
+        if let Some(crc) = checksum {
+            self.image_unwind_crc.insert(at, (crc, AtomicU8::new(0)));
+        }
+    }
+
+    pub(crate) fn attach_snapshot_deps(&mut self, start: u64, refs: RefList, inlined: Option<&[u32]>) {
+        self.note_refs(start, CodeRefs::new(refs));
+        if let Some(ids) = inlined { self.note_inlined(start, ids); }
     }
 
     fn add_image_unwind_in_kept(&mut self, at: u64, trailer: &'static [u8]) {
@@ -749,6 +780,10 @@ impl CodeTables {
         let &(at, t, n) = self.image_unwind.get(k)?;
         if at != start {
             return None;
+        }
+        if let Some((crc, state)) = self.image_unwind_crc.get(&at) {
+            let bytes = unsafe { std::slice::from_raw_parts(t as *const u8, n as usize) };
+            if !valid_snapshot_crc(bytes, *crc, state) { return None; }
         }
         unsafe { relax_backend::rir::read_unwind_info(t, n as u64) }
     }
@@ -910,7 +945,7 @@ impl Unit {
         }
     }
 
-    pub(super) fn first_code_timestamp() -> u64 {
+    pub(crate) fn first_code_timestamp() -> u64 {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
             .map_or(1, |d| d.as_nanos().min(u64::MAX as u128) as u64).max(1)
     }
@@ -1024,6 +1059,7 @@ impl Unit {
         f.compiled = false;
         f.rir = None;
         f.o3.store(false, Ordering::Relaxed);
+        f.o3_baseline.store(false, Ordering::Relaxed);
         f.version += 1;
         SlotWord::of(&self.slots, id).store(stub, Ordering::SeqCst);
         self.detach_all_aliases_of(id);
@@ -1072,6 +1108,7 @@ impl Unit {
             f.normal_rir = None;
             f.lowering = None;
             f.o3.store(false, Ordering::Relaxed);
+            f.o3_baseline.store(false, Ordering::Relaxed);
             f.version += 1;
             SlotWord::of(&self.slots, id).store(stub, Ordering::SeqCst);
             if matches!(f.key, FnKey::Plain(_)) {
@@ -1226,9 +1263,45 @@ impl Unit {
         Some(s)
     }
 
+    /// A target-only symbolic foreign reference in AOT kernel mode (never calls host dlsym).
+    pub(crate) fn aot_foreign_sym(&self, d: DefId) -> relax_backend::rir::Sym {
+        let name = crate::global_asm::foreign_link_name(&self.prog, d);
+        self.syms.intern(crate::syms::SymKind::Foreign(name), 0)
+    }
+
+    /// Unique sentinel address representing a foreign symbol inside AOT CTFE data values.
+    pub(crate) fn aot_foreign_addr(&self, d: DefId) -> u64 {
+        let name = crate::global_asm::foreign_link_name(&self.prog, d);
+        let sym = self.syms.intern(crate::syms::SymKind::Foreign(name.clone()), 0);
+        let addr = 0xEE00_0000_0000_0000u64 | u64::from(sym.id);
+        self.aot_foreign_addrs.lock().unwrap_or_else(|e| e.into_inner()).insert(addr, name);
+        addr
+    }
+
+    /// Resolves a sentinel address emitted by `aot_foreign_addr` back to its `SymKind::Foreign`.
+    pub(crate) fn aot_foreign_sym_at(&self, addr: u64) -> Option<relax_backend::rir::Sym> {
+        if (addr & 0xFF00_0000_0000_0000) != 0xEE00_0000_0000_0000 {
+            return None;
+        }
+        let name = self.aot_foreign_addrs.lock().unwrap_or_else(|e| e.into_inner()).get(&addr)?.clone();
+        Some(self.syms.intern(crate::syms::SymKind::Foreign(name), 0))
+    }
+
+    /// True if `addr` falls within any host-side memory owned by this unit (so an unresolved
+    /// pointer there in AOT data capture is a missing relocation, not a literal target address).
+    pub(crate) fn is_host_unit_addr(&self, addr: u64) -> bool {
+        (addr >= self.ro_base && addr < self.data_end)
+            || self.in_rw(addr, 1)
+            || (self.exec_size != 0 && addr >= self.exec_base && addr < self.exec_base + self.exec_size)
+            || (addr & 0xFF00_0000_0000_0000) == 0xEE00_0000_0000_0000
+    }
+
     /// A C symbol (function or foreign static) as a symbol; a fn this host lacks is its
     /// panicking stand-in.
     pub fn foreign_sym(&self, d: DefId) -> Option<relax_backend::rir::Sym> {
+        if self.aot_target {
+            return Some(self.aot_foreign_sym(d));
+        }
         let a = self.foreign_addr(d)?;
         let name = self.link_name(d);
         let missing = self.missing_stubs.lock().unwrap_or_else(|e| e.into_inner()).get(&name) == Some(&a);
@@ -1928,6 +2001,20 @@ pub struct PcMap(pub(super) PcBytes);
 pub(super) enum PcBytes {
     Own(Box<[u8]>),
     Mapped(&'static [u8], std::sync::Arc<PcFiles>),
+    Checked(&'static [u8], std::sync::Arc<PcFiles>, std::sync::Arc<(u32, AtomicU8)>),
+}
+
+// A reentrant frame walk may repeat a checksum on immutable mapped bytes.
+// No reader waits on an interrupted reader to publish its result.
+fn valid_snapshot_crc(bytes: &[u8], crc: u32, state: &AtomicU8) -> bool {
+    match state.load(Ordering::Relaxed) {
+        0 => {
+            let valid = relax_base::inflate::crc32(bytes) == crc;
+            state.store(if valid { 1 } else { 2 }, Ordering::Relaxed);
+            valid
+        }
+        n => n == 1,
+    }
 }
 
 impl Default for PcBytes {
@@ -2008,8 +2095,12 @@ impl PcMap {
 
     /// What keeps the image a mapped map is read from mapped.
     pub fn keep(&self) -> Option<std::sync::Arc<PcFiles>> {
+        self.files().cloned()
+    }
+
+    fn files(&self) -> Option<&std::sync::Arc<PcFiles>> {
         match &self.0 {
-            PcBytes::Mapped(_, f) => Some(f.clone()),
+            PcBytes::Mapped(_, f) | PcBytes::Checked(_, f, _) => Some(f),
             PcBytes::Own(_) => None,
         }
     }
@@ -2019,15 +2110,25 @@ impl PcMap {
         PcMap(PcBytes::Mapped(b, files))
     }
 
+    pub(crate) fn mapped_checked(b: &'static [u8], files: std::sync::Arc<PcFiles>, crc: u32) -> Self {
+        Self(PcBytes::Checked(b, files, crate::zone_alloc::slots_with(|| std::sync::Arc::new((crc, Default::default())))))
+    }
+
     /// Every (code offset, position) entry in order, until `f` answers false.
     pub fn each(&self, f: impl FnMut(u32, u64) -> bool) {
         self.for_each(f)
     }
 
     pub(super) fn for_each(&self, mut f: impl FnMut(u32, u64) -> bool) {
-        let (b, files): (&[u8], Option<&PcFiles>) = match &self.0 {
+        let (b, files): (&[u8], Option<&[u32]>) = match &self.0 {
             PcBytes::Own(b) => (b, None),
-            PcBytes::Mapped(b, files) => (b, Some(files)),
+            PcBytes::Mapped(b, files) => (b, Some(&files.files)),
+            PcBytes::Checked(b, files, check) => {
+                if !valid_snapshot_crc(b, check.0, &check.1) { return; }
+                let map = files.keep.downcast_ref::<crate::cache::code_snap::SnapshotFiles>()
+                    .and_then(|f| f.translated.get()).unwrap_or(&files.files);
+                (b, Some(map))
+            }
         };
         let mut i = 0;
         let get = |i: &mut usize| -> u64 {
@@ -2051,7 +2152,7 @@ impl PcMap {
             p = p.wrapping_add((((z >> 1) as i64) ^ -((z & 1) as i64)) as u64);
             let q = match files {
                 // (the inline context in the top bits stays)
-                Some(t) => (t.files.get(relax_backend::rir::pos_file(p) as usize).copied().unwrap_or(u32::MAX) as u64) << 32 | (p & 0xffff_ffff) | (p & !relax_backend::rir::pos_plain(u64::MAX)),
+                Some(t) => (t.get(relax_backend::rir::pos_file(p) as usize).copied().unwrap_or(u32::MAX) as u64) << 32 | (p & 0xffff_ffff) | (p & !relax_backend::rir::pos_plain(u64::MAX)),
                 None => p,
             };
             if !f(o, q) {
@@ -2100,7 +2201,7 @@ impl PcMap {
     pub fn bytes(&self) -> usize {
         match &self.0 {
             PcBytes::Own(b) => b.len(),
-            PcBytes::Mapped(..) => 0,
+            PcBytes::Mapped(..) | PcBytes::Checked(..) => 0,
         }
     }
 
@@ -2211,7 +2312,7 @@ mod tests {
 
         fn slot(id: u32, at: u64, o3: bool) -> PrelinkedSlot {
             PrelinkedSlot {
-                id, at, len: 48, trailer: &[], pc: PcMap::default(), refs_meta: RefsMeta::EMPTY,
+                id, at, len: 48, trailer: &[], part_trailer: None, trailer_crc32: None, part_trailer_crc32: None, pc: PcMap::default(), refs_meta: RefsMeta::EMPTY,
                 inlined: (0, 0), kept: (0, 0), guards: Vec::new(), o3, o2: false, base: false,
                 provisional: None, kind: None, verdict: TierVerdict::None, digest: None,
             }

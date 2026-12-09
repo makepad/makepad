@@ -266,7 +266,7 @@ fn mix_columns(x: u128) -> u128 {
     xtime(x ^ r1) ^ r1 ^ r2 ^ r3
 }
 
-/// AES-128 with its round keys; encryption only (GCM needs no more).
+/// AES-128 with its expanded round keys.
 #[derive(Clone)]
 pub struct Aes128 {
     round_keys: [u128; 11],
@@ -301,6 +301,26 @@ impl Aes128 {
             s = mix_columns(shift_rows(sub_bytes(s))) ^ self.round_keys[round];
         }
         s = shift_rows(sub_bytes(s)) ^ self.round_keys[10];
+        s.to_le_bytes()
+    }
+
+    pub fn decrypt_block(&self, block: &[u8; 16]) -> [u8; 16] {
+        fn inv_affine(x: u128) -> u128 {
+            rotl_lanes(x, 1) ^ rotl_lanes(x, 3) ^ rotl_lanes(x, 6) ^ lanes(0x05)
+        }
+        let mut s = u128::from_le_bytes(*block) ^ self.round_keys[10];
+        for round in (0..10).rev() {
+            let bytes = s.to_le_bytes();
+            s = u128::from_le_bytes(core::array::from_fn(|i| {
+                let row = i % 4;
+                bytes[4 * ((i / 4 + 4 - row) % 4) + row]
+            }));
+            // Undo the affine map on either side of the forward S-box to get InvSubBytes.
+            s = inv_affine(sub_bytes(inv_affine(s))) ^ self.round_keys[round];
+            if round != 0 {
+                s = mix_columns(s ^ xtime(xtime(s ^ rotr_columns(s, 16))));
+            }
+        }
         s.to_le_bytes()
     }
 }
@@ -853,6 +873,59 @@ impl Point {
 fn scalar(d: &[u8; 32]) -> Option<Uint> {
     let d = uint(d);
     (!is_zero(&d) && below(d, N.m)).then_some(d)
+}
+
+/// Sum of two canonical SAE scalars modulo the group order.
+pub(crate) fn p256_scalar_add_mod_n(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
+    uint_bytes(&N.add(uint(a), uint(b)))
+}
+
+pub(crate) fn p256_sae_scalar_valid(d: &[u8; 32]) -> bool {
+    let d = uint(d);
+    below(ONE, d) & below(d, N.m)
+}
+
+pub(crate) fn p256_point_add(a: &[u8; 65], b: &[u8; 65]) -> Option<[u8; 65]> {
+    let (x, y) = Point::decode(a)?.add(&Point::decode(b)?).to_affine()?;
+    Some(Point::encode(&x, &y))
+}
+
+pub(crate) fn p256_point_neg(a: &[u8; 65]) -> Option<[u8; 65]> {
+    Point::decode(a)?;
+    let mut out = *a;
+    let y = uint(a[33..].try_into().unwrap());
+    out[33..].copy_from_slice(&uint_bytes(&P.sub([0; 4], y)));
+    Some(out)
+}
+
+pub(crate) fn p256_point_mul(a: &[u8; 65], k: &[u8; 32]) -> Option<[u8; 65]> {
+    let (x, y) = Point::decode(a)?.mul(&scalar(k)?).to_affine()?;
+    Some(Point::encode(&x, &y))
+}
+
+/// Square root of a Montgomery residue, and a 0/1 validity bit. P = 3 mod 4.
+pub(crate) fn p256_mod_p_sqrt(rhs: Uint) -> (Uint, u8) {
+    // (P + 1) / 4, little-endian limbs.
+    const EXP: Uint = [0, 0x40000000, 0x4000000000000000, 0x3fffffffc0000000];
+    let mut y = P.mont(ONE);
+    for bit in (0..254).rev() {
+        y = P.square(y);
+        if EXP[bit / 64] >> (bit % 64) & 1 != 0 {
+            y = P.mul(y, rhs);
+        }
+    }
+    (y, is_zero(&P.sub(P.square(y), rhs)) as u8)
+}
+
+/// Compute the full candidate even for a noncanonical x or a nonsquare RHS.
+pub(crate) fn p256_from_x_and_parity(bytes: &[u8; 32], parity: u8) -> ([u8; 65], u8) {
+    let x = uint(bytes);
+    let xm = P.mont(P.reduce(x, 0));
+    let rhs = P.add(P.sub(P.mul(P.square(xm), xm), P.add(xm, P.add(xm, xm))), P.mont(B));
+    let (ym, valid) = p256_mod_p_sqrt(rhs);
+    let y = P.mul(ym, ONE);
+    let negate = 0u64.wrapping_sub((y[0] ^ u64::from(parity)) & 1);
+    (Point::encode(&x, &select(negate, P.sub([0; 4], y), y)), valid & below(x, P.m) as u8)
 }
 
 /// The uncompressed public point of secret `d`.

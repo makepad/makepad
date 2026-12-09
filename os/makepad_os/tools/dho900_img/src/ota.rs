@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Host half of the RK3399 maintenance protocol. One connected IPv4 UDP socket per
 //! request binds replies to the selected peer, including during chunk retransmission.
 use crate::Result;
@@ -21,7 +22,143 @@ fn target(s: &str) -> Result<SocketAddrV4> {
 }
 
 const RETRY: Duration = Duration::from_millis(150);
-const DEADLINE: Duration = Duration::from_secs(3);
+const DEADLINE: Duration = Duration::from_secs(15);
+const COMMIT_DEADLINE: Duration = Duration::from_secs(120);
+const PIPELINE_MAX_WINDOW: usize = 24;
+const PIPELINE_MIN_WINDOW: usize = 4;
+
+fn upload_chunked(socket: &UdpSocket, frame: &[u8], seq: u32, start: Instant) -> Result<OtaAck> {
+    let total_chunks = frame.len().div_ceil(CHUNK_MAX_DATA);
+    if total_chunks == 0 {
+        return Err("empty upload".into());
+    }
+    let mut datagram = [0u8; CHUNK_HDR_LEN + CHUNK_MAX_DATA];
+    let send_chunk = |idx: usize, dg: &mut [u8; CHUNK_HDR_LEN + CHUNK_MAX_DATA]| -> Result<()> {
+        let offset = idx * CHUNK_MAX_DATA;
+        let end = (offset + CHUNK_MAX_DATA).min(frame.len());
+        let h = ChunkHeader { seq: idx as u32, offset: offset as u32, total_len: frame.len() as u32 };
+        let n = build_chunk(dg, h, &frame[offset..end]).ok_or("cannot encode chunk")?;
+        loop {
+            match socket.send(&dg[..n]) {
+                Ok(_) => return Ok(()),
+                Err(e) if is_transient_link_err(&e) => std::thread::sleep(Duration::from_millis(20)),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    };
+
+    // Always complete chunk 0 stop-and-wait so the board authorizes & allocates its staging buffer
+    // before we open the sliding window.
+    let first_end = CHUNK_MAX_DATA.min(frame.len());
+    let h0 = ChunkHeader { seq: 0, offset: 0, total_len: frame.len() as u32 };
+    let n0 = build_chunk(&mut datagram, h0, &frame[..first_end]).ok_or("cannot encode chunk")?;
+    let ack0 = exchange(socket, &datagram[..n0], seq, Some((0, first_end as u32)), total_chunks == 1)?;
+    if total_chunks == 1 {
+        return Ok(ack0);
+    }
+
+    // Go-Back-N sliding window for chunks 1..total_chunks (compatible with the board's exact
+    // in-order ChunkAssembler + cumulative ChunkAck(seq, received) without kernel changes).
+    let mut acked_chunks = 1usize;
+    let mut next_send = 1usize;
+    let mut window = 16usize;
+    let mut clean_acks = 0usize;
+    let mut last_progress = Instant::now();
+    let mut printed = start;
+    let mut buf = [0u8; UDP_MAX_PAYLOAD + 1];
+
+    loop {
+        while next_send < total_chunks && next_send < acked_chunks + window {
+            send_chunk(next_send, &mut datagram)?;
+            next_send += 1;
+        }
+
+        let wait_end = Instant::now() + RETRY;
+        let mut got_any = false;
+        let mut rewound = false;
+        loop {
+            let poll_end = if got_any {
+                Instant::now() + Duration::from_micros(200)
+            } else {
+                wait_end
+            };
+            let Some(n) = recv(socket, poll_end, &mut buf)? else {
+                break;
+            };
+            let Some(ack) = (&buf[..n]).try_into().ok().and_then(OtaAck::from_bytes) else {
+                continue;
+            };
+            let status = OtaStatus::from_u16(ack.status);
+            if status == OtaStatus::ChunkAck {
+                got_any = true;
+                let rec = ack.detail as usize;
+                let rec_chunks = if rec >= frame.len() { total_chunks } else { rec / CHUNK_MAX_DATA };
+                if rec_chunks > acked_chunks {
+                    acked_chunks = rec_chunks;
+                    last_progress = Instant::now();
+                    clean_acks += 1;
+                    if clean_acks >= window * 2 && window < PIPELINE_MAX_WINDOW {
+                        window += 1;
+                        clean_acks = 0;
+                    }
+                    if printed.elapsed() >= Duration::from_millis(200) || rec >= frame.len() {
+                        eprintln!("{} / {} bytes acknowledged", rec.min(frame.len()), frame.len());
+                        printed = Instant::now();
+                    }
+                } else if !rewound && (ack.seq as usize) > acked_chunks && rec_chunks == acked_chunks {
+                    // Board saw a packet past a dropped chunk: Go-Back-N rewind and back off window.
+                    next_send = acked_chunks;
+                    window = (window / 2).max(PIPELINE_MIN_WINDOW);
+                    clean_acks = 0;
+                    rewound = true;
+                }
+                continue;
+            }
+            if ack.seq == seq || status != OtaStatus::Ok {
+                if status != OtaStatus::Ok {
+                    return Err(format!("board refused request: {status:?} (detail {})", ack.detail));
+                }
+                eprintln!("{} / {} bytes acknowledged", frame.len(), frame.len());
+                return Ok(ack);
+            }
+        }
+
+        let deadline = if acked_chunks + 1 >= total_chunks { COMMIT_DEADLINE } else { DEADLINE };
+        if !got_any {
+            if last_progress.elapsed() >= deadline {
+                return Err(format!("timed out waiting for sequence {seq}"));
+            }
+            next_send = acked_chunks;
+            window = (window / 2).max(PIPELINE_MIN_WINDOW);
+            clean_acks = 0;
+        } else if next_send == total_chunks && acked_chunks + 1 == total_chunks {
+            // Final chunk sent; wait briefly for board's SHA-256 + store commit verdict before retrying.
+            if let Some(n) = recv(socket, Instant::now() + RETRY, &mut buf)? {
+                if let Some(ack) = (&buf[..n]).try_into().ok().and_then(OtaAck::from_bytes) {
+                    let status = OtaStatus::from_u16(ack.status);
+                    if status != OtaStatus::ChunkAck && (ack.seq == seq || status != OtaStatus::Ok) {
+                        if status != OtaStatus::Ok {
+                            return Err(format!("board refused request: {status:?} (detail {})", ack.detail));
+                        }
+                        eprintln!("{} / {} bytes acknowledged", frame.len(), frame.len());
+                        return Ok(ack);
+                    }
+                }
+            }
+            if last_progress.elapsed() >= deadline {
+                return Err(format!("timed out waiting for final verdict on sequence {seq}"));
+            }
+            next_send = acked_chunks;
+        }
+    }
+}
+
+fn is_transient_link_err(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(49 | 50 | 51 | 64 | 65 | 100 | 101 | 113)
+    ) || matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted)
+}
 
 fn recv(socket: &UdpSocket, end: Instant, buf: &mut [u8]) -> Result<Option<usize>> {
     loop {
@@ -34,6 +171,10 @@ fn recv(socket: &UdpSocket, end: Instant, buf: &mut [u8]) -> Result<Option<usize
             Ok(n) => return Ok(Some(n)),
             Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => return Ok(None),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if is_transient_link_err(&e) => {
+                std::thread::sleep(Duration::from_millis(100));
+                return Ok(None);
+            }
             Err(e) => return Err(e.to_string()),
         }
     }
@@ -43,7 +184,13 @@ fn exchange(socket: &UdpSocket, packet: &[u8], seq: u32, chunk: Option<(u32, u32
     let deadline = Instant::now() + DEADLINE;
     let mut buf = [0; UDP_MAX_PAYLOAD + 1];
     while Instant::now() < deadline {
-        socket.send(packet).map_err(|e| e.to_string())?;
+        if let Err(e) = socket.send(packet) {
+            if is_transient_link_err(&e) {
+                std::thread::sleep(RETRY);
+                continue;
+            }
+            return Err(e.to_string());
+        }
         let end = deadline.min(Instant::now() + RETRY);
         while let Some(n) = recv(socket, end, &mut buf)? {
             let Some(ack) = (&buf[..n]).try_into().ok().and_then(OtaAck::from_bytes) else { continue };
@@ -113,6 +260,33 @@ fn read_kernel_image(path: &str) -> Result<Vec<u8>> {
     Ok(image)
 }
 
+/// Build the existing StorePut wire payload, including its length-prefixed key.
+fn store_put_payload(key: &str, file: impl Read, lz4: bool) -> Result<Vec<u8>> {
+    const MAX_JIT_IMAGE_BYTES: u64 = 128 << 20;
+    let key = store_key(key.as_bytes()).ok_or("invalid store key")?.as_bytes();
+    let mut payload = (key.len() as u32).to_le_bytes().to_vec();
+    payload.extend_from_slice(key);
+    let wire_limit = STORE_PUT_MAX_BYTES - payload.len();
+    if lz4 {
+        let mut data = Vec::new();
+        file.take(MAX_JIT_IMAGE_BYTES + 1).read_to_end(&mut data).map_err(|e| e.to_string())?;
+        if data.is_empty() || data.len() as u64 > MAX_JIT_IMAGE_BYTES {
+            return Err("JIT input must be non-empty and at most 128 MiB".into());
+        }
+        let packed = crate::store_img::maybe_compress_jit(data, true)?;
+        // Already-packed input is passed through by maybe_compress_jit.
+        let header = makepad_os_core::lz4_boot::parse_header(&packed, MAX_JIT_IMAGE_BYTES)
+            .map_err(|e| format!("invalid compressed JIT image: {e:?}"))?;
+        if header.uncompressed_len == 0 { return Err("empty compressed JIT image".into()); }
+        if packed.len() > wire_limit { return Err("store upload exceeds 128 MiB including the key".into()); }
+        payload.extend_from_slice(&packed);
+    } else {
+        file.take(wire_limit as u64 + 1).read_to_end(&mut payload).map_err(|e| e.to_string())?;
+        if payload.len() > STORE_PUT_MAX_BYTES { return Err("store upload exceeds 128 MiB including the key".into()); }
+    }
+    Ok(payload)
+}
+
 fn run_with_env(args: &[String], env_key: Option<&OsStr>, out: &mut impl Write) -> Result<()> {
     let mut positional = Vec::new();
     let mut key_arg = None;
@@ -139,6 +313,7 @@ fn run_with_env(args: &[String], env_key: Option<&OsStr>, out: &mut impl Write) 
     let mut slot_trial = None;
     let (kind, payload, dry) = match (command, tail) {
         ("ping", []) => (PushKind::Ping, Vec::new(), false),
+        ("reboot-stock", []) => (PushKind::RebootStock, makepad_os_core::ota::REBOOT_STOCK_PAYLOAD.to_vec(), false),
         ("reboot", []) => (PushKind::Reboot, Vec::new(), false),
         ("console", []) => (PushKind::ReadPstore, b"console".to_vec(), false),
         ("pstore", []) => (PushKind::ReadPstore, Vec::new(), false),
@@ -148,17 +323,9 @@ fn run_with_env(args: &[String], env_key: Option<&OsStr>, out: &mut impl Write) 
             let key = store_key(key.as_bytes()).ok_or("invalid JIT store key")?;
             (PushKind::StartJit, key.as_bytes().to_vec(), false)
         }
-        ("put", [key, path]) => {
-            let key = store_key(key.as_bytes()).ok_or("invalid store key")?.as_bytes();
+        ("put", [key, path] | [key, path, "--lz4"]) => {
             let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
-            let mut payload = (key.len() as u32).to_le_bytes().to_vec();
-            payload.extend_from_slice(key);
-            let limit = STORE_PUT_MAX_BYTES - payload.len();
-            file.take(limit as u64 + 1).read_to_end(&mut payload).map_err(|e| e.to_string())?;
-            if payload.len() > STORE_PUT_MAX_BYTES {
-                return Err("store upload exceeds 32 MiB including the key".into());
-            }
-            (PushKind::StorePut, payload, false)
+            (PushKind::StorePut, store_put_payload(key, file, tail.len() == 3)?, false)
         }
         ("kexec", [path, ..]) if tail.len() == 1 || tail.len() == 2 && tail[1] == "--dry-run" => {
             (PushKind::KernelKexec, read_kernel_image(path)?, tail.len() == 2)
@@ -173,7 +340,7 @@ fn run_with_env(args: &[String], env_key: Option<&OsStr>, out: &mut impl Write) 
             slot_trial = Some((slot, tries));
             (PushKind::KernelSlotStage, read_kernel_image(path)?, false)
         }
-        _ => return Err("expected ping, console, pstore, reboot, kexec <Image> [--dry-run], put <key> <file>, start-jit [key], stage <A|B> <Image> [--tries N], or commit".into()),
+        _ => return Err("expected ping, console, pstore, reboot, reboot-stock, kexec <Image> [--dry-run], put <key> <file> [--lz4], start-jit [key], stage <A|B> <Image> [--tries N], or commit".into()),
     };
     let start = Instant::now();
     let seq = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().subsec_nanos();
@@ -200,21 +367,7 @@ fn run_with_env(args: &[String], env_key: Option<&OsStr>, out: &mut impl Write) 
         let ack = if !matches!(kind, PushKind::StorePut | PushKind::KernelSlotStage) && frame.len() <= UDP_MAX_PAYLOAD {
             exchange(&socket, &frame, seq, None, true)?
         } else {
-            let mut datagram = [0; CHUNK_HDR_LEN + CHUNK_MAX_DATA];
-            let mut last = None;
-            let mut printed = start;
-            for (i, piece) in frame.chunks(CHUNK_MAX_DATA).enumerate() {
-                let offset = i * CHUNK_MAX_DATA;
-                let end = offset + piece.len();
-                let h = ChunkHeader { seq: i as u32, offset: offset as u32, total_len: frame.len() as u32 };
-                let n = build_chunk(&mut datagram, h, piece).ok_or("cannot encode chunk")?;
-                last = Some(exchange(&socket, &datagram[..n], seq, Some((h.seq, end as u32)), end == frame.len())?);
-                if printed.elapsed() >= Duration::from_millis(200) || end == frame.len() {
-                    eprintln!("{} / {} bytes acknowledged", end, frame.len());
-                    printed = Instant::now();
-                }
-            }
-            last.ok_or("empty upload")?
+            upload_chunked(&socket, &frame, seq, start)?
         };
         if kind == PushKind::ReadPstore {
             if let Some(text) = collect_text(&socket, ack.detail as usize)? {
@@ -254,6 +407,22 @@ mod tests {
     }
 
     #[test]
+    fn ota_put_lz4_payload_decodes_to_input() {
+        let input = test_image();
+        let key = "/sys/makepad-jit.elf";
+        let payload = store_put_payload(key, &input[..], true).unwrap();
+        let (stored_key, data) = makepad_os_core::ota::split_store_put(&payload).unwrap();
+        assert_eq!(stored_key, key);
+        assert!(data.starts_with(b"MKPLZ401") && data.len() < input.len());
+        let mut decoded = vec![0; input.len()];
+        let (_, n) = makepad_os_core::lz4_boot::decompress_image(data, &mut decoded, 128 << 20).unwrap();
+        assert_eq!(n, input.len());
+        assert_eq!(decoded, input);
+        assert_eq!(store_put_payload(key, data, true).unwrap(), payload);
+        assert!(store_put_payload(key, &[][..], true).is_err());
+    }
+
+    #[test]
     fn loopback_commands_retry_chunks_and_reassemble_logs() {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -272,6 +441,7 @@ mod tests {
             ("kexec", true, true),
             ("kexec", false, true),
             ("reboot", false, true),
+            ("reboot-stock", false, true),
             ("put", false, true),
             ("stage", false, true),
             ("start-jit", false, true),
@@ -310,6 +480,11 @@ mod tests {
                 assert_eq!(h.flags & OTA_FLAG_SIGNED != 0, signed, "{operation} signature");
                 authorize_ota_header(Some(&key), &h).expect("authorized after reassembly");
                 let snapshot = match operation {
+                    "reboot-stock" => {
+                        assert_eq!(h.push_kind(), Some(PushKind::RebootStock));
+                        assert_eq!(data, makepad_os_core::ota::REBOOT_STOCK_PAYLOAD);
+                        None
+                    }
                     "ping" => {
                         assert_eq!(h.push_kind(), Some(PushKind::Ping));
                         None
@@ -414,12 +589,13 @@ mod tests {
         let addr = board.local_addr().unwrap();
         board.set_read_timeout(Some(DEADLINE)).unwrap();
         let image = test_image();
-        let cases: [(PushKind, &[u8]); 4] =
-            [(PushKind::KernelKexec, &image), (PushKind::ReadPstore, b"console"), (PushKind::ReadPstore, b""), (PushKind::Reboot, b"")];
+        let cases: [(PushKind, &[u8]); 5] =
+            [(PushKind::KernelKexec, &image), (PushKind::ReadPstore, b"console"), (PushKind::ReadPstore, b""), (PushKind::Reboot, b""),
+             (PushKind::RebootStock, makepad_os_core::ota::REBOOT_STOCK_PAYLOAD)];
         let request_count = cases.len() + 1;
         let task = thread::spawn(move || {
             let mut buf = [0; UDP_MAX_PAYLOAD];
-            // Four unsigned packets bypass the client's local check, then one wrong-key CLI request.
+            // The unsigned packets bypass the client's local check, then one wrong-key CLI request.
             for _ in 0..request_count {
                 let (n, peer) = board.recv_from(&mut buf).unwrap();
                 let header = if let Some((chunk, data)) = parse_chunk(&buf[..n]) {

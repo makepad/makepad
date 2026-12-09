@@ -12,3 +12,4 @@ brotli-decompressor = { path = "../../brotli/brotli-decompressor" }
 makepad-zstd-decode = { path = "../../zstd_decode" }
 makepad-base64 = { path = "../../base64" }
 makepad-civil-time = { path = "../../civil_time" }
+makepad-os-net = { path = "../../../os/makepad_os/net" }

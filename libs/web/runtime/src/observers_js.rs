@@ -1,5 +1,6 @@
+#![forbid(unsafe_code)]
 //! Frame callbacks, mutation checkpoints and live computed style views.
-use crate::js_host::{accessor, arg, field, method, prop, report_throw, with_host, HostClass, WebHost};
+use crate::js_host::{accessor, arg, field, method, prop, with_host, HostClass, WebHost};
 use crate::session::{Events, PageSession};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
@@ -9,10 +10,31 @@ use makepad_web_types::{Point,Rect};
 use makepad_web_layout::PaintableTree;
 use std::collections::{HashSet,HashMap};
 
+#[path = "observers_resize.rs"]
+mod resize_obs;
+pub(crate) use resize_obs::ResizeObserverState;
+use resize_obs::{new_resize_observer, resize_target};
+
+#[path = "remembered_size.rs"]
+mod remembered_size;
+pub(crate) use remembered_size::{
+    apply_remembered, forget_disconnected_and_non_auto, frame_axis, frame_natural_size, request_resize_for_frame,
+    style_uses_auto_sizing,
+};
+
+pub(crate) struct ExtraAttrMutation {
+    pub target: NodeId,
+    pub attr_name: String,
+    pub attr_ns: Option<String>,
+    pub old_value: Option<String>,
+}
+
 pub(crate) struct Observer {
     pub obj: ObjId,
     pub callback: ObjId,
     pub targets: HashSet<NodeId>,
+    pub configs: HashMap<NodeId, MutationObserverInit>,
+    pub extra_records: Vec<ExtraAttrMutation>,
 }
 impl Observer {
     pub fn trace(&self, tr: &mut GcTracer) {
@@ -34,7 +56,7 @@ fn new_observer(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsVal
         let value = h.alloc(vm, HostClass::MutationObserver, id, vec![cb]);
         h.observers.insert(
             ObserverId(id),
-            Observer { obj: value.as_obj().unwrap(), callback: cb.as_obj().unwrap(), targets: HashSet::new() },
+            Observer { obj: value.as_obj().unwrap(), callback: cb.as_obj().unwrap(), targets: HashSet::new(), configs: HashMap::new(), extra_records: Vec::new() },
         );
         Ok(value)
     })
@@ -83,7 +105,10 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
         with_host(cx, |vm, h| {
             let id = ObserverId(h.receiver_id(vm, t, HostClass::MutationObserver)?);
             h.page.dom.disconnect_observer(id);
-            h.observers.get_mut(&id).unwrap().targets.clear();
+            let obs = h.observers.get_mut(&id).unwrap();
+            obs.targets.clear();
+            obs.configs.clear();
+            obs.extra_records.clear();
             Ok(JsValue::UNDEFINED)
         })
     });
@@ -94,12 +119,18 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
         })
     });
     method(vm, vm.global, "getComputedStyle", 1, |cx, _, a| {
-        // The pseudo-element rides in bits 32..34 of the id: 1 `::before`, 2 `::after`, 3 unknown.
+        // The pseudo-element rides in bits 32..36 of the id.
         let pseudo = match arg(a, 1) {
             v if v.is_undefined() || v.is_null() => 0,
             v => match cx.to_string(v)?.to_ascii_lowercase().as_str() {
                 "::before" | ":before" => 1,
                 "::after" | ":after" => 2,
+                "::first-line" | ":first-line" => 4,
+                "::first-letter" | ":first-letter" => 5,
+                "::marker" => 6,
+                "::placeholder" => 7,
+                "::selection" => 8,
+                "::backdrop" => 9,
                 p if p.starts_with(':') => 3,
                 _ => 0,
             },
@@ -110,7 +141,11 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
             if h.page.dom.element_data(n).is_none() {
                 return Err(vm.type_error("Expected an element"));
             }
-            Ok(h.alloc(vm, HostClass::ComputedStyle, u64::from(n.0.get()) | pseudo << 32, vec![el]))
+            let target = h.alloc(vm, HostClass::ComputedStyle, u64::from(n.0.get()) | pseudo << 32, vec![el]);
+            vm.temp_roots.push(target);
+            let proxy = vm.alloc_proxy(target.as_obj(), Some(h.intrinsics.unwrap().computed_style_handler), false, false);
+            vm.temp_roots.pop();
+            Ok(JsValue::from_obj(proxy))
         })
     });
     let p = h.protos["ComputedCSSStyleDeclaration"];
@@ -171,19 +206,27 @@ fn observe(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     with_host(cx, |vm, h| {
         let id = ObserverId(h.receiver_id(vm, t, HostClass::MutationObserver)?);
         let target = h.node(vm, arg(a, 0), HostClass::Node)?;
-        h.observers.get_mut(&id).unwrap().targets.insert(target);
+        let obs = h.observers.get_mut(&id).unwrap();
+        obs.targets.insert(target);
+        obs.configs.insert(target, init.clone());
         h.page.dom.observe(id, target, init);
         Ok(JsValue::UNDEFINED)
     })
 }
 fn record(vm: &mut Vm, h: &mut WebHost, r: MutationRecord) -> JsValue {
-    let obj = vm.new_object();
+    let obj = vm.alloc_ordinary(Some(h.protos["MutationRecord"]));
     let kind = match r.kind {
         MutationKind::Attributes => "attributes",
         MutationKind::CharacterData => "characterData",
         MutationKind::ChildList => "childList",
     };
-    field(vm,obj,"attributeNamespace",JsValue::NULL);
+    let attr_ns = match r.attribute_namespace {
+        Some(makepad_web_dom::AttrNamespace::XLink) => vm.new_string("http://www.w3.org/1999/xlink"),
+        Some(makepad_web_dom::AttrNamespace::Xml) => vm.new_string("http://www.w3.org/XML/1998/namespace"),
+        Some(makepad_web_dom::AttrNamespace::Xmlns) => vm.new_string("http://www.w3.org/2000/xmlns/"),
+        _ => JsValue::NULL,
+    };
+    field(vm, obj, "attributeNamespace", attr_ns);
     let kind = vm.new_string(kind);
     field(vm, obj, "type", kind);
     for (key, n) in [("target", Some(r.target)), ("previousSibling", r.previous_sibling), ("nextSibling", r.next_sibling)] {
@@ -201,14 +244,90 @@ fn record(vm: &mut Vm, h: &mut WebHost, r: MutationRecord) -> JsValue {
     }
     JsValue::from_obj(obj)
 }
+fn extra_record(vm: &mut Vm, h: &mut WebHost, r: ExtraAttrMutation) -> JsValue {
+    let obj = vm.alloc_ordinary(Some(h.protos["MutationRecord"]));
+    let kind = vm.new_string("attributes");
+    field(vm, obj, "type", kind);
+    let tgt = h.wrap_node(vm, r.target);
+    field(vm, obj, "target", tgt);
+    field(vm, obj, "previousSibling", JsValue::NULL);
+    field(vm, obj, "nextSibling", JsValue::NULL);
+    let a1 = vm.new_array(vec![]);
+    let a2 = vm.new_array(vec![]);
+    field(vm, obj, "addedNodes", JsValue::from_obj(a1));
+    field(vm, obj, "removedNodes", JsValue::from_obj(a2));
+    let an = vm.new_string(&r.attr_name);
+    field(vm, obj, "attributeName", an);
+    let ns = r.attr_ns.as_deref().map_or(JsValue::NULL, |s| vm.new_string(s));
+    field(vm, obj, "attributeNamespace", ns);
+    let ov = r.old_value.as_deref().map_or(JsValue::NULL, |s| vm.new_string(s));
+    field(vm, obj, "oldValue", ov);
+    JsValue::from_obj(obj)
+}
+
+/// Records that `removed` left `old_parent` so the mutation-observer microtask is
+/// queued even when no `childList` record was emitted (WHATWG DOM §4.3.2 step 10).
+pub(crate) fn note_removal_for_transient(h: &mut WebHost, removed: NodeId, old_parent: NodeId) {
+    if h.observers.is_empty() {
+        return;
+    }
+    let has_subtree_obs = std::iter::once(old_parent)
+        .chain(h.page.dom.ancestors(old_parent))
+        .any(|anc| {
+            h.transient_nodes.contains(&anc)
+                || h.observers.values().any(|o| o.configs.get(&anc).is_some_and(|c| c.subtree))
+        });
+    if has_subtree_obs {
+        h.transient_nodes.insert(removed);
+        h.transient_mutations_pending = true;
+    }
+}
+
+pub(crate) fn record_ns_attr_mutation(h: &mut WebHost, target: NodeId, ns: Option<&str>, local_name: &str, old_value: Option<String>) {
+    if h.observers.is_empty() { return; }
+    let mut ancestors = Vec::new();
+    let mut cur = Some(target);
+    while let Some(n) = cur {
+        ancestors.push((n, n != target));
+        cur = h.page.dom.parent(n);
+    }
+    for obs in h.observers.values_mut() {
+        let mut matched = false;
+        let mut want_old = false;
+        for &(anc, is_ancestor) in &ancestors {
+            let Some(cfg) = obs.configs.get(&anc) else { continue };
+            if is_ancestor && !cfg.subtree { continue; }
+            if !cfg.attributes { continue; }
+            if let Some(filter) = &cfg.attribute_filter {
+                if ns.is_some() || !filter.iter().any(|f| f == local_name) { continue; }
+            }
+            matched = true;
+            want_old |= cfg.attribute_old_value;
+        }
+        if matched {
+            obs.extra_records.push(ExtraAttrMutation {
+                target,
+                attr_name: local_name.to_owned(),
+                attr_ns: ns.map(str::to_owned),
+                old_value: if want_old { old_value.clone() } else { None },
+            });
+        }
+    }
+}
+
 fn records(vm: &mut Vm, h: &mut WebHost, id: ObserverId) -> JsValue {
-    let values = h.page.dom.take_mutation_records(id).into_iter().map(|r| record(vm, h, r)).collect();
+    let mut values: Vec<JsValue> = h.page.dom.take_mutation_records(id).into_iter().map(|r| record(vm, h, r)).collect();
+    let extras = h.observers.get_mut(&id).map(|o| std::mem::take(&mut o.extra_records)).unwrap_or_default();
+    values.extend(extras.into_iter().map(|r| extra_record(vm, h, r)));
     JsValue::from_obj(vm.new_array(values))
 }
 
 impl WebHost {
     fn needs_delivery(&self) -> bool {
-        !self.mutations_queued && !self.observers.is_empty() && !self.page.dom.observers_with_records().is_empty()
+        !self.mutations_queued && !self.observers.is_empty()
+            && (self.transient_mutations_pending
+                || !self.page.dom.observers_with_records().is_empty()
+                || self.observers.values().any(|o| !o.extra_records.is_empty()))
     }
     pub(crate) fn maybe_queue_mutations(cx: &mut JsContext) -> JsResult<()> {
         let f = with_host(cx, |_, h| {
@@ -233,9 +352,13 @@ impl WebHost {
     }
     pub(crate) fn discard_mutations(&mut self) {
         self.mutations_queued = false;
+        self.transient_mutations_pending = false;
+        self.transient_nodes.clear();
+        self.page.dom.clear_all_transient_observers();
         for id in self.page.dom.observers_with_records() {
             self.page.dom.take_mutation_records(id);
         }
+        for obs in self.observers.values_mut() { obs.extra_records.clear(); }
     }
 }
 pub(crate) fn mutated(cx: &mut JsContext, value: JsValue) -> JsResult<JsValue> {
@@ -248,24 +371,35 @@ pub(crate) fn mutated(cx: &mut JsContext, value: JsValue) -> JsResult<JsValue> {
 pub(crate) fn deliver(cx: &mut JsContext, _: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
     let ids = with_host(cx, |_, h| {
         h.mutations_queued = false;
-        Ok(h.page.dom.observers_with_records())
+        h.transient_mutations_pending = false;
+        h.transient_nodes.clear();
+        // WHATWG DOM §4.3.3: iterate observers in creation order, clearing each
+        // observer's transient registrations even if its record queue is empty.
+        let ids: Vec<ObserverId> = h.observers.keys().copied().collect();
+        Ok(ids)
     })?;
     for id in ids {
         let call = with_host(cx, |vm, h| {
             let Some(obs) = h.observers.get(&id) else { return Ok(None) };
             let (cb, obj) = (obs.callback, obs.obj);
             let rs = h.page.dom.take_mutation_records(id);
-            if rs.is_empty() {
+            h.page.dom.clear_transient_observers(id);
+            let extras = h.observers.get_mut(&id).map(|o| std::mem::take(&mut o.extra_records)).unwrap_or_default();
+            if rs.is_empty() && extras.is_empty() {
                 return Ok(None);
             }
-            let values = rs.into_iter().map(|r| record(vm, h, r)).collect();
+            let mut values: Vec<JsValue> = rs.into_iter().map(|r| record(vm, h, r)).collect();
+            values.extend(extras.into_iter().map(|r| extra_record(vm, h, r)));
             Ok(Some((JsValue::from_obj(cb), JsValue::from_obj(obj), JsValue::from_obj(vm.new_array(values)))))
         })?;
         if let Some((cb, obj, rs)) = call {
             match cx.call(cb, obj, &[rs, obj]) {
                 Err(JsException::Thrown(e)) => {
                     cx.root(e);
-                    report_throw(cx, e)?;
+                    let cb_win = with_host(cx, |vm, h| {
+                        Ok(cb.as_obj().and_then(|o| crate::frames_nav::callback_realm(vm, h, o)).map(|(_, w)| w))
+                    })?;
+                    crate::events_extra::report_exception_on(cx, cb_win, e, "", 0, 0)?;
                 }
                 other => {
                     other?;
@@ -285,8 +419,31 @@ impl PageSession {
             }
         }
     }
+    fn focus_fixup(&mut self, events: &mut Events) {
+        let Some(focused) = self.host.input.focus else { return };
+        self.host.update_animated_styles();
+        let dom = &self.host.page.dom;
+        let bad = !dom.is_connected(self.host.page.doc, focused)
+            || crate::dom_adapter::is_disabled(dom, focused)
+            || std::iter::once(focused).chain(dom.ancestors(focused)).any(|n| {
+                dom.has_attr(n, "inert")
+                    || dom.get_attr(n, "hidden").is_some_and(|v| !v.eq_ignore_ascii_case("until-found"))
+                    || self.host.styles.elements.get(&n).is_some_and(|s| s.box_style.display == makepad_web_css::Display::None)
+            });
+        if !bad { return; }
+        self.host.input.focus = None;
+        self.host.input.focus_nav_start = None;
+        self.host.input.carousel.focused_pseudo = None;
+        crate::hover_fast::clear_focus_pseudo(&mut self.host, focused);
+        self.host.dirty.style = true;
+        self.fire(Some(focused), "blur", "Event", false, false, Default::default(), events);
+        self.fire(Some(focused), "focusout", "Event", true, false, Default::default(), events);
+    }
+
     pub(crate) fn run_raf(&mut self, events: &mut Events) {
         let doc = self.document;
+        self.focus_fixup(events);
+        if self.document != doc { return; }
         std::mem::swap(&mut self.host.raf_queue, &mut self.host.raf_running);
         let time = JsValue::number(self.host.clock.now());
         while let Some((_, f)) = self.host.raf_running.pop_front() {
@@ -304,113 +461,6 @@ impl PageSession {
                 break;
             }
         }
-    }
-}
-
-pub(crate) struct ResizeObserverState {
-    pub obj: ObjId,
-    pub callback: ObjId,
-    pub targets: Vec<NodeId>,
-    last_sizes: HashMap<NodeId,(f32,f32,f32,f32)>,
-}
-impl ResizeObserverState {
-    pub fn trace(&self,tr: &mut GcTracer) { tr.mark_obj(self.obj); tr.mark_obj(self.callback); }
-}
-
-fn new_resize_observer(cx: &mut JsContext,_: JsValue,a: &[JsValue]) -> JsResult<JsValue> {
-    let cb = arg(a,0);
-    if !cx.vm.is_callable(cb) { return Err(cx.vm.type_error("Expected a resize callback")); }
-    with_host(cx,|vm,h| {
-        let id = h.fresh_id();
-        let value = h.alloc(vm,HostClass::ResizeObserver,id,vec![cb]);
-        h.resize_observers.insert(id,ResizeObserverState { obj:value.as_obj().unwrap(), callback:cb.as_obj().unwrap(),
-            targets:vec![],last_sizes:HashMap::new() });
-        Ok(value)
-    })
-}
-fn resize_target(cx: &mut JsContext,t: JsValue,a: &[JsValue],op: &str) -> JsResult<JsValue> {
-    with_host(cx,|vm,h| {
-        let id = h.receiver_id(vm,t,HostClass::ResizeObserver)?;
-        if op == "disconnect" {
-            let r = h.resize_observers.get_mut(&id).unwrap();
-            r.targets.clear(); r.last_sizes.clear();
-        } else {
-            let n = h.node(vm,arg(a,0),HostClass::Node)?;
-            if h.page.dom.element_data(n).is_none() { return Err(vm.type_error("Expected an element")); }
-            let r = h.resize_observers.get_mut(&id).unwrap();
-            if op == "unobserve" { r.targets.retain(|&t| t != n); r.last_sizes.remove(&n); }
-            else if !r.targets.contains(&n) { r.targets.push(n); h.resize_pending = true; }
-        }
-        Ok(JsValue::UNDEFINED)
-    })
-}
-
-fn box_size(vm: &mut Vm,width: f32,height: f32) -> JsValue {
-    let size = vm.new_object();
-    field(vm,size,"inlineSize",JsValue::number(width as f64));
-    field(vm,size,"blockSize",JsValue::number(height as f64));
-    JsValue::from_obj(vm.new_array(vec![JsValue::from_obj(size)]))
-}
-
-fn resize_entries(vm: &mut Vm,h: &mut WebHost,id: u64) -> Option<(JsValue,JsValue,JsValue)> {
-    let r = h.resize_observers.get_mut(&id)?;
-    let (obj,callback) = (JsValue::from_obj(r.obj),JsValue::from_obj(r.callback));
-    let mut changed = Vec::new();
-    for &target in &r.targets {
-        let (x,y,w,height,bw,bh) = h.paint_tree.find(crate::tree_build::layout_id(target)).map_or(
-            (0.,0.,0.,0.,0.,0.), |n| {
-                let c = n.content_box; let b = n.border_box;
-                (c.x-n.padding_box.x,c.y-n.padding_box.y,c.width,c.height,b.width,b.height)
-            });
-        let sizes = (w,height,bw,bh);
-        if r.last_sizes.get(&target) == Some(&sizes) { continue; }
-        r.last_sizes.insert(target,sizes);
-        changed.push((target,x,y,sizes));
-    }
-    if changed.is_empty() { return None; }
-    let entries = changed.into_iter().map(|(target,x,y,(w,height,bw,bh))| {
-        let rect = vm.new_object();
-        for (k,v) in [("x",x),("left",x),("y",y),("top",y),("width",w),("height",height),("right",x+w),("bottom",y+height)] {
-            field(vm,rect,k,JsValue::number(v as f64));
-        }
-        let entry = vm.new_object();
-        let target = h.wrap_node(vm,target);
-        field(vm,entry,"target",target); field(vm,entry,"contentRect",JsValue::from_obj(rect));
-        let content = box_size(vm,w,height); let border = box_size(vm,bw,bh);
-        field(vm,entry,"contentBoxSize",content); field(vm,entry,"borderBoxSize",border);
-        JsValue::from_obj(entry)
-    }).collect();
-    Some((callback,obj,JsValue::from_obj(vm.new_array(entries))))
-}
-
-impl PageSession {
-    pub(crate) fn resize_observer_layout(&mut self,measurer: &mut dyn makepad_web_types::TextMeasurer,events: &mut Events) -> bool {
-        let mut laid_out = self.host.flush_layout(measurer);
-        let pending = std::mem::take(&mut self.host.resize_pending);
-        if self.host.resize_observers.is_empty() || !(laid_out || pending || self.host.dirty.paint) { return laid_out; }
-        for _ in 0..8 {
-            let doc = self.document;
-            let ids: Vec<_> = self.host.resize_observers.keys().copied().collect();
-            let mut delivered = false;
-            for id in ids {
-                self.set_fuel(self.config.turn_ops_budget);
-                let Some(js) = &mut self.js else { return laid_out };
-                let result = js.with_context(Some(&mut self.host),|cx| {
-                    let Some((cb,obj,entries)) = with_host(cx,|vm,h| Ok(resize_entries(vm,h,id)))? else { return Ok(false); };
-                    let mark = cx.root_mark(); cx.root(cb); cx.root(obj); cx.root(entries);
-                    let result = cx.call(cb,obj,&[entries,obj]);
-                    cx.root_reset(mark); result.map(|_| true)
-                });
-                match result { Ok(false) => continue, Err(e) => self.report_error(e), Ok(true) => {} }
-                delivered = true;
-                self.record_ops(); self.microtasks(events); self.after_turn(events);
-                if self.document != doc { return self.host.flush_layout(measurer); }
-            }
-            if !delivered { return laid_out; }
-            laid_out |= self.host.flush_layout(measurer);
-        }
-        self.host.resize_pending = true;
-        laid_out
     }
 }
 
@@ -634,6 +684,16 @@ fn client_padding(tree: &PaintableTree, index: usize) -> Rect {
 /// Map a layout fragment into a scroll container's coordinate system, or
 /// into viewport coordinates when all ancestor maps are included.
 pub(crate) fn mapped_rect(tree: &PaintableTree, index: usize, b: Rect, container: Option<usize>) -> Rect {
+    mapped_rect_ex(tree, index, b, container, false)
+}
+
+pub(crate) fn mapped_rect_ex(
+    tree: &PaintableTree,
+    index: usize,
+    b: Rect,
+    container: Option<usize>,
+    skip_self_sticky: bool,
+) -> Rect {
     let mut corners = [
         Point::new(b.x, b.y),
         Point::new(b.right(), b.y),
@@ -647,7 +707,7 @@ pub(crate) fn mapped_rect(tree: &PaintableTree, index: usize, b: Rect, container
         let n = &tree.nodes[i];
         let scroll = if i != index && i != 0 { n.scroll_offset } else { Point::ZERO };
         let transform = tree.node_transform(i);
-        let sticky = tree.sticky_offset(i);
+        let sticky = if skip_self_sticky && i == index { Point::ZERO } else { tree.sticky_offset(i) };
         for p in &mut corners {
             p.x -= scroll.x;
             p.y -= scroll.y;
@@ -666,116 +726,4 @@ pub(crate) fn mapped_rect(tree: &PaintableTree, index: usize, b: Rect, container
     let h = corners.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max) - y;
     let scroll = if fixed || container.is_some() { Point::ZERO } else { tree.viewport_scroll };
     Rect::new(x - scroll.x, y - scroll.y, w, h)
-}
-
-impl PageSession {
-    pub(crate) fn deliver_intersections(&mut self, events: &mut Events) {
-        use crate::tree_build::layout_id;
-        let tree = &self.host.paint_tree;
-        let mut clips = HashMap::<usize, Rect>::new();
-        let mut bounds = HashMap::<NodeId, Option<Rect>>::new();
-        let time = self.host.clock.now();
-        let doc = self.host.page.doc;
-        let mut notify = Vec::new();
-        for (&id, o) in &mut self.host.intersection_observers {
-            let root = o.root.filter(|&n| n != doc);
-            let root_index = root.and_then(|n| tree.index_of(layout_id(n)));
-            let root_box = if root.is_none() {
-                Rect::new(0., 0., tree.viewport.width, tree.viewport.height)
-            } else {
-                root_index.map_or(Rect::ZERO, |i| *clips.entry(i).or_insert_with(|| client_padding(tree, i)))
-            };
-            let [top, right, bottom, left] = std::array::from_fn(|i| {
-                let edge = o.root_margin[i];
-                let axis = if i % 2 == 0 { root_box.height } else { root_box.width };
-                if edge.is_percent { axis * edge.value / 100. } else { edge.value }
-            });
-            let root_bounds = Rect::new(
-                root_box.x - left,
-                root_box.y - top,
-                root_box.width + left + right,
-                root_box.height + top + bottom,
-            );
-            for &target in &o.targets {
-                let box_id = layout_id(target);
-                let bbox = *bounds.entry(target).or_insert_with(|| tree.bounding_client_rect(box_id));
-                let mut intersection = bbox.and_then(|b| overlap(b, root_bounds));
-                let mut ancestor = tree.find(box_id).and_then(|n| n.parent);
-                while let Some(i) = ancestor {
-                    if Some(i) == root_index {
-                        break;
-                    }
-                    let n = &tree.nodes[i];
-                    let (clip_x, clip_y) = n.style.box_style.clip_axes();
-                    if i != 0 && (clip_x || clip_y) {
-                        intersection = intersection.and_then(|b| {
-                            let mut clip = *clips.entry(i).or_insert_with(|| client_padding(tree, i));
-                            if !clip_x { (clip.x, clip.width) = (b.x, b.width); }
-                            if !clip_y { (clip.y, clip.height) = (b.y, b.height); }
-                            overlap(b, clip)
-                        });
-                    }
-                    ancestor = n.parent;
-                }
-                if root.is_some() && (root_index.is_none() || ancestor != root_index) {
-                    intersection = None;
-                }
-                let bounds = bbox.unwrap_or(Rect::ZERO);
-                let area = f64::from(bounds.width) * f64::from(bounds.height);
-                let ratio = if area > 0. {
-                    intersection.map_or(0., |r| (f64::from(r.width) * f64::from(r.height) / area).clamp(0., 1.))
-                } else if intersection.is_some() {
-                    1.
-                } else {
-                    0.
-                };
-                let bucket = if intersection.is_none() { 0 } else { o.thresholds.partition_point(|&v| v <= ratio) };
-                if o.prev.insert(target, bucket) != Some(bucket) {
-                    o.pending_entries.push(IntersectionRecord {
-                        target,
-                        time,
-                        bounds,
-                        root_bounds,
-                        intersection,
-                        ratio,
-                    });
-                }
-            }
-            if !o.pending_entries.is_empty() {
-                notify.push(id);
-            }
-        }
-        let document = self.document;
-        for id in notify {
-            self.set_fuel(self.config.turn_ops_budget);
-            let Some(js) = &mut self.js else { return };
-            let result = js.with_context(Some(&mut self.host), |cx| {
-                let args = with_host(cx, |vm, h| {
-                    let Some(o) = h.intersection_observers.get(&id) else { return Ok(None) };
-                    if o.pending_entries.is_empty() {
-                        return Ok(None);
-                    }
-                    let (cb, obj) = (JsValue::from_obj(o.callback), JsValue::from_obj(o.obj));
-                    Ok(Some((cb, obj, drain_records(vm, h, id))))
-                })?;
-                let Some((cb, obj, entries)) = args else { return Ok(()) };
-                let mark = cx.root_mark();
-                cx.root(cb);
-                cx.root(obj);
-                cx.root(entries);
-                let result = cx.call(cb, obj, &[entries, obj]);
-                cx.root_reset(mark);
-                result.map(|_| ())
-            });
-            self.record_ops();
-            if let Err(e) = result {
-                self.report_error(e);
-            }
-            self.microtasks(events);
-            self.after_turn(events);
-            if self.document != document {
-                return;
-            }
-        }
-    }
 }

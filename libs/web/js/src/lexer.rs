@@ -8,6 +8,7 @@ use std::rc::Rc;
 #[derive(Clone)]
 pub struct Lexer<'a> {
     src: &'a str,
+    surrogates: &'a [(usize, u16)],
     pos: usize,
     line: u32,
     /// Annex B `<!--` and `-->` comments (scripts, not modules).
@@ -37,12 +38,40 @@ impl<'a> Lexer<'a> {
     }
 
     pub fn new_with_mode(src: &'a str, allow_hashbang: bool, allow_html_comments: bool) -> Self {
-        let mut lx = Lexer { src, pos: 0, line: 1, allow_html_comments, at_line_start: true };
+        Self::new_with_surrogates(src, &[], allow_hashbang, allow_html_comments)
+    }
+
+    pub(crate) fn new_with_surrogates(
+        src: &'a str,
+        surrogates: &'a [(usize, u16)],
+        allow_hashbang: bool,
+        allow_html_comments: bool,
+    ) -> Self {
+        let mut lx = Lexer { src, surrogates, pos: 0, line: 1, allow_html_comments, at_line_start: true };
         if allow_hashbang && src.starts_with("#!") {
             lx.pos = 2;
             lx.skip_to_line_end();
         }
         lx
+    }
+
+    pub(crate) fn set_at_line_start(&mut self, value: bool) {
+        self.at_line_start = value;
+    }
+
+    /// Resumes lexing at byte `pos` (a token start) on line `line`, past
+    /// the first token of the source.
+    pub(crate) fn seek(&mut self, pos: usize, line: u32) {
+        self.pos = pos;
+        self.line = line;
+        self.at_line_start = false;
+    }
+
+    fn surrogate_at(&self, byte_pos: usize) -> Option<u16> {
+        if self.surrogates.is_empty() {
+            return None;
+        }
+        self.surrogates.binary_search_by_key(&byte_pos, |&(at, _)| at).ok().map(|i| self.surrogates[i].1)
     }
 
     pub fn source(&self) -> &'a str {
@@ -119,7 +148,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    pub(super) fn regex_literal(&mut self, starts_with_eq: bool) -> Result<(Rc<str>, Rc<str>), ParseError> {
+    pub(super) fn regex_literal(&mut self, starts_with_eq: bool) -> Result<(crate::wtf16::LiteralStr, Rc<str>), ParseError> {
         let start = self.pos - usize::from(starts_with_eq);
         let mut in_class = false;
         let mut escaped = false;
@@ -137,7 +166,8 @@ impl<'a> Lexer<'a> {
                     let flag_start = self.pos;
                     while self.peek().is_some_and(is_id_part) { self.bump(); }
                     if self.peek() == Some('\\') { return self.err("Invalid regular expression flags"); }
-                    return Ok((Rc::from(&self.src[start..at]), Rc::from(&self.src[flag_start..self.pos])));
+                    let pat = crate::wtf16::slice_with_surrogates(self.src, self.surrogates, start, at);
+                    return Ok((pat, Rc::from(&self.src[flag_start..self.pos])));
                 }
                 _ => {}
             }
@@ -162,7 +192,10 @@ impl<'a> Lexer<'a> {
                 strict_error = e;
                 tok
             }
-            Some(q) if q == '"' || q == '\'' => Tok::Str(self.string(q, &mut strict_error)?),
+            Some(q) if q == '"' || q == '\'' => match self.string(q, &mut strict_error)? {
+                crate::wtf16::LiteralStr::Utf8(s) => Tok::Str(s),
+                crate::wtf16::LiteralStr::Utf16(u) => Tok::StrUtf16(u),
+            },
             Some('`') => { self.bump(); self.template_chunk()? },
             Some('#') => {
                 self.bump();
@@ -229,23 +262,6 @@ impl<'a> Lexer<'a> {
             Some(c) => Ok(c),
             None => self.err("Invalid Unicode escape sequence"),
         }
-    }
-
-    /// The code point of `\uXXXX` or `\u{X..}`, the `\u` already consumed.
-    fn unicode_escape(&mut self) -> Result<char, ParseError> {
-        let unit = self.unicode_escape_unit()?;
-        if (0xD800..0xDC00).contains(&unit) && self.peek_byte(0) == b'\\' && self.peek_byte(1) == b'u' {
-            let save = (self.pos, self.line);
-            self.pos += 2;
-            let low = self.unicode_escape_unit()?;
-            if (0xDC00..0xE000).contains(&low) {
-                let cp = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00);
-                return Ok(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-            }
-            (self.pos, self.line) = save;
-        }
-        // Strings are stored as UTF-8: a lone surrogate becomes U+FFFD.
-        Ok(char::from_u32(unit).unwrap_or('\u{FFFD}'))
     }
 
     fn unicode_escape_unit(&mut self) -> Result<u32, ParseError> {
@@ -401,10 +417,11 @@ impl<'a> Lexer<'a> {
         text.replace(".e", ".0e").parse::<f64>().or_else(|_| self.err("Invalid number"))
     }
 
-    fn string(&mut self, quote: char, strict_error: &mut Option<&'static str>) -> Result<Rc<str>, ParseError> {
+    fn string(&mut self, quote: char, strict_error: &mut Option<&'static str>) -> Result<crate::wtf16::LiteralStr, ParseError> {
         self.bump();
-        let mut out = String::new();
+        let mut out = crate::wtf16::Utf16Builder::new();
         loop {
+            let pos = self.pos;
             let Some(c) = self.bump() else { return self.err("Unterminated string literal") };
             match c {
                 c if c == quote => break,
@@ -412,27 +429,34 @@ impl<'a> Lexer<'a> {
                 '\\' => {
                     self.escape(&mut out, false, strict_error)?;
                 }
-                c => out.push(c),
+                '\u{FFFD}' => {
+                    if let Some(u) = self.surrogate_at(pos) {
+                        out.push_code_unit(u);
+                    } else {
+                        out.push_char(c);
+                    }
+                }
+                c => out.push_char(c),
             }
         }
-        Ok(Rc::from(out))
+        Ok(out.finish())
     }
 
-    fn escape(&mut self, out: &mut String, template: bool, strict_error: &mut Option<&'static str>) -> Result<(), ParseError> {
+    fn escape(&mut self, out: &mut crate::wtf16::Utf16Builder, template: bool, strict_error: &mut Option<&'static str>) -> Result<(), ParseError> {
         let Some(e) = self.bump() else { return self.err("Unterminated string literal") };
         match e {
-            'n' => out.push('\n'),
-            't' => out.push('\t'),
-            'r' => out.push('\r'),
-            'b' => out.push('\u{8}'),
-            'f' => out.push('\u{C}'),
-            'v' => out.push('\u{B}'),
-            '0' if !self.peek_byte(0).is_ascii_digit() => out.push('\0'),
+            'n' => out.push_char('\n'),
+            't' => out.push_char('\t'),
+            'r' => out.push_char('\r'),
+            'b' => out.push_char('\u{8}'),
+            'f' => out.push_char('\u{C}'),
+            'v' => out.push_char('\u{B}'),
+            '0' if !self.peek_byte(0).is_ascii_digit() => out.push_char('\0'),
             'x' => {
                 let v = self.hex_digits(2)?;
-                out.push(char::from_u32(v).unwrap_or('\u{FFFD}'));
+                out.push_code_point(v);
             }
-            'u' => out.push(self.unicode_escape()?),
+            'u' => out.push_code_point(self.unicode_escape_unit()?),
             '\r' => {
                 if self.peek() == Some('\n') {
                     self.bump();
@@ -455,16 +479,16 @@ impl<'a> Lexer<'a> {
                         _ => break,
                     }
                 }
-                out.push(char::from_u32(val).unwrap_or('\u{FFFD}'));
+                out.push_code_point(val);
             }
             '8' | '9' => {
                 if template {
                     return self.err("Invalid escape in template literal");
                 }
                 *strict_error = Some("Decimal escape sequences are not allowed in strict mode.");
-                out.push(e);
+                out.push_char(e);
             }
-            other => out.push(other),
+            other => out.push_char(other),
         }
         Ok(())
     }
@@ -483,15 +507,15 @@ impl<'a> Lexer<'a> {
         };
         let raw: Rc<str> = Rc::from(self.src[start..end].replace("\r\n", "\n").replace('\r', "\n"));
         let mut chunk = Lexer::new_with_mode(&raw, false, false);
-        let mut out = String::new();
+        let mut out = crate::wtf16::Utf16Builder::new();
         let mut valid = true;
         let mut unused = None;
         while let Some(c) = chunk.bump() {
             if c == '\\' {
                 if chunk.escape(&mut out, true, &mut unused).is_err() { valid = false; break; }
-            } else { out.push(c); }
+            } else { out.push_char(c); }
         }
-        Ok(Tok::Template { cooked: valid.then(|| Rc::from(out)), raw, tail })
+        Ok(Tok::Template { cooked: valid.then(|| out.finish()), raw, tail })
     }
 
     fn punct(&mut self) -> Result<P, ParseError> {
@@ -553,6 +577,7 @@ impl<'a> Lexer<'a> {
             ("!", P::Bang),
             ("~", P::Tilde),
             ("=", P::Assign),
+            ("@", P::At),
         ];
         let rest = &self.src[self.pos..];
         for (text, p) in TABLE {

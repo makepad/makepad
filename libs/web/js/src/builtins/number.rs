@@ -8,7 +8,7 @@ use crate::vm::{JsContext, Vm};
 
 pub(super) fn install(vm: &mut Vm) {
     let proto = vm.realm.number_proto;
-    vm.heap.obj_mut(proto).kind = ObjectKind::BoxedPrimitive(JsValue::ZERO);
+    vm.set_object_kind(proto, ObjectKind::BoxedPrimitive(JsValue::ZERO));
     let ctor = constructor(vm, "Number", 1, number_ctor, proto);
     for (name, v) in [
         ("MAX_SAFE_INTEGER", 9007199254740991.0),
@@ -53,7 +53,7 @@ pub(super) fn install(vm: &mut Vm) {
     );
 
     let proto = vm.realm.boolean_proto;
-    vm.heap.obj_mut(proto).kind = ObjectKind::BoxedPrimitive(JsValue::FALSE);
+    vm.set_object_kind(proto, ObjectKind::BoxedPrimitive(JsValue::FALSE));
     constructor(vm, "Boolean", 1, boolean_ctor, proto);
     methods(vm, proto, &[("toString", 0, boolean_to_string), ("valueOf", 0, boolean_value_of)]);
 }
@@ -168,12 +168,8 @@ fn to_fixed(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult
         let t = n.abs() * 2f64.powi(digits as i32 + 1);
         let tie = t.is_finite() && t < 9007199254740992.0 && t.fract() == 0.0 && t % 2.0 == 1.0;
         let nudged = if tie { f64::from_bits(n.abs().to_bits() + 1).copysign(n) } else { n };
-        let s = format!("{:.*}", digits as usize, nudged);
-        if s.starts_with('-') && s[1..].bytes().all(|b| b == b'0' || b == b'.') {
-            s[1..].to_string()
-        } else {
-            s
-        }
+        let sign = if n < 0.0 { "-" } else { "" };
+        format!("{sign}{:.*}", digits as usize, nudged.abs())
     };
     Ok(cx.vm.new_string(&text))
 }

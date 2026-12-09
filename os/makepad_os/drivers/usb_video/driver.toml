@@ -1,0 +1,12 @@
+# MakepadOS source-driver manifest for class-compliant USB Video webcams (UVC 1.0, 1.1 and 1.5):
+# VideoControl (0E:01) and VideoStreaming (0E:02) interfaces, isochronous or bulk.
+[driver]
+name = "usb_video"
+version = "0.1.0"
+root = "src/lib.rs"
+probe = "usb_video_probe"
+remove = "usb_video_remove"
+stage = "hotplug"
+allow_unsafe = false
+usb_class = ["0E:01:*", "0E:02:*"]
+caps = ["usb"]

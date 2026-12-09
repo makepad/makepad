@@ -1,0 +1,10 @@
+[driver]
+name = "apple_bcm57762"
+version = "0.1.0"
+root = "src/lib.rs"
+probe = "driver_probe"
+deps = ["makepad_os_core"]
+stage = "boot"
+allow_unsafe = false
+pci = ["14e4:1682"]
+caps = ["pci", "mmio", "dma", "irq", "network"]

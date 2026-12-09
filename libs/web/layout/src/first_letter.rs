@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! `::first-letter`: which part of a block's first text the pseudo-element
 //! covers (CSS 2.1 §5.12.2, CSS Pseudo-Elements 4 §2.3).
 
@@ -45,15 +47,6 @@ pub(crate) fn is_letter_punctuation(c: char) -> bool {
     PUNCTUATION.get(i).is_some_and(|&(start, _)| start <= c)
 }
 
-/// A mark that stays with the letter before it: combining marks, joiners and
-/// variation selectors.
-fn extends_letter(c: char) -> bool {
-    matches!(c as u32,
-        0x300..=0x36F | 0x483..=0x489 | 0x591..=0x5BD | 0x610..=0x61A | 0x64B..=0x65F | 0x1AB0..=0x1AFF
-        | 0x1DC0..=0x1DFF | 0x200C..=0x200D | 0x20D0..=0x20FF | 0x3099..=0x309A | 0xFE00..=0xFE0F | 0xFE20..=0xFE2F
-        | 0xE0100..=0xE01EF)
-}
-
 /// Where the search for a first letter stands between two text nodes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum LetterPhase {
@@ -80,27 +73,24 @@ pub(crate) fn first_letter_range(text: &str, phase: LetterPhase) -> Option<(usiz
     if text[start..].starts_with(char::is_whitespace) {
         return Some((start, start, None));
     }
-    let mut chars = text[start..].char_indices().peekable();
     let mut phase = phase;
-    if phase != LetterPhase::Letter {
-        while chars.next_if(|&(_, c)| is_letter_punctuation(c)).is_some() {
-            phase = LetterPhase::Punctuation;
-        }
-        // The letter itself, unless white space ends the punctuation.
-        match chars.next_if(|&(_, c)| !c.is_whitespace()) {
-            Some(_) => phase = LetterPhase::Letter,
-            None if chars.peek().is_some() => return Some((start, start + chars.peek().map_or(0, |&(i, _)| i), None)),
-            None => {}
+    // Punctuation and the first typographic letter are whole grapheme
+    // clusters. Combining marks on punctuation belong to that punctuation.
+    for (offset, cluster) in crate::line_break::grapheme_indices(&text[start..]) {
+        let c = cluster.chars().next().unwrap();
+        if is_letter_punctuation(c) {
+            if phase == LetterPhase::Start { phase = LetterPhase::Punctuation; }
+        } else if phase == LetterPhase::Letter {
+            if !crate::line_break::is_grapheme_extend(c) && !matches!(c, '\u{200C}' | '\u{200D}') {
+                return Some((start, start + offset, None));
+            }
+        } else if c.is_whitespace() {
+            return Some((start, start + offset, None));
+        } else {
+            phase = LetterPhase::Letter;
         }
     }
-    if phase == LetterPhase::Letter {
-        while chars.next_if(|&(_, c)| extends_letter(c)).is_some() {}
-        while chars.next_if(|&(_, c)| is_letter_punctuation(c)).is_some() {}
-    }
-    Some(match chars.peek() {
-        Some(&(i, _)) => (start, start + i, None),
-        None => (start, text.len(), Some(phase)),
-    })
+    Some((start, text.len(), Some(phase)))
 }
 
 #[cfg(test)]
@@ -144,11 +134,39 @@ mod tests {
         let tree = compute_layout(&root, Size::new(400.0, 100.0), &mut FixedTextMeasurer);
         let lines = tree.nodes.iter().find(|n| !n.lines.is_empty()).map(|n| &n.lines).expect("the block has a line");
         let runs: Vec<_> = lines[0].items.iter().filter_map(|item| match item {
-            LineItem::Text(t) => Some((t.text.as_str(), t.font.size_px)),
+            LineItem::Text(t) => Some((t.text.as_str(), tree.fragment_font(t).size_px)),
             _ => None,
         }).collect();
         assert_eq!(runs[0], ("\"H", 20.0), "the letter and its quote take the first-letter font");
         assert_eq!(runs[1..].iter().map(|r| r.0).collect::<String>(), "ello\" world", "the rest of the text follows unchanged");
         assert!(runs[1..].iter().all(|r| r.1 == 16.0), "in the block's own font");
+    }
+}
+
+#[cfg(test)]
+mod float_tests {
+    use crate::{compute_layout, LayoutInputNode, LineItem};
+    use makepad_web_css::{ComputedStyle, Float};
+    use makepad_web_types::{FixedTextMeasurer, Size};
+    use std::sync::Arc;
+
+    #[test]
+    fn first_letter_float_absorbs_leading_punctuation_dynamically() {
+        let mut block = ComputedStyle::default().anonymous_block();
+        let mut letter = block.clone();
+        letter.box_style.float = Float::Left;
+        block.box_style.first_letter = Some(Arc::new(letter));
+        let mut input = LayoutInputNode::element(0, "div", block, vec![]);
+        for (contents, expected) in [("First", "F"), ("«\u{301}कु»rest", "«\u{301}कु»")] {
+            if let LayoutInputNode::Element { children, .. } = &mut input {
+                *children = vec![LayoutInputNode::text(1, contents)];
+            }
+            let tree = compute_layout(&input, Size::new(300., 100.), &mut FixedTextMeasurer);
+            let float = tree.nodes.iter().find(|n| n.style.box_style.float == Float::Left).unwrap();
+            let text: String = float.lines.iter().flat_map(|l| &l.items).filter_map(|i| match i {
+                LineItem::Text(t) => Some(t.text.as_str()), _ => None,
+            }).collect();
+            assert_eq!(text, expected);
+        }
     }
 }

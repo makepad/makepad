@@ -1,12 +1,13 @@
+#![forbid(unsafe_code)]
 //! Host bindings for addresses, session history, origin storage and byte encodings.
 use crate::charset::{self, Charset};
 use crate::events_js::EventInit;
 use crate::history::HistoryEntry;
 use crate::js_host::{accessor, arg, field, internal, method, own, prop, with_host, HostAction, HostClass, WebHost};
-use crate::session::{page_event, Events, Intent, PageSession, Restore};
+use crate::session::{page_event, Events, PageSession, Restore};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{JsContext, JsException, JsValue, NativeCallback, ObjId, ObjectKind, GcTracer};
+use makepad_js::{JsContext, JsException, JsValue, NativeCallback, ObjId, GcTracer};
 use makepad_web_net::{Origin, Url, UrlSearchParams};
 use makepad_web_types::PageEvent;
 use std::collections::BTreeMap;
@@ -46,7 +47,7 @@ pub(crate) fn constructor(name: &str) -> Option<NativeCallback> {
             let fallback = with_host(cx, |_,h| Ok(h.protos["DOMException"]))?;
             let proto = cx.prototype_for_new(cx.vm.native_new_target,fallback)?;
             with_host(cx, |vm, h| match h.dom_exception(vm, &name, &msg) {
-                JsException::Thrown(v) => { vm.heap.obj_mut(v.as_obj().unwrap()).proto = Some(proto); Ok(v) },
+                JsException::Thrown(v) => { vm.set_object_proto(v.as_obj().unwrap(), Some(proto)); Ok(v) },
                 e => Err(e),
             })
         },
@@ -62,21 +63,21 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
         if name == "location" {
             h.location = v.as_obj();
             accessor(vm,vm.global,"location",Some(|cx,_,_| with_host(cx,|_,h| Ok(JsValue::from_obj(h.location.unwrap())))),
-                Some(|cx,_,a| set_location(cx,arg(a,0),"href",false)));
+                Some(|cx,t,a| set_location(cx,t,arg(a,0),"href",false)));
         } else { field(vm,vm.global,name,v); }
     }
     for (class, location) in [("URL",false),("Location",true)] {
         let p = h.protos[class];
         macro_rules! parts { ($($key:literal),*) => { $(if location {
-            accessor(vm,p,$key,Some(|cx,t,_| part(cx,t,$key,true)),Some(|cx,_,a| set_location(cx,arg(a,0),$key,false)));
+            accessor(vm,p,$key,Some(|cx,t,_| part(cx,t,$key,true)),Some(|cx,t,a| set_location(cx,t,arg(a,0),$key,false)));
         } else {
             accessor(vm,p,$key,Some(|cx,t,_| part(cx,t,$key,false)),Some(|cx,t,a| set_url(cx,t,arg(a,0),$key)));
         })* }; }
         parts!("href","protocol","host","hostname","port","pathname","search","hash");
         if location {
             accessor(vm,p,"origin",Some(|cx,t,_| part(cx,t,"origin",true)),None);
-            method(vm,p,"assign",1,|cx,_,a| set_location(cx,arg(a,0),"href",false));
-            method(vm,p,"replace",1,|cx,_,a| set_location(cx,arg(a,0),"href",true));
+            method(vm,p,"assign",1,|cx,t,a| set_location(cx,t,arg(a,0),"href",false));
+            method(vm,p,"replace",1,|cx,t,a| set_location(cx,t,arg(a,0),"href",true));
             method(vm,p,"reload",0,|cx,_,_| with_host(cx,|_,h| {h.actions.push(HostAction::LocationReload);Ok(JsValue::UNDEFINED)}));
             method(vm,p,"toString",0,|cx,t,_| part(cx,t,"href",true));
         } else {
@@ -90,23 +91,25 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     }
     let url = own(vm, vm.global, "URL").as_obj().unwrap();
     method(vm, url, "createObjectURL", 1, |cx, _, a| with_host(cx, |vm, h| {
+        if let Some(u) = crate::mse_js::try_create_media_source_url(vm, h, arg(a, 0))? { return Ok(u); }
         let id = h.receiver_id(vm, arg(a, 0), HostClass::Blob)?;
         if h.blob_urls.len() >= h.config.max_blob_urls {
             return Err(h.dom_exception(vm, "QuotaExceededError", "Object URL quota exceeded"));
         }
-        let blob = &h.host_blobs[&id];
+        let blob = h.host_blobs[&id].clone();
         vm.check_alloc(blob.len)?;
         let url = h.worker.register_blob(&h.page.origin, &blob.mime, blob.slice_bytes().to_vec())
             .map_err(|_| vm.type_error("Could not register object URL"))?.to_string();
-        h.blob_urls.insert(url.clone());
+        h.blob_urls.insert(url.clone(), blob);
         Ok(vm.new_string(&url))
     }));
     method(vm, url, "revokeObjectURL", 1, |cx, _, a| {
         let raw = cx.to_string(arg(a, 0))?;
         with_host(cx, |_, h| {
+            crate::mse_js::revoke_media_source_url(h, &raw);
             if let Ok(url) = Url::parse(&raw) {
                 let key = url.to_string();
-                if h.blob_urls.remove(key.split('#').next().unwrap()) {
+                if h.blob_urls.remove(key.split('#').next().unwrap()).is_some() {
                     h.worker.revoke_blob(&h.page.origin, &url);
                 }
             }
@@ -176,7 +179,7 @@ fn new_url(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
         let id = h.fresh_id();
         let obj = h.alloc(vm,HostClass::Url,id,vec![]);
         let params = h.alloc(vm,HostClass::UrlSearchParams,id,vec![obj]);
-        if let ObjectKind::Host {internal,..} = &mut vm.heap.obj_mut(obj.as_obj().unwrap()).kind {internal.push(params);}
+        if let Some(internal) = vm.host_internal_mut(obj.as_obj().unwrap()) {internal.push(params);}
         h.host_params.insert(id,UrlSearchParams(url.search_params()));
         h.host_urls.insert(id,url);
         Ok(obj)
@@ -185,7 +188,7 @@ fn new_url(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
 
 impl WebHost {
     pub fn revoke_document_blobs(&mut self) {
-        for raw in self.blob_urls.drain() {
+        for (raw, _) in self.blob_urls.drain() {
             if let Ok(url) = Url::parse(&raw) { self.worker.revoke_blob(&self.page.origin, &url); }
         }
     }
@@ -233,6 +236,9 @@ fn visit_iterator(cx: &mut JsContext, source: JsValue, method: JsValue,
 }
 
 pub(crate) fn init_pairs(cx: &mut JsContext, v: JsValue) -> JsResult<Vec<(String,String)>> {
+    init_pairs_checked(cx, v, false)
+}
+pub(crate) fn init_pairs_checked(cx: &mut JsContext, v: JsValue, byte_string: bool) -> JsResult<Vec<(String,String)>> {
     let Some(o) = v.as_obj() else { return Err(cx.vm.type_error("Expected a sequence or record")); };
     let mut pairs = Vec::new();
     let method = cx.get_v(v, makepad_js::Atom::SYM_ITERATOR)?;
@@ -250,14 +256,29 @@ pub(crate) fn init_pairs(cx: &mut JsContext, v: JsValue) -> JsResult<Vec<(String
             Ok(())
         })?;
     } else {
-        let keys = cx.vm.own_keys(o);
+        let keys = cx.mop_own_keys(o)?;
         cx.root_atoms(&keys);
+        let is_proxy = cx.vm.is_proxy(o);
         for key in keys {
             cx.vm.tick()?;
-            if cx.vm.atoms.is_symbol(key) || !cx.vm.own_flags(o,key).is_some_and(|f| f.0 & makepad_js::PropFlags::ENUMERABLE != 0) { continue; }
+            let is_sym = cx.vm.atoms.is_symbol(key);
+            let enumerable = if is_proxy {
+                let obj_ctor = crate::js_host::own(cx.vm, cx.vm.global, "Object");
+                let gopd = obj_ctor.as_obj().map(|oo| crate::js_host::own(cx.vm, oo, "getOwnPropertyDescriptor")).unwrap_or(JsValue::UNDEFINED);
+                let k_val = if is_sym { JsValue::from_sym(makepad_js::value::SymId(key.0)) } else { cx.vm.new_string(&cx.vm.atoms.to_rc(key)) };
+                let desc = cx.call(gopd, obj_ctor, &[v, k_val])?;
+                desc.is_object() && { let e = cx.get_named(desc, "enumerable")?; cx.vm.truthy(e) }
+            } else {
+                cx.vm.own_flags(o, key).is_some_and(|f| f.0 & makepad_js::PropFlags::ENUMERABLE != 0)
+            };
+            if !enumerable { continue; }
+            if is_sym { return Err(cx.vm.type_error("Cannot convert a Symbol value to a string")); }
             let name = cx.vm.atoms.to_rc(key).to_string();
-            let value = cx.get_v(v,key)?;
-            pairs.push((name,cx.to_string(value)?.to_string()));
+            if byte_string && name.chars().any(|c| c as u32 > 255) { return Err(cx.vm.type_error("Invalid ByteString")); }
+            let value = cx.get_v(v, key)?;
+            let val = cx.to_string(value)?.to_string();
+            if byte_string && val.chars().any(|c| c as u32 > 255) { return Err(cx.vm.type_error("Invalid ByteString")); }
+            pairs.push((name, val));
         }
     }
     Ok(pairs)
@@ -272,7 +293,7 @@ fn new_params(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue
     with_host(cx,|vm,h| { let id = h.fresh_id();h.host_params.insert(id,params);Ok(h.alloc(vm,HostClass::UrlSearchParams,id,vec![])) })
 }
 
-fn component(u: &Url, key: &str) -> String {
+pub(crate) fn component(u: &Url, key: &str) -> String {
     let host = || u.host().map(|h| h.to_string()).unwrap_or_default();
     match key {
         "protocol" => format!("{}:", u.scheme()),
@@ -292,8 +313,8 @@ fn component(u: &Url, key: &str) -> String {
 fn part(cx: &mut JsContext, t: JsValue, key: &str, location: bool) -> JsResult<JsValue> {
     with_host(cx, |vm, h| {
         let u = if location {
-            h.receiver_id(vm, t, HostClass::Location)?;
-            &h.page.url
+            let id = h.receiver_id(vm, t, HostClass::Location)?;
+            h.frames.location_url(id).unwrap_or(&h.page.url)
         } else {
             let id = h.receiver_id(vm, t, HostClass::Url)?;
             &h.host_urls[&id]
@@ -302,7 +323,7 @@ fn part(cx: &mut JsContext, t: JsValue, key: &str, location: bool) -> JsResult<J
     })
 }
 
-fn rebuild_url(old: &Url, key: &str, input: &str) -> Option<Url> {
+pub(crate) fn rebuild_url(old: &Url, key: &str, input: &str) -> Option<Url> {
     if key == "href" {
         return Url::parse(input).ok();
     }
@@ -477,8 +498,11 @@ fn state_change(cx: &mut JsContext, a: &[JsValue], replace: bool) -> JsResult<Js
     })
 }
 
-fn set_location(cx: &mut JsContext, v: JsValue, key: &str, replace: bool) -> JsResult<JsValue> {
+fn set_location(cx: &mut JsContext, t: JsValue, v: JsValue, key: &str, replace: bool) -> JsResult<JsValue> {
     let text = cx.to_string(v)?;
+    if let Some(fid) = with_host(cx, |vm, h| Ok(crate::frames_nav::location_frame_id(vm, h, t)))? {
+        return crate::frames_nav::set_frame_location(cx, fid, &text, key);
+    }
     with_host(cx, |vm, h| {
         let old = h.page.url.clone();
         let u = if key == "href" { Url::parse_with_base(&text, &h.page.base).ok() } else { rebuild_url(&old, key, &text) };
@@ -503,7 +527,7 @@ fn set_location(cx: &mut JsContext, v: JsValue, key: &str, replace: bool) -> JsR
                 h.actions.push(HostAction::LocationHash(old, u, replace));
             }
         } else {
-            h.actions.push(HostAction::LocationNavigate(u, replace));
+            h.actions.push(HostAction::LocationNavigate { url: u, replace, user_activated: h.has_user_activation() });
         }
         Ok(JsValue::UNDEFINED)
     })
@@ -546,11 +570,12 @@ impl PageSession {
             HostAction::LocationHash(_, u, _) => (u, None),
             HostAction::HistoryGo(delta) => return self.traverse(delta, events),
             HostAction::LocationReload => return self.reload(events),
-            HostAction::LocationNavigate(u, true) => {
-                let restore = u.fragment().map(|f| Restore::Fragment(f.into()));
-                return self.fetch_document(u, Intent::ReplaceDocument, restore, events);
+            HostAction::LocationNavigate { url: u, .. } if u.scheme() == "javascript" => {
+                let raw = u.to_string();
+                let code = crate::events_extra::percent_decode(raw.strip_prefix("javascript:").unwrap_or(""));
+                return self.eval_javascript_url(&code, events);
             }
-            HostAction::LocationNavigate(u, false) => return self.navigate(u, false, events),
+            HostAction::LocationNavigate { url, replace, user_activated } => return self.navigate_location(url, replace, user_activated, events),
             _ => unreachable!(),
         };
         self.save_scroll();
@@ -585,8 +610,12 @@ fn storage_op(cx: &mut JsContext,t: JsValue,a: &[JsValue],op: &str) -> JsResult<
     let index=if op=="key" {cx.to_uint32(arg(a,0))? as usize} else {0};
     let value=if op=="setItem" {cx.to_string(arg(a,1))?.to_string()} else {String::new()};
     with_host(cx,|vm,h| {
-        let which=h.receiver_id(vm,t,HostClass::Storage)? as usize;
+        // The id carries the document (`raw >> 1`, `0` = top-level) and the area (`raw & 1`).
+        let raw=h.receiver_id(vm,t,HostClass::Storage)?;
+        let (which,doc)=((raw&1) as usize,(raw>>1!=0).then(|| crate::shadow_js::node_id(raw>>1)));
+        let origin=doc.map_or_else(|| h.page.origin.clone(),|d| h.document_origin(d));
         let limit=h.config.storage_quota_bytes;
+        let mut changed = false;
         let apply=|map: &mut BTreeMap<String,String>| -> Option<JsValue> {
             Some(match op {
                 "getItem"=>map.get(&key).map_or(JsValue::NULL,|s|vm.new_string(s)),
@@ -596,17 +625,23 @@ fn storage_op(cx: &mut JsContext,t: JsValue,a: &[JsValue],op: &str) -> JsResult<
                     let used:usize=map.iter().map(|(k,v)|k.len()+v.len()).sum();
                     let previous=map.get(&key).map_or(0,|v|key.len()+v.len());
                     if (used-previous).saturating_add(key.len()).saturating_add(value.len())>limit {return None;}
-                    map.insert(key,value);JsValue::UNDEFINED
+                    if map.get(&key) != Some(&value) {
+                        map.insert(key, value);
+                        changed = true;
+                    }
+                    JsValue::UNDEFINED
                 }
-                "removeItem"=>{map.remove(&key);JsValue::UNDEFINED}
-                _=>{map.clear();JsValue::UNDEFINED}
+                "removeItem"=>{changed = map.remove(&key).is_some();JsValue::UNDEFINED}
+                _=>{changed = !map.is_empty();map.clear();JsValue::UNDEFINED}
             })
         };
-        let result=if matches!(h.page.origin,Origin::Tuple {..}) {
+        let result=if matches!(origin,Origin::Tuple {..}) {
             let store=if which==0 {&h.local_storage} else {&h.session_storage};
-            let mut origins=store.0.lock().unwrap_or_else(|e|e.into_inner());
-            apply(origins.entry(h.page.origin.to_string()).or_default())
-        } else {apply(&mut h.opaque_storage[which])};
+            let mut origins=store.lock().unwrap_or_else(|e|e.into_inner());
+            let result = apply(origins.entry(origin.to_string()).or_default());
+            if which == 0 && changed { store.mark_dirty(); }
+            result
+        } else if let Some(d)=doc {apply(h.frames.opaque_storage.entry((d,which)).or_default())} else {apply(&mut h.opaque_storage[which])};
         result.ok_or_else(||h.dom_exception(vm,"QuotaExceededError","Storage quota exceeded"))
     })
 }
@@ -646,7 +681,7 @@ fn decoder_get(cx: &mut JsContext,t: JsValue,key: &str) -> JsResult<JsValue> {
     with_host(cx,|vm,h| {
         let id=h.receiver_id(vm,t,HostClass::TextDecoder)?;let d=&h.host_decoders[&id];
         Ok(match key {"fatal"=>JsValue::from_bool(d.fatal),"ignoreBOM"=>JsValue::from_bool(d.ignore_bom),
-            _=>vm.new_string(match d.charset {Charset::Utf8=>"utf-8",Charset::Utf16Le=>"utf-16le",Charset::Utf16Be=>"utf-16be",Charset::Windows1252=>"windows-1252"})})
+            _=>vm.new_string(d.charset.encoding_name())})
     })
 }
 pub(crate) fn utf8_lossy_len(bytes: &[u8]) -> usize {
@@ -657,267 +692,28 @@ fn decode(cx: &mut JsContext,t: JsValue,a: &[JsValue]) -> JsResult<JsValue> {
         let id=h.receiver_id(vm,t,HostClass::TextDecoder)?;
         let d=&h.host_decoders[&id];let v=arg(a,0);
         if !v.is_undefined() && vm.as_bytes_view(v).is_none() {return Err(vm.type_error("Expected a buffer"));}
-        let bom:&[u8]=match d.charset {Charset::Utf8=>b"\xef\xbb\xbf",Charset::Utf16Le=>b"\xff\xfe",Charset::Utf16Be=>b"\xfe\xff",Charset::Windows1252=>b""};
-        let bytes = vm.as_bytes_view(v).unwrap_or_default();
-        let skip = if !d.ignore_bom && bytes.starts_with(bom) {bom.len()} else {0};
-        let bytes = &bytes[skip..];
-        let required = match d.charset {
-            Charset::Utf8 => {
-                if d.fatal && std::str::from_utf8(bytes).is_err() {return Err(vm.type_error("Invalid UTF-8"));}
-                utf8_lossy_len(bytes)
-            }
-            Charset::Utf16Le | Charset::Utf16Be => {
-                let words = bytes.chunks_exact(2).map(|p|if d.charset==Charset::Utf16Le {u16::from_le_bytes([p[0],p[1]])} else {u16::from_be_bytes([p[0],p[1]])});
-                let mut len = 0;
-                for c in char::decode_utf16(words) {
-                    if d.fatal && c.is_err() {return Err(vm.type_error("Invalid UTF-16"));}
-                    len += c.unwrap_or(char::REPLACEMENT_CHARACTER).len_utf8();
-                }
-                if d.fatal && bytes.len()%2!=0 {return Err(vm.type_error("Incomplete UTF-16"));}
-                len + 3*(bytes.len()%2)
-            }
-            Charset::Windows1252 => bytes.len().saturating_mul(3),
+        let charset = d.charset;
+        let fatal = d.fatal;
+        let bom = charset.bom();
+        let skip = {
+            let bytes = vm.as_bytes_view(v).unwrap_or_default();
+            let skip = if !d.ignore_bom && !bom.is_empty() && bytes.starts_with(bom) {bom.len()} else {0};
+            let slice = &bytes[skip..];
+            let required = match charset {
+                Charset::Utf8 => utf8_lossy_len(slice),
+                Charset::Utf16Le | Charset::Utf16Be => slice.len().saturating_mul(2).saturating_add(3),
+                _ => slice.len().saturating_mul(3),
+            };
+            (skip, required)
         };
-        vm.check_string_len(required)?;
-        let decoded=charset::decode_with(&vm.as_bytes_view(v).unwrap_or_default()[skip..],d.charset);
+        vm.check_string_len(skip.1)?;
+        let decoded = charset::decode_with_fatal(&vm.as_bytes_view(v).unwrap_or_default()[skip.0..], charset, fatal)
+            .map_err(|_| vm.type_error("The encoded data was not valid"))?;
         Ok(vm.new_string(&decoded))
     })
 }
 
-pub(crate) struct LiveMediaQuery {
-    pub media: String,
-    pub list: makepad_web_css::MediaQueryList,
-    pub last_matches: bool,
-    pub obj: ObjId,
-    pub onchange: Option<ObjId>,
-    pub listeners: Vec<ObjId>,
-}
-impl LiveMediaQuery {
-    pub fn trace(&self,tr: &mut GcTracer) {
-        tr.mark_obj(self.obj);
-        for &f in self.listeners.iter().chain(&self.onchange) { tr.mark_obj(f); }
-    }
-}
-
-fn media_viewport(h: &WebHost) -> makepad_web_css::ViewportCtx {
-    makepad_web_css::ViewportCtx { width:h.viewport.width,height:h.viewport.height,dpi:h.dpi,dark_mode:h.dark_mode }
-}
-
-fn install_window(vm: &mut Vm,h: &WebHost) {
-    let win = h.protos["Window"];
-    macro_rules! metric { ($($k:literal),*) => { $(accessor(vm,win,$k,Some(|cx,_,_| window_metric(cx,$k)),None);)* }; }
-    metric!("innerWidth","innerHeight","devicePixelRatio","scrollX","scrollY");
-    method(vm,win,"scrollTo",0,|cx,_,a| window_scroll(cx,a,false));
-    method(vm,win,"scroll",0,|cx,_,a| window_scroll(cx,a,false));
-    method(vm,win,"scrollBy",0,|cx,_,a| window_scroll(cx,a,true));
-    method(vm,win,"matchMedia",1,|cx,_,a| {
-        let media = cx.to_string(arg(a,0))?.to_string();
-        let list = makepad_web_css::parse_media_query_list(&makepad_web_css::tokenizer::tokenize(&media));
-        with_host(cx,|vm,h| {
-            let last_matches = list.matches(&media_viewport(h));
-            let id = h.fresh_id();
-            let value = h.alloc(vm,HostClass::MediaQueryList,id,vec![]);
-            h.media_queries.insert(id,LiveMediaQuery { media,list,last_matches,obj:value.as_obj().unwrap(),
-                onchange:None,listeners:vec![] });
-            Ok(value)
-        })
-    });
-    let proto = h.protos["MediaQueryList"];
-    for (name,cb) in [("matches", (|cx,t,_| query_prop(cx,t,"matches",None)) as NativeCallback),
-        ("media", |cx,t,_| query_prop(cx,t,"media",None))] {
-        accessor(vm,proto,name,Some(cb),None);
-    }
-    accessor(vm,proto,"onchange",Some(|cx,t,_| query_prop(cx,t,"onchange",None)),
-        Some(|cx,t,a| query_prop(cx,t,"onchange",Some(arg(a,0)))));
-    method(vm,proto,"addEventListener",2,|cx,t,a| query_listener(cx,t,a,true,false));
-    method(vm,proto,"removeEventListener",2,|cx,t,a| query_listener(cx,t,a,false,false));
-    method(vm,proto,"addListener",1,|cx,t,a| query_listener(cx,t,a,true,true));
-    method(vm,proto,"removeListener",1,|cx,t,a| query_listener(cx,t,a,false,true));
-    let crypto = vm.new_object();
-    method(vm,crypto,"getRandomValues",1,random_values);
-    method(vm,crypto,"randomUUID",0,random_uuid);
-    field(vm,vm.global,"crypto",JsValue::from_obj(crypto));
-}
-
-fn window_metric(cx: &mut JsContext,key: &str) -> JsResult<JsValue> {
-    with_host(cx,|_,h| Ok(JsValue::number(f64::from(match key {
-        "innerWidth" => h.viewport.width, "innerHeight" => h.viewport.height, "devicePixelRatio" => h.dpi,
-        "scrollX" => h.paint_tree.viewport_scroll.x, _ => h.paint_tree.viewport_scroll.y,
-    }))))
-}
-
-pub(crate) fn smooth_scroll_requested(cx: &mut JsContext, options: JsValue) -> JsResult<bool> {
-    let behavior = prop(cx, options, "behavior")?;
-    if behavior.is_undefined() { return Ok(false); }
-    match &*cx.to_string(behavior)? {
-        "auto"|"instant" => Ok(false), "smooth" => Ok(true),
-        _ => Err(cx.vm.type_error("Unknown scroll behavior")),
-    }
-}
-
-fn scroll_coordinate(cx: &mut JsContext, value: JsValue) -> JsResult<f32> {
-    let n = cx.to_number(value)?;
-    Ok(if n.is_finite() { n.clamp(f32::MIN.into(), f32::MAX.into()) as f32 } else { 0. })
-}
-
-fn window_scroll(cx: &mut JsContext,a: &[JsValue],relative: bool) -> JsResult<JsValue> {
-    let (x,y,smooth) = if a.len() >= 2 {
-        (Some(scroll_coordinate(cx, a[0])?), Some(scroll_coordinate(cx, a[1])?), false)
-    } else if arg(a, 0).is_nullish() {
-        (None, None, false)
-    } else {
-        let options = arg(a, 0);
-        if !options.is_object() { return Err(cx.vm.type_error("Expected ScrollToOptions or two coordinates")); }
-        let smooth = smooth_scroll_requested(cx, options)?;
-        let mut coord = |key| -> JsResult<Option<f32>> {
-            let v = prop(cx, options, key)?;
-            if v.is_undefined() { Ok(None) } else { scroll_coordinate(cx, v).map(Some) }
-        };
-        (coord("left")?, coord("top")?, smooth)
-    };
-    with_host(cx,|_,h| {
-        h.ensure_layout_for_js();
-        let old = h.paint_tree.viewport_scroll;
-        let axis = |p,v:Option<f32>| if relative {p+v.unwrap_or(0.)} else {v.unwrap_or(p)};
-        let next = makepad_web_types::Point::new(axis(old.x,x),axis(old.y,y));
-        h.scroll_to(None, next, smooth);
-        Ok(JsValue::UNDEFINED)
-    })
-}
-
-fn query_prop(cx: &mut JsContext,t: JsValue,key: &str,set: Option<JsValue>) -> JsResult<JsValue> {
-    with_host(cx,|vm,h| {
-        let id = h.receiver_id(vm,t,HostClass::MediaQueryList)?;
-        let vp = media_viewport(h);
-        let q = h.media_queries.get_mut(&id).unwrap();
-        if let Some(v) = set { q.onchange = v.as_obj().filter(|_| vm.is_callable(v)); return Ok(JsValue::UNDEFINED); }
-        Ok(match key { "matches" => JsValue::from_bool(q.list.matches(&vp)), "media" => vm.new_string(&q.media),
-            _ => q.onchange.map_or(JsValue::NULL,JsValue::from_obj) })
-    })
-}
-
-fn query_listener(cx: &mut JsContext,t: JsValue,a: &[JsValue],add: bool,legacy: bool) -> JsResult<JsValue> {
-    if !legacy && cx.to_string(arg(a,0))?.as_ref() != "change" { return Ok(JsValue::UNDEFINED); }
-    let cb = arg(a,usize::from(!legacy));
-    with_host(cx,|vm,h| {
-        let id = h.receiver_id(vm,t,HostClass::MediaQueryList)?;
-        let list = &mut h.media_queries.get_mut(&id).unwrap().listeners;
-        if let Some(f) = cb.as_obj().filter(|_| vm.is_callable(cb)) {
-            if add && !list.contains(&f) { list.push(f); }
-            if !add { list.retain(|&other| other != f); }
-        }
-        Ok(JsValue::UNDEFINED)
-    })
-}
-
-impl PageSession {
-    pub(crate) fn notify_media(&mut self,events: &mut Events) {
-        let vp = media_viewport(&self.host);
-        let changed: Vec<_> = self.host.media_queries.iter_mut().filter_map(|(&id,q)| {
-            let matches = q.list.matches(&vp);
-            (std::mem::replace(&mut q.last_matches,matches) != matches).then_some(id)
-        }).collect();
-        let doc = self.document;
-        for id in changed {
-            self.set_fuel(self.config.turn_ops_budget);
-            let Some(js) = &mut self.js else { break };
-            let result = js.with_context(Some(&mut self.host),|cx| {
-                let Some((target,event,callbacks)) = with_host(cx,|vm,h| {
-                    let Some(q) = h.media_queries.get(&id) else { return Ok(None) };
-                    let target = JsValue::from_obj(q.obj);
-                    let media = vm.new_string(&q.media);
-                    let matches = q.last_matches;
-                    let callbacks = q.listeners.iter().chain(&q.onchange).copied().collect::<Vec<_>>();
-                    let mut e = crate::events_js::LiveEvent::new("change",false,false,JsValue::NULL);
-                    e.target = target; e.current = target;
-                    let (_,event) = h.new_event(vm,"Event",e);
-                    field(vm,event.as_obj().unwrap(),"matches",JsValue::from_bool(matches));
-                    field(vm,event.as_obj().unwrap(),"media",media);
-                    Ok(Some((target,event,callbacks)))
-                })? else { return Ok(()) };
-                let mark = cx.root_mark();
-                cx.root(event); cx.root(target);
-                for f in &callbacks { cx.root(JsValue::from_obj(*f)); }
-                let result = (|| {
-                    for f in callbacks {
-                        if with_host(cx,|_,h| Ok(h.media_queries.get(&id).is_some_and(|q|
-                            q.listeners.contains(&f) || q.onchange == Some(f))))? {
-                            match cx.call(JsValue::from_obj(f),target,&[event]) {
-                                Err(JsException::Thrown(e)) => { cx.root(e); crate::js_host::report_throw(cx,e)?; }
-                                r => { r?; }
-                            }
-                        }
-                    }
-                    Ok(())
-                })();
-                with_host(cx,|vm,h| {
-                    let eid = h.receiver_id(vm,event,HostClass::Event)?;
-                    h.live_events.get_mut(&eid).unwrap().current = JsValue::NULL;
-                    Ok(())
-                })?;
-                cx.root_reset(mark);
-                result
-            });
-            self.record_ops();
-            if let Err(e) = result { self.report_error(e); }
-            self.microtasks(events); self.after_turn(events);
-            if self.document != doc { break; }
-        }
-    }
-}
-
-#[cfg(unix)]
-pub(crate) fn system_random(buf: &mut [u8]) -> std::io::Result<()> {
-    use std::io::Read;
-    std::fs::File::open("/dev/urandom")?.read_exact(buf)
-}
-
-// Native hosts supply the platform's bulk OS RNG. Standalone runtimes on other
-// targets can still use web-net's OS-generated blob UUIDs. Skip both bytes
-// containing fixed version/variant bits when extracting entropy.
-#[cfg(not(unix))]
-pub(crate) fn system_random(buf: &mut [u8]) -> std::io::Result<()> {
-    use makepad_web_net::BlobRegistry;
-    let origin = Origin::Opaque(0);
-    for chunk in buf.chunks_mut(14) {
-        let url = BlobRegistry::default().register(&origin,"",vec![]).map_err(std::io::Error::other)?;
-        let id = url.path().rsplit('/').next().unwrap_or("").replace('-', "");
-        let bytes = u128::from_str_radix(&id,16).map_err(std::io::Error::other)?.to_be_bytes();
-        for (out,byte) in chunk.iter_mut().zip(bytes[..6].iter().chain(&bytes[7..8]).chain(&bytes[9..])) {
-            *out = *byte;
-        }
-    }
-    Ok(())
-}
-
-fn random_values(cx: &mut JsContext,_: JsValue,a: &[JsValue]) -> JsResult<JsValue> {
-    use makepad_js::object::TypedArrayKind::{BigInt64,BigUint64,Int16,Int32,Int8,Uint16,Uint32,Uint8,Uint8Clamped};
-    let value = arg(a,0);
-    with_host(cx,|vm,h| {
-        // The integer kinds are named, so a float view of any width is refused (Web Crypto §10.1.1).
-        let view = match value.as_obj().map(|o| &vm.heap.obj(o).kind) {
-            Some(&ObjectKind::TypedArray {kind:kind @ (Int8|Uint8|Uint8Clamped|Int16|Uint16|Int32|Uint32|BigInt64|BigUint64),buffer,byte_offset,len}) =>
-                (buffer,byte_offset,len.saturating_mul(kind.elem_size())),
-            Some(ObjectKind::TypedArray {..} | ObjectKind::DataView {..}) =>
-                return Err(h.dom_exception(vm,"TypeMismatchError","Expected an integer TypedArray")),
-            _ => return Err(vm.type_error("Expected an integer TypedArray")),
-        };
-        let (buffer,start,len) = view;
-        if len > 65_536 { return Err(h.dom_exception(vm,"QuotaExceededError","Random byte quota exceeded")); }
-        let ObjectKind::ArrayBuffer {data,detached:false} = &mut vm.heap.obj_mut(buffer).kind else {
-            return Err(vm.type_error("Detached buffer"));
-        };
-        let bytes = data.get_mut(start..start.saturating_add(len)).ok_or_else(|| std::io::Error::other("Invalid view"));
-        if bytes.and_then(h.config.random_bytes).is_err() { return Err(h.dom_exception(vm,"OperationError","OS randomness unavailable")); }
-        Ok(value)
-    })
-}
-fn random_uuid(cx: &mut JsContext,_: JsValue,_: &[JsValue]) -> JsResult<JsValue> {
-    with_host(cx,|vm,h| {
-        let mut bytes = [0;16];
-        (h.config.random_bytes)(&mut bytes).map_err(|_| h.dom_exception(vm,"OperationError","OS randomness unavailable"))?;
-        bytes[6] = 0x40 | (bytes[6] & 15); bytes[8] = 0x80 | (bytes[8] & 63);
-        let digits = format!("{:032x}",u128::from_be_bytes(bytes));
-        Ok(vm.new_string(&format!("{}-{}-{}-{}-{}",&digits[..8],&digits[8..12],&digits[12..16],&digits[16..20],&digits[20..])))
-    })
-}
+#[path = "web_apis_window.rs"]
+mod win_apis;
+use win_apis::install_window;
+pub(crate) use win_apis::{LiveMediaQuery, smooth_scroll_requested, system_random};

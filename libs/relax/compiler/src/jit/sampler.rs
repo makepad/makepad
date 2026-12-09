@@ -581,6 +581,7 @@ impl Unit {
 
 impl Drop for Unit {
     fn drop(&mut self) {
+        if self.staging { return; }
         #[cfg(windows)]
         unsafe {
             os::win32::CloseHandle(self.end_event);
@@ -1217,6 +1218,7 @@ impl StartupCompile {
         Self { foreground: false }
     }
     pub(super) fn foreground() -> Self {
+        DEMAND_TOTAL.fetch_add(1, Ordering::Relaxed);
         if DEMAND_COMPILES.fetch_add(1, Ordering::SeqCst) == 0 {
             DEMAND_SINCE.store(wall_ns(), Ordering::Relaxed);
         }

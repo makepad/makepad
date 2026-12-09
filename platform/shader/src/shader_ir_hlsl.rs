@@ -268,6 +268,8 @@ fn semantic(b: IrIoBinding, fragment_output: bool) -> String {
             IrBuiltinIo::InstanceIndex => "SV_InstanceID",
             IrBuiltinIo::ViewIndex => "SV_ViewID",
             IrBuiltinIo::FrontFacing => "SV_IsFrontFace",
+            IrBuiltinIo::PointSize => "PSIZE",
+            IrBuiltinIo::PointCoord => "TEXCOORD15",
             IrBuiltinIo::FragDepth => "SV_Depth",
             IrBuiltinIo::FragDepthGreater => "SV_DepthGreaterEqual",
             IrBuiltinIo::FragDepthLess => "SV_DepthLessEqual",
@@ -304,7 +306,16 @@ fn entry(cx: &mut TextCx, fi: FuncId, in_struct: &str, out_struct: &str, name: &
     }
     writeln!(out, "struct {} {{", out_struct).ok();
     for io in &e.outputs {
-        let interp = if !fragment && m.scalar_of(io.ty).map(|s| !s.is_float()).unwrap_or(false) { "nointerpolation " } else { "" };
+        let interp = if !fragment {
+            match m.io_interp(io) {
+                IrInterp::Flat => "nointerpolation ",
+                IrInterp::Linear => "noperspective ",
+                IrInterp::Perspective if m.scalar_of(io.ty).map(|s| !s.is_float()).unwrap_or(false) => "nointerpolation ",
+                IrInterp::Perspective => "",
+            }
+        } else {
+            ""
+        };
         writeln!(out, "    {}{} : {};", interp, cx.decl(io.ty, &io.name), semantic(io.binding, fragment)).ok();
     }
     out.push_str("};\n");

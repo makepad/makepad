@@ -119,24 +119,39 @@ fn fragment_instance_fields(output: &ShaderOutput, ir: &IrModule, instance: &[Re
 }
 
 /// Lanes a field takes in a record (`attribute`: the fetch words; else the
-/// varying lanes, compact formats unpacked).
+/// varying lanes, matching `Bld::flatten` and `Bld::reconstruct(_, Source::Numeric, _)`).
 fn field_slots(ty: &ShaderTypeKind, attribute: bool) -> usize {
+    if !attribute {
+        return match ty {
+            ShaderTypeKind::Packed(p) => p.logical_slots(),
+            ShaderTypeKind::Vec(v) => v.dims(),
+            ShaderTypeKind::Mat(m) => m.dim(),
+            ShaderTypeKind::Struct { fields, .. } => {
+                fields.iter().map(|f| field_slots(&f.ty.data.ty, false)).sum()
+            }
+            ShaderTypeKind::Void | ShaderTypeKind::ArrayBuilder | ShaderTypeKind::UndefinedStruct => 0,
+            _ => ty.slots(),
+        };
+    }
     match ty {
-        ShaderTypeKind::Packed(p) => {
-            if attribute {
-                p.size_of() / 4
-            } else {
-                p.logical_slots()
-            }
-        }
-        ShaderTypeKind::Struct { fields, .. } if !attribute && ty.has_compact_format() => {
-            let mut n = 0;
-            for f in fields {
-                n += field_slots(&f.ty.data.ty, false);
-            }
-            n
-        }
+        ShaderTypeKind::Packed(p) => p.size_of() / 4,
         _ => ty.slots(),
+    }
+}
+
+fn is_pure_f16(ty: &ShaderTypeKind) -> bool {
+    match ty {
+        ShaderTypeKind::F16 => true,
+        ShaderTypeKind::Vec(v) => matches!(
+            v,
+            crate::shader_schema::ShaderVec::Vec2h
+                | crate::shader_schema::ShaderVec::Vec3h
+                | crate::shader_schema::ShaderVec::Vec4h
+        ),
+        ShaderTypeKind::Struct { fields, .. } => {
+            !fields.is_empty() && fields.iter().all(|f| is_pure_f16(&f.ty.data.ty))
+        }
+        _ => false,
     }
 }
 
@@ -203,6 +218,9 @@ impl<'a> Bld<'a> {
     }
     fn f32(&mut self, v: f32) -> ExprId {
         self.e(ExprKind::Lit(IrLit::F32(v)), TY_F32)
+    }
+    fn f16(&mut self, v: f32) -> ExprId {
+        self.e(ExprKind::Lit(IrLit::F16(v)), TY_F16)
     }
     fn glob(&mut self, g: GlobalId) -> ExprId {
         let ty = self.m.globals[g as usize].ty;
@@ -414,6 +432,24 @@ impl<'a> Bld<'a> {
                 }
             }
             _ => out.push(self.to_f32(v)),
+        }
+    }
+
+    fn flatten_f16(&mut self, types: &impl crate::shader_types::ShaderTypes, ty: &ShaderTypeInline, v: ExprId, out: &mut Vec<ExprId>) {
+        match &ty.data.ty {
+            ShaderTypeKind::Struct { fields, .. } => {
+                for (i, f) in fields.iter().enumerate() {
+                    let ft = self.m.pod_inline_ty(types, &f.ty);
+                    let fe = self.e(ExprKind::Field(v, i as u32), ft);
+                    self.flatten_f16(types, &f.ty, fe, out);
+                }
+            }
+            ShaderTypeKind::Vec(vt) => {
+                for c in 0..vt.dims() {
+                    out.push(self.lane(v, c as u8));
+                }
+            }
+            _ => out.push(v),
         }
     }
 
@@ -1272,7 +1308,7 @@ fn has_compact(types: &impl crate::shader_types::ShaderTypes, output: &ShaderOut
 /// boundary in attribute records.
 fn push_gl_field(types: &impl crate::shader_types::ShaderTypes, out: &mut Vec<RecField>, io_index: usize, pod: ShaderTypeId, attribute: bool, offset: &mut usize) {
     let ty = &types.type_data(pod).ty;
-    let slots = ty.slots();
+    let slots = if attribute { ty.slots() } else { field_slots(ty, false) };
     let int = attribute && is_int_format(ty) && slots > 1;
     if int && (*offset & 3) != 0 {
         *offset += 4 - (*offset & 3);
@@ -2548,16 +2584,31 @@ pub fn build_sass_entries(output: &ShaderOutput, ir: &mut IrModule, types: &impl
     }
     let (frag_instance, flat_words) = fragment_instance_fields(output, ir, &instance);
     let mut varyings = Vec::new();
+    let mut varyings_f16 = Vec::new();
     let mut offset = 0;
+    let mut offset_f16 = 0;
     for (i, io) in output.io.iter().enumerate() {
         if let ShaderIoKind::Varying = io.kind {
-            push_field(types, &mut varyings, i, io.ty, false, &mut offset);
+            if is_pure_f16(&types.type_data(io.ty).ty) {
+                push_field(types, &mut varyings_f16, i, io.ty, false, &mut offset_f16);
+            } else {
+                push_field(types, &mut varyings, i, io.ty, false, &mut offset);
+            }
         }
     }
     let varying_lanes = record_end(&varyings);
+    let varying_f16_lanes = record_end(&varyings_f16);
     let flat_base = varying_lanes.div_ceil(4) * 4;
-    if flat_base + flat_words > SASS_MAX_VARYING_LANES {
-        return Err(format!("a draw of {varying_lanes} varying lanes and {flat_words} instance words for the fragment stage: {SASS_MAX_VARYING_LANES} lanes at most"));
+    let f16_base = (flat_base + flat_words).div_ceil(4) * 4;
+    let total_varying_lanes = if varying_f16_lanes > 0 {
+        f16_base + varying_f16_lanes
+    } else {
+        flat_base + flat_words
+    };
+    if total_varying_lanes > SASS_MAX_VARYING_LANES {
+        return Err(format!(
+            "a draw of {varying_lanes} f32 varying lanes, {flat_words} flat instance words, and {varying_f16_lanes} f16 varying lanes: {SASS_MAX_VARYING_LANES} lanes at most"
+        ));
     }
 
     let mut io_globals = Vec::new();
@@ -2574,6 +2625,7 @@ pub fn build_sass_entries(output: &ShaderOutput, ir: &mut IrModule, types: &impl
     let geom_buffer = lane_array(ir, IrGlobalKind::InstanceBuffer, id!(_mp_geom), TY_U32, info.geometry_words);
     let inst_buffer = lane_array(ir, IrGlobalKind::InstanceBuffer, id!(_mp_inst), TY_U32, info.instance_words);
     let varying_buffer = lane_array(ir, IrGlobalKind::Io(IrIo::Varying), id!(_mp_varyings), TY_F32, varying_lanes);
+    let varying_f16_buffer = lane_array(ir, IrGlobalKind::Io(IrIo::Varying), id!(_mp_varyings_f16), TY_F16, varying_f16_lanes);
     let flat_buffer = lane_array(ir, IrGlobalKind::Io(IrIo::Varying), id!(_mp_flat), TY_U32, flat_words);
     let iid = ir.global(IrGlobalKind::InstanceIndex, id!(_mp_instance_index), TY_U32);
     let vec4 = ir.vec_ty(4, IrScalar::F32);
@@ -2646,6 +2698,23 @@ pub fn build_sass_entries(output: &ShaderOutput, ir: &mut IrModule, types: &impl
             }
         }
     }
+    if let Some(buf) = varying_f16_buffer {
+        for f in &varyings_f16 {
+            let Some(g) = io_globals[f.io] else { continue };
+            let inline = ShaderTypeInline { id: f.pod, data: types.type_data(f.pod).clone() };
+            let v = b.glob(g);
+            let mut lanes = Vec::new();
+            b.flatten_f16(types, &inline, v, &mut lanes);
+            for s in 0..f.slots {
+                let src = match lanes.get(s) {
+                    Some(e) => *e,
+                    None => b.f16(0.0),
+                };
+                let dst = word(&mut b, buf, f.offset + s, TY_F16);
+                b.assign(dst, src);
+            }
+        }
+    }
     if let Some(buf) = flat_buffer {
         for (f, record_offset) in &frag_instance {
             for s in 0..f.slots {
@@ -2669,6 +2738,20 @@ pub fn build_sass_entries(output: &ShaderOutput, ir: &mut IrModule, types: &impl
             lanes.push(word(&mut b, buf, k, TY_F32));
         }
         for f in &varyings {
+            let Some(g) = io_globals[f.io] else { continue };
+            let inline = ShaderTypeInline { id: f.pod, data: types.type_data(f.pod).clone() };
+            let mut at = f.offset;
+            let v = b.reconstruct(types, &inline, Source::Numeric, &lanes, &mut at);
+            let place = b.glob(g);
+            b.assign(place, v);
+        }
+    }
+    if let Some(buf) = varying_f16_buffer {
+        let mut lanes = Vec::new();
+        for k in 0..varying_f16_lanes {
+            lanes.push(word(&mut b, buf, k, TY_F16));
+        }
+        for f in &varyings_f16 {
             let Some(g) = io_globals[f.io] else { continue };
             let inline = ShaderTypeInline { id: f.pod, data: types.type_data(f.pod).clone() };
             let mut at = f.offset;
@@ -2716,6 +2799,9 @@ pub fn build_sass_entries(output: &ShaderOutput, ir: &mut IrModule, types: &impl
     }
     if let Some(g) = flat_buffer {
         info.varyings.extend(lanes(g, flat_words, generic(flat_base), SassInterp::Flat));
+    }
+    if let Some(g) = varying_f16_buffer {
+        info.varyings.extend(lanes(g, varying_f16_lanes, generic(f16_base), SassInterp::Perspective));
     }
     for (i, io) in output.io.iter().enumerate() {
         let Some(g) = io_globals[i] else { continue };

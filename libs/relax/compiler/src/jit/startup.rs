@@ -772,7 +772,7 @@ unsafe fn publish_prelinked_serial(up: *mut Unit, batch: crate::cache::PrelinkBa
 /// releases the bases, twin_stored only queues the twin for `release_base`, which calls it again;
 /// its stored-entry check (the base's slot key, which can digest a whole file: 12 ms on the
 /// startup path for one twin) is left to that call. The checks before it are the same.
-unsafe fn twin_stored_at_startup(up: *mut Unit, t: u32) {
+pub(crate) unsafe fn twin_stored_at_startup(up: *mut Unit, t: u32) {
     {
         let mut g = BASE.lock().unwrap_or_else(|e| e.into_inner());
         if !g.released {
@@ -794,7 +794,7 @@ pub(super) fn arm_prelinked(u: &mut Unit, verdicts: &[(u32, u64, crate::cache::T
 }
 
 /// `words_pending`: publish_prelinked_at_fast left the counted slots' words for this to write.
-fn arm_prelinked_words(u: &mut Unit, verdicts: &[(u32, u64, crate::cache::TierVerdict, bool, bool)], words_pending: bool) {
+pub(crate) fn arm_prelinked_words(u: &mut Unit, verdicts: &[(u32, u64, crate::cache::TierVerdict, bool, bool)], words_pending: bool) {
     u.arm_counters_inner(verdicts, words_pending);
     crate::zone_alloc::kept_with(|| PRELINKED_AHEAD.lock().unwrap_or_else(|e| e.into_inner())
         .extend(verdicts.iter().map(|a| a.0)));
@@ -814,6 +814,7 @@ pub unsafe fn prelink_startup(up: *mut Unit) -> usize {
 pub struct PrelinkReport {
     pub prelinked: usize,
     pub has_startup_image: bool,
+    pub image_rewrite: bool,
     pub stats: Option<crate::cache::CacheStats>,
 }
 
@@ -860,7 +861,7 @@ pub struct CacheAttachStats {
 pub unsafe fn attach_disk_cache(up: *mut Unit, root: std::path::PathBuf, manifest_root: u32) -> Result<CacheAttachStats, String> {
     owner::call(owner::Class::Program, || {
         let u = &mut *up;
-        let mut c = crate::cache::Cache::open_in(u, crate::cache::Mode::On, root)?;
+        let mut c = crate::cache::Cache::open_in_collected_with_manifest(u, crate::cache::Mode::On, root, None, manifest_root)?;
         c.load_manifest(manifest_root);
         let stats = CacheAttachStats { code_stores: c.stats.code_stores, index_entries: c.stats.index_entries, manifest_valid: c.startup_manifest_valid() };
         CODE_CACHE_EMPTY.store(c.stats.code_stores == 0, Ordering::Relaxed);
@@ -884,20 +885,94 @@ pub struct CacheFlushStats {
 /// # Safety
 /// `up` is a live unit with a disk cache attached; called off the owner thread.
 pub unsafe fn record_startup_and_flush(up: *mut Unit, root: u32) -> Result<CacheFlushStats, String> {
+    record_startup_and_flush_forced(up, root, false)
+}
+
+/// Refresh the image even when tier replacements are below the ordinary rewrite threshold.
+/// Safety requirements are the same as for `record_startup_and_flush`.
+pub unsafe fn record_startup_and_flush_forced(up: *mut Unit, root: u32, force_image: bool) -> Result<CacheFlushStats, String> {
+    record_startup_and_flush_with_mode(up, root, force_image, force_image)
+}
+
+/// Flushes the startup manifest, optionally forcing an image rewrite even below the small
+/// pre-present rewrite threshold while keeping the observed `present` window.
+/// Safety requirements are the same as for `record_startup_and_flush`.
+pub unsafe fn record_startup_and_flush_with_mode(up: *mut Unit, root: u32, force_image: bool, force_rewrite: bool) -> Result<CacheFlushStats, String> {
+    let mut order_and_present: Option<(Vec<u32>, usize)> = None;
+    let (manifest_slots, plan) = loop {
+        let step = owner::call(owner::Class::Program, || {
+            let u = &mut *up;
+            u.flush_cache_records();
+            let Some(mut c) = u.cache.take() else { return Err("no disk cache is attached".to_string()) };
+            let (order, present) = order_and_present.get_or_insert_with(|| {
+                if force_image || force_rewrite { c.force_image_rebuild(); }
+                let order = u.start_order.clone();
+                let present = if force_image { ORDER_AT_PRESENT.load(Ordering::Relaxed).min(order.len()) } else { order.len() };
+                (order, present)
+            });
+            let yield_to_waiters = || FIRST_PRESENT.load(Ordering::Acquire) && owner::request_waiting();
+            let recorded = c.record_manifest(u, root, order, *present, &yield_to_waiters);
+            if !recorded {
+                u.cache = Some(c);
+                return Ok(None);
+            }
+            let plan = c.take_flush_plan();
+            u.cache = Some(c);
+            Ok(Some((order.len(), plan?)))
+        })?;
+        match step {
+            Some(done) => break done,
+            None => std::thread::sleep(std::time::Duration::from_millis(2)),
+        }
+    };
+    let flushed = match plan {
+        Some(plan) => plan.write()?,
+        None => 0,
+    };
+    Ok(CacheFlushStats { manifest_slots, flushed })
+}
+
+/// Writes a code-only snapshot of the freshly flushed startup manifest.
+///
+/// # Safety
+/// The caller keeps the unit alive and calls from outside the owner thread.
+pub unsafe fn record_code_snapshot(up: *mut Unit, root_crate: u32, seal_hash: &[u8; 32], path: &std::path::Path)
+    -> Result<CodeSnapWriteOutcome, String>
+{
+    use crate::cache::code_snap::{prepare_code_snapshot, SnapPrepareOutcome};
+    let stop = || FIRST_PRESENT.load(Ordering::Acquire) && owner::request_waiting();
+    match prepare_code_snapshot(up, root_crate, &stop)? {
+        SnapPrepareOutcome::Skipped(why) => Ok(CodeSnapWriteOutcome::Skipped(why)),
+        SnapPrepareOutcome::Prepared(prepared) => {
+            prepared.write_sealed(seal_hash, path)?;
+            Ok(CodeSnapWriteOutcome::Recorded)
+        }
+    }
+}
+
+pub(crate) fn snapshot_foreign_addr(name: &str) -> Option<u64> {
+    if name.as_bytes().contains(&0) { return None; }
+    lookup_interposer(name).or_else(|| loader_symbol(name.as_bytes()).map(|p| p as u64))
+        .or_else(|| crate::run::native_definition(name)).or_else(|| {
+            let name = std::ffi::CString::new(name).ok()?;
+            let p = unsafe { os::proc::find(name.as_ptr().cast()) };
+            (!p.is_null()).then_some(p as u64)
+        })
+}
+
+/// Number of pre-present image slots with a tier replacement, including records
+/// already queued by the tier workers when the owner handles this call. The unit must be live.
+pub unsafe fn startup_tier_upgrades(up: *mut Unit) -> usize {
     owner::call(owner::Class::Program, || {
         let u = &mut *up;
         u.flush_cache_records();
-        let Some(mut c) = u.cache.take() else { return Err("no disk cache is attached".to_string()) };
-        let order = u.start_order.clone();
-        let recorded = c.record_manifest(u, root, &order, order.len(), &|| false);
-        let flushed = c.flush();
-        u.cache = Some(c);
-        let flushed = flushed?;
-        if !recorded {
-            return Err("the startup manifest was not recorded".to_string());
-        }
-        Ok(CacheFlushStats { manifest_slots: order.len(), flushed })
+        u.cache.as_ref().map_or(0, |c| c.startup_tier_upgrades())
     })
+}
+
+pub fn tier_queue_busy() -> bool {
+    let s = crate::postframe::live_snapshot();
+    s.o2_queued != 0 || s.o2_active != 0 || s.o3_queued != 0 || s.o3_active != 0
 }
 
 /// Writes every pending cache entry of unit `up` to the stores (no manifest).
@@ -982,9 +1057,9 @@ pub unsafe fn prelink_startup_report(up: *mut Unit) -> PrelinkReport {
             });
             PRELINKED_ORDER[1].store((&*up).start_order.len(), Ordering::Relaxed);
         }
-        let (has_startup_image, stats) = (&*up).cache.as_ref()
-            .map_or((false, None), |c| (c.has_startup_image(), Some(c.stats.clone())));
-        (PrelinkReport { prelinked: n, has_startup_image, stats }, notes)
+        let (has_startup_image, image_rewrite, stats) = (&*up).cache.as_ref()
+            .map_or((false, false, None), |c| (c.has_startup_image(), c.image_rewrite(), Some(c.stats.clone())));
+        (PrelinkReport { prelinked: n, has_startup_image, image_rewrite, stats }, notes)
     });
     // the background borrow checker learns of them after the start (each note computes a
     // verdict key: per slot work the start does not wait for)
@@ -1070,7 +1145,7 @@ pub(crate) fn live_startup_done() -> bool {
         || LIVE_STARTUP_DONE.load(Ordering::Acquire) && !LIVE_NEEDS_PRESENT.load(Ordering::Acquire)
 }
 
-pub(crate) fn prelinked_start() {
+pub fn prelinked_start() {
     PRELINKED_START.store(true, Ordering::Release);
 }
 
@@ -1258,6 +1333,11 @@ pub(super) fn defer_startup_root(up: *mut Unit, id: u32, depth: u8) -> bool {
 /// Whether the program has presented its first frame (the boot screen goes away then).
 pub fn first_present_seen() -> bool { FIRST_PRESENT.load(Ordering::Acquire) }
 
+/// A GUI embedder that guarantees a present can hold startup past the normal quiet period.
+pub fn set_startup_awaits_present(wait: bool) {
+    STARTUP_AWAITS_PRESENT.store(wait, Ordering::Release);
+}
+
 /// RELAX_SOLVER_WORK_TRACE in a run that never presents a frame: the counts at its end.
 pub(crate) fn solver_work_report_at_exit() {
     if !FIRST_PRESENT.load(Ordering::Acquire) {
@@ -1313,7 +1393,13 @@ pub extern "C" fn relax_first_present() {
             crate::tui::finish(true);
             crate::tui::print_slowest();
             relax_codegen::fncost::mark("first present");
-            o2_release_later();
+            // Paired with the fence after mark_ready: if present and attach race,
+            // at least one of them must see the other's publication and drain O2_LATER.
+            std::sync::atomic::fence(Ordering::SeqCst);
+            let up = cur_unit();
+            if up.is_null() || unsafe { (*up).hydrate.is_ready() } {
+                o2_release_later();
+            }
             realtime_resume_urgent();
             if o2_trace() {
                 let n = |k: usize| O2_STATS[k].load(Ordering::Relaxed);
@@ -1362,7 +1448,14 @@ pub fn startup_main(presents: bool) {
         let _ = STARTUP_THREAD.set(std::thread::current());
         crate::run_threads::on_end(startup_wake);
         while !FIRST_PRESENT.load(Ordering::Acquire) && !FIRST_TEST_PASS.load(Ordering::Acquire) {
-            if crate::run_threads::ending() { return; }
+            if crate::run_threads::ending() {
+                STARTUP_PHASE.store(0, Ordering::Release);
+                return;
+            }
+            if presents && STARTUP_AWAITS_PRESENT.load(Ordering::Acquire) {
+                std::thread::park_timeout(std::time::Duration::from_millis(100));
+                continue;
+            }
             let left = quiet_left(main_at);
             // the live-edit gate (live_startup_done) waits for a present on its own: a
             // platform program that never presents (a headless bench, a hidden tool) still
@@ -1371,6 +1464,19 @@ pub fn startup_main(presents: bool) {
                 break;
             }
             std::thread::park_timeout(std::time::Duration::from_nanos(left.max(50_000_000)));
+        }
+        // Clone the gate while the owner guards the runtime unit's lifetime.
+        // Waiting on the release thread must leave the owner free to attach.
+        if crate::run_threads::ending() {
+            STARTUP_PHASE.store(0, Ordering::Release);
+            return;
+        }
+        let gate = owner::publish(|| unsafe {
+            startup_unit().as_ref().filter(|u| !u.hydrate.is_ready()).map(|u| u.hydrate.clone())
+        });
+        if gate.is_some_and(|gate| gate.wait(crate::run_threads::ending).is_err()) || crate::run_threads::ending() {
+            STARTUP_PHASE.store(0, Ordering::Release);
+            return;
         }
         LIVE_STARTUP_DONE.store(true, Ordering::Release);
         headless_started();
@@ -1393,7 +1499,7 @@ pub fn startup_main(presents: bool) {
             let _job = compile_job();
             owner::publish(|| {
                 let up = SPEC_UNIT.load(Ordering::Acquire);
-                if !SPEC_STOP.load(Ordering::SeqCst) && !up.is_null() && up as usize == unit {
+                if !SPEC_STOP.load(Ordering::SeqCst) && !up.is_null() && up as usize == unit && unsafe { (*up).hydrate.is_ready() } {
                     unsafe {
                         spec_enqueue(up, id, depth);
                     }
@@ -1404,7 +1510,7 @@ pub fn startup_main(presents: bool) {
             let _job = compile_job();
             owner::publish(|| {
                 let up = SPEC_UNIT.load(Ordering::Acquire);
-                if !SPEC_STOP.load(Ordering::SeqCst) && !up.is_null() && up as usize == unit {
+                if !SPEC_STOP.load(Ordering::SeqCst) && !up.is_null() && up as usize == unit && unsafe { (*up).hydrate.is_ready() } {
                     unsafe {
                         spec_enqueue_cached(up, &ids, depth);
                     }
@@ -1431,6 +1537,11 @@ pub fn startup_main(presents: bool) {
         // Resource exhaustion must not leave a headless process gated forever.
         STARTUP_PHASE.store(0, Ordering::Release);
     }
+}
+
+fn startup_unit() -> *mut Unit {
+    let up = SPEC_UNIT.load(Ordering::Acquire);
+    if up.is_null() { cur_unit() } else { up }
 }
 
 /// A run's end: the startup thread stops waiting for a present.
@@ -1466,6 +1577,27 @@ pub(super) fn pipelined() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_awaits_present_suppresses_quiet_o2_release_until_first_present() {
+        isolated_test!(startup_awaits_present_suppresses_quiet_o2_release_until_first_present);
+        use std::time::{Duration, Instant};
+        owner::start();
+        begin_startup_phase();
+        set_startup_awaits_present(true);
+        startup_main(true);
+        std::thread::sleep(Duration::from_millis(2550));
+        assert!(STARTUP_THREAD.get().is_some(), "startup worker did not start");
+        assert_eq!(DEMAND_COMPILES.load(Ordering::Acquire), 0);
+        assert_eq!(STARTUP_PHASE.load(Ordering::Acquire), 1, "quiet released GUI startup");
+        relax_first_present();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while STARTUP_PHASE.load(Ordering::Acquire) != 0 {
+            assert!(Instant::now() < deadline, "present did not release startup");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(LIVE_STARTUP_DONE.load(Ordering::Acquire));
+    }
 
     /// The two-phase fused publish (workers arm reading entries only, then write their own
     /// shares) installs a batch as the owner's serial path does: 1,100 closures first, then
@@ -1534,7 +1666,7 @@ mod tests {
                         guards.push(relax_backend::rir::Sym { id: version.id, off: COPY_VER_OFF });
                     }
                     batch.slots.push(PrelinkedSlot {
-                        id, at: u.slots.stub(id) + 4, len: 16 + (i % 7) as u32, trailer: &[], pc: PcMap::default(),
+                        id, at: u.slots.stub(id) + 4, len: 16 + (i % 7) as u32, trailer: &[], part_trailer: None, trailer_crc32: None, part_trailer_crc32: None, pc: PcMap::default(),
                         refs_meta: crate::jit::RefsMeta::EMPTY, inlined: (from, batch.inlined_pool.len() as u32), kept: (kept, batch.kept_pool.len() as u32),
                         guards, o3, o2: !o3 && i % 5 == 1, base: i % 4 == 2, provisional: (!o3 && i % 7 == 3).then_some(1),
                         kind: Some(if closure { KeyKind::Closure } else if id == twin { KeyKind::Twin } else { KeyKind::Inst }),

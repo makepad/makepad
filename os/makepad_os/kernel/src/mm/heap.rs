@@ -19,16 +19,18 @@
 
 use super::{alloc_order, alloc_zeroed_order, free_frames, free_order, phys_to_virt, vmm, PAGE_SIZE};
 use crate::arch::x86_64::percpu::{self, cpu_local};
-use crate::arch::x86_64::{KLock, RacyCell};
+use crate::arch::x86_64::{RankedKLock, RacyCell};
 use crate::arch::CurrentArch;
 use crate::sched::rt;
 use core::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use makepad_os_core::abi::{VA_HEAP_BASE, VA_HHDM_BASE};
-use makepad_os_core::hal::{Arch, PageFlags, PhysAddr, RtFaultReason, VirtAddr};
-use makepad_os_core::slab::{class_for, mag_cap, pool_of, PerCpuSlabCache, PoolKind, SlabPageSource, SlabPool, MAG_BATCH, MAX_CPUS};
+use makepad_os_core::hal::{Arch, HalError, PageFlags, PhysAddr, RtFaultReason, VirtAddr};
+use makepad_os_core::lockdep::{assert_alloc_allowed, rank};
+use makepad_os_core::sync::{LOCK_FLAG_NO_ALLOC, LOCK_FLAG_RT_SAFE};
+use makepad_os_core::slab::{class_for, mag_cap, pool_of, Magazine, PerCpuSlabCache, PoolKind, RemoteFreeStacks, SlabPageSource, SlabPool, MAG_BATCH, MAX_CPUS, SLAB_CLASS_COUNT};
 #[cfg(feature = "selftest")]
-use makepad_os_core::slab::{MAG_CAP, SLAB_CLASS_COUNT};
+use makepad_os_core::slab::MAG_CAP;
 
 /// Pages the Hard-RT pool owns from boot (64 x 4 KiB = 256 KiB, one contiguous block).
 pub const RT_RESERVE_PAGES: usize = 64;
@@ -36,8 +38,9 @@ const RT_RESERVE_ORDER: usize = 6;
 
 type Pool = SlabPool<{ PAGE_SIZE as usize }>;
 
-static OSJIT: KLock<Pool> = KLock::new(SlabPool::new(PoolKind::OsJit, 0));
-static HARD_RT: KLock<Pool> = KLock::new(SlabPool::new(PoolKind::HardRt, 0));
+static OSJIT: RankedKLock<Pool, { rank::SLAB_POOL }, LOCK_FLAG_NO_ALLOC> = RankedKLock::new(SlabPool::new(PoolKind::OsJit, 0));
+static HARD_RT: RankedKLock<Pool, { rank::SLAB_POOL }, { LOCK_FLAG_NO_ALLOC | LOCK_FLAG_RT_SAFE }> = RankedKLock::new(SlabPool::new(PoolKind::HardRt, 0));
+static RT_REMOTE_FREE: RemoteFreeStacks = RemoteFreeStacks::new();
 /// One core's magazines; touched only by that core, with interrupts off.
 static CACHES: [RacyCell<PerCpuSlabCache>; MAX_CPUS] = [const { RacyCell::new(PerCpuSlabCache::new()) }; MAX_CPUS];
 
@@ -62,7 +65,7 @@ struct Arena {
     recycled_len: usize,
 }
 
-static ARENAS: KLock<[Arena; ARENA_COUNT]> = KLock::new([const { Arena { bump: 0, recycled: [0; ARENA_RECYCLE], recycled_len: 0 } }; ARENA_COUNT]);
+static ARENAS: RankedKLock<[Arena; ARENA_COUNT], { rank::ARENAS }, LOCK_FLAG_NO_ALLOC> = RankedKLock::new([const { Arena { bump: 0, recycled: [0; ARENA_RECYCLE], recycled_len: 0 } }; ARENA_COUNT]);
 /// Bytes of large blocks handed out, and the most there may be (half of the RAM that was free
 /// at boot). Charged in full when a block is allocated, whether or not its pages are touched,
 /// so a page fault on heap memory finds a frame.
@@ -193,11 +196,53 @@ pub fn init() {
     kprintln!("[heap] OsJit cap {} MiB slab + {} MiB large, Hard-RT pool {} KiB pre-faulted", cap >> 20, (cap * 2) >> 20, (RT_RESERVE_PAGES * PAGE_SIZE as usize) >> 10);
 }
 
-#[cfg(feature = "selftest")]
-fn pool(kind: PoolKind) -> &'static KLock<Pool> {
-    match kind {
-        PoolKind::OsJit => &OSJIT,
-        PoolKind::HardRt => &HARD_RT,
+unsafe fn drain_remote_class_to_pool(pool: &mut Pool, list: *mut u8) {
+    RemoteFreeStacks::for_each_drained(list, |p| pool.free_slot(p as usize, &mut NoPages));
+}
+
+fn drain_all_remote_into_hard_rt(pool: &mut Pool) {
+    for class in 0..SLAB_CLASS_COUNT {
+        unsafe { drain_remote_class_to_pool(pool, RT_REMOTE_FREE.drain_all(class)) };
+    }
+}
+
+fn alloc_rt_slot(class: usize, core: u16) -> Result<usize, HalError> {
+    let list = RT_REMOTE_FREE.drain_all(class);
+    if !list.is_null() {
+        unsafe {
+            let tail = list.cast::<*mut u8>().read();
+            if !tail.is_null() { drain_remote_class_to_pool(&mut HARD_RT.lock(), tail); }
+        }
+        return Ok(list as usize);
+    }
+    let mut pool = HARD_RT.lock();
+    match pool.alloc_slot(class, &mut NoPages, core) {
+        Err(HalError::OutOfMemory) => {
+            drain_all_remote_into_hard_rt(&mut pool);
+            pool.alloc_slot(class, &mut NoPages, core)
+        }
+        result => result,
+    }
+}
+
+fn refill_rt(class: usize, mag: &mut Magazine, core: u16) -> Result<(), HalError> {
+    let mut slot = RT_REMOTE_FREE.drain_all(class);
+    while !slot.is_null() && !mag.is_full() {
+        let next = unsafe { slot.cast::<*mut u8>().read() };
+        mag.push(slot as usize);
+        slot = next;
+    }
+    if !slot.is_null() {
+        unsafe { drain_remote_class_to_pool(&mut HARD_RT.lock(), slot) };
+    }
+    if !mag.is_empty() { return Ok(()); }
+    let mut pool = HARD_RT.lock();
+    match pool.refill(class, mag, &mut NoPages, core) {
+        Err(HalError::OutOfMemory) => {
+            drain_all_remote_into_hard_rt(&mut pool);
+            pool.refill(class, mag, &mut NoPages, core)
+        }
+        result => result,
     }
 }
 
@@ -213,6 +258,7 @@ pub fn alloc_in(kind: PoolKind, layout: Layout) -> *mut u8 {
         rt::rt_fault_trap(RtFaultReason::HeapAllocInRtMode);
         return core::ptr::null_mut();
     }
+    if kind == PoolKind::OsJit { assert_alloc_allowed::<CurrentArch>(); }
     let Some(class) = class_for(layout.size(), layout.align()) else {
         // Larger than a slab slot. The Hard-RT pool has nothing of that size to give.
         return match kind {
@@ -227,7 +273,7 @@ pub fn alloc_in(kind: PoolKind, layout: Layout) -> *mut u8 {
         // (a thread's `Box<Thread>`) never strands a page in a magazine there.
         let slot = match kind {
             PoolKind::OsJit => OSJIT.lock().alloc_slot(class, &mut BuddyPages, core as u16),
-            PoolKind::HardRt => HARD_RT.lock().alloc_slot(class, &mut NoPages, core as u16),
+            PoolKind::HardRt => alloc_rt_slot(class, core as u16),
         };
         CurrentArch::restore_irqs(saved);
         return slot.map_or(core::ptr::null_mut(), |p| p as *mut u8);
@@ -236,7 +282,7 @@ pub fn alloc_in(kind: PoolKind, layout: Layout) -> *mut u8 {
     if mag.is_empty() {
         let _ = match kind {
             PoolKind::OsJit => OSJIT.lock().refill(class, mag, &mut BuddyPages, core as u16),
-            PoolKind::HardRt => HARD_RT.lock().refill(class, mag, &mut NoPages, core as u16),
+            PoolKind::HardRt => refill_rt(class, mag, core as u16),
         };
     }
     let slot = mag.pop();
@@ -257,6 +303,11 @@ pub unsafe fn dealloc(ptr: *mut u8, layout: Layout) {
         panic!("heap: {:p} is not a slab allocation", ptr);
     };
     let saved = CurrentArch::disable_irqs();
+    if kind == PoolKind::HardRt && (!percpu::ready() || !cpu_local().in_rt_mode.load(Ordering::Acquire)) {
+        CurrentArch::restore_irqs(saved);
+        RT_REMOTE_FREE.push(class, ptr);
+        return;
+    }
     if mag_cap(class) == 0 {
         match kind {
             PoolKind::OsJit => OSJIT.lock().free_slot(ptr as usize, &mut BuddyPages),
@@ -276,6 +327,13 @@ pub unsafe fn dealloc(ptr: *mut u8, layout: Layout) {
     CurrentArch::restore_irqs(saved);
 }
 
+/// Exercise remote deallocation while the pool lock is unavailable.
+#[cfg(feature = "selftest")]
+pub fn with_hard_rt_pool_locked(f: impl FnOnce()) {
+    let _pool = HARD_RT.lock();
+    f();
+}
+
 #[cfg(feature = "selftest")]
 /// Returns the calling core's cached slots to their pools, so pool counters are exact.
 pub fn flush_local_cache() {
@@ -284,8 +342,14 @@ pub fn flush_local_cache() {
     for class in 0..SLAB_CLASS_COUNT {
         unsafe {
             OSJIT.lock().drain(cache.mag_mut(PoolKind::OsJit, class), MAG_CAP, &mut BuddyPages);
-            HARD_RT.lock().drain(cache.mag_mut(PoolKind::HardRt, class), MAG_CAP, &mut NoPages);
         }
+    }
+    {
+        let mut pool = HARD_RT.lock();
+        for class in 0..SLAB_CLASS_COUNT {
+            unsafe { pool.drain(cache.mag_mut(PoolKind::HardRt, class), MAG_CAP, &mut NoPages) };
+        }
+        drain_all_remote_into_hard_rt(&mut pool);
     }
     CurrentArch::restore_irqs(saved);
 }
@@ -300,8 +364,11 @@ pub fn rt_reserve_range() -> (u64, u64) {
 #[cfg(feature = "selftest")]
 /// `(committed_bytes, cap_bytes, unformatted_pages)` of a pool.
 pub fn pool_stats(kind: PoolKind) -> (usize, usize, usize) {
-    let p = pool(kind).lock();
-    (p.committed_bytes(), p.cap_bytes(), p.unformatted_pages())
+    let stats = |p: &Pool| (p.committed_bytes(), p.cap_bytes(), p.unformatted_pages());
+    match kind {
+        PoolKind::OsJit => stats(&OSJIT.lock()),
+        PoolKind::HardRt => stats(&HARD_RT.lock()),
+    }
 }
 
 /// What `alloc` (`Box`, `Vec`, ...) allocates from: the OsJit pool.
@@ -312,6 +379,7 @@ unsafe impl GlobalAlloc for KernelHeap {
         alloc_in(PoolKind::OsJit, layout)
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        assert_alloc_allowed::<CurrentArch>();
         dealloc(ptr, layout)
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
@@ -327,9 +395,11 @@ unsafe impl GlobalAlloc for KernelHeap {
         }
         // An arena block is untouched pages, which read as zero: nothing to clear, nothing
         // committed until it is written.
+        assert_alloc_allowed::<CurrentArch>();
         large_alloc(layout, true)
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        assert_alloc_allowed::<CurrentArch>();
         let new_layout = Layout::from_size_align_unchecked(new_size, layout.align());
         let large = |l: Layout| class_for(l.size(), l.align()).is_none();
         // A large block that still fits its power-of-two size stays where it is.

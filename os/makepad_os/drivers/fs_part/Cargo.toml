@@ -1,0 +1,15 @@
+[package]
+name = "makepad-os-fs-part"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS safe-Rust MBR/GPT/superfloppy/ISO-hybrid partition prober and <=16 KiB volume magic detector"
+publish = false
+
+[lib]
+name = "fs_part"
+path = "src/lib.rs"
+
+# Zero external crates, by rule.
+[dependencies]
+makepad-os-fs-common = { path = "../fs_common" }

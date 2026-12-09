@@ -255,10 +255,16 @@ pub struct Test262Host {
     pub module_settled: Option<Result<(), (Option<String>, String)>>,
     /// What `import` and `import()` load in this realm.
     pub loader: super::loader::ModuleLoader,
+    /// Multi-agent `$262.agent` pool and host timers when enabled for a case.
+    pub(crate) agent: Option<super::agent::AgentState>,
 }
 
 impl HostTraceHook for Test262Host {
-    fn mark_host_roots(&mut self, _tracer: &mut GcTracer<'_>) {}
+    fn mark_host_roots(&mut self, tracer: &mut GcTracer<'_>) {
+        if let Some(agent) = &self.agent {
+            agent.mark_roots(tracer);
+        }
+    }
     fn trace_host_object(&mut self, _class_id: HostClassId, _data_id: u64, _tracer: &mut GcTracer<'_>) {}
     fn finalize_host_object(&mut self, _class_id: HostClassId, _data_id: u64) {}
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
@@ -300,13 +306,37 @@ fn print(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> Result<JsV
     Ok(JsValue::UNDEFINED)
 }
 
-fn eval_script(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> Result<JsValue, JsException> {
+fn eval_script(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> Result<JsValue, JsException> {
     let src = cx.to_string(arg(args, 0))?;
     cx.vm.tick()?;
     cx.vm.check_alloc(src.len())?;
-    let f = crate::compile_script_closure(cx.vm, &src, "<evalScript>")?;
-    let global = JsValue::from_obj(cx.vm.global);
-    cx.call(JsValue::from_obj(f), global, &[])
+    let key = cx.vm.atoms.intern("global");
+    let target = this
+        .as_obj()
+        .and_then(|o| cx.vm.get_own(o, key))
+        .and_then(|(s, _)| match s {
+            crate::object::SlotValue::Data(v) => v.as_obj(),
+            _ => None,
+        })
+        .unwrap_or(cx.vm.global);
+    let target_realm = cx.vm.realm_of_global(target).unwrap_or(cx.vm.current_realm);
+    let saved_realm = cx.vm.current_realm;
+    cx.vm.switch_realm(target_realm);
+    let result = (|| {
+        let f = crate::compile_script_closure(cx.vm, &src, "<evalScript>")?;
+        cx.call(JsValue::from_obj(f), JsValue::from_obj(target), &[])
+    })();
+    cx.vm.switch_realm(saved_realm);
+    result
+}
+
+fn create_realm(cx: &mut JsContext<'_>, _this: JsValue, _args: &[JsValue]) -> Result<JsValue, JsException> {
+    let global = cx.vm.create_realm();
+    cx.root(JsValue::from_obj(global));
+    let obj = make_262_object(cx.vm, global, false);
+    let key = cx.vm.atoms.intern("$262");
+    cx.vm.define_value(global, key, JsValue::from_obj(obj), PropFlags::HIDDEN);
+    Ok(JsValue::from_obj(obj))
 }
 
 fn gc(cx: &mut JsContext<'_>, _this: JsValue, _args: &[JsValue]) -> Result<JsValue, JsException> {
@@ -338,27 +368,55 @@ pub(crate) fn module_rejected(cx: &mut JsContext<'_>, _this: JsValue, args: &[Js
     Ok(JsValue::UNDEFINED)
 }
 
-/// Installs `$262` (`global`, `evalScript`, `gc`, `detachArrayBuffer`),
-/// the native `$DONE` and `print` on the realm's global object.
-pub fn install_test262_host(rt: &mut JsRuntime) {
-    let vm = &mut rt.vm;
-    let global = vm.global;
+fn make_262_object(vm: &mut crate::vm::Vm, global: crate::value::ObjId, with_agent: bool) -> crate::value::ObjId {
     let obj = vm.new_object();
     let key = vm.atoms.intern("global");
     vm.define_value(obj, key, JsValue::from_obj(global), PropFlags::HIDDEN);
-    let fns: [(&str, u16, crate::vm::NativeCallback); 3] =
-        [("evalScript", 1, eval_script), ("gc", 0, gc), ("detachArrayBuffer", 1, detach_array_buffer)];
+    let fns: [(&str, u16, crate::vm::NativeCallback); 4] = [
+        ("evalScript", 1, eval_script),
+        ("gc", 0, gc),
+        ("detachArrayBuffer", 1, detach_array_buffer),
+        ("createRealm", 0, create_realm),
+    ];
     for (name, length, f) in fns {
         let func = vm.new_native_fn(name, length, f, false);
         let key = vm.atoms.intern(name);
         vm.define_value(obj, key, JsValue::from_obj(func), PropFlags::HIDDEN);
     }
+    let dda = vm.alloc_object(Some(vm.realm.object_proto), crate::object::ObjectKind::HtmlDda);
+    let dda_key = vm.atoms.intern("IsHTMLDDA");
+    vm.define_value(obj, dda_key, JsValue::from_obj(dda), PropFlags::HIDDEN);
+    let realm_id = vm.realm_of_global(global).unwrap_or(vm.current_realm);
+    let ams = vm.realm_ref(realm_id).abstract_module_source_ctor;
+    let ams_key = vm.atoms.intern("AbstractModuleSource");
+    vm.define_value(obj, ams_key, JsValue::from_obj(ams), PropFlags::HIDDEN);
+    if with_agent {
+        super::agent::install_agent_object(vm, obj, true);
+    }
+    obj
+}
+
+/// Installs `$262` (`global`, `evalScript`, `gc`, `detachArrayBuffer`,
+/// `createRealm`), the native `$DONE` and `print` on the realm's global object.
+pub fn install_test262_host(rt: &mut JsRuntime) {
+    install_test262_host_for(rt, true, false);
+}
+
+/// Installs the Test262 host globals, exposing `$DONE` only when `is_async`
+/// and `$262.agent` / `setTimeout` when `with_agent`.
+pub(crate) fn install_test262_host_for(rt: &mut JsRuntime, is_async: bool, with_agent: bool) {
+    let vm = &mut rt.vm;
+    let global = vm.global;
+    let obj = make_262_object(vm, global, with_agent);
     let key = vm.atoms.intern("$262");
     vm.define_value(global, key, JsValue::from_obj(obj), PropFlags::HIDDEN);
-    for (name, f) in [("$DONE", done as crate::vm::NativeCallback), ("print", print)] {
-        let func = vm.new_native_fn(name, 1, f, false);
-        let key = vm.atoms.intern(name);
+    if is_async {
+        let func = vm.new_native_fn("$DONE", 1, done, false);
+        let key = vm.atoms.intern("$DONE");
         vm.define_value(global, key, JsValue::from_obj(func), PropFlags::HIDDEN);
     }
+    let func = vm.new_native_fn("print", 1, print, false);
+    let key = vm.atoms.intern("print");
+    vm.define_value(global, key, JsValue::from_obj(func), PropFlags::HIDDEN);
     vm.charge_atoms();
 }

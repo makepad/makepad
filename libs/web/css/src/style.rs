@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Computed style: the values layout and paint read.
 //!
 //! [`ComputedStyle`] is an [`InheritedStyle`] shared between an element and
@@ -11,12 +12,10 @@ pub use crate::container::ContainerType;
 pub use crate::counters::ContentItem;
 pub use crate::effects::{ClipPath, Filter, ShapeRadius};
 pub use crate::mask::{MaskComposite, MaskMode, MaskStyle};
-pub use crate::gradient::{Gradient, GradientShape, GradientStopSpec, RadialExtent};
+pub use crate::gradient::{Gradient, GradientShape, GradientStopSpec, LinearCorner, RadialExtent};
 pub use crate::text_props::{Hyphens, LineClamp, TabSize, TextShadow, TextWrap, MAX_TAB_STOP, MAX_TEXT_SHADOWS};
-use crate::tokenizer::Token;
 use crate::values::{LengthOrAuto, LengthPercentage};
 use makepad_web_types::{BlendMode, BorderStyle, Color, DecorationStyle, EdgeSizes, FontSpec};
-use std::collections::HashMap;
 use std::sync::Arc;
 
 pub use crate::prop_id::*;
@@ -37,8 +36,7 @@ impl Default for ViewportCtx {
     }
 }
 
-/// Resolved custom properties (`--name` to its substituted tokens).
-pub type CustomProperties = HashMap<String, Arc<Vec<Token>>>;
+pub use crate::custom_props::CustomProperties;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ComputedStyle {
@@ -518,47 +516,29 @@ pub struct InheritedStyle {
     pub direction: Direction,
     /// The root element's font size, which `rem` resolves against.
     pub root_font_size: f32,
-}
-
-impl Default for InheritedStyle {
-    fn default() -> Self {
-        Self {
-            color: Color::BLACK,
-            font_family: vec!["sans-serif".to_string()],
-            font_size: 16.0,
-            font_weight: 400,
-            font_italic: false,
-            line_height: LineHeight::Normal,
-            text_align: TextAlign::Start,
-            white_space: WhiteSpace::Normal,
-            text_transform: TextTransform::None,
-            text_indent: LengthPercentage::ZERO,
-            overflow_wrap: OverflowWrap::Normal,
-            word_break: WordBreak::Normal,
-            visibility: Visibility::Visible,
-            cursor: Cursor::Auto,
-            pointer_events: PointerEvents::Auto,
-            list_style_type: ListStyleType::Disc,
-            border_collapse: BorderCollapse::Separate,
-            border_spacing_h: 0.0,
-            border_spacing_v: 0.0,
-            text_wrap: TextWrap::Wrap,
-            hyphens: Hyphens::Manual,
-            color_scheme: Default::default(),
-            letter_spacing: 0.0,
-            word_spacing: 0.0,
-            tab_size: Default::default(),
-            quotes: Default::default(),
-            accent_color: None,
-            caret_color: None,
-            text_shadow: Arc::from([]),
-            direction: Direction::Ltr,
-            root_font_size: 16.0,
-        }
-    }
+    /// The root element's used line height, which `rlh` resolves against.
+    pub root_line_height: f32,
+    /// True when the root element's primary font is Ahem.
+    pub root_font_ahem: bool,
+    #[doc(hidden)]
+    pub ext: Option<Arc<crate::style_ext::InheritedExt>>,
 }
 
 impl InheritedStyle {
+    /// Computed CSS weight. Font matching uses the nearest integral weight.
+    pub fn computed_font_weight(&self) -> f32 {
+        self.ext.as_ref().and_then(|e| e.extra(PropId::FontWeight))
+            .and_then(|v| v.parse().ok()).unwrap_or(self.font_weight as f32)
+    }
+
+    pub fn set_computed_font_weight(&mut self, weight: f32) {
+        self.font_weight = weight.round() as u16;
+        let fraction = ((weight - weight.round()).abs() > 0.0001).then(|| weight.to_string());
+        if fraction.is_some() || self.ext.as_ref().is_some_and(|e| e.extra(PropId::FontWeight).is_some()) {
+            Arc::make_mut(self.ext.get_or_insert_with(Default::default)).set_extra(PropId::FontWeight, fraction);
+        }
+    }
+
     /// The font text of this element is measured and drawn with.
     pub fn font(&self) -> FontSpec {
         FontSpec {
@@ -643,10 +623,14 @@ pub struct BoxStyle {
     pub padding: Edges<LengthPercentage>,
     /// Used border widths: zero on a side whose style is `none` or `hidden`.
     pub border_width: EdgeSizes,
+    /// Absolute lengths inherited even from undrawn borders.
+    pub border_width_computed: EdgeSizes,
     /// Top, right, bottom, left.
     pub border_style: [BorderStyle; 4],
     /// Top, right, bottom, left; `currentcolor` is resolved.
     pub border_color: [Color; 4],
+    /// Bit per side whose computed color is the currentcolor keyword.
+    pub border_color_current: u8,
     /// Top-left, top-right, bottom-right, bottom-left.
     pub border_radius: [LengthPercentage; 4],
     /// `top`, `right`, `bottom`, `left`.
@@ -673,6 +657,8 @@ pub struct BoxStyle {
     pub isolation: Isolation,
     /// Used width: zero when `outline-style` is `none`.
     pub outline_width: f32,
+    /// Absolute length inherited even when the outline is undrawn.
+    pub outline_width_computed: f32,
     pub outline_style: BorderStyle,
     /// `outline-style: auto`, the UA's own focus look: a solid ring in `outline_style`, except
     /// on a form control drawn with its native face, which shows focus in that face.
@@ -696,6 +682,9 @@ pub struct BoxStyle {
     pub order: i32,
     pub row_gap: LengthPercentage,
     pub column_gap: LengthPercentage,
+    /// Whether the zero length represents the normal gap.
+    pub row_gap_normal: bool,
+    pub column_gap_normal: bool,
     pub vertical_align: VerticalAlign,
     pub text_decoration_line: TextDecorationLine,
     /// `None` is `currentcolor`.
@@ -704,6 +693,9 @@ pub struct BoxStyle {
     pub aspect_ratio: AspectRatio,
     /// True on a flex or grid container: its children are blockified.
     pub blockify_children: bool,
+    /// True when an out-of-flow or floated box had an inline-level specified `display`
+    /// before blockification (CSS 2.1 §10.3.7 / §10.6.4 static position).
+    pub orig_display_inline: bool,
     pub grid_template_areas: Vec<GridArea>,
     pub clip_path: ClipPath,
     /// CSS 2 `clip: rect(top, right, bottom, left)`: offsets from the top left of the border
@@ -725,124 +717,21 @@ pub struct BoxStyle {
     pub text_underline_offset: Option<f32>,
     /// The style of the element's `::first-letter`, when a rule gives it one.
     pub first_letter: Option<Arc<ComputedStyle>>,
-}
-
-impl Default for BoxStyle {
-    fn default() -> Self {
-        Self {
-            inherits_color: true,
-            inherits_font_size: true,
-            anim: None,
-            grid_template_columns: Default::default(),
-            grid_template_rows: Default::default(),
-            grid_auto_columns: Default::default(),
-            grid_auto_rows: Default::default(),
-            grid_auto_flow: Default::default(),
-            grid_column_start: Default::default(),
-            grid_column_end: Default::default(),
-            grid_row_start: Default::default(),
-            grid_row_end: Default::default(),
-            justify_items: Default::default(),
-            justify_self: Default::default(),
-            table_layout: Default::default(),
-            transform: Default::default(),
-            transform_origin: Default::default(),
-            translate: None,
-            rotate: None,
-            scale: None,
-            backface_hidden: false,
-            will_change: Vec::new(),
-            line_clamp: None,
-            std_line_clamp: None,
-            box_orient_vertical: false,
-            legacy_box: false,
-            appearance_none: false,
-            author_face: false,
-            mask: None,
-            mix_blend_mode: BlendMode::Normal,
-            display: Display::Inline,
-            position: Position::Static,
-            float: Float::None,
-            clear: Clear::None,
-            box_sizing: BoxSizing::ContentBox,
-            width: LengthOrAuto::Auto,
-            height: LengthOrAuto::Auto,
-            min_width: LengthOrAuto::Auto,
-            min_height: LengthOrAuto::Auto,
-            max_width: LengthOrAuto::Auto,
-            max_height: LengthOrAuto::Auto,
-            margin: Edges {
-                top: LengthOrAuto::px(0.0),
-                right: LengthOrAuto::px(0.0),
-                bottom: LengthOrAuto::px(0.0),
-                left: LengthOrAuto::px(0.0),
-            },
-            padding: Edges::default(),
-            border_width: EdgeSizes::ZERO,
-            border_style: [BorderStyle::None; 4],
-            border_color: [Color::BLACK; 4],
-            border_radius: Default::default(),
-            inset: Edges::default(),
-            z_index: None,
-            opacity: 1.0,
-            overflow_x: Overflow::Visible,
-            overflow_y: Overflow::Visible,
-            background_color: Color::TRANSPARENT,
-            background_images: Vec::new(),
-            background_pictures: Vec::new(),
-            background_sizes: vec![BackgroundSize::Auto],
-            background_positions: vec![BackgroundPosition::default()],
-            background_repeats: vec![BackgroundRepeat::default()],
-            background_origins: vec![BackgroundClip::PaddingBox],
-            background_clips: vec![BackgroundClip::BorderBox],
-            object_fit: ObjectFit::Fill,
-            object_position: ObjectPosition::default(),
-            text_overflow: TextOverflow::Clip,
-            isolation: Isolation::Auto,
-            outline_width: 0.0,
-            outline_style: BorderStyle::None,
-            outline_auto: false,
-            outline_color: Color::BLACK,
-            outline_offset: 0.0,
-            box_shadow: Vec::new(),
-            flex_direction: FlexDirection::Row,
-            flex_wrap: FlexWrap::NoWrap,
-            justify_content: JustifyContent::FlexStart,
-            justify_content_stretch: true,
-            align_items: AlignItems::Normal,
-            align_self: AlignSelf::Auto,
-            align_content: AlignContent::Stretch,
-            flex_grow: 0.0,
-            flex_shrink: 1.0,
-            flex_basis: LengthOrAuto::Auto,
-            order: 0,
-            row_gap: LengthPercentage::ZERO,
-            column_gap: LengthPercentage::ZERO,
-            vertical_align: VerticalAlign::Baseline,
-            text_decoration_line: TextDecorationLine::default(),
-            text_decoration_color: None,
-            content: Content::Normal,
-            aspect_ratio: AspectRatio::AUTO,
-            blockify_children: false,
-            grid_template_areas: Vec::new(),
-            clip_path: ClipPath::None,
-            clip: None,
-            filter: Vec::new(),
-            backdrop_filter: Vec::new(),
-            container_type: ContainerType::Normal,
-            container_names: Vec::new(),
-            counter_reset: Vec::new(),
-            counter_increment: Vec::new(),
-            counter_set: Vec::new(),
-            text_decoration_style: DecorationStyle::Solid,
-            text_decoration_thickness: None,
-            text_underline_offset: None,
-            first_letter: None,
-        }
-    }
+    #[doc(hidden)]
+    pub ext: Option<Box<crate::style_ext::StyleExt>>,
 }
 
 impl BoxStyle {
+    #[inline]
+    pub fn row_gap_is_normal(&self) -> bool {
+        self.row_gap_normal && self.row_gap == LengthPercentage::ZERO
+    }
+
+    #[inline]
+    pub fn column_gap_is_normal(&self) -> bool {
+        self.column_gap_normal && self.column_gap == LengthPercentage::ZERO
+    }
+
     /// The CSS 2 `clip` rectangle when it applies: on an absolutely positioned box.
     pub fn legacy_clip(&self) -> Option<[Option<f32>; 4]> {
         self.clip.filter(|_| matches!(self.position, Position::Absolute | Position::Fixed))
@@ -861,9 +750,13 @@ impl BoxStyle {
 
     /// True when the box is the containing block of its absolutely
     /// positioned and fixed descendants whatever its `position`: a
-    /// transform, a filter or a backdrop filter (Filter Effects 1 §5).
+    /// transform, a filter or a backdrop filter (Filter Effects 1 §5), a
+    /// `perspective` or `transform-style: preserve-3d` (Transforms 2 §4-5),
+    /// or layout or paint containment (Containment 2 §3.2-3.3).
     pub fn establishes_abs_cb(&self) -> bool {
         self.has_transform() || !self.filter.is_empty() || !self.backdrop_filter.is_empty() || self.will_change(true)
+            || self.has_perspective() || self.transform_style_preserve_3d()
+            || self.has_paint_containment() || self.has_layout_containment()
     }
 
     /// True when the box is a query container (Containment 3 §3.1). Such a
@@ -916,4 +809,35 @@ pub fn forms_stacking_context(style: &ComputedStyle, is_inline: bool, parent_is_
         || bs.mix_blend_mode != BlendMode::Normal
         || matches!(bs.position, Position::Fixed | Position::Sticky)
         || (bs.z_index.is_some() && (bs.position != Position::Static || parent_is_flex_or_grid))
+        || bs.has_perspective()
+        || bs.transform_style_preserve_3d()
+        || bs.has_paint_containment()
+        || bs.has_layout_containment()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ua::tests::El;
+    use crate::{parse_inline_style, StyleEngine};
+
+    #[test]
+    fn establishes_abs_cb_includes_perspective_and_preserve_3d() {
+        let engine = StyleEngine::new();
+        let both = |css: &str| {
+            let s = engine.compute_style(El("div"), None, &parse_inline_style(css), Default::default());
+            (s.box_style.establishes_abs_cb(), forms_stacking_context(&s, false, false))
+        };
+        assert_eq!(both(""), (false, false), "a plain box");
+        assert_eq!(both("perspective: none; transform-style: flat; contain: none"), (false, false), "initial values");
+        // Transforms 2 §4-5 and Containment 2 §3.2-3.3: each makes a containing block for
+        // absolutely positioned descendants and a stacking context.
+        for css in [
+            "perspective: 100px", "transform-style: preserve-3d", "contain: paint", "contain: layout",
+            "contain: strict", "contain: content", "content-visibility: auto",
+        ] {
+            assert_eq!(both(css), (true, true), "{css}");
+        }
+        assert_eq!(both("contain: size"), (false, false), "size containment alone does neither");
+    }
 }

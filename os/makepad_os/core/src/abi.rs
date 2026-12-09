@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Boot ABI: the address-space map, `BootInfo`, the A/B boot slot record and the crash-log ring.
 //!
 //! One definition is shared by every loader (the UEFI loader, the KVM VMM, the in-kernel kexec)
@@ -7,6 +8,8 @@ use crate::hal::HalError;
 use crate::ota::OtaPatchMeta;
 /// The version 5 entries' records, here too so a user of the table needs one import.
 pub use crate::rt::{CpuTopoEntry, RtThreadConfig};
+/// The version 6 entries' records, here too so a user of the table needs one import.
+pub use crate::hv::{HvCaps, IrqInject, VcpuRegs, VcpuRunState, VcpuSregs};
 pub use crate::pci::{PciAddr, PciBar, PciDeviceDesc, DMA_FLAG_BELOW_4G, DMA_FLAG_CACHE_WC};
 pub use crate::virtio::{VirtioInputEvent, EV_ABS, EV_KEY, EV_REL, EV_SYN};
 
@@ -92,6 +95,7 @@ pub const BOOT_FLAG_NO_LOW_PAGES: u32 = 1 << 5;
 /// SMT is off for the whole machine (`SmtPolicy::DisableGlobal`, `smt=off`): the kernel starts
 /// one logical CPU per physical core and reports the others as `CpuRuntimeState::DisabledSmt`.
 pub const BOOT_FLAG_DISABLE_SMT: u32 = 1 << 6;
+pub const BOOT_FLAG_SAFE_MODE: u32 = 1 << 7;
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,9 +196,10 @@ impl VirtioMmioDesc {
     pub const ABSENT: Self = Self { phys_base: 0, gsi: 0, device_id: 0 };
 }
 
-/// The machine's IPv4 identity as the operator wrote it in `\makepados.net` on the boot volume
-/// (`ip=192.0.2.10/24 gw=192.0.2.1`). Absent (`present == 0`), the kernel answers on
-/// `NET_GUEST_IP`, the test hypervisor's address.
+/// The machine's IPv4 identity as the operator wrote it in `\makepados.net` (or
+/// `\EFI\makepados\makepados.net`) on the boot volume
+/// (`ip=192.0.2.10/24 gw=192.0.2.1 [watchdog_secs=120]`). Absent (`present == 0`), the kernel
+/// answers on `NET_GUEST_IP`, the test hypervisor's address.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NetBootCfg {
@@ -203,14 +208,24 @@ pub struct NetBootCfg {
     pub gateway: [u8; 4],
     pub prefix: u8,
     pub present: u8,
-    pub _pad: [u8; 6],
+    /// Optional return-to-Linux failsafe watchdog timeout in seconds (little-endian `u16`,
+    /// 0 = disabled). Stored as `[u8; 2]` so `align_of::<NetBootCfg>()` remains 1.
+    pub watchdog_secs_le: [u8; 2],
+    pub _pad: [u8; 4],
 }
 const _: () = assert!(core::mem::size_of::<NetBootCfg>() == 16);
 
 impl NetBootCfg {
-    pub const ABSENT: Self = Self { ip: [0; 4], gateway: [0; 4], prefix: 0, present: 0, _pad: [0; 6] };
+    pub const ABSENT: Self = Self { ip: [0; 4], gateway: [0; 4], prefix: 0, present: 0, watchdog_secs_le: [0; 2], _pad: [0; 4] };
     /// The longest file the loader hands to `parse`.
     pub const MAX_FILE_LEN: usize = 256;
+    /// Maximum return-to-Linux failsafe watchdog timeout accepted in `makepados.net` (1 hour).
+    pub const MAX_WATCHDOG_SECS: u16 = 3600;
+
+    /// Optional return-to-Linux failsafe watchdog timeout in seconds (0 = disabled).
+    pub const fn watchdog_secs(&self) -> u16 {
+        u16::from_le_bytes(self.watchdog_secs_le)
+    }
 
     /// `a.b.c.d`: four decimal numbers of one to three digits, each at most 255.
     fn parse_ipv4(text: &[u8]) -> Option<[u8; 4]> {
@@ -227,17 +242,26 @@ impl NetBootCfg {
         parts.next().is_none().then_some(out)
     }
 
-    /// Parses the file: `ip=<address>/<prefix>` and optionally `gw=<address>`, separated by
-    /// blanks or line ends, each at most once. `None` for anything else: an unknown word, a
-    /// prefix outside 8..=30, an address that is no host address of its network (the network
-    /// or broadcast address, loopback, multicast, `0.x`), or a gateway that is the host itself
-    /// or lies outside the host's network. A file that is refused changes nothing: the kernel
-    /// keeps its default address.
+    fn parse_u16_bounded(text: &[u8], max: u16) -> Option<u16> {
+        if text.is_empty() || text.len() > 4 || !text.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let value = text.iter().fold(0u32, |v, &b| v * 10 + u32::from(b - b'0'));
+        (value <= u32::from(max)).then_some(value as u16)
+    }
+
+    /// Parses the file: `ip=<address>/<prefix>`, optionally `gw=<address>`, and optionally
+    /// `watchdog_secs=<0..=3600>`, separated by blanks or line ends, each at most once. `None`
+    /// for anything else: an unknown word, a prefix outside 8..=30, an address that is no host
+    /// address of its network (the network or broadcast address, loopback, multicast, `0.x`), a
+    /// gateway that is the host itself or lies outside the host's network, or a watchdog timeout
+    /// above `MAX_WATCHDOG_SECS`. A file that is refused changes nothing: the kernel keeps its
+    /// default address.
     pub fn parse(text: &[u8]) -> Option<Self> {
         if text.len() > Self::MAX_FILE_LEN {
             return None;
         }
-        let (mut ip, mut gateway) = (None, None);
+        let (mut ip, mut gateway, mut watchdog) = (None, None, None);
         for word in text.split(|b| b.is_ascii_whitespace()).filter(|w| !w.is_empty()) {
             if let Some(value) = word.strip_prefix(b"ip=") {
                 let slash = value.iter().position(|&b| b == b'/')?;
@@ -252,6 +276,11 @@ impl NetBootCfg {
                     return None;
                 }
                 gateway = Some(Self::parse_ipv4(value)?);
+            } else if let Some(value) = word.strip_prefix(b"watchdog_secs=") {
+                if watchdog.is_some() {
+                    return None;
+                }
+                watchdog = Some(Self::parse_u16_bounded(value, Self::MAX_WATCHDOG_SECS)?);
             } else {
                 return None;
             }
@@ -272,32 +301,15 @@ impl NetBootCfg {
                 return None;
             }
         }
-        Some(Self { ip, gateway: gateway.unwrap_or([0; 4]), prefix, present: 1, _pad: [0; 6] })
+        Some(Self { ip, gateway: gateway.unwrap_or([0; 4]), prefix, present: 1, watchdog_secs_le: watchdog.unwrap_or(0).to_le_bytes(), _pad: [0; 4] })
     }
 }
 
 /// UTC seconds since 1970 of a calendar date and time of day (the proleptic Gregorian
 /// calendar; a firmware clock's fields). `None` for a field out of range or a year before 1970.
 pub fn unix_secs_from_utc(year: u16, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> Option<u64> {
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let days_in_month = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if leap => 29,
-        2 => 28,
-        _ => return None,
-    };
-    if year < 1970 || day == 0 || day > days_in_month || hour > 23 || minute > 59 || second > 59 {
-        return None;
-    }
-    // Days from 1970-01-01, counting years from March so the leap day is the last of its year.
-    let y = u64::from(year) - u64::from(month <= 2);
-    let era_year = y % 400;
-    let month_from_march = (u64::from(month) + 9) % 12;
-    let day_of_year = (153 * month_from_march + 2) / 5 + u64::from(day) - 1;
-    let day_of_era = era_year * 365 + era_year / 4 - era_year / 100 + day_of_year;
-    let days = (y / 400) * 146_097 + day_of_era - 719_468;
-    Some(days * 86_400 + u64::from(hour) * 3600 + u64::from(minute) * 60 + u64::from(second))
+    use crate::wall_clock::{civil_to_unix_secs, CivilDateTime};
+    civil_to_unix_secs(CivilDateTime { year: i32::from(year), month, day, hour, minute, second, ..Default::default() })?.try_into().ok()
 }
 
 #[repr(C)]
@@ -441,31 +453,7 @@ impl BootInfo {
 // CRC-32 (IEEE 802.3, reflected, polynomial 0xEDB8_8320)
 // ---------------------------------------------------------------------------------------------
 
-const fn crc32_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut k = 0;
-        while k < 8 {
-            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
-            k += 1;
-        }
-        table[i] = c;
-        i += 1;
-    }
-    table
-}
-
-static CRC32_TABLE: [u32; 256] = crc32_table();
-
-pub fn crc32_ieee(bytes: &[u8]) -> u32 {
-    let mut c = 0xFFFF_FFFFu32;
-    for &b in bytes {
-        c = CRC32_TABLE[((c ^ u32::from(b)) & 0xFF) as usize] ^ (c >> 8);
-    }
-    c ^ 0xFFFF_FFFF
-}
+pub use crate::crc32::{crc32_ieee, Crc32};
 
 // ---------------------------------------------------------------------------------------------
 // A/B boot slots with automatic rollback
@@ -738,7 +726,395 @@ pub const KERNEL_PAL_MAGIC: u64 = 0x4D4B_5050_414C_3031; // "MKPPAL01"
 /// 3: `input_poll_events`, `net_mac` and `wall_clock_secs` follow those.
 /// 4: nine PCIe / DMA / device-interrupt entries follow `wall_clock_secs` (slots 45..=53).
 /// 5: seven Hard-RT thread and CPU topology entries follow `dma_free` (slots 54..=60).
-pub const KERNEL_PAL_VERSION: u32 = 5;
+/// 6: six hardware hypervisor entries and writable store extents follow `cpu_topology` (slots 61..=67).
+/// 7: precision wall clock and raw TPM transceive (slots 68..=71).
+/// 8: nineteen USB class-device entries follow `tpm_transceive` (slots 72..=90).
+/// 9: four kernel self-update entries follow `usb_device_xfer` (slots 91..=94).
+/// 10: scheduling class, current CPU and CPU time (slots 95..=97).
+/// 11: reboot mode and application lifecycle notification (slots 98..=99).
+/// 12: pinned KV snapshots (slots 100..=103).
+/// 13: store commit sequence (slot 104).
+/// 14: non-`/cache/` source-affecting store commit sequence (slot 105).
+pub const KERNEL_PAL_VERSION: u32 = 14;
+
+/// An immutable store record, retained until the handle is closed.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StoreKvSnap {
+    pub handle: u64,
+    pub byte_len: u64,
+    pub ident: u64,
+}
+const _: () = assert!(core::mem::size_of::<StoreKvSnap>() == 24);
+
+pub const REBOOT_NORMAL: u32 = 0;
+pub const REBOOT_STOCK_ANDROID: u32 = 1;
+pub const REBOOT_SAFE_MODE: u32 = 2;
+
+pub const BOOT_NOTIFY_APP_FIRST_FRAME: u32 = 1;
+pub const BOOT_NOTIFY_APP_EXITED: u32 = 2;
+pub const BOOT_NOTIFY_APP_FAILED: u32 = 3;
+pub const BOOT_NOTIFY_APP_VERIFIED: u32 = 4;
+
+/// Application boots may clear the strike counter only after both notifications, in either order.
+pub const fn boot_can_commit_stable(app_required: bool, first_frame: bool, verified: bool, failed: bool) -> bool {
+    !failed && (!app_required || (first_frame && verified))
+}
+
+pub const SCHED_CLASS_UI: u32 = 0;
+pub const SCHED_CLASS_INTERACTIVE: u32 = 1;
+pub const SCHED_CLASS_NORMAL: u32 = 2;
+pub const SCHED_CLASS_BACKGROUND: u32 = 3;
+pub const SCHED_CLASS_IDLE: u32 = 4;
+
+pub const CORE_PREF_ANY: u32 = 0;
+pub const CORE_PREF_PREFER_BIG: u32 = 1;
+/// Little (A53) cores only (deprioritizing core 0 on ties); never placed/stolen onto big (A72) cores.
+pub const CORE_PREF_LITTLE_ONLY: u32 = 2;
+
+/// `SelfUpdateStatus::state`: no update is outstanding.
+pub const SELF_UPDATE_STATE_IDLE: u8 = 0;
+/// A verified image sits in the inactive slot, not yet booted.
+pub const SELF_UPDATE_STATE_STAGING: u8 = 1;
+/// This boot is the trial of the staged slot: it must commit before the watchdog expires.
+pub const SELF_UPDATE_STATE_TRIAL_ARMED: u8 = 2;
+pub const SELF_UPDATE_STATE_COMMITTED: u8 = 3;
+/// The last trial never committed; the known-good slot stayed active.
+pub const SELF_UPDATE_STATE_ROLLED_BACK: u8 = 4;
+/// `SelfUpdateStatus::trial_slot` when no image is staged.
+pub const SELF_UPDATE_NO_SLOT: u8 = 0xFF;
+
+/// What `kernel_self_update_status` reports: the A/B journal as this boot sees it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SelfUpdateStatus {
+    /// The committed, known-good slot: 0 = A, 1 = B.
+    pub active_slot: u8,
+    /// The staged or trial slot, or `SELF_UPDATE_NO_SLOT`.
+    pub trial_slot: u8,
+    /// `SELF_UPDATE_STATE_*`.
+    pub state: u8,
+    /// 1 while the trial watchdog is armed (until `kernel_self_update_commit`).
+    pub watchdog_active: u8,
+    /// The journal's generation (low 32 bits); every transition increments it.
+    pub boot_generation: u32,
+    /// SHA-256 of the committed slot's image (zero for the factory kernel).
+    pub active_digest: [u8; 32],
+    /// SHA-256 of the staged or trial image.
+    pub staged_digest: [u8; 32],
+    /// Why the last trial was rolled back or refused; 0 = none.
+    pub last_error: u32,
+}
+const _: () = assert!(core::mem::size_of::<SelfUpdateStatus>() == 76 && core::mem::align_of::<SelfUpdateStatus>() == 4);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WallClockInfo {
+    pub utc_ns: u64,
+    pub mono_ns: u64,
+    pub slew_remaining_ns: i64,
+    pub freq_ppb: i32,
+    pub source: u32,
+    /// Bit 0: synchronized by SNTP. Bit 1: hardware RTC supports writeback.
+    pub flags: u32,
+    pub generation: u32,
+    pub last_offset_ns: i64,
+}
+const _: () = assert!(core::mem::size_of::<WallClockInfo>() == 48 && core::mem::align_of::<WallClockInfo>() == 8);
+
+// ---------------------------------------------------------------------------------------------
+// USB class devices (PAL version 8, slots 72..=90)
+// ---------------------------------------------------------------------------------------------
+//
+// Ids are never reused while the kernel runs: an unplugged device's id answers -ENODEV from
+// then on, and a replugged one gets a new id. Names are ASCII, NUL-padded. `timeout_ns` is
+// -1 for no limit and 0 for a call that never waits (-EAGAIN when nothing is ready).
+// HID devices need no entry (their events arrive through `input_poll_events`), nor do USB
+// Ethernet adapters (`net_rx_frame` / `net_tx_frame` / `net_mac` when no other NIC is up).
+
+/// `UsbAudioDeviceInfo::dirs` and `UsbAudioStreamCfg::dir`.
+pub const USB_AUDIO_DIR_PLAYBACK: u32 = 1;
+pub const USB_AUDIO_DIR_CAPTURE: u32 = 2;
+/// `UsbAudioDeviceInfo::rates`: one bit per standard rate the device's clock accepts.
+pub const USB_AUDIO_RATES: [u32; 9] = [8_000, 16_000, 32_000, 44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UsbAudioDeviceInfo {
+    pub dev_id: u32,
+    /// `USB_AUDIO_DIR_*` bits.
+    pub dirs: u32,
+    pub vendor: u16,
+    pub product: u16,
+    /// 1 (UAC 1.0) or 2 (UAC 2.0).
+    pub uac_version: u8,
+    pub playback_channels: u8,
+    pub capture_channels: u8,
+    pub _pad0: u8,
+    /// Bit n: `USB_AUDIO_RATES[n]` is supported.
+    pub rates: u32,
+    pub playback_bits: u8,
+    pub capture_bits: u8,
+    pub _pad1: [u8; 2],
+    pub name: [u8; 32],
+    pub _reserved: [u8; 8],
+}
+
+/// What `usb_audio_open` opens: one direction of one device. `channels` 0 takes the device's
+/// count as `usb_audio_list` reports it; the buffers of `usb_audio_io` hold `frames * channels`
+/// interleaved `f32` samples in `-1.0..=1.0`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UsbAudioStreamCfg {
+    /// Exactly one `USB_AUDIO_DIR_*`.
+    pub dir: u32,
+    pub sample_rate: u32,
+    pub channels: u16,
+    /// Reserved, 0.
+    pub flags: u16,
+    /// The ring's length in frames; 0 for the kernel's default (about 40 ms).
+    pub ring_frames: u32,
+}
+
+/// `UsbMidiPortInfo::dirs`.
+pub const USB_MIDI_DIR_IN: u8 = 1;
+pub const USB_MIDI_DIR_OUT: u8 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UsbMidiPortInfo {
+    /// `dev_id << 4 | cable`.
+    pub port_id: u32,
+    pub dev_id: u32,
+    pub cable: u8,
+    /// `USB_MIDI_DIR_*` bits.
+    pub dirs: u8,
+    pub _pad: [u8; 2],
+    pub vendor: u16,
+    pub product: u16,
+    pub name: [u8; 32],
+}
+
+/// One received USB-MIDI 1.0 event packet: byte 0 is `cable << 4 | CIN`, bytes 1..=3 the MIDI
+/// bytes. A SysEx message arrives as its packets, in order.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UsbMidiEvent {
+    pub timestamp_ns: u64,
+    pub port_id: u32,
+    pub packet: [u8; 4],
+}
+
+/// `UsbVideoDeviceInfo::formats` bits and `UsbVideoStreamCfg::format` / `UsbVideoFrameMeta::format` values.
+pub const USB_VIDEO_FMT_YUY2: u32 = 1;
+pub const USB_VIDEO_FMT_NV12: u32 = 2;
+pub const USB_VIDEO_FMT_MJPEG: u32 = 4;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UsbVideoDeviceInfo {
+    pub dev_id: u32,
+    pub vendor: u16,
+    pub product: u16,
+    /// `bcdUVC`, e.g. 0x0150.
+    pub uvc_version: u16,
+    /// Frame descriptors over all formats.
+    pub frame_count: u16,
+    /// `USB_VIDEO_FMT_*` bits.
+    pub formats: u32,
+    pub max_width: u16,
+    pub max_height: u16,
+    pub default_width: u16,
+    pub default_height: u16,
+    pub name: [u8; 32],
+    pub _reserved: [u8; 8],
+}
+
+/// What `usb_video_open` asks for; the nearest frame size the device has is taken. Zeros take
+/// the device's default format, size and rate.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UsbVideoStreamCfg {
+    pub format: u32,
+    pub width: u16,
+    pub height: u16,
+    pub fps: u32,
+    /// Reserved, 0.
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UsbVideoFrameMeta {
+    pub timestamp_ns: u64,
+    /// Frames the stream completed so far, this one included.
+    pub sequence: u64,
+    /// The frame's length; set also when `cap` was too small (-ENOSPC).
+    pub bytes: u32,
+    pub format: u32,
+    pub width: u16,
+    pub height: u16,
+    /// Bytes per line (0 for compressed formats).
+    pub stride: u32,
+}
+
+/// `UsbBlkDeviceInfo::flags`.
+pub const USB_BLK_WRITE_PROTECTED: u32 = 1;
+/// `usb_blk_write` flags: the caller means to write (without it every write is -EROFS), and
+/// the device's cache is flushed afterwards.
+pub const USB_BLK_WRITE_ALLOW: u32 = 1;
+pub const USB_BLK_WRITE_FLUSH: u32 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UsbBlkDeviceInfo {
+    pub dev_id: u32,
+    pub block_size: u32,
+    pub blocks: u64,
+    pub vendor: u16,
+    pub product: u16,
+    /// `USB_BLK_*` bits.
+    pub flags: u32,
+    pub name: [u8; 32],
+    pub _reserved: [u8; 8],
+}
+
+/// `UsbSerialPortInfo::state` bits (CDC `SERIAL_STATE`).
+pub const USB_SERIAL_STATE_DCD: u16 = 1;
+pub const USB_SERIAL_STATE_DSR: u16 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UsbSerialPortInfo {
+    pub port_id: u32,
+    pub dev_id: u32,
+    pub vendor: u16,
+    pub product: u16,
+    /// The last `SERIAL_STATE` the device sent.
+    pub state: u16,
+    pub _pad: u16,
+    pub name: [u8; 32],
+}
+
+/// `UsbSerialConfig::what`: which parts of the record apply.
+pub const USB_SERIAL_SET_LINE: u32 = 1;
+pub const USB_SERIAL_SET_CONTROL: u32 = 2;
+pub const USB_SERIAL_SEND_BREAK: u32 = 4;
+/// `UsbSerialConfig::control` bits.
+pub const USB_SERIAL_DTR: u32 = 1;
+pub const USB_SERIAL_RTS: u32 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UsbSerialConfig {
+    pub baud: u32,
+    /// 5, 6, 7, 8 or 16.
+    pub data_bits: u8,
+    /// 0 none, 1 odd, 2 even, 3 mark, 4 space.
+    pub parity: u8,
+    /// 0: 1, 1: 1.5, 2: 2 stop bits.
+    pub stop_bits: u8,
+    pub _pad: u8,
+    pub control: u32,
+    /// `USB_SERIAL_SET_*` / `USB_SERIAL_SEND_BREAK` bits; a break lasts `break_ms`.
+    pub what: u16,
+    pub break_ms: u16,
+}
+
+/// `usb_serial_io` flags. Without `WRITE` it reads. `POLL` moves nothing and returns the
+/// `USB_SERIAL_READY_*` bits (waiting up to `timeout_ns` for one of them).
+pub const USB_SERIAL_IO_WRITE: u32 = 1;
+pub const USB_SERIAL_IO_POLL: u32 = 2;
+pub const USB_SERIAL_READY_READ: i64 = 1;
+pub const USB_SERIAL_READY_WRITE: i64 = 2;
+pub const USB_SERIAL_READY_HANGUP: i64 = 4;
+
+/// `UsbDeviceSummary::bound`: the class drivers the kernel bound to the device.
+pub const USB_BOUND_HID: u32 = 1;
+pub const USB_BOUND_MSC: u32 = 2;
+pub const USB_BOUND_AUDIO: u32 = 4;
+pub const USB_BOUND_MIDI: u32 = 8;
+pub const USB_BOUND_VIDEO: u32 = 16;
+pub const USB_BOUND_SERIAL: u32 = 32;
+pub const USB_BOUND_NET: u32 = 64;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UsbDeviceSummary {
+    pub dev_id: u32,
+    pub controller: u8,
+    pub slot: u8,
+    /// `usb::UsbSpeed` as a number (1 full, 2 low, 3 high, 4 super, 5 super-plus).
+    pub speed: u8,
+    /// Hubs between the device and its root port.
+    pub depth: u8,
+    pub vendor: u16,
+    pub product: u16,
+    pub class: u8,
+    pub max_packet0: u8,
+    pub interfaces: u8,
+    pub configs: u8,
+    /// `USB_BOUND_*` bits; 0 for a device only `usb_device_xfer` reaches.
+    pub bound: u32,
+    pub root_port: u8,
+    pub _pad: [u8; 3],
+    /// The hub ports below the root port, a nibble each (xHCI route string).
+    pub route: u32,
+    pub usb_bcd: u16,
+    pub _pad1: u16,
+    pub name: [u8; 32],
+}
+
+/// `UsbXferReq::kind`.
+pub const USB_XFER_CONTROL: u32 = 0;
+pub const USB_XFER_BULK: u32 = 2;
+pub const USB_XFER_INTERRUPT: u32 = 3;
+
+/// One transfer on a device no kernel class driver claimed (`bound == 0`); any other device
+/// answers -EBUSY. SET_ADDRESS and SET_CONFIGURATION are the kernel's and answer -EPERM.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UsbXferReq {
+    pub kind: u32,
+    /// Endpoint address with its direction bit; 0 for control.
+    pub endpoint: u8,
+    pub _pad: [u8; 3],
+    /// The SETUP packet of a control transfer; its direction bit says which way `data` goes.
+    pub setup: [u8; 8],
+    /// The caller's buffer.
+    pub data: u64,
+    pub len: u32,
+    pub timeout_ms: u32,
+    /// Out: bytes moved.
+    pub actual: u32,
+    /// Out: 0 or a negative errno, the same as the call's result.
+    pub status: i32,
+}
+
+const _: () = {
+    use core::mem::{align_of, size_of};
+    assert!(size_of::<UsbAudioDeviceInfo>() == 64 && align_of::<UsbAudioDeviceInfo>() == 4);
+    assert!(size_of::<UsbAudioStreamCfg>() == 16 && align_of::<UsbAudioStreamCfg>() == 4);
+    assert!(size_of::<UsbMidiPortInfo>() == 48 && align_of::<UsbMidiPortInfo>() == 4);
+    assert!(size_of::<UsbMidiEvent>() == 16 && align_of::<UsbMidiEvent>() == 8);
+    assert!(size_of::<UsbVideoDeviceInfo>() == 64 && align_of::<UsbVideoDeviceInfo>() == 4);
+    assert!(size_of::<UsbVideoStreamCfg>() == 16 && align_of::<UsbVideoStreamCfg>() == 4);
+    assert!(size_of::<UsbVideoFrameMeta>() == 32 && align_of::<UsbVideoFrameMeta>() == 8);
+    assert!(size_of::<UsbBlkDeviceInfo>() == 64 && align_of::<UsbBlkDeviceInfo>() == 8);
+    assert!(size_of::<UsbSerialPortInfo>() == 48 && align_of::<UsbSerialPortInfo>() == 4);
+    assert!(size_of::<UsbSerialConfig>() == 16 && align_of::<UsbSerialConfig>() == 4);
+    assert!(size_of::<UsbDeviceSummary>() == 64 && align_of::<UsbDeviceSummary>() == 4);
+    assert!(size_of::<UsbXferReq>() == 40 && align_of::<UsbXferReq>() == 8);
+};
+
+/// Copies `s` into a NUL-padded name field, cut to leave the final NUL.
+pub fn usb_name<const N: usize>(s: &[u8]) -> [u8; N] {
+    let mut out = [0u8; N];
+    let n = s.len().min(N.saturating_sub(1));
+    out[..n].copy_from_slice(&s[..n]);
+    out
+}
+
 /// The wall clock a kernel reports when its loader gave it none: 2026-01-01T00:00:00Z.
 pub const WALL_CLOCK_FALLBACK_SECS: u64 = 1_767_225_600;
 
@@ -764,6 +1140,14 @@ pub const PAL_MAP_FIXED_NOREPLACE: u32 = 2;
 /// With `PAL_MAP_FIXED`: the range keeps its reservations and their protection and only loses
 /// its frames; a page touched again is a fresh zeroed one.
 pub const PAL_MAP_DECOMMIT: u32 = 4;
+
+/// Common argument checks for the populated anonymous mapping slot.
+pub fn valid_map_copy(len: usize, prot: u32, flags: u32, src: *const u8, src_len: usize) -> bool {
+    len != 0 && src_len <= len && (src_len == 0 || !src.is_null())
+        && matches!(flags, 0 | PAL_MAP_FIXED | PAL_MAP_FIXED_NOREPLACE)
+        && prot & !(PAL_PROT_READ | PAL_PROT_WRITE | PAL_PROT_EXEC) == 0
+        && prot & (PAL_PROT_WRITE | PAL_PROT_EXEC) != (PAL_PROT_WRITE | PAL_PROT_EXEC)
+}
 
 /// Anonymous mappings of the JIT image (`vm_map_anon` without an address) live here.
 pub const VA_MMAP_BASE: u64 = VA_HEAP_BASE + (48 << 40);
@@ -982,11 +1366,123 @@ pub struct KernelPalTable {
     /// Up to `cap` entries, one per logical CPU (started or left down); returns how many there
     /// are in all.
     pub cpu_topology: extern "C" fn(out: *mut CpuTopoEntry, cap: usize) -> usize,
+
+    // --- version 6: hardware hypervisor & writable store extents (slots 61..=67) ---
+    /// Creates an isolated VM (empty 4-level NPT/EPT). Writes handle (`1..=HV_MAX_VMS`) to `*out_vm_id`.
+    /// Returns 0 or negative errno (`-ENOSYS`, `-EPERM` on Hard-RT, `-ENOMEM`, `-ENOSPC`).
+    pub vm_create: extern "C" fn(flags: u32, out_vm_id: *mut u32) -> i32,
+    /// Allocates `len` bytes (4 KiB multiple, max 4 GiB/slot) of zeroed kernel-owned RAM frames,
+    /// maps them at `[gpa, gpa+len)` in the VM's NPT/EPT (2 MiB huge pages where aligned),
+    /// and maps the same frames RW-NX into a non-unmappable `VmaKind::GuestRam` host VA returned at `*out_host_va`.
+    pub vm_map_mem: extern "C" fn(vm_id: u32, gpa: u64, len: u64, flags: u32, out_host_va: *mut u64) -> i32,
+    /// vCPU control plane (`VCPU_CTL_*`: query caps, create vCPU, get/set regs & sregs, kick).
+    pub vm_vcpu_ctl: extern "C" fn(vm_id: u32, vcpu_id: u32, op: u32, arg_ptr: *mut u8, arg_len: usize) -> i32,
+    /// Enters guest mode on the calling OsJit thread until a userspace-handled exit, kick, or IRQ window.
+    pub vm_vcpu_run: extern "C" fn(vm_id: u32, vcpu_id: u32, run: *mut VcpuRunState) -> i32,
+    /// Queues an external interrupt / NMI onto `vcpu_id` and kicks it if currently in guest mode.
+    pub vm_inject_irq: extern "C" fn(vm_id: u32, vcpu_id: u32, irq: *const IrqInject) -> i32,
+    /// Stops all vCPUs, flushes NPT/EPT + host TLBs (OsJit cores only), unmaps GuestRam VMAs, and frees every frame.
+    pub vm_destroy: extern "C" fn(vm_id: u32) -> i32,
+    /// Writes `bytes` (4 KiB multiple) starting at store block `start_lba` inside a previously allocated extent,
+    /// plus device flush when `flush != 0`. Used by `virtio-blk` for `/vm/*.img`.
+    pub store_write_ext: extern "C" fn(start_lba: u64, src: *const u8, bytes: usize, flush: u32) -> i32,
+    // Version 7, slots 68..=71.
+    /// UTC nanoseconds since the Unix epoch, including any active slew.
+    pub wall_clock_ns: extern "C" fn() -> u64,
+    /// Applies a phase correction. SYNC_RTC requests best-effort writeback on a step.
+    /// Success means the software clock accepted the offset. Retrying it applies it again.
+    pub wall_clock_adjust: extern "C" fn(offset_ns: i64, step_threshold_ns: u64, flags: u32) -> i32,
+    /// A coherent UTC, monotonic and discipline snapshot.
+    pub wall_clock_info: extern "C" fn(out: *mut WallClockInfo) -> i32,
+    /// Returns response length or negative errno (ENODEV until a TPM is available).
+    pub tpm_transceive: extern "C" fn(cmd: *const u8, cmd_len: usize, rsp: *mut u8, rsp_cap: usize) -> i32,
+    // Version 8, slots 72..=90: USB class devices (see `UsbDeviceSummary`). Lists fill up to
+    // `cap` records and return how many there are in all.
+    pub usb_audio_list: extern "C" fn(out: *mut UsbAudioDeviceInfo, cap: usize) -> usize,
+    /// A stream handle (> 0) or a negative errno (-EBUSY: that direction is open already).
+    pub usb_audio_open: extern "C" fn(dev_id: u32, cfg: *const UsbAudioStreamCfg) -> i32,
+    /// Playback takes, capture gives, up to `frames` frames: how many moved, or a negative errno.
+    /// The kernel moves the samples' bits and converts them with integer arithmetic only.
+    pub usb_audio_io: extern "C" fn(handle: u32, buf: *mut f32, frames: usize, timeout_ns: i64) -> i64,
+    pub usb_audio_close: extern "C" fn(handle: u32) -> i32,
+    pub usb_midi_list: extern "C" fn(out: *mut UsbMidiPortInfo, cap: usize) -> usize,
+    /// Received packets of every input port, oldest first: how many, or a negative errno.
+    pub usb_midi_recv: extern "C" fn(out: *mut UsbMidiEvent, cap: usize, timeout_ns: i64) -> i64,
+    /// Queues `count` event packets (their cable nibble is replaced by the port's): how many.
+    pub usb_midi_send: extern "C" fn(port_id: u32, packets: *const [u8; 4], count: usize) -> i64,
+    pub usb_video_list: extern "C" fn(out: *mut UsbVideoDeviceInfo, cap: usize) -> usize,
+    pub usb_video_open: extern "C" fn(dev_id: u32, cfg: *const UsbVideoStreamCfg) -> i32,
+    /// The newest complete frame after the last one read: its length, or a negative errno.
+    pub usb_video_read_frame: extern "C" fn(handle: u32, meta: *mut UsbVideoFrameMeta, dst: *mut u8, cap: usize, timeout_ns: i64) -> i64,
+    pub usb_video_close: extern "C" fn(handle: u32) -> i32,
+    pub usb_blk_list: extern "C" fn(out: *mut UsbBlkDeviceInfo, cap: usize) -> usize,
+    /// `bytes` a multiple of the block size. 0 or a negative errno.
+    pub usb_blk_read: extern "C" fn(dev_id: u32, start_block: u64, dst: *mut u8, bytes: usize) -> i32,
+    /// `USB_BLK_WRITE_*` flags. 0 or a negative errno (-EROFS without `USB_BLK_WRITE_ALLOW`).
+    pub usb_blk_write: extern "C" fn(dev_id: u32, start_block: u64, src: *const u8, bytes: usize, flags: u32) -> i32,
+    pub usb_serial_list: extern "C" fn(out: *mut UsbSerialPortInfo, cap: usize) -> usize,
+    pub usb_serial_config: extern "C" fn(port_id: u32, cfg: *const UsbSerialConfig) -> i32,
+    /// `USB_SERIAL_IO_*` flags: bytes moved, readiness bits, or a negative errno.
+    pub usb_serial_io: extern "C" fn(port_id: u32, buf: *mut u8, len: usize, flags: u32, timeout_ns: i64) -> i64,
+    pub usb_device_list: extern "C" fn(out: *mut UsbDeviceSummary, cap: usize) -> usize,
+    /// 0 or a negative errno; `req.actual` and `req.status` are filled either way.
+    pub usb_device_xfer: extern "C" fn(dev_id: u32, req: *mut UsbXferReq) -> i32,
+    // Version 9, slots 91..=94: kernel self-update (A/B slots in the store, trial boot by kexec).
+    /// Copies the image (x86_64: an ELF64 kernel, arm64: a Linux `Image`), verifies it again
+    /// in the kernel (header, W^X, no SIMD/x87 on x86_64) and checks its SHA-256 against the
+    /// 32 bytes at `expected_sha256`, then writes it to the INACTIVE slot and journals it.
+    /// `commit_oid` (20 bytes, may be null) is the source commit it was built from.
+    /// The slot written (0 or 1), or a negative errno; the active slot is never written.
+    pub kernel_self_update_stage: extern "C" fn(img: *const u8, len: usize, expected_sha256: *const u8, commit_oid: *const u8) -> i32,
+    /// Arms a trial boot of the staged slot under the watchdog (`trial_timeout_ms` until the
+    /// trial must commit) and kexecs into it. Returns only on failure, with a negative errno.
+    pub kernel_self_update_kexec: extern "C" fn(trial_timeout_ms: u32) -> i32,
+    /// From the trial boot, once its health checks passed: makes the trial slot the active one
+    /// and disarms the trial watchdog. The committed slot, or a negative errno.
+    pub kernel_self_update_commit: extern "C" fn() -> i32,
+    /// Fills `*out`; 0 or a negative errno.
+    pub kernel_self_update_status: extern "C" fn(out: *mut SelfUpdateStatus) -> i32,
+    // Version 10, slots 95..=97.
+    pub thread_set_sched: extern "C" fn(class: u32, core_pref: u32) -> i32,
+    /// Core index in the low 16 bits, big-core flag in bit 16.
+    pub thread_current_cpu: extern "C" fn() -> u32,
+    /// Accumulated on-CPU nanoseconds of the calling thread.
+    pub thread_cpu_ns: extern "C" fn() -> u64,
+    // Version 11, slots 98..=99.
+    pub reboot_mode: extern "C" fn(mode: u32) -> i32,
+    pub boot_notify: extern "C" fn(event: u32) -> i32,
+    // Version 12, slots 100..=103.
+    pub store_kv_open: extern "C" fn(key: *const u8, key_len: usize, out: *mut StoreKvSnap) -> i32,
+    pub store_read_kv_range: extern "C" fn(handle: u64, off: u64, out: *mut u8, len: usize) -> i64,
+    pub vm_map_store_kv: extern "C" fn(handle: u64, file_off: u64, len: usize, prot: u32, flags: u32, hint: u64) -> u64,
+    pub store_kv_close: extern "C" fn(handle: u64) -> i32,
+    /// Version 13, slot 104: monotonic store commit sequence for the metadata mirror.
+    pub store_seq: extern "C" fn() -> u64,
+    /// Version 14, slot 105: monotonic sequence incremented on non-`/cache/` store commits or extent writes.
+    pub store_source_seq: extern "C" fn() -> u64,
+    /// Slot 106. Populate private zeroed frames before publishing the final mapping.
+    pub vm_map_copy: extern "C" fn(hint: u64, len: usize, prot: u32, flags: u32, src: *const u8, src_len: usize) -> u64,
+    /// Slots 107 and 108 return the snapshot identity without acquiring a pin.
+    pub store_put_ident: extern "C" fn(key: *const u8, key_len: usize, val: *const u8, val_len: usize, out_ident: *mut u64) -> i32,
+    pub store_kv_stat: extern "C" fn(key: *const u8, key_len: usize, out_len: *mut u64, out_ident: *mut u64) -> i32,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boot_health_requires_frame_and_verdict_in_either_order() {
+        for first_frame in [false, true] {
+            for verified in [false, true] {
+                assert_eq!(boot_can_commit_stable(true, first_frame, verified, false), first_frame && verified);
+                assert!(boot_can_commit_stable(false, first_frame, verified, false));
+                for required in [false, true] {
+                    assert!(!boot_can_commit_stable(required, first_frame, verified, true));
+                }
+            }
+        }
+    }
 
     fn valid_boot_info(page_size: u32) -> BootInfo {
         let mut bi = BootInfo::zeroed();
@@ -1145,7 +1641,7 @@ mod tests {
     #[test]
     fn kernel_pal_v5_layout_ok() {
         use core::mem::{offset_of, size_of};
-        assert_eq!(KERNEL_PAL_VERSION, 5);
+        assert!(KERNEL_PAL_VERSION >= 5, "later PAL versions only append");
         assert_eq!(offset_of!(KernelPalTable, wx_reserve_unit), 144, "slot 0");
         assert_eq!(offset_of!(KernelPalTable, rt_core_ipi_count), 144 + 39 * 8, "slot 39");
         assert_eq!(offset_of!(KernelPalTable, wall_clock_secs), 144 + 44 * 8, "slot 44");
@@ -1162,8 +1658,8 @@ mod tests {
         for (i, off) in v5.into_iter().enumerate() {
             assert_eq!(off, 144 + (54 + i) * 8, "slot {}", 54 + i);
         }
-        assert_eq!(size_of::<KernelPalTable>(), 144 + 61 * 8);
-        assert_eq!(size_of::<KernelPalTable>(), 632);
+        assert!(size_of::<KernelPalTable>() >= 144 + 61 * 8);
+        assert!(size_of::<KernelPalTable>() >= 632);
         assert_eq!(size_of::<RtThreadConfig>(), 32);
         assert_eq!(size_of::<CpuTopoEntry>(), 16);
         assert!(JIT_TCB_RT_STOP > JIT_TCB_STACK_HI && JIT_TCB_RT_STOP + 8 <= JIT_TCB_SIZE, "the RT stop word's slot is inside the TCB");
@@ -1172,18 +1668,169 @@ mod tests {
     }
 
     #[test]
+    fn kernel_pal_v7_layout_ok() {
+        use core::mem::{offset_of, size_of};
+        assert!(KERNEL_PAL_VERSION >= 7, "later PAL versions only append");
+        assert_eq!(size_of::<WallClockInfo>(), 48);
+        assert_eq!(offset_of!(KernelPalTable, wall_clock_ns), 688);
+        assert_eq!(offset_of!(KernelPalTable, wall_clock_adjust), 696);
+        assert_eq!(offset_of!(KernelPalTable, wall_clock_info), 704);
+        assert_eq!(offset_of!(KernelPalTable, tpm_transceive), 712);
+        assert!(size_of::<KernelPalTable>() >= 720);
+        assert_eq!((BOOT_INFO_VERSION, size_of::<BootInfo>()), (4, 432));
+    }
+
+    /// Version 8 only appends: the nineteen USB entries follow `tpm_transceive`, and every
+    /// record they pass has the size and alignment both sides of the table were built with.
+    #[test]
+    fn kernel_pal_v8_layout_ok() {
+        use core::mem::{align_of, offset_of, size_of};
+        assert!(KERNEL_PAL_VERSION >= 8, "later PAL versions only append");
+        assert_eq!(offset_of!(KernelPalTable, tpm_transceive), 144 + 71 * 8, "slot 71, the last entry of version 7");
+        let v8 = [
+            offset_of!(KernelPalTable, usb_audio_list),
+            offset_of!(KernelPalTable, usb_audio_open),
+            offset_of!(KernelPalTable, usb_audio_io),
+            offset_of!(KernelPalTable, usb_audio_close),
+            offset_of!(KernelPalTable, usb_midi_list),
+            offset_of!(KernelPalTable, usb_midi_recv),
+            offset_of!(KernelPalTable, usb_midi_send),
+            offset_of!(KernelPalTable, usb_video_list),
+            offset_of!(KernelPalTable, usb_video_open),
+            offset_of!(KernelPalTable, usb_video_read_frame),
+            offset_of!(KernelPalTable, usb_video_close),
+            offset_of!(KernelPalTable, usb_blk_list),
+            offset_of!(KernelPalTable, usb_blk_read),
+            offset_of!(KernelPalTable, usb_blk_write),
+            offset_of!(KernelPalTable, usb_serial_list),
+            offset_of!(KernelPalTable, usb_serial_config),
+            offset_of!(KernelPalTable, usb_serial_io),
+            offset_of!(KernelPalTable, usb_device_list),
+            offset_of!(KernelPalTable, usb_device_xfer),
+        ];
+        for (i, off) in v8.into_iter().enumerate() {
+            assert_eq!(off, 144 + (72 + i) * 8, "slot {}", 72 + i);
+        }
+        assert_eq!((v8[0], v8[18]), (720, 864));
+        assert!(size_of::<KernelPalTable>() >= 872);
+        let records = [
+            ("UsbAudioDeviceInfo", size_of::<UsbAudioDeviceInfo>(), align_of::<UsbAudioDeviceInfo>(), 64, 4),
+            ("UsbAudioStreamCfg", size_of::<UsbAudioStreamCfg>(), align_of::<UsbAudioStreamCfg>(), 16, 4),
+            ("UsbMidiPortInfo", size_of::<UsbMidiPortInfo>(), align_of::<UsbMidiPortInfo>(), 48, 4),
+            ("UsbMidiEvent", size_of::<UsbMidiEvent>(), align_of::<UsbMidiEvent>(), 16, 8),
+            ("UsbVideoDeviceInfo", size_of::<UsbVideoDeviceInfo>(), align_of::<UsbVideoDeviceInfo>(), 64, 4),
+            ("UsbVideoStreamCfg", size_of::<UsbVideoStreamCfg>(), align_of::<UsbVideoStreamCfg>(), 16, 4),
+            ("UsbVideoFrameMeta", size_of::<UsbVideoFrameMeta>(), align_of::<UsbVideoFrameMeta>(), 32, 8),
+            ("UsbBlkDeviceInfo", size_of::<UsbBlkDeviceInfo>(), align_of::<UsbBlkDeviceInfo>(), 64, 8),
+            ("UsbSerialPortInfo", size_of::<UsbSerialPortInfo>(), align_of::<UsbSerialPortInfo>(), 48, 4),
+            ("UsbSerialConfig", size_of::<UsbSerialConfig>(), align_of::<UsbSerialConfig>(), 16, 4),
+            ("UsbDeviceSummary", size_of::<UsbDeviceSummary>(), align_of::<UsbDeviceSummary>(), 64, 4),
+            ("UsbXferReq", size_of::<UsbXferReq>(), align_of::<UsbXferReq>(), 40, 8),
+        ];
+        for (name, size, align, want_size, want_align) in records {
+            assert_eq!((size, align), (want_size, want_align), "{name}");
+        }
+        assert_eq!((offset_of!(UsbMidiEvent, port_id), offset_of!(UsbMidiEvent, packet)), (8, 12));
+        assert_eq!((offset_of!(UsbBlkDeviceInfo, blocks), offset_of!(UsbBlkDeviceInfo, name)), (8, 24));
+        assert_eq!((offset_of!(UsbXferReq, setup), offset_of!(UsbXferReq, data), offset_of!(UsbXferReq, status)), (8, 16, 36));
+        assert_eq!((offset_of!(UsbDeviceSummary, bound), offset_of!(UsbDeviceSummary, route), offset_of!(UsbDeviceSummary, name)), (16, 24, 32));
+        assert_eq!(usb_name::<8>(b"Keyboard"), *b"Keyboar\0", "a long name keeps its final NUL");
+        assert_eq!(usb_name::<8>(b"Pad"), *b"Pad\0\0\0\0\0");
+        assert_eq!(USB_AUDIO_RATES.iter().position(|&r| r == 48_000), Some(4));
+    }
+
+    /// Version 9 only appends: the four self-update entries follow `usb_device_xfer`.
+    #[test]
+    fn kernel_pal_v9_layout_ok() {
+        use core::mem::{align_of, offset_of, size_of};
+        assert!(KERNEL_PAL_VERSION >= 9);
+        assert_eq!(offset_of!(KernelPalTable, usb_device_xfer), 144 + 90 * 8, "slot 90, the last entry of version 8");
+        let v9 = [
+            offset_of!(KernelPalTable, kernel_self_update_stage),
+            offset_of!(KernelPalTable, kernel_self_update_kexec),
+            offset_of!(KernelPalTable, kernel_self_update_commit),
+            offset_of!(KernelPalTable, kernel_self_update_status),
+        ];
+        assert_eq!(v9, [872, 880, 888, 896], "slots 91..=94");
+        assert!(size_of::<KernelPalTable>() >= 904);
+        assert_eq!((size_of::<SelfUpdateStatus>(), align_of::<SelfUpdateStatus>()), (76, 4));
+        assert_eq!(
+            [offset_of!(SelfUpdateStatus, boot_generation), offset_of!(SelfUpdateStatus, active_digest), offset_of!(SelfUpdateStatus, staged_digest), offset_of!(SelfUpdateStatus, last_error)],
+            [4, 8, 40, 72]
+        );
+    }
+
+    #[test]
+    fn kernel_pal_v10_layout_ok() {
+        use core::mem::{offset_of, size_of};
+        assert!(KERNEL_PAL_VERSION >= 10);
+        assert_eq!([
+            offset_of!(KernelPalTable, thread_set_sched),
+            offset_of!(KernelPalTable, thread_current_cpu),
+            offset_of!(KernelPalTable, thread_cpu_ns),
+        ], [904, 912, 920]);
+        assert!(size_of::<KernelPalTable>() >= 928);
+    }
+
+    #[test]
+    fn kernel_pal_v11_layout_ok() {
+        use core::mem::{offset_of, size_of};
+        assert!(KERNEL_PAL_VERSION >= 11);
+        assert_eq!(offset_of!(KernelPalTable, reboot_mode), 928);
+        assert_eq!(offset_of!(KernelPalTable, boot_notify), 936);
+        assert!(size_of::<KernelPalTable>() >= 944);
+        assert_eq!(BOOT_FLAG_SAFE_MODE, 1 << 7);
+    }
+
+    #[test]
+    fn kernel_pal_v12_layout_ok() {
+        use core::mem::{offset_of, size_of};
+        assert!(KERNEL_PAL_VERSION >= 12);
+        assert_eq!(offset_of!(KernelPalTable, store_kv_open), 944);
+        assert_eq!(offset_of!(KernelPalTable, store_read_kv_range), 952);
+        assert_eq!(offset_of!(KernelPalTable, vm_map_store_kv), 960);
+        assert_eq!(offset_of!(KernelPalTable, store_kv_close), 968);
+        assert!(size_of::<KernelPalTable>() >= 976);
+    }
+
+    #[test]
+    fn kernel_pal_v13_layout_ok() {
+        use core::mem::{offset_of, size_of};
+        assert!(KERNEL_PAL_VERSION >= 13);
+        assert_eq!(offset_of!(KernelPalTable, store_seq), 976);
+        assert!(size_of::<KernelPalTable>() >= 984);
+    }
+
+    #[test]
+    fn kernel_pal_v14_layout_ok() {
+        use core::mem::{offset_of, size_of};
+        assert_eq!(KERNEL_PAL_VERSION, 14);
+        assert_eq!(offset_of!(KernelPalTable, store_source_seq), 984);
+        assert_eq!(offset_of!(KernelPalTable, vm_map_copy), 992);
+        assert_eq!(offset_of!(KernelPalTable, store_put_ident), 1000);
+        assert_eq!(offset_of!(KernelPalTable, store_kv_stat), 1008);
+        assert_eq!(size_of::<KernelPalTable>(), 1016);
+    }
+
+    #[test]
     fn net_boot_cfg_parse_accepts_and_rejects() {
         let cfg = NetBootCfg::parse(b"ip=192.0.2.10/24 gw=192.0.2.1").expect("the documented form parses");
-        assert_eq!(cfg, NetBootCfg { ip: [192, 0, 2, 10], gateway: [192, 0, 2, 1], prefix: 24, present: 1, _pad: [0; 6] });
+        assert_eq!(cfg, NetBootCfg { ip: [192, 0, 2, 10], gateway: [192, 0, 2, 1], prefix: 24, present: 1, watchdog_secs_le: [0; 2], _pad: [0; 4] });
+        assert_eq!(cfg.watchdog_secs(), 0);
         assert_eq!(NetBootCfg::parse(b"gw=192.0.2.1\r\n\tip=192.0.2.10/24\n"), Some(cfg), "any order, any blanks, any line ends");
+        let with_wdt = NetBootCfg::parse(b"ip=192.0.2.10/24 gw=192.0.2.1 watchdog_secs=120\n").expect("watchdog_secs parses");
+        assert_eq!((with_wdt.ip, with_wdt.gateway, with_wdt.prefix, with_wdt.watchdog_secs()), ([192, 0, 2, 10], [192, 0, 2, 1], 24, 120));
+        assert_eq!(NetBootCfg::parse(b"watchdog_secs=0 ip=192.0.2.10/24").map(|c| c.watchdog_secs()), Some(0));
+        assert_eq!(NetBootCfg::parse(b"ip=192.0.2.10/24 watchdog_secs=3600").map(|c| c.watchdog_secs()), Some(3600));
         let alone = NetBootCfg::parse(b"ip=192.0.2.77/25\n").expect("an address without a gateway parses");
         assert_eq!((alone.ip, alone.gateway, alone.prefix, alone.present), ([192, 0, 2, 77], [0; 4], 25, 1));
         assert_eq!(NetBootCfg::parse(b"ip=192.0.2.2/30 gw=192.0.2.1").map(|c| c.prefix), Some(30), "the smallest network with two hosts");
         assert_eq!(NetBootCfg::parse(b"ip=192.0.2.3/8").map(|c| c.prefix), Some(8), "the widest prefix taken");
 
-        let refused: [(&[u8], &str); 22] = [
+        let refused: [(&[u8], &str); 27] = [
             (b"", "an empty file"),
             (b"gw=192.0.2.1", "a gateway without an address"),
+            (b"watchdog_secs=120", "a watchdog without an address"),
             (b"ip=192.0.2.10", "no prefix"),
             (b"ip=192.0.2.10/", "an empty prefix"),
             (b"ip=192.0.2.10/7", "a prefix below 8"),
@@ -1203,6 +1850,10 @@ mod tests {
             (b"ip=192.0.2.10/24 gw=192.0.2.255", "a gateway at the broadcast address"),
             (b"ip=192.0.2.10/24 ip=192.0.2.11/24", "two addresses"),
             (b"ip=192.0.2.10/24 gw=192.0.2.1 gw=192.0.2.2", "two gateways"),
+            (b"ip=192.0.2.10/24 watchdog_secs=60 watchdog_secs=120", "two watchdogs"),
+            (b"ip=192.0.2.10/24 watchdog_secs=3601", "watchdog past maximum"),
+            (b"ip=192.0.2.10/24 watchdog_secs=", "empty watchdog"),
+            (b"ip=192.0.2.10/24 watchdog_secs=abc", "non-numeric watchdog"),
             (b"ip=192.0.2.10/24 dns=192.0.2.1", "an unknown word"),
         ];
         for (text, what) in refused {
@@ -1217,7 +1868,6 @@ mod tests {
     #[test]
     fn boot_slot_config_ab_trial_confirm_and_auto_rollback() {
         assert_eq!(core::mem::size_of::<BootSlotConfig>(), 64);
-        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926, "CRC-32 check value");
 
         let mut cfg = BootSlotConfig::new_default();
         assert_eq!(cfg.validate(), Ok(()));

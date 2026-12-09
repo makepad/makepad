@@ -61,13 +61,20 @@ pub(super) fn float_binop(op: Op, x: f64, y: f64) -> JsValue {
 
 impl JsContext<'_> {
     pub(super) fn is_strict(&self) -> bool {
-        self.vm.frames.last().is_some_and(|f| f.code.strict)
+        self.vm.frames.last().is_some_and(|f| {
+            let code = self.vm.heap.func(f.func);
+            code.strict()
+                || (!code.strict_ranges().is_empty() && {
+                    let pc = f.pc.saturating_sub(1);
+                    code.strict_ranges().iter().any(|&(lo, hi)| pc >= lo && pc < hi)
+                })
+        })
     }
 
     pub(super) fn get_global(&mut self, name: Atom) -> JsResult<JsValue> {
         let vm = &mut *self.vm;
         if !vm.global_lex.is_empty() {
-            if let Some(&(v, _)) = vm.global_lex.get(&name) {
+            if let Some((v, _)) = vm.global_lex.get(&name) {
                 if v.is_hole() {
                     return Err(vm.reference_error(TDZ_MESSAGE));
                 }
@@ -84,14 +91,14 @@ impl JsContext<'_> {
     pub(super) fn set_global(&mut self, name: Atom, v: JsValue) -> JsResult<()> {
         let strict = self.is_strict();
         let vm = &mut *self.vm;
-        if let Some(entry) = vm.global_lex.get_mut(&name) {
-            if entry.0.is_hole() {
+        if let Some((slot, is_const)) = vm.global_lex.get_mut(&name) {
+            if slot.is_hole() {
                 return Err(vm.reference_error(TDZ_MESSAGE));
             }
-            if entry.1 {
+            if is_const {
                 return Err(vm.type_error("Assignment to constant variable."));
             }
-            entry.0 = v;
+            *slot = v;
             return Ok(());
         }
         let g = vm.global;
@@ -178,8 +185,8 @@ impl JsContext<'_> {
         let (obj, key) = (self.vm.stack[len - 2], self.vm.stack[len - 1]);
         let mut fast = None;
         if let (Some(o), Some(i)) = (obj.as_obj(), key.as_int()) {
-            if let ObjectKind::Array { elements, .. } = &self.vm.heap.obj(o).kind {
-                fast = elements.get(i as usize).copied().filter(|v| i >= 0 && !v.is_hole());
+            if let Some(a) = self.vm.heap.array(o) {
+                fast = a.elements.get(i as usize).copied().filter(|v| i >= 0 && !v.is_hole());
             }
         }
         let v = match fast {
@@ -204,8 +211,8 @@ impl JsContext<'_> {
         let (obj, key, val) = (self.vm.stack[len - 3], self.vm.stack[len - 2], self.vm.stack[len - 1]);
         let mut done = false;
         if let (Some(o), Some(i)) = (obj.as_obj(), key.as_int()) {
-            if let ObjectKind::Array { elements, .. } = &mut self.vm.heap.obj_mut(o).kind {
-                if let Some(slot) = elements.get_mut(i as usize).filter(|slot| !slot.is_hole()) {
+            if let Some(a) = self.vm.heap.array_mut(o) {
+                if let Some(slot) = a.elements.get_mut(i as usize).filter(|slot| !slot.is_hole()) {
                     *slot = val;
                     done = true;
                 }
@@ -231,7 +238,7 @@ impl JsContext<'_> {
         let name: Option<Rc<str>> = if let Some(a) = key.as_private_key() {
             (!self.vm.atoms.is_symbol(a)).then(|| self.vm.atoms.to_rc(a))
         } else if let Some(s) = key.as_str_id() {
-            Some(self.vm.heap.str(s).clone())
+            Some(self.vm.heap.str_rc(s))
         } else if let Some(n) = key.as_number() {
             Some(Rc::from(crate::value::number_to_string(n)))
         } else if let Some(b) = key.as_bool() {
@@ -259,6 +266,15 @@ impl JsContext<'_> {
             if obj.is_nullish() {
                 return Err(self.vm.type_error("Cannot convert undefined or null to object"));
             }
+            if let Some(s) = obj.as_str_id() {
+                if key == Atom::LENGTH || key.as_index().is_some_and(|i| (i as usize) < self.vm.heap.str_entry(s).utf16_len()) {
+                    if self.is_strict() {
+                        let name = self.vm.atoms.to_rc(key);
+                        return Err(self.vm.type_error(&format!("Cannot delete property '{name}'")));
+                    }
+                    return Ok(false);
+                }
+            }
             return Ok(true);
         };
         let ok = self.mop_delete(o, key)?;
@@ -267,19 +283,6 @@ impl JsContext<'_> {
             return Err(self.vm.type_error(&format!("Cannot delete property '{name}'")));
         }
         Ok(ok)
-    }
-
-    pub(crate) fn is_constructor(&self, v: JsValue) -> bool {
-        let Some(mut o) = v.as_obj() else { return false };
-        loop {
-            match &self.vm.heap.obj(o).kind {
-                ObjectKind::Closure { func, .. } => return self.vm.heap.func(*func).is_constructor(),
-                ObjectKind::NativeFn { is_ctor, .. } => return *is_ctor,
-                ObjectKind::Proxy { constructable, .. } => return *constructable,
-                ObjectKind::BoundFn { target, .. } => o = *target,
-                _ => return false,
-            }
-        }
     }
 
     /// `[superclass? ctor] -> [ctor prototype]`
@@ -307,11 +310,8 @@ impl JsContext<'_> {
         let proto = vm.alloc_object(proto_parent, ObjectKind::Ordinary);
         vm.define_value(proto, Atom::CONSTRUCTOR, ctor_val, PropFlags::HIDDEN);
         vm.define_value(ctor, Atom::PROTOTYPE, JsValue::from_obj(proto), PropFlags::NONE);
-        let o = vm.heap.obj_mut(ctor);
-        o.proto = Some(ctor_parent);
-        if let ObjectKind::Closure { home_object, .. } = &mut o.kind {
-            *home_object = Some(proto);
-        }
+        vm.set_object_proto(ctor, Some(ctor_parent));
+        vm.heap.set_closure_home(ctor, Some(proto));
         if has_super {
             vm.stack.remove(len - 2);
         }
@@ -328,9 +328,7 @@ impl JsContext<'_> {
         let f = *vm.stack.last().expect("method");
         let target = vm.stack[vm.stack.len() - 2].as_obj().expect("method target");
         let fid = f.as_obj().expect("method closure");
-        if let ObjectKind::Closure { home_object, .. } = &mut vm.heap.obj_mut(fid).kind {
-            *home_object = Some(target);
-        }
+        vm.heap.set_closure_home(fid, Some(target));
         let enumerable = kind & 0x80 != 0;
         let kind = kind & 0x7f;
         // A plain method compiled under its own key already carries that
@@ -362,10 +360,7 @@ impl JsContext<'_> {
 
     pub(super) fn super_base(&mut self) -> JsResult<Option<ObjId>> {
         let closure = self.vm.frames.last().expect("frame").closure;
-        let home = match &self.vm.heap.obj(closure).kind {
-            ObjectKind::Closure { home_object, .. } => *home_object,
-            _ => None,
-        };
+        let home = self.vm.heap.closure_home(closure);
         match home {
             Some(h) => self.mop_get_proto(h),
             None => Err(self.vm.throw_error(ErrorKind::SyntaxError, "'super' keyword unexpected here")),
@@ -441,39 +436,43 @@ impl JsContext<'_> {
     /// A sloppy function with simple parameters maps each index below the
     /// parameter count to its parameter's cell; `unmapped` copies only.
     pub(super) fn build_arguments(&mut self, unmapped: bool) -> JsValue {
-        let vm = &mut *self.vm;
-        let frame = vm.frames.last().expect("frame");
-        let args = frame.args.clone().unwrap_or_default();
-        let callee = Some(frame.closure);
-        let mut map = Vec::new();
-        if !unmapped {
-            let (base, code) = (frame.base, frame.code.clone());
-            let limit = args.len().min(code.param_count as usize);
-            map = vec![None; limit];
-            for &pi in &code.mapped_params {
-                if (pi as usize) < limit {
-                    map[pi as usize] = Some(vm.capture_upvalue(base + pi as usize));
-                }
-            }
-            vm.heap.note_alloc(map.len() * std::mem::size_of::<Option<UpvalueId>>());
-        }
-        let strict = unmapped;
-        let obj = vm.alloc_object(Some(vm.realm.object_proto), ObjectKind::Arguments { map });
-        for (i, v) in args.iter().enumerate() {
-            if let Some(key) = Atom::from_index(i as u32) {
-                vm.define_value(obj, key, *v, PropFlags::DEFAULT);
-            }
-        }
-        vm.define_value(obj, Atom::LENGTH, JsValue::number(args.len() as f64), PropFlags::HIDDEN);
-        vm.define_value(obj, Atom::SYM_ITERATOR, JsValue::from_obj(vm.realm.array_values), PropFlags::HIDDEN);
-        if strict {
-            let tte = Some(vm.realm.throw_type_error);
-            vm.define_own(obj, Atom::CALLEE, SlotValue::Accessor { get: tte, set: tte }, PropFlags(PropFlags::ACCESSOR));
-        } else if let Some(callee) = callee {
-            vm.define_value(obj, Atom::CALLEE, JsValue::from_obj(callee), PropFlags::HIDDEN);
-        }
-        JsValue::from_obj(obj)
+        let idx = self.vm.frames.len() - 1;
+        build_frame_arguments(self.vm, idx, unmapped, unmapped)
     }
+}
+
+pub(crate) fn build_frame_arguments(vm: &mut Vm, frame_idx: usize, unmapped: bool, strict_callee: bool) -> JsValue {
+    let (args, callee, base, func) = {
+        let frame = &vm.frames[frame_idx];
+        (vm.frame_args(frame).to_vec(), Some(frame.closure), frame.base as usize, frame.func)
+    };
+    let mut map = Vec::new();
+    if !unmapped {
+        let code = vm.heap.func(func).clone();
+        let limit = args.len().min(code.param_count as usize);
+        map = vec![None; limit];
+        for &pi in code.mapped_params() {
+            if (pi as usize) < limit {
+                map[pi as usize] = Some(vm.capture_upvalue(base + pi as usize));
+            }
+        }
+        vm.heap.note_alloc(map.len() * std::mem::size_of::<Option<UpvalueId>>());
+    }
+    let obj = vm.alloc_object(Some(vm.realm.object_proto), ObjectKind::Arguments(Box::new(map)));
+    for (i, v) in args.iter().enumerate() {
+        if let Some(key) = Atom::from_index(i as u32) {
+            vm.define_value(obj, key, *v, PropFlags::DEFAULT);
+        }
+    }
+    vm.define_value(obj, Atom::LENGTH, JsValue::number(args.len() as f64), PropFlags::HIDDEN);
+    vm.define_value(obj, Atom::SYM_ITERATOR, JsValue::from_obj(vm.realm.array_values), PropFlags::HIDDEN);
+    if strict_callee {
+        let tte = Some(vm.realm.throw_type_error);
+        vm.define_own(obj, Atom::CALLEE, SlotValue::Accessor { get: tte, set: tte }, PropFlags(PropFlags::ACCESSOR));
+    } else if let Some(callee) = callee {
+        vm.define_value(obj, Atom::CALLEE, JsValue::from_obj(callee), PropFlags::HIDDEN);
+    }
+    JsValue::from_obj(obj)
 }
 
 impl Vm {
@@ -481,7 +480,7 @@ impl Vm {
     /// (a class with a static `name` member keeps it).
     pub(super) fn has_empty_name(&mut self, f: ObjId) -> bool {
         match self.get_own(f, Atom::NAME) {
-            Some((SlotValue::Data(v), _)) => v.as_str_id().is_some_and(|s| self.heap.str(s).is_empty()),
+            Some((SlotValue::Data(v), _)) => v.as_str_id().is_some_and(|s| self.heap.str_entry(s).is_empty()),
             None => true,
             _ => false,
         }
@@ -497,10 +496,10 @@ impl Vm {
 
 impl Vm {
     fn append_dense_literal(&mut self, arr: ObjId, val: JsValue) -> bool {
-        if let ObjectKind::Array { elements, len, .. } = &mut self.heap.obj_mut(arr).kind {
-            if let Some(next) = len.checked_add(1) {
-                elements.push(val);
-                *len = next;
+        if let Some(a) = self.heap.array_mut(arr) {
+            if let Some(next) = a.len.checked_add(1) {
+                a.elements.push(val);
+                a.len = next;
                 return true;
             }
         }
@@ -578,19 +577,28 @@ impl JsContext<'_> {
                     _ => return Err(self.vm.type_error("Private member does not support this access")),
                 }
             }
-            Op::DefineField => {
+            Op::DefineField(named) => {
+                if named {
+                    if let Some(fid) = value.as_obj().filter(|&f| self.vm.has_empty_name(f)) {
+                        set_function_name(self.vm, fid, key, None);
+                    }
+                }
                 let desc = crate::builtins::object::PropDesc::data(value);
                 if !self.mop_define_own_prop(id, key, desc)? { return Err(self.vm.type_error("Cannot define class field")); }
                 receiver
             }
             _ => {
                 let accessor = matches!(op, Op::DefinePrivateAccessor(1 | 2));
-                if existing.is_some()
-                    && !(accessor
-                        && matches!(existing,Some((SlotValue::Accessor{get:None,..},_)) if op==Op::DefinePrivateAccessor(1))
-                        || accessor
-                            && matches!(existing,Some((SlotValue::Accessor{set:None,..},_)) if op==Op::DefinePrivateAccessor(2)))
-                {
+                let completing_accessor = accessor
+                    && ((op == Op::DefinePrivateAccessor(1)
+                        && matches!(existing, Some((SlotValue::Accessor { get: None, .. }, _))))
+                        || (op == Op::DefinePrivateAccessor(2)
+                            && matches!(existing, Some((SlotValue::Accessor { set: None, .. }, _)))));
+                if !completing_accessor && !self.mop_is_extensible(id)? {
+                    return Err(self.vm.type_error("Cannot add private member to non-extensible object"));
+                }
+                let existing = self.vm.get_own(id, key);
+                if existing.is_some() && !completing_accessor {
                     return Err(self.vm.type_error("Private member already initialized"));
                 }
                 if accessor {
@@ -635,4 +643,166 @@ pub(crate) fn set_function_name(vm: &mut Vm, func_obj: ObjId, key: Atom, prefix:
     };
     let name = vm.new_string(&full);
     vm.define_value(func_obj, Atom::NAME, name, PropFlags(PropFlags::CONFIGURABLE));
+}
+
+fn decor_add_initializer(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+    let f = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !cx.vm.is_callable(f) {
+        return Err(cx.vm.type_error("Decorator initializer must be a function"));
+    }
+    if let Some(arr) = this.as_obj() {
+        cx.vm.push_literal_item(arr, f)?;
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+impl JsContext<'_> {
+    pub(super) fn apply_decorator(&mut self, flags: u8) -> JsResult<()> {
+        let n = self.vm.stack.len();
+        let base = n - 4;
+        let (target_val, dec, raw_name, init_arr) =
+            (self.vm.stack[base], self.vm.stack[base + 1], self.vm.stack[base + 2], self.vm.stack[base + 3]);
+        if !self.vm.is_callable(dec) {
+            return Err(self.vm.type_error("Decorator must be a function"));
+        }
+        let kind_code = flags & 7;
+        let is_static = (flags & 8) != 0;
+        let is_private = (flags & 16) != 0;
+        let kind_str = match kind_code {
+            0 => "class",
+            1 => "method",
+            2 => "getter",
+            3 => "setter",
+            4 => "field",
+            _ => "accessor",
+        };
+        let mark = self.root_mark();
+        let res = (|| {
+            let name_val = match raw_name.as_private_key() {
+                Some(a) => self.vm.atom_to_value(a),
+                None => raw_name,
+            };
+            self.root(name_val);
+            let ctx = self.vm.new_object();
+            self.root(JsValue::from_obj(ctx));
+            let kv = self.vm.new_string(kind_str);
+            let k_kind = self.vm.atoms.intern("kind");
+            self.vm.define_value(ctx, k_kind, kv, PropFlags::DEFAULT);
+            self.vm.define_value(ctx, Atom::NAME, name_val, PropFlags::DEFAULT);
+            if kind_code != 0 {
+                self.vm.define_value(ctx, Atom::STATIC, JsValue::from_bool(is_static), PropFlags::DEFAULT);
+                let k_priv = self.vm.atoms.intern("private");
+                self.vm.define_value(ctx, k_priv, JsValue::from_bool(is_private), PropFlags::DEFAULT);
+            }
+            let add_fn = self.vm.new_native_fn("addInitializer", 1, decor_add_initializer, false);
+            let bound = self.vm.alloc_object(
+                Some(self.vm.realm.function_proto),
+                ObjectKind::new_bound_fn(add_fn, init_arr, Vec::new()),
+            );
+            let k_add = self.vm.atoms.intern("addInitializer");
+            self.vm.define_value(ctx, k_add, JsValue::from_obj(bound), PropFlags::DEFAULT);
+            let arg0 = if kind_code == 4 { JsValue::UNDEFINED } else { target_val };
+            let ret = self.call(dec, JsValue::UNDEFINED, &[arg0, JsValue::from_obj(ctx)])?;
+            self.root(ret);
+            let out = match kind_code {
+                0 => {
+                    if ret.is_undefined() {
+                        target_val
+                    } else if self.is_constructor(ret) {
+                        ret
+                    } else {
+                        return Err(self.vm.type_error("Class decorator must return a constructor or undefined"));
+                    }
+                }
+                1..=3 => {
+                    if ret.is_undefined() {
+                        target_val
+                    } else if self.vm.is_callable(ret) {
+                        ret
+                    } else {
+                        return Err(self.vm.type_error("Method decorator must return a function or undefined"));
+                    }
+                }
+                4 => {
+                    if !ret.is_undefined() {
+                        if !self.vm.is_callable(ret) {
+                            return Err(self.vm.type_error("Field decorator must return a function or undefined"));
+                        }
+                        if let Some(arr) = target_val.as_obj() {
+                            self.vm.push_literal_item(arr, ret)?;
+                        }
+                    }
+                    target_val
+                }
+                _ => {
+                    if !ret.is_undefined() {
+                        if !ret.is_object() {
+                            return Err(self.vm.type_error("Accessor decorator must return an object or undefined"));
+                        }
+                        let g = self.get_v(ret, Atom::GET)?;
+                        if !g.is_undefined() {
+                            if !self.vm.is_callable(g) {
+                                return Err(self.vm.type_error("Accessor decorator get must be a function"));
+                            }
+                            if let Some(t) = target_val.as_obj() {
+                                self.vm.define_value(t, Atom::GET, g, PropFlags::DEFAULT);
+                            }
+                        }
+                        let s = self.get_v(ret, Atom::SET)?;
+                        if !s.is_undefined() {
+                            if !self.vm.is_callable(s) {
+                                return Err(self.vm.type_error("Accessor decorator set must be a function"));
+                            }
+                            if let Some(t) = target_val.as_obj() {
+                                self.vm.define_value(t, Atom::SET, s, PropFlags::DEFAULT);
+                            }
+                        }
+                        let k_init = self.vm.atoms.intern("init");
+                        let init = self.get_v(ret, k_init)?;
+                        if !init.is_undefined() {
+                            if !self.vm.is_callable(init) {
+                                return Err(self.vm.type_error("Accessor decorator init must be a function"));
+                            }
+                            if let Some(arr) = init_arr.as_obj() {
+                                self.vm.push_literal_item(arr, init)?;
+                            }
+                        }
+                    }
+                    target_val
+                }
+            };
+            Ok(out)
+        })();
+        self.root_reset(mark);
+        let out = res?;
+        self.vm.stack.truncate(base);
+        self.vm.stack.push(out);
+        Ok(())
+    }
+
+    pub(super) fn run_decor_initializers(&mut self) -> JsResult<()> {
+        let n = self.vm.stack.len();
+        let base = n - 3;
+        let mut val = self.vm.stack[base];
+        let this_val = self.vm.stack[base + 1];
+        let arr = self.vm.stack[base + 2];
+        let fns = arr.as_obj().and_then(|o| self.vm.dense_elements(o)).cloned().unwrap_or_default();
+        let mark = self.root_mark();
+        self.root(this_val);
+        for &f in &fns {
+            self.root(f);
+        }
+        let res = (|| {
+            for f in fns {
+                val = self.call(f, this_val, &[val])?;
+                self.root(val);
+            }
+            Ok(val)
+        })();
+        self.root_reset(mark);
+        let val = res?;
+        self.vm.stack.truncate(base);
+        self.vm.stack.push(val);
+        Ok(())
+    }
 }

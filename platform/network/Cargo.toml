@@ -25,6 +25,10 @@ makepad-micro-serde = { path = "../../libs/micro_serde", version = "1.0.0" }
 makepad-network-api = { path = "../network_api", version = "1.0.0" }
 # The default gateways (p2p::portmap asks the router for a port).
 makepad-core-util = { path = "../../libs/core_util" }
+makepad-os-net = { path = "../../os/makepad_os/net", optional = true }
+
+[target.'cfg(makepad_os)'.dependencies]
+makepad-os-net = { path = "../../os/makepad_os/net" }
 
 [target.'cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))'.dependencies]
 makepad-apple-sys = { path = "../../libs/apple_sys", version = "1.0.0" }
@@ -35,9 +39,11 @@ path = "../../libs/windows/sys"
 version = "0.1.0"
 
 [features]
-# MakepadOS's resident JIT image links no OpenSSL: the Linux `ssl`/`crypto` link lines go.
+# MakepadOS's resident JIT image links no OpenSSL: uses pure-Rust makepad-os-net TLS 1.3.
 # Off everywhere else.
-makepados = []
+makepados = ["dep:makepad-os-net"]
+# Enables the pure-Rust MakepadOS TLS bridge on host targets for unit testing.
+pure-rust-tls = ["dep:makepad-os-net"]
 
 [dev-dependencies]
 # tests/fuzz.rs: the fuzz targets. Path only, so publishing drops it.

@@ -1,10 +1,11 @@
 //! Interpolation of CSS transform lists (CSS Transforms 1 §11, CSS Transforms 2 §10).
+#![forbid(unsafe_code)]
 
-use super::{length, lerp};
+use crate::anim_lerp::{length, lerp};
 use crate::{resolve_transform_matrix, LengthPercentage, TransformOp, TransformOrigin};
 use makepad_web_types::Rect;
 
-pub(super) fn decompose(m: [f32; 6]) -> Option<[f32; 6]> {
+pub(crate) fn decompose(m: [f32; 6]) -> Option<[f32; 6]> {
     let [a, b, c, d, tx, ty] = m;
     let mut sx = a.hypot(b);
     let det = a * d - b * c;
@@ -16,7 +17,7 @@ pub(super) fn decompose(m: [f32; 6]) -> Option<[f32; 6]> {
     }
     Some([tx, ty, sx, det / sx, (b / sx).atan2(a / sx), (a * c + b * d) / det])
 }
-pub(super) fn matrix_pair(a: [f32; 6], b: [f32; 6], p: f32) -> Option<TransformOp> {
+pub(crate) fn matrix_pair(a: [f32; 6], b: [f32; 6], p: f32) -> Option<TransformOp> {
     let a = decompose(a)?;
     let mut b = decompose(b)?;
     let delta = b[4] - a[4];
@@ -27,7 +28,7 @@ pub(super) fn matrix_pair(a: [f32; 6], b: [f32; 6], p: f32) -> Option<TransformO
     let (sin, cos) = r.sin_cos();
     Some(TransformOp::Matrix([cos * sx, sin * sx, sy * (k * cos - sin), sy * (k * sin + cos), x, y]))
 }
-pub(super) fn identity(op: &TransformOp) -> TransformOp {
+pub(crate) fn identity(op: &TransformOp) -> TransformOp {
     use TransformOp::*;
     match op {
         Translate(..) => Translate(LengthPercentage::ZERO, LengthPercentage::ZERO),
@@ -43,7 +44,7 @@ pub(super) fn identity(op: &TransformOp) -> TransformOp {
 }
 type Shift = Option<(LengthPercentage, LengthPercentage, f32)>;
 /// The `translate` property; `none` is a zero shift.
-pub(super) fn translate(a: &Shift, b: &Shift, p: f32) -> Shift {
+pub(crate) fn translate(a: &Shift, b: &Shift, p: f32) -> Shift {
     if a.is_none() && b.is_none() {
         return None;
     }
@@ -53,7 +54,7 @@ pub(super) fn translate(a: &Shift, b: &Shift, p: f32) -> Shift {
 }
 type Turn = Option<([f32; 3], f32)>;
 /// The `rotate` property; `none` is no turn about the other value's axis.
-pub(super) fn rotate(a: &Turn, b: &Turn, p: f32) -> Turn {
+pub(crate) fn rotate(a: &Turn, b: &Turn, p: f32) -> Turn {
     let none = ([0., 0., 0.], 0.);
     match rotation(a.unwrap_or(none), b.unwrap_or(none), p) {
         _ if a.is_none() && b.is_none() => None,
@@ -63,7 +64,7 @@ pub(super) fn rotate(a: &Turn, b: &Turn, p: f32) -> Turn {
     }
 }
 /// The `scale` property; `none` is a scale of one.
-pub(super) fn scale(a: &Option<[f32; 3]>, b: &Option<[f32; 3]>, p: f32) -> Option<[f32; 3]> {
+pub(crate) fn scale(a: &Option<[f32; 3]>, b: &Option<[f32; 3]>, p: f32) -> Option<[f32; 3]> {
     if a.is_none() && b.is_none() {
         return None;
     }
@@ -76,7 +77,7 @@ fn unit(axis: [f32; 3]) -> Option<[f32; 3]> {
 }
 /// Two rotations: the angle alone when they share an axis (or one does not turn), otherwise a
 /// spherical interpolation of their quaternions (CSS Transforms 2 §10.2 and §14.3).
-pub(super) fn rotation(a: ([f32; 3], f32), b: ([f32; 3], f32), p: f32) -> TransformOp {
+pub(crate) fn rotation(a: ([f32; 3], f32), b: ([f32; 3], f32), p: f32) -> TransformOp {
     let (ua, ub) = (unit(a.0), unit(b.0));
     let same = |x: [f32; 3], y: [f32; 3]| x.iter().zip(y).all(|(x, y)| (x - y).abs() < 1e-6);
     let axis = match (ua, ub) {
@@ -111,7 +112,7 @@ pub(super) fn rotation(a: ([f32; 3], f32), b: ([f32; 3], f32), p: f32) -> Transf
     }
     out([q[0] / s, q[1] / s, q[2] / s], 2. * q[3].clamp(-1., 1.).acos())
 }
-pub(super) fn transform(a: &[TransformOp], b: &[TransformOp], p: f32) -> Vec<TransformOp> {
+pub(crate) fn transform(a: &[TransformOp], b: &[TransformOp], p: f32) -> Vec<TransformOp> {
     use TransformOp::*;
     let mut result = Vec::new();
     for i in 0..a.len().max(b.len()) {

@@ -16,6 +16,7 @@ name = "makepad-kvm"
 path = "src/main.rs"
 
 [dependencies]
+makepad-lz4 = { path = "../../../libs/lz4" }
 makepad-os-core = { path = "../core" }
 
 # The Mock-Blackwell device `--mock-nv` puts on the PCIe bus. Only the monitor uses it; the

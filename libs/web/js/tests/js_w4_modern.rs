@@ -129,7 +129,7 @@ fn w4_regexp_duplicate_named_groups() {
         ("var m = /(?<a>x)|(?<b>y)|(?<a>z)/.exec('z'); [Object.keys(m.groups).join(), m.groups.a, m.groups.b].join()", "a,b,z,"),
         ("'xz'.replace(/(?<a>x)|(?<a>z)/g, function () { var g = arguments[arguments.length - 1]; return '[' + g.a + ']'; })", "[x][z]"),
         ("Array.from('1a2b'.matchAll(/(?<d>\\d)a|(?<d>\\d)b/g), function (m) { return m.groups.d; }).join()", "1,2"),
-        ("try { new RegExp('('.repeat(70) + ')'.repeat(70)); } catch (e) { e.message }", "Regular expression nested too deeply"),
+        ("try { new RegExp('(?:'.repeat(270) + ')'.repeat(270)); } catch (e) { e.message }", "Regular expression nested too deeply"),
     ]);
 }
 

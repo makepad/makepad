@@ -112,6 +112,7 @@ predefined_atoms! {
         EVAL => "eval",
         LOG => "log",
         STATIC => "static",
+        ACCESSOR => "accessor",
         LET => "let",
         USING => "using",
         OF => "of",
@@ -174,18 +175,25 @@ predefined_atoms! {
     }
 }
 
+#[derive(Clone)]
 enum AtomEntry {
     Str(Rc<str>),
+    Utf16(Rc<[u16]>),
     Symbol(Option<Rc<str>>),
     Private(Rc<str>),
 }
 
 /// Interned names, symbols, and class-private keys in the realm.
+#[derive(Clone)]
 pub struct AtomTable {
     entries: Vec<Option<AtomEntry>>,
     free: Vec<u32>,
     text_bytes: usize,
+    /// Non-zero whenever new atoms have been interned since the last `charge_atoms()`.
+    pub(crate) unbilled_bytes: usize,
+    pub(crate) safepoint_threshold: Rc<std::cell::Cell<u32>>,
     map: HashMap<Rc<str>, u32>,
+    map_utf16: HashMap<Rc<[u16]>, u32>,
     /// `Symbol.for` registry (weak-valued: unmarked registered symbols are
     /// unobservable to script and are collected during `sweep`).
     registry: HashMap<Rc<str>, Atom>,
@@ -199,7 +207,7 @@ impl Default for AtomTable {
 
 impl AtomTable {
     pub fn new() -> Self {
-        let mut t = AtomTable { entries: Vec::new(), free: Vec::new(), text_bytes: 0, map: HashMap::new(), registry: HashMap::new() };
+        let mut t = AtomTable { entries: Vec::new(), free: Vec::new(), text_bytes: 0, unbilled_bytes: 0, safepoint_threshold: Default::default(), map: HashMap::new(), map_utf16: HashMap::new(), registry: HashMap::new() };
         for s in PREDEFINED_STRINGS {
             let rc: Rc<str> = Rc::from(*s);
             t.intern_new(rc);
@@ -238,19 +246,61 @@ impl AtomTable {
     }
 
     fn intern_new(&mut self, rc: Rc<str>) -> Atom {
-        self.text_bytes += rc.len();
+        let len = rc.len();
+        self.text_bytes += len;
+        self.unbilled_bytes += len + std::mem::size_of::<Option<AtomEntry>>() + std::mem::size_of::<(Rc<str>, u32)>();
         let atom = self.alloc_slot(AtomEntry::Str(rc.clone()));
         self.map.insert(rc, atom.0);
         atom
     }
 
+    pub(crate) fn intern_utf16(&mut self, units: &[u16]) -> Atom {
+        if crate::wtf16::is_well_formed_utf16(units) {
+            return self.intern(&String::from_utf16(units).expect("well-formed utf16"));
+        }
+        if let Some(&i) = self.map_utf16.get(units) {
+            return Atom(i);
+        }
+        let rc: Rc<[u16]> = Rc::from(units);
+        let bytes = rc.len() * 2;
+        self.text_bytes += bytes;
+        self.unbilled_bytes += bytes + std::mem::size_of::<Option<AtomEntry>>() + std::mem::size_of::<(Rc<[u16]>, u32)>();
+        let atom = self.alloc_slot(AtomEntry::Utf16(rc.clone()));
+        self.map_utf16.insert(rc, atom.0);
+        atom
+    }
+
+    pub(crate) fn lookup_utf16(&self, units: &[u16]) -> Option<Atom> {
+        self.map_utf16.get(units).copied().map(Atom)
+    }
+
+    pub(crate) fn as_utf16(&self, a: Atom) -> Option<&Rc<[u16]>> {
+        match self.entry(a) {
+            Some(AtomEntry::Utf16(u)) => Some(u),
+            _ => None,
+        }
+    }
+
+    /// Borrowed UTF-8 text of an ordinary interned string atom (zero-alloc).
+    #[inline]
+    pub(crate) fn as_str(&self, a: Atom) -> Option<&str> {
+        match self.entry(a) {
+            Some(AtomEntry::Str(s)) => Some(s),
+            _ => None,
+        }
+    }
+
     pub fn new_symbol(&mut self, description: Option<Rc<str>>) -> Atom {
-        self.text_bytes += description.as_ref().map_or(0, |s| s.len());
+        let len = description.as_ref().map_or(0, |s| s.len());
+        self.text_bytes += len;
+        self.unbilled_bytes += len + std::mem::size_of::<Option<AtomEntry>>();
         self.alloc_slot(AtomEntry::Symbol(description))
     }
 
     pub fn new_private(&mut self, name: Rc<str>) -> Atom {
-        self.text_bytes += name.len();
+        let len = name.len();
+        self.text_bytes += len;
+        self.unbilled_bytes += len + std::mem::size_of::<Option<AtomEntry>>();
         self.alloc_slot(AtomEntry::Private(name))
     }
 
@@ -302,6 +352,7 @@ impl AtomTable {
         self.text_bytes
             + self.len() * std::mem::size_of::<Option<AtomEntry>>()
             + (self.map.len() + self.registry.len()) * std::mem::size_of::<(Rc<str>, u32)>()
+            + self.map_utf16.len() * std::mem::size_of::<(Rc<[u16]>, u32)>()
     }
 
     pub(crate) fn sweep(&mut self, is_live: &dyn Fn(usize) -> bool) {
@@ -311,6 +362,10 @@ impl AtomTable {
                 Some(AtomEntry::Str(s)) => {
                     self.text_bytes -= s.len();
                     self.map.remove(&s);
+                }
+                Some(AtomEntry::Utf16(u)) => {
+                    self.text_bytes -= u.len() * 2;
+                    self.map_utf16.remove(&u);
                 }
                 Some(AtomEntry::Private(s) | AtomEntry::Symbol(Some(s))) => self.text_bytes -= s.len(),
                 None | Some(AtomEntry::Symbol(None)) => {}
@@ -328,9 +383,23 @@ impl AtomTable {
         if self.map.capacity() > (self.map.len() * 4).max(512) { self.map.shrink_to_fit(); }
         if self.free.capacity() > (self.free.len() * 4).max(256) { self.free.shrink_to_fit(); }
         if self.registry.capacity() > (self.registry.len() * 4).max(64) { self.registry.shrink_to_fit(); }
+        if self.map_utf16.capacity() > (self.map_utf16.len() * 4).max(64) { self.map_utf16.shrink_to_fit(); }
+        self.unbilled_bytes = 0;
+    }
+
+    /// `(len, capacity)` of `entries`, `map`, `free` and `map_utf16`.
+    #[cfg(test)]
+    pub(crate) fn table_sizes(&self) -> [(usize, usize); 4] {
+        [
+            (self.entries.len(), self.entries.capacity()),
+            (self.map.len(), self.map.capacity()),
+            (self.free.len(), self.free.capacity()),
+            (self.map_utf16.len(), self.map_utf16.capacity()),
+        ]
     }
 
     fn alloc_slot(&mut self, entry: AtomEntry) -> Atom {
+        self.safepoint_threshold.set(u32::MAX);
         if let Some(i) = self.free.pop() {
             self.entries[i as usize] = Some(entry);
             return Atom(i);
@@ -356,6 +425,7 @@ impl AtomTable {
         let rc: Rc<str> = Rc::from(key);
         let a = self.new_symbol(Some(rc.clone()));
         self.registry.insert(rc, a);
+        self.unbilled_bytes += std::mem::size_of::<(Rc<str>, u32)>();
         a
     }
 
@@ -388,6 +458,7 @@ impl AtomTable {
         }
         match self.entry(a) {
             Some(AtomEntry::Str(s) | AtomEntry::Private(s)) => s.clone(),
+            Some(AtomEntry::Utf16(u)) => Rc::from(String::from_utf16_lossy(u)),
             Some(AtomEntry::Symbol(d)) => d.clone().unwrap_or_else(|| Rc::from("")),
             None => Rc::from(""),
         }
