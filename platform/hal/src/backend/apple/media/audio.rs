@@ -22,7 +22,7 @@ use super::Signal;
 use crate::media::{audio_option, device_kind, name_hash, AudioBlock, AudioDeviceInfo, AudioEntry};
 use makepad_apple_sys::*;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Slots per direction (the index of `AudioEntry`).
@@ -106,9 +106,62 @@ pub struct CoreAudioDeviceDesc {
     pub desc: AudioDeviceInfo,
 }
 
-pub struct RunningAudioUnit {
+pub struct PendingEntry<U> {
     device_id: u64,
-    audio_unit: Option<AudioUnit>,
+    /// Which open request this entry waits for (or came from): an open that completes after
+    /// its entry was removed or replaced by a newer open of the same device finds no match.
+    open_id: u64,
+    audio_unit: Option<U>,
+}
+
+pub type RunningAudioUnit = PendingEntry<AudioUnit>;
+
+static NEXT_OPEN_ID: AtomicU64 = AtomicU64::new(1);
+
+enum OpenResolution {
+    Installed,
+    DisposedStale,
+    IgnoredStaleError,
+    Failed(String),
+}
+
+/// The entry still waiting for open `open_id` of `device_id`, or `None` when a later
+/// `use_audio_*` call removed it or replaced it with a newer open of the same device.
+fn pending_open<U>(units: &mut [PendingEntry<U>], device_id: u64, open_id: u64) -> Option<&mut PendingEntry<U>> {
+    units
+        .iter_mut()
+        .find(|v| v.device_id == device_id && v.open_id == open_id && v.audio_unit.is_none())
+}
+
+fn finish_open_completion<U>(
+    units: &mut Vec<PendingEntry<U>>,
+    device_id: u64,
+    open_id: u64,
+    result: Result<U, String>,
+    install: impl FnOnce(&mut U),
+    dispose: impl FnOnce(U),
+) -> OpenResolution {
+    match result {
+        Ok(mut unit) => {
+            if let Some(running) = pending_open(units, device_id, open_id) {
+                install(&mut unit);
+                running.audio_unit = Some(unit);
+                OpenResolution::Installed
+            } else {
+                // Removed or superseded while opening: close it, don't leak it.
+                dispose(unit);
+                OpenResolution::DisposedStale
+            }
+        }
+        Err(err) => {
+            // A stale error must not touch a newer open of the same device.
+            if pending_open(units, device_id, open_id).is_none() {
+                return OpenResolution::IgnoredStaleError;
+            }
+            units.retain(|v| v.open_id != open_id);
+            OpenResolution::Failed(err)
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -379,23 +432,28 @@ impl AudioUnitAccess {
             // create the new ones
             let mut new = Vec::new();
             for (index, device_id) in devices.iter().enumerate() {
-                if audio_inputs
-                    .iter()
-                    .find(|v| v.device_id == *device_id)
-                    .is_none()
+                if index < MAX_AUDIO_DEVICE_INDEX
+                    && self.device_descs.iter().any(|v| v.desc.id == *device_id)
+                    && audio_inputs.iter().find(|v| v.device_id == *device_id).is_none()
+                    && !new.iter().any(|&(_, id)| id == *device_id)
                 {
                     new.push((index, *device_id))
                 }
             }
-            for (_, device_id) in &new {
+            let new: Vec<_> = new
+                .into_iter()
+                .map(|(index, device_id)| (index, device_id, NEXT_OPEN_ID.fetch_add(1, Ordering::Relaxed)))
+                .collect();
+            for (_, device_id, open_id) in &new {
                 audio_inputs.push(RunningAudioUnit {
                     device_id: *device_id,
+                    open_id: *open_id,
                     audio_unit: None,
                 });
             }
             new
         };
-        for (index, device_id) in new {
+        for (index, device_id, open_id) in new {
             // lets create an audio input
             let use_voice = options & audio_option::ECHO_CANCELLATION != 0
                 && !self.voice_input_unusable.load(Ordering::Relaxed);
@@ -404,7 +462,11 @@ impl AudioUnitAccess {
             } else {
                 AudioUnitQuery::Input
             };
-            let unit_info = &AudioUnitAccess::query_audio_units(query)[0];
+            let units = AudioUnitAccess::query_audio_units(query);
+            let Some(unit_info) = units.first() else {
+                self.audio_inputs.lock().unwrap().retain(|v| v.open_id != open_id);
+                continue;
+            };
             let audio_inputs = self.audio_inputs.clone();
             let slot = self.input_cb[index].clone();
             let failed_devices = self.failed_devices.clone();
@@ -416,24 +478,30 @@ impl AudioUnitAccess {
                 device_id,
                 move |result| {
                     let mut audio_inputs = audio_inputs.lock().unwrap();
-                    match result {
-                        Ok(audio_unit) => {
-                            let running = audio_inputs
-                                .iter_mut()
-                                .find(|v| v.device_id == device_id)
-                                .unwrap();
+                    match finish_open_completion(
+                        &mut audio_inputs,
+                        device_id,
+                        open_id,
+                        result,
+                        |audio_unit| {
                             let sample_rate = audio_unit.sample_rate;
                             audio_unit.set_input_handler(slot.clone(), device_id, sample_rate);
-                            running.audio_unit = Some(audio_unit);
-                        }
-                        Err(err) => {
+                        },
+                        |mut audio_unit| {
+                            audio_unit.stop_hardware();
+                            audio_unit.release_audio_unit();
+                        },
+                    ) {
+                        OpenResolution::Installed
+                        | OpenResolution::DisposedStale
+                        | OpenResolution::IgnoredStaleError => {}
+                        OpenResolution::Failed(err) => {
                             if use_voice {
                                 // The voice-processing unit failed, not the
                                 // device: degrade to plain capture. The
                                 // change signal re-runs device selection,
                                 // which recreates this input without VPIO.
                                 voice_input_unusable.store(true, Ordering::Relaxed);
-                                audio_inputs.retain(|v| v.device_id != device_id);
                                 change_signal.set();
                                 eprintln!(
                                     "voice-processing input failed ({:?}); falling back to plain capture",
@@ -442,7 +510,6 @@ impl AudioUnitAccess {
                             } else {
                                 failed_devices.lock().unwrap().insert(device_id);
                                 change_signal.set();
-                                audio_inputs.retain(|v| v.device_id != device_id);
                                 eprintln!("spawn_audio_input Error {:?}", err)
                             }
                         }
@@ -474,24 +541,33 @@ impl AudioUnitAccess {
             // create the new ones
             let mut new = Vec::new();
             for (index, device_id) in devices.iter().enumerate() {
-                if audio_outputs
-                    .iter()
-                    .find(|v| v.device_id == *device_id)
-                    .is_none()
+                if index < MAX_AUDIO_DEVICE_INDEX
+                    && self.device_descs.iter().any(|v| v.desc.id == *device_id)
+                    && audio_outputs.iter().find(|v| v.device_id == *device_id).is_none()
+                    && !new.iter().any(|&(_, id)| id == *device_id)
                 {
                     new.push((index, *device_id))
                 }
             }
-            for (_, device_id) in &new {
+            let new: Vec<_> = new
+                .into_iter()
+                .map(|(index, device_id)| (index, device_id, NEXT_OPEN_ID.fetch_add(1, Ordering::Relaxed)))
+                .collect();
+            for (_, device_id, open_id) in &new {
                 audio_outputs.push(RunningAudioUnit {
                     device_id: *device_id,
+                    open_id: *open_id,
                     audio_unit: None,
                 });
             }
             new
         };
-        for (index, device_id) in new {
-            let unit_info = &AudioUnitAccess::query_audio_units(AudioUnitQuery::Output)[0];
+        for (index, device_id, open_id) in new {
+            let units = AudioUnitAccess::query_audio_units(AudioUnitQuery::Output);
+            let Some(unit_info) = units.first() else {
+                self.audio_outputs.lock().unwrap().retain(|v| v.open_id != open_id);
+                continue;
+            };
             let audio_outputs = self.audio_outputs.clone();
             let slot = self.output_cb[index].clone();
             let failed_devices = self.failed_devices.clone();
@@ -502,21 +578,27 @@ impl AudioUnitAccess {
                 device_id,
                 move |result| {
                     let mut audio_outputs = audio_outputs.lock().unwrap();
-                    match result {
-                        Ok(audio_unit) => {
-                            let running = audio_outputs
-                                .iter_mut()
-                                .find(|v| v.device_id == device_id)
-                                .unwrap();
+                    match finish_open_completion(
+                        &mut audio_outputs,
+                        device_id,
+                        open_id,
+                        result,
+                        |audio_unit| {
                             let sample_rate = audio_unit.sample_rate;
                             audio_unit.set_output_provider(slot.clone(), device_id, sample_rate);
-                            running.audio_unit = Some(audio_unit);
-                        }
-                        Err(_err) => {
+                        },
+                        |mut audio_unit| {
+                            audio_unit.stop_hardware();
+                            audio_unit.release_audio_unit();
+                        },
+                    ) {
+                        OpenResolution::Installed
+                        | OpenResolution::DisposedStale
+                        | OpenResolution::IgnoredStaleError => {}
+                        OpenResolution::Failed(_err) => {
                             failed_devices.lock().unwrap().insert(device_id);
                             change_signal.set();
-                            audio_outputs.retain(|v| v.device_id != device_id);
-                            //eprintln!("spawn_audio_output Error {:?}", err)
+                            //eprintln!("spawn_audio_output Error {:?}", _err)
                         }
                     }
                 },
@@ -802,12 +884,15 @@ impl AudioUnitAccess {
     ) {
         let unit_query = unit_info.unit_query;
 
-        let core_device_id = self
+        let Some(core_device_id) = self
             .device_descs
             .iter()
             .find(|v| v.desc.id == device_id)
-            .unwrap()
-            .core_device_id;
+            .map(|v| v.core_device_id)
+        else {
+            unit_callback(Err(format!("audio device {device_id} not found")));
+            return;
+        };
 
         let instantiation_handler = objc_block!(move |av_audio_unit: ObjcId, error: ObjcId| {
             let () = unsafe { msg_send![av_audio_unit, retain] };
@@ -858,14 +943,14 @@ impl AudioUnitAccess {
                         mElement: AudioObjectPropertyElement::Master,
                     };
                     let mut sample_rate: f64 = 48000.0;
-                    let data_size = std::mem::size_of::<f64>();
+                    let mut data_size = std::mem::size_of::<f64>() as u32;
                     let result = unsafe {
                         AudioObjectGetPropertyData(
                             core_device_id,
                             &prop_addr,
                             0,
                             std::ptr::null(),
-                            &data_size as *const _ as *mut _,
+                            &mut data_size,
                             &mut sample_rate as *mut f64 as *mut _,
                         )
                     };
@@ -1340,6 +1425,94 @@ mod tests {
                 panic!("could not destroy private output ({status})");
             }
         }
+    }
+
+    fn pending(device_id: u64, open_id: u64) -> PendingEntry<u64> {
+        PendingEntry { device_id, open_id, audio_unit: None }
+    }
+
+    #[test]
+    fn pending_open_ignores_stale_completions() {
+        let mut units = vec![pending(7, 1), pending(8, 2)];
+        let mut installed = 0usize;
+        let mut disposed = 0usize;
+
+        // 1. Removed before async open completes: stale Ok disposes instead of panicking or attaching.
+        units.retain(|v| v.device_id != 7);
+        let res = finish_open_completion(
+            &mut units,
+            7,
+            1,
+            Ok(101),
+            |_| installed += 1,
+            |_| disposed += 1,
+        );
+        assert!(matches!(res, OpenResolution::DisposedStale));
+        assert_eq!((installed, disposed), (0, 1));
+
+        // 2. Removed and re-added with same device_id (open 3): stale Ok(2) disposes, stale Err(2)
+        // is ignored without removing open 3.
+        units.retain(|v| v.device_id != 8);
+        units.push(pending(8, 3));
+        let res = finish_open_completion(
+            &mut units,
+            8,
+            2,
+            Ok(102),
+            |_| installed += 1,
+            |_| disposed += 1,
+        );
+        assert!(matches!(res, OpenResolution::DisposedStale));
+        assert_eq!((installed, disposed), (0, 2));
+
+        let res = finish_open_completion(
+            &mut units,
+            8,
+            2,
+            Err("stale error".into()),
+            |_| installed += 1,
+            |_| disposed += 1,
+        );
+        assert!(matches!(res, OpenResolution::IgnoredStaleError));
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].open_id, 3);
+
+        // 3. Matching open 3 succeeds: installs once, and duplicate completion for open 3 disposes.
+        let res = finish_open_completion(
+            &mut units,
+            8,
+            3,
+            Ok(103),
+            |_| installed += 1,
+            |_| disposed += 1,
+        );
+        assert!(matches!(res, OpenResolution::Installed));
+        assert_eq!((installed, disposed), (1, 2));
+        assert_eq!(units[0].audio_unit, Some(103));
+
+        let res = finish_open_completion(
+            &mut units,
+            8,
+            3,
+            Ok(104),
+            |_| installed += 1,
+            |_| disposed += 1,
+        );
+        assert!(matches!(res, OpenResolution::DisposedStale));
+        assert_eq!((installed, disposed), (1, 3));
+
+        // 4. Matching pending open error removes that entry and reports Failed.
+        units.push(pending(9, 4));
+        let res = finish_open_completion(
+            &mut units,
+            9,
+            4,
+            Err("real failure".into()),
+            |_| installed += 1,
+            |_| disposed += 1,
+        );
+        assert!(matches!(res, OpenResolution::Failed(_)));
+        assert!(!units.iter().any(|v| v.device_id == 9));
     }
 
     #[test]

@@ -531,8 +531,8 @@ impl Cx {
             // a close on its way: wait for its answer (or the wait's end), not for the next beat
             let close_wait = self.hal.close_pending.filter(|_| !hosted).map(|t| CLOSE_WAIT.saturating_sub(t.elapsed())).filter(|w| !w.is_zero());
             let mut gpu_wait = false;
-            let timeout = if host_poll_due || signal_pending || quit_now {
-                0
+            let timeout = if let Some(timeout) = self.hal_immediate_timeout(host_poll_due || signal_pending || quit_now) {
+                timeout
             } else if let Some(wait) = close_wait {
                 wait.as_nanos() as u64
             } else if quitting {
@@ -595,9 +595,7 @@ impl Cx {
             }
 
             // what other threads asked for: signals, actions, the control channel
-            if std::mem::take(&mut self.hal.wake) || signal_pending {
-                self.hal_service_signals();
-            }
+            self.hal_service_pending_wake(signal_pending);
             if !self.hal_handle_platform_ops() {
                 crate::log!("hal: the app quit");
                 self.call_event_handler(&Event::Shutdown);
@@ -756,6 +754,33 @@ impl Cx {
             // the app closed its own windows rather than being killed: the only outcome the
             // development runner reads as a clean exit
             let _ = std::fs::write(dir.join("status"), "0\n");
+        }
+    }
+
+    /// Pump font answers, including a final nonblocking drain when the deadline expires.
+    /// The OS wake is consumed by the pump. Leave its signal work for the outer turn.
+    fn hal_wait_for_glyphs(&mut self, end: std::time::Instant, mut pump: impl FnMut(&mut Cx, u64) -> bool) -> bool {
+        while !self.hal.glyph_wait.pending.is_empty() {
+            self.hal_submit_batch();
+            let remaining = end.saturating_duration_since(std::time::Instant::now());
+            if !pump(self, remaining.as_nanos() as u64) || !self.hal_handle_platform_ops() {
+                return false;
+            }
+            if remaining.is_zero() {
+                break;
+            }
+        }
+        true
+    }
+
+    /// A nested pump can have already consumed the OS notification for an outstanding wake.
+    fn hal_immediate_timeout(&self, work_due: bool) -> Option<u64> {
+        (work_due || self.hal.wake).then_some(0)
+    }
+
+    fn hal_service_pending_wake(&mut self, signal_pending: bool) {
+        if std::mem::take(&mut self.hal.wake) || signal_pending {
+            self.hal_service_signals();
         }
     }
 
@@ -1219,7 +1244,8 @@ impl Cx {
             }
             self.hal.glyph_wait.pending.clear();
             self.hal.glyph_wait.drawn_blank = 0;
-            if self.need_redrawing() && draws {
+            let drew = self.need_redrawing() && draws;
+            if drew {
                 // (a frame drawn again below still paints what an earlier drawing of it recorded
                 // and this one did not: `call_draw_event` keeps it)
                 self.call_draw_event(time_now);
@@ -1302,6 +1328,9 @@ impl Cx {
                 }
             }
             if self.hal.glyph_wait.pending.is_empty() {
+                if drew && self.hal.glyph_wait.drawn_blank == 0 {
+                    self.hal.glyph_wait.timed_out = false;
+                }
                 break;
             }
             let end = *deadline.get_or_insert_with(|| std::time::Instant::now() + GLYPH_WAIT);
@@ -1315,21 +1344,8 @@ impl Cx {
             // never the incomplete text. The next draw consumes the font events we pump.
             {
                 let _phase = crate::thread::ui_phase(crate::thread::UiPhase::GlyphWait);
-                while !self.hal.glyph_wait.pending.is_empty() {
-                    self.hal_submit_batch();
-                    let remaining = end.saturating_duration_since(std::time::Instant::now());
-                    if remaining.is_zero() {
-                        break;
-                    }
-                    if !self.hal_pump_events(remaining.as_nanos() as u64, PumpWait::Nested) {
-                        return false;
-                    }
-                    if std::mem::take(&mut self.hal.wake) {
-                        self.hal_service_signals();
-                    }
-                    if !self.hal_handle_platform_ops() {
-                        return false;
-                    }
+                if !self.hal_wait_for_glyphs(end, |cx, ns| cx.hal_pump_events(ns, PumpWait::Nested)) {
+                    return false;
                 }
             }
             // Rebuild even on timeout, so every glyph that arrived within the budget is used.
@@ -1505,6 +1521,45 @@ mod frame_log {
 mod tests {
     use super::{ArenaResize, EventArena, EVENT_ARENA_BASE, EVENT_ARENA_IDLE_NS};
     use makepad_hal::{input, EventQueue, EventStore, HalEvent, Id};
+
+    #[test]
+    fn glyph_wait_defers_wake_signal_until_after_frame_present() {
+        use super::{Cx, Event};
+        use std::{cell::Cell, rc::Rc, time::Instant};
+
+        let signals = Rc::new(Cell::new(0));
+        let observed = signals.clone();
+        let mut cx = Cx::new(Box::new(move |_, event| {
+            if matches!(event, Event::Signal) {
+                observed.set(observed.get() + 1);
+            }
+        }));
+        // A per-context pending source change makes signal delivery observable without
+        // changing the process-wide SignalToUI flags shared with other tests.
+        cx.hal.sources_seen = makepad_hal::sources::sources_generation().wrapping_sub(1);
+        let glyph = (1, 23, 0, 0);
+        cx.hal.glyph_wait.note(&[glyph]);
+        let mut pumps = 0;
+        assert!(cx.hal_wait_for_glyphs(Instant::now() + super::GLYPH_WAIT, |cx, _| {
+            pumps += 1;
+            match pumps {
+                1 => assert!(cx.hal_intake(0, HalEvent::Wake {})),
+                2 => {
+                    assert!(cx.hal.wake && cx.hal.glyph_wait.pending.contains(&glyph));
+                    assert_eq!(signals.get(), 0, "signal work ran before the glyph answer");
+                    cx.hal.glyph_wait.pending.remove(&glyph);
+                }
+                _ => panic!("glyph wait continued after its answer"),
+            }
+            true
+        }));
+        assert_eq!(pumps, 2);
+        assert_eq!(signals.get(), 0, "frame can proceed to presentation before signal work");
+        assert_eq!(cx.hal_immediate_timeout(false), Some(0), "the deferred wake skips the outer wait");
+        cx.hal_service_pending_wake(false);
+        assert_eq!(signals.get(), 1);
+        assert_eq!(cx.hal_immediate_timeout(false), None, "servicing the wake allows sleeping again");
+    }
 
     /// A paste over the base room: announced (`PayloadSize`), the store grows at once and the
     /// paste arrives whole; the room above the base goes back once, after `EVENT_ARENA_IDLE_NS`

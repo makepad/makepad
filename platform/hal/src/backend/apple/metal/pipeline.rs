@@ -7,7 +7,7 @@ use super::device::{Device, Done, Mailbox};
 use super::resources::{mtl_format, MtlFmt};
 use crate::types::*;
 use makepad_apple_sys::*;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{fence, AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// One pipeline state for a target layout other than the pipeline's own: the pass's attachment
@@ -19,6 +19,9 @@ pub struct Variant {
     /// samples per pixel of the pass it draws in (an MSAA pass's, `Pass::samples`; else 1)
     samples: u8,
     queued: AtomicBool,
+    /// A speculative pass waits on this state ([`PipeState::ready_for`]): whichever build
+    /// finishes it, a layout probe's or a draw's included, posts `PipelineReady` to repaint.
+    want_upgrade: AtomicBool,
     pipeline: OnceLock<Result<RcObjcId, String>>,
 }
 
@@ -46,8 +49,12 @@ struct WantedLayout {
 /// What the compile completion handlers fill and the backend thread reads without waiting.
 pub struct PipeState {
     functions: OnceLock<(RcObjcId, RcObjcId)>,
-    pub solid: OnceLock<Result<RcObjcId, String>>,
-    pub blend: OnceLock<Result<RcObjcId, String>>,
+    /// The one state compiled with the library: the declared layout (its attachments, the base
+    /// depth, one sample) blending when the shader can blend, else solid, which is what nearly
+    /// every draw asks for. Any other state, a blending shader's solid one in the declared layout
+    /// among them, is a [`Variant`] built on its first use, so a pipeline holds one driver state
+    /// until something draws it another way.
+    base: OnceLock<Result<RcObjcId, String>>,
     variants: Mutex<Vec<Arc<Variant>>>,
     wanted: Mutex<Vec<WantedLayout>>,
     /// bit `i` set when the shader writes colour output `i`
@@ -64,10 +71,8 @@ pub struct PipeState {
     declared: Vec<MtlFmt>,
     /// Extended 3D fixed-function state (`pipeline_flags::EXTENDED_STATE`), if any.
     pub render_state: Option<RenderStateDesc>,
-    /// Depth format compiled into the base states.
+    /// Depth format compiled into the base state.
     base_depth: MtlFmt,
-    /// the two base states that finished (ready is announced when both did)
-    settled: AtomicU8,
     failed: AtomicBool,
     sid: u32,
     id: Id,
@@ -92,8 +97,7 @@ pub struct Compiled {
     desc: PipelineDesc,
     render_state: Option<RenderStateDesc>,
     functions: (RcObjcId, RcObjcId),
-    solid: RcObjcId,
-    blend: RcObjcId,
+    base: RcObjcId,
     variants: Vec<(Vec<MtlFmt>, MtlFmt, bool, u8, RcObjcId)>,
 }
 
@@ -271,46 +275,58 @@ impl PipeState {
     /// What a later session's identical pipeline takes instead of compiling: the states this one
     /// finished, its variants among them. None while it compiles, or when it failed.
     pub fn compiled(&self, desc: &PipelineDesc) -> Option<Compiled> {
-        let (Some(functions), Some(Ok(solid)), Some(Ok(blend))) = (self.functions.get(), self.solid.get(), self.blend.get()) else { return None };
+        let (Some(functions), Some(Ok(base))) = (self.functions.get(), self.base.get()) else { return None };
         let variants = self.variants.lock().unwrap_or_else(|e| e.into_inner()).iter()
             .filter_map(|v| match v.pipeline.get() { Some(Ok(p)) => Some((v.formats.clone(), v.depth, v.blend, v.samples, p.clone())), _ => None })
             .collect();
-        Some(Compiled { source: self.source.clone(), desc: *desc, render_state: self.render_state, functions: functions.clone(), solid: solid.clone(), blend: blend.clone(), variants })
+        Some(Compiled { source: self.source.clone(), desc: *desc, render_state: self.render_state, functions: functions.clone(), base: base.clone(), variants })
     }
 
     fn failure(&self, error: String) {
         let error = format!("shader `{}`: {error}", self.name);
-        let _ = self.blend.set(Err(error.clone()));
-        let _ = self.solid.set(Err(error.clone()));
+        let _ = self.base.set(Err(error.clone()));
         if !self.failed.swap(true, Ordering::AcqRel) {
             self.mailbox.push(Done::PipelineFailed { sid: self.sid, id: self.id, incarnation: self.incarnation.clone(), log: error });
         }
     }
 
-    fn settle(&self) {
-        if self.settled.fetch_add(1, Ordering::AcqRel) == 1 && !self.failed.load(Ordering::Acquire) {
-            if self.base_ready() {
-                self.mailbox.push(Done::PipelineReady { sid: self.sid, id: self.id, incarnation: self.incarnation.clone() });
-                self.answer_layouts(None);
-            } else {
-                let log = [self.solid.get(), self.blend.get()].into_iter().flatten().find_map(|r| r.as_ref().err().cloned()).unwrap_or_default();
-                self.failure(log);
+    /// The base state finished: the pipeline is ready, or it failed.
+    fn settle(&self, result: Result<RcObjcId, String>) {
+        match result {
+            Ok(state) => {
+                if self.base.set(Ok(state)).is_ok() && !self.failed.load(Ordering::Acquire) {
+                    self.mailbox.push(Done::PipelineReady { sid: self.sid, id: self.id, incarnation: self.incarnation.clone() });
+                    self.answer_layouts(None);
+                }
             }
+            Err(log) => self.failure(log),
         }
     }
 
     pub fn can_blend(&self) -> bool { self.can_blend }
 
     pub fn base_ready(&self) -> bool {
-        matches!(self.solid.get(), Some(Ok(_))) && matches!(self.blend.get(), Some(Ok(_)))
+        matches!(self.base.get(), Some(Ok(_)))
     }
 
     fn base_failed(&self) -> bool {
-        self.failed.load(Ordering::Acquire) || matches!(self.solid.get(), Some(Err(_))) || matches!(self.blend.get(), Some(Err(_)))
+        self.failed.load(Ordering::Acquire) || matches!(self.base.get(), Some(Err(_)))
     }
 
-    fn uses_base(&self, formats: &[MtlFmt], depth: MtlFmt, samples: u8) -> bool {
-        samples <= 1 && depth == self.base_depth && formats == self.declared.as_slice()
+    /// Whether a draw into `formats` / `depth` at `samples`, blending as `blend` (already masked
+    /// by [`Self::can_blend`]), takes the base state: the declared layout, single sampled, in the
+    /// base's blend mode.
+    fn uses_base(&self, formats: &[MtlFmt], depth: MtlFmt, samples: u8, blend: bool) -> bool {
+        blend == self.can_blend && samples <= 1 && depth == self.base_depth && formats == self.declared.as_slice()
+    }
+
+    /// The base state, as a draw selects it.
+    fn base_select(&self) -> Select {
+        match self.base.get() {
+            Some(Ok(p)) => Select::State(p.as_id()),
+            Some(Err(_)) => Select::Failed,
+            None => Select::Pending,
+        }
     }
 
     pub(super) fn want_layout(self: &Arc<Self>, dev: &Device, layout: u32, formats: &[MtlFmt], depth: MtlFmt, samples: u8) {
@@ -318,13 +334,19 @@ impl PipeState {
         {
             let mut wanted = self.wanted.lock().unwrap_or_else(|e| e.into_inner());
             if wanted.iter().any(|w| w.layout == layout) { return; }
-            let base = self.uses_base(formats, depth, 1);
+            // the layout is ready when all its states are: solid, and blending where the shader
+            // can blend, single sampled and at its samples; the base state is one of them in the
+            // declared layout (a blending shader's solid state there is a variant)
+            let base = self.uses_base(formats, depth, 1, self.can_blend);
             let mut variants = Vec::new();
             let mut add_variants = |n| {
-                variants.push(self.variant(formats, depth, false, n));
-                if self.can_blend { variants.push(self.variant(formats, depth, true, n)); }
+                for blend in [false, true] {
+                    if (!blend || self.can_blend) && !self.uses_base(formats, depth, n, blend) {
+                        variants.push(self.variant(formats, depth, blend, n));
+                    }
+                }
             };
-            if !base { add_variants(1); }
+            add_variants(1);
             if samples > 1 { add_variants(samples); }
             wanted.push(WantedLayout { layout, base, variants, answered: false });
         }
@@ -385,9 +407,7 @@ impl PipeState {
     pub fn has_ready(&self, formats: &[MtlFmt], depth: MtlFmt, blend: bool, samples: u8) -> bool {
         if self.base_failed() { return false; }
         let want_blend = blend && self.can_blend;
-        if self.uses_base(formats, depth, samples) {
-            return matches!(if want_blend { self.blend.get() } else { self.solid.get() }, Some(Ok(_)));
-        }
+        if self.uses_base(formats, depth, samples, want_blend) { return self.base_ready(); }
         if !self.base_ready() { return false; }
         self.variants.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|v| {
             v.matches(formats, depth, want_blend, samples.max(1)) && matches!(v.pipeline.get(), Some(Ok(_)))
@@ -396,8 +416,8 @@ impl PipeState {
 
     /// Whether a draw would build this variant now. A cached failure is already settled.
     pub fn lacks(&self, formats: &[MtlFmt], depth: MtlFmt, blend: bool, samples: u8) -> bool {
-        if self.base_failed() || !self.base_ready() || self.uses_base(formats, depth, samples) { return false; }
         let want_blend = blend && self.can_blend;
+        if self.base_failed() || !self.base_ready() || self.uses_base(formats, depth, samples, want_blend) { return false; }
         !self.variants.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|v| {
             v.matches(formats, depth, want_blend, samples.max(1)) && v.pipeline.get().is_some()
         })
@@ -407,13 +427,7 @@ impl PipeState {
     pub fn ensure_variant(&self, device: ObjcId, formats: &[MtlFmt], depth: MtlFmt, blend: bool, samples: u8) -> Select {
         if self.base_failed() { return Select::Failed; }
         let want_blend = blend && self.can_blend;
-        if self.uses_base(formats, depth, samples) {
-            return match if want_blend { self.blend.get() } else { self.solid.get() } {
-                Some(Ok(p)) => Select::State(p.as_id()),
-                Some(Err(_)) => Select::Failed,
-                None => Select::Pending,
-            };
-        }
+        if self.uses_base(formats, depth, samples, want_blend) { return self.base_select(); }
         if !self.base_ready() { return Select::Pending; }
         let variant = self.variant(formats, depth, want_blend, samples.max(1));
         if let Some(result) = variant.pipeline.get() {
@@ -430,10 +444,14 @@ impl PipeState {
     pub fn ready_for(self: &Arc<Self>, dev: &Device, formats: &[MtlFmt], depth: MtlFmt, blend: bool, samples: u8) -> bool {
         if self.base_failed() { return false; }
         let want_blend = blend && self.can_blend;
-        if self.uses_base(formats, depth, samples) {
-            return matches!(if want_blend { self.blend.get() } else { self.solid.get() }, Some(Ok(_)));
-        }
+        if self.uses_base(formats, depth, samples, want_blend) { return self.base_ready(); }
         let variant = self.variant(formats, depth, want_blend, samples.max(1));
+        if variant.pipeline.get().is_none() {
+            // A layout probe may have claimed the build already. Paired with the fence in
+            // `settle_variant`: either the read below sees the state, or its settle sees this.
+            variant.want_upgrade.store(true, Ordering::Relaxed);
+            fence(Ordering::SeqCst);
+        }
         if self.claim_variant(&variant) {
             let state = self.clone();
             let job = variant.clone();
@@ -448,7 +466,10 @@ impl PipeState {
         if let Some(v) = variants.iter().find(|v| v.matches(formats, depth, blend, samples)) {
             return v.clone();
         }
-        let v = Arc::new(Variant { formats: formats.to_vec(), depth, blend, samples, queued: AtomicBool::new(false), pipeline: OnceLock::new() });
+        let v = Arc::new(Variant {
+            formats: formats.to_vec(), depth, blend, samples,
+            queued: AtomicBool::new(false), want_upgrade: AtomicBool::new(false), pipeline: OnceLock::new(),
+        });
         variants.push(v.clone());
         v
     }
@@ -490,7 +511,9 @@ impl PipeState {
         if settled_here {
             match result {
                 Ok(_) => {
-                    if build == VariantBuild::PassUpgrade && self.base_ready() && !self.failed.load(Ordering::Acquire) {
+                    fence(Ordering::SeqCst);
+                    let upgrade = build == VariantBuild::PassUpgrade || variant.want_upgrade.load(Ordering::Relaxed);
+                    if upgrade && self.base_ready() && !self.failed.load(Ordering::Acquire) {
                         self.mailbox.push(Done::PipelineReady { sid: self.sid, id: self.id, incarnation: self.incarnation.clone() });
                     }
                     self.answer_layouts(None);
@@ -566,8 +589,7 @@ pub(super) fn create(
     };
     let state = Arc::new(PipeState {
         functions: OnceLock::new(),
-        solid: OnceLock::new(),
-        blend: OnceLock::new(),
+        base: OnceLock::new(),
         variants: Mutex::new(Vec::new()),
         wanted: Mutex::new(Vec::new()),
         written: desc.outputs as u8,
@@ -580,7 +602,6 @@ pub(super) fn create(
         declared: desc.color_formats.iter().copied().take((u32::BITS - desc.outputs.leading_zeros()) as usize).filter_map(mtl_format).collect(),
         render_state,
         base_depth,
-        settled: AtomicU8::new(0),
         failed: AtomicBool::new(false),
         sid,
         id,
@@ -590,12 +611,13 @@ pub(super) fn create(
     });
     if let Some(c) = taken {
         let _ = state.functions.set(c.functions);
-        let _ = state.solid.set(Ok(c.solid));
-        let _ = state.blend.set(Ok(c.blend));
-        state.settled.store(2, Ordering::Release);
+        let _ = state.base.set(Ok(c.base));
         let mut variants = state.variants.lock().unwrap_or_else(|e| e.into_inner());
         for (formats, depth, blend, samples, p) in c.variants {
-            variants.push(Arc::new(Variant { formats, depth, blend, samples, queued: AtomicBool::new(true), pipeline: OnceLock::from(Ok(p)) }));
+            variants.push(Arc::new(Variant {
+                formats, depth, blend, samples,
+                queued: AtomicBool::new(true), want_upgrade: AtomicBool::new(false), pipeline: OnceLock::from(Ok(p)),
+            }));
         }
         // The new session can only want a layout after create returns. It will find these
         // completed states and can queue missing variants immediately from the restored functions.
@@ -690,27 +712,24 @@ fn compile(device: RcObjcId, ready: Arc<PipeState>, precise: bool) {
             for variant in ready.claim_wanted() {
                 ready.clone().compile_variant(callback_device.as_id(), variant, VariantBuild::LayoutProbe);
             }
-            // independent descriptors: a driver may consume them after this call returns
-            for blend in [true, false] {
-                let descriptor = build_descriptor(
-                    vertex.as_id(), fragment.as_id(), &ready.declared, ready.base_depth,
-                    ready.written, blend && ready.can_blend, ready.blend_max, ready.blend_add, ready.discards, 1,
-                    ready.render_state.as_ref(),
-                );
-                let ready = ready.clone();
-                let completion = objc_block!(move |pipeline: ObjcId, error: ObjcId| {
-                    let result = match NonNull::new(pipeline) {
-                        Some(p) => Ok(RcObjcId::from_unowned(p)),
-                        None => Err(if ready.blend_add && blend {
-                            format!("blend_op: @Add requires Metal color attachment blending for {:?}: {}", ready.declared, describe_error(error, "Metal returned no pipeline"))
-                        } else { describe_error(error, "Metal returned no pipeline") }),
-                    };
-                    let _ = if blend { ready.blend.set(result) } else { ready.solid.set(result) };
-                    ready.settle();
+            // The base state alone: each state the driver builds holds its own GPU code, and a
+            // solid draw of a blending shader is rare (built on its first use, as a variant).
+            let descriptor = build_descriptor(
+                vertex.as_id(), fragment.as_id(), &ready.declared, ready.base_depth,
+                ready.written, ready.can_blend, ready.blend_max, ready.blend_add, ready.discards, 1,
+                ready.render_state.as_ref(),
+            );
+            let ready = ready.clone();
+            let completion = objc_block!(move |pipeline: ObjcId, error: ObjcId| {
+                ready.settle(match NonNull::new(pipeline) {
+                    Some(p) => Ok(RcObjcId::from_unowned(p)),
+                    None => Err(if ready.blend_add && ready.can_blend {
+                        format!("blend_op: @Add requires Metal color attachment blending for {:?}: {}", ready.declared, describe_error(error, "Metal returned no pipeline"))
+                    } else { describe_error(error, "Metal returned no pipeline") }),
                 });
-                unsafe {
-                    let _: () = msg_send![callback_device.as_id(), newRenderPipelineStateWithDescriptor: descriptor.as_id() completionHandler: &completion];
-                }
+            });
+            unsafe {
+                let _: () = msg_send![callback_device.as_id(), newRenderPipelineStateWithDescriptor: descriptor.as_id() completionHandler: &completion];
             }
         } else {
             ready.failure("Metal library is missing vertex_main or fragment_main".into());
@@ -778,8 +797,8 @@ fragment float4 fragment_main() { return float4(1.0); }";
         let formats = [MtlFmt::RGBA8_UNORM];
         let depth = MtlFmt::DEPTH32_FLOAT;
         let absent = MtlFmt::INVALID;
-        assert!(state.uses_base(&formats, depth, 1), "the declared layout with depth uses the base state");
-        assert!(!state.uses_base(&formats, absent, 1), "a colour-only pass needs its own state");
+        assert!(state.uses_base(&formats, depth, 1, false), "the declared layout with depth uses the base state");
+        assert!(!state.uses_base(&formats, absent, 1, false), "a colour-only pass needs its own state");
 
         const LAYOUT: u32 = 1;
         state.want_layout(&dev, LAYOUT, &formats, absent, 1);
@@ -854,34 +873,157 @@ fragment float4 fragment_main() { return float4(1.0); }";
         assert!(matches!(restored.select(&dev, &formats, absent, false, 1), Select::State(p) if p == color_pso));
     }
 
+    /// Until the base state is ready, a draw that needs any other state (another layout, or a
+    /// blending shader's solid state in its own layout) waits and creates nothing, even once the
+    /// library's functions are there.
+    /// A blending shader declared for `formats` / `depth` whose library and base state are not
+    /// there yet: the test sets each when it wants, with no compile in flight.
+    fn pending_state(dev: &Device, formats: &[MtlFmt], depth: MtlFmt) -> PipeState {
+        PipeState {
+            functions: OnceLock::new(), base: OnceLock::new(),
+            variants: Mutex::new(Vec::new()), wanted: Mutex::new(Vec::new()), written: 1,
+            blend_max: false, blend_add: false, can_blend: true, discards: false,
+            name: "pending".into(), declared: formats.to_vec(), render_state: None, base_depth: depth,
+            failed: AtomicBool::new(false),
+            sid: 1, id: Id::new(0, 1), incarnation: Arc::default(), mailbox: dev.mailbox.clone(), source: MSL.into(),
+        }
+    }
+
+    /// A pipeline state of the test shader, built synchronously.
+    fn test_pso(dev: &Device, functions: &(RcObjcId, RcObjcId), formats: &[MtlFmt], depth: MtlFmt, blend: bool, samples: u8) -> RcObjcId {
+        let descriptor = build_descriptor(functions.0.as_id(), functions.1.as_id(), formats, depth, 1, blend, false, false, false, samples, None);
+        let mut error: ObjcId = nil;
+        let pso: ObjcId = unsafe { msg_send![dev.device, newRenderPipelineStateWithDescriptor: descriptor.as_id() error: &mut error] };
+        RcObjcId::from_owned(NonNull::new(pso).unwrap_or_else(|| panic!("{}", describe_error(error, "no pipeline state"))))
+    }
+
     #[test]
-    fn select_stays_pending_before_base_ready_for_non_base_layout() {
+    fn select_stays_pending_before_base_ready_for_non_base_states() {
         let _pool = Pool::new();
         let dev = Device::new(Mailbox::new(Arc::new(|_, _| {}))).expect("Metal device");
-        let formats = [MtlFmt::RGBA8_UNORM];
-        let state = PipeState {
-            functions: OnceLock::new(), solid: OnceLock::new(), blend: OnceLock::new(),
-            variants: Mutex::new(Vec::new()), wanted: Mutex::new(Vec::new()), written: 1,
-            blend_max: false, blend_add: false, can_blend: false, discards: false,
-            name: "pending".into(), declared: formats.to_vec(), render_state: None, base_depth: MtlFmt::DEPTH32_FLOAT,
-            settled: AtomicU8::new(0), failed: AtomicBool::new(false),
-            sid: 1, id: Id::new(0, 1), incarnation: Arc::default(), mailbox: dev.mailbox.clone(), source: MSL.into(),
-        };
+        let formats = [MtlFmt::BGRA8_UNORM];
+        let depth = MtlFmt::DEPTH32_FLOAT;
+        let state = pending_state(&dev, &formats, depth);
         let check_pending = || {
             assert!(!state.base_ready());
-            assert!(!state.lacks(&formats, MtlFmt::INVALID, false, 1), "work ahead waits for the base");
-            assert!(matches!(state.select(&dev, &formats, MtlFmt::INVALID, false, 1), Select::Pending));
+            for (d, blend) in [(MtlFmt::INVALID, false), (MtlFmt::INVALID, true), (depth, false)] {
+                assert!(!state.lacks(&formats, d, blend, 1), "work ahead waits for the base ({d:?}, blend {blend})");
+                assert!(matches!(state.select(&dev, &formats, d, blend, 1), Select::Pending), "{d:?}, blend {blend}");
+            }
+            assert!(matches!(state.select(&dev, &formats, depth, true, 1), Select::Pending), "the base itself is pending");
             assert!(state.variants.lock().unwrap().is_empty(), "a pending draw creates no variants");
         };
         check_pending();
-        let (vertex, fragment) = test_functions(dev.device);
-        let descriptor = build_descriptor(vertex.as_id(), fragment.as_id(), &formats, MtlFmt::DEPTH32_FLOAT, 1, false, false, false, false, 1, None);
-        let mut error: ObjcId = nil;
-        let solid: ObjcId = unsafe { msg_send![dev.device, newRenderPipelineStateWithDescriptor: descriptor.as_id() error: &mut error] };
-        let solid = RcObjcId::from_owned(NonNull::new(solid).unwrap_or_else(|| panic!("{}", describe_error(error, "no solid state"))));
-        assert!(state.functions.set((vertex, fragment)).is_ok());
-        assert!(state.solid.set(Ok(solid)).is_ok());
+        let functions = test_functions(dev.device);
+        assert!(state.functions.set(functions.clone()).is_ok());
         check_pending();
+        state.settle(Ok(test_pso(&dev, &functions, &formats, depth, true, 1)));
+        assert!(state.base_ready());
+        assert!(state.lacks(&formats, depth, false, 1), "once the base is ready, the solid state is work ahead");
+        assert!(!state.lacks(&formats, depth, true, 1), "the base state itself is never work ahead");
+    }
+
+    /// A blending shader compiles its blend state alone; its first solid draw in the declared
+    /// layout builds the solid state then (no event: the pipeline is ready already), and a
+    /// relaunch takes both. A shader that cannot blend has one state for both kinds of draw.
+    #[test]
+    fn only_the_base_state_compiles_up_front_and_a_solid_draw_builds_its_own() {
+        let _pool = Pool::new();
+        let depth = MtlFmt::DEPTH32_FLOAT;
+        let desc = PipelineDesc { outputs: 1, color_formats: [format::BGRA8, 0, 0, 0], ..Default::default() };
+        let (dev, state, base) = compile_base(&desc);
+        base.expect("base pipeline ready");
+        let formats = [MtlFmt::BGRA8_UNORM];
+        assert!(state.can_blend());
+        assert!(state.has_ready(&formats, depth, true, 1), "the blend state is the base");
+        assert!(!state.has_ready(&formats, depth, false, 1), "the solid state is not compiled up front");
+        assert!(state.variants.lock().unwrap().is_empty(), "nothing but the base compiled");
+        assert!(state.lacks(&formats, depth, false, 1), "a solid draw needs its state");
+        let Select::State(blend_pso) = state.select(&dev, &formats, depth, true, 1) else { panic!("missing blend state") };
+        let Select::State(solid_pso) = state.select(&dev, &formats, depth, false, 1) else { panic!("the first solid draw needs its state at once") };
+        assert_ne!(blend_pso, solid_pso, "solid and blending draws take distinct states");
+        assert!(state.has_ready(&formats, depth, false, 1) && !state.lacks(&formats, depth, false, 1));
+        assert!(dev.mailbox.take().is_empty(), "a solid draw of a ready pipeline posts nothing");
+        let compiled = state.compiled(&desc).expect("completed pipeline");
+        drop(state);
+        let restored = create(&dev, 2, Id::new(0, 1), Arc::default(), MSL, &desc, None, "relaunch", Some(compiled));
+        assert!(matches!(restored.select(&dev, &formats, depth, true, 1), Select::State(p) if p == blend_pso), "relaunch takes the blend state");
+        assert!(matches!(restored.select(&dev, &formats, depth, false, 1), Select::State(p) if p == solid_pso), "relaunch takes the solid state");
+
+        let desc = PipelineDesc { outputs: 1, color_formats: [format::RGBA8, 0, 0, 0], ..Default::default() };
+        let (dev, state, base) = compile_base(&desc);
+        base.expect("base pipeline ready");
+        let formats = [MtlFmt::RGBA8_UNORM];
+        assert!(!state.can_blend());
+        let Select::State(solid_pso) = state.select(&dev, &formats, depth, false, 1) else { panic!("missing base state") };
+        assert!(matches!(state.select(&dev, &formats, depth, true, 1), Select::State(p) if p == solid_pso), "a blending draw of a shader that cannot blend takes the same state");
+        assert!(!state.lacks(&formats, depth, true, 1) && !state.lacks(&formats, depth, false, 1));
+        assert!(state.variants.lock().unwrap().is_empty(), "one state serves both kinds of draw");
+    }
+
+    /// Wanting a blending shader's declared layout builds that layout's solid state too before
+    /// the layout is answered ready: a layout answer still means every state of it is there.
+    #[test]
+    fn a_wanted_declared_layout_answers_once_its_solid_state_is_built() {
+        let _pool = Pool::new();
+        let (wake, events) = mpsc::channel();
+        let mailbox = Mailbox::new(Arc::new(move |_, _| { let _ = wake.send(()); }));
+        let dev = Device::new(mailbox).expect("Metal device");
+        let desc = PipelineDesc { outputs: 1, color_formats: [format::BGRA8, 0, 0, 0], ..Default::default() };
+        let state = create(&dev, 1, Id::new(0, 1), Arc::default(), MSL, &desc, None, "declared want", None);
+        let formats = [MtlFmt::BGRA8_UNORM];
+        let depth = MtlFmt::DEPTH32_FLOAT;
+        const LAYOUT: u32 = 3;
+        state.want_layout(&dev, LAYOUT, &formats, depth, 1);
+        let (mut base_ready, mut layout_ready) = (0, false);
+        while base_ready == 0 || !layout_ready {
+            events.recv_timeout(Duration::from_secs(30)).expect("Metal pipeline completion");
+            for done in dev.mailbox.take() {
+                match done {
+                    Done::PipelineReady { .. } => base_ready += 1,
+                    Done::PipelineLayoutReady { layout: LAYOUT, .. } => {
+                        assert!(state.has_ready(&formats, depth, false, 1), "the solid state is built before its layout is answered");
+                        layout_ready = true;
+                    }
+                    Done::PipelineFailed { log, .. } | Done::PipelineLayoutFailed { log, .. } => panic!("{log}"),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(base_ready, 1, "a layout probe announces the pipeline once");
+        assert!(state.has_ready(&formats, depth, true, 1) && state.has_ready(&formats, depth, false, 1));
+    }
+
+    /// A layout probe that finishes a state before the base waits for the base to answer its
+    /// layout. A speculative pass asking for a state a probe already builds is still woken by a
+    /// `PipelineReady` when the probe finishes it, so a pass that drew without it repaints.
+    #[test]
+    fn a_probed_state_waits_for_the_base_and_wakes_a_pass_waiting_on_it() {
+        let _pool = Pool::new();
+        let dev = Device::new(Mailbox::new(Arc::new(|_, _| {}))).expect("Metal device");
+        let formats = [MtlFmt::BGRA8_UNORM];
+        let depth = MtlFmt::DEPTH32_FLOAT;
+        let state = Arc::new(pending_state(&dev, &formats, depth));
+        let functions = test_functions(dev.device);
+        const LAYOUT: u32 = 5;
+        // wanted before the functions are there, so nothing compiles behind the test's back
+        state.want_layout(&dev, LAYOUT, &formats, depth, 1);
+        let solid = state.variant(&formats, depth, false, 1);
+        state.settle_variant(&solid, Ok(test_pso(&dev, &functions, &formats, depth, false, 1)), VariantBuild::LayoutProbe);
+        assert!(dev.mailbox.take().is_empty(), "the solid state alone does not answer the layout while the base is pending");
+        state.settle(Ok(test_pso(&dev, &functions, &formats, depth, true, 1)));
+        let done = dev.mailbox.take();
+        assert!(matches!(done.as_slice(), [Done::PipelineReady { .. }, Done::PipelineLayoutReady { layout: LAYOUT, .. }]), "the base answers the pipeline and then its layout");
+
+        assert!(state.functions.set(functions.clone()).is_ok());
+        let msaa = state.variant(&formats, depth, false, 4);
+        msaa.queued.store(true, Ordering::Release); // a layout probe claimed it
+        assert!(!state.ready_for(&dev, &formats, depth, false, 4), "the pass keeps its mode while the state builds");
+        assert!(dev.mailbox.take().is_empty());
+        state.settle_variant(&msaa, Ok(test_pso(&dev, &functions, &formats, depth, false, 4)), VariantBuild::LayoutProbe);
+        assert!(matches!(dev.mailbox.take().as_slice(), [Done::PipelineReady { .. }]), "the probe's state wakes the waiting pass");
+        assert!(state.ready_for(&dev, &formats, depth, false, 4));
+        assert!(dev.mailbox.take().is_empty(), "a ready state posts nothing more");
     }
 
     #[test]
