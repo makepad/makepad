@@ -1,6 +1,6 @@
-//! WebGL is enabled by default for sites with a non-opaque origin. WebGPU requires a site
-//! grant. Revoking a grant ends the site's live contexts. Testing flags and per-site
-//! overrides appear on the native browser's chrome://gpu page.
+//! WebGL and WebGPU are enabled by default for sites with a non-opaque origin (and secure
+//! contexts for WebGPU). Revoking a grant ends the site's live contexts. Testing flags and
+//! per-site overrides appear on the native browser's chrome://gpu page.
 #![forbid(unsafe_code)]
 
 use makepad_web_renderer::wt::{GpuBackend, GpuLimits, GpuServiceStats, Web3dApi, Web3dPermissionStore, WebGpuPolicy};
@@ -16,10 +16,11 @@ pub struct Web3dFlags {
     pub origins: Vec<String>,
 }
 
-/// Reads the flags: `MAKEPAD_BROWSER_ENABLE_3D=1` or `--enable-web-3d` allow every site,
-/// `MAKEPAD_BROWSER_DISABLE_3D=1` or `--disable-web-3d` turn 3D off (and win over enabling),
-/// `MAKEPAD_BROWSER_3D_ORIGINS=a,b` or `--allow-3d-origin=<origin>` allow the listed sites.
-/// Without flags, sites can use WebGL and need a per-site grant for WebGPU.
+/// Reads the flags: `MAKEPAD_BROWSER_ENABLE_3D=1` or `--enable-web-3d` allow every site
+/// (including opaque origins), `MAKEPAD_BROWSER_DISABLE_3D=1` or `--disable-web-3d` turn 3D off
+/// (and win over enabling), `MAKEPAD_BROWSER_3D_ORIGINS=a,b` or `--allow-3d-origin=<origin>` allow
+/// the listed sites. Without flags, WebGL and WebGPU are on by default for non-opaque sites
+/// (and live-toggleable via `Web3dPermissionStore`).
 pub fn parse_flags(env: &dyn Fn(&str) -> Option<String>, args: &[String]) -> Web3dFlags {
     let on = |name: &str| env(name).is_some_and(|v| !v.is_empty() && v != "0");
     let has = |flag: &str| args.iter().any(|a| a == flag);
@@ -68,7 +69,9 @@ impl Web3dSettings {
 
     pub fn new(flags: Web3dFlags) -> Self {
         let store = Arc::new(Web3dPermissionStore::new());
-        store.set_webgl_default_allow(flags.policy != WebGpuPolicy::Disabled);
+        let default_allow = flags.policy != WebGpuPolicy::Disabled;
+        store.set_webgl_default_allow(default_allow);
+        store.set_webgpu_default_allow(default_allow);
         for origin in flags.origins {
             store.allow_origin(origin);
         }
@@ -78,7 +81,9 @@ impl Web3dSettings {
 
     /// Whether `origin` may use 3D now.
     pub fn is_allowed(&self, origin: &str) -> bool {
-        self.policy == WebGpuPolicy::AllowAll || self.store.is_allowed(self.policy, origin, true, Web3dApi::WebGl2)
+        self.policy == WebGpuPolicy::AllowAll
+            || self.store.is_allowed(self.policy, origin, true, Web3dApi::WebGl2)
+            || self.store.is_allowed(self.policy, origin, true, Web3dApi::WebGpu)
     }
 
     /// Turns 3D on for `origin`, or off when it is on: then its live contexts end and their GPU
@@ -107,8 +112,12 @@ impl Web3dSettings {
     pub fn status_page_html(&self, background: &str, foreground: &str) -> String {
         let policy = match self.policy {
             WebGpuPolicy::Disabled => "Disabled",
-            WebGpuPolicy::PromptPerOrigin if self.store.webgl_default_allow() => "WebGL on by default. WebGPU requires a site grant.",
-            WebGpuPolicy::PromptPerOrigin => "Off until allowed for each site",
+            WebGpuPolicy::PromptPerOrigin => match (self.store.webgl_default_allow(), self.store.webgpu_default_allow()) {
+                (true, true) => "WebGL and WebGPU on by default",
+                (true, false) => "WebGL on by default. WebGPU requires a site grant.",
+                (false, true) => "WebGPU on by default. WebGL requires a site grant.",
+                (false, false) => "Off until allowed for each site",
+            },
             WebGpuPolicy::AllowAll => "On for every site (testing flag)",
         };
         let mut rows = format!("<tr><th>3D graphics</th><td>{policy}</td></tr>");
@@ -241,7 +250,7 @@ mod tests {
 
     #[test]
     fn flags_origins_toggle_and_pill() {
-        assert_eq!(flags(&[], &[]).policy, WebGpuPolicy::PromptPerOrigin, "default asks per site");
+        assert_eq!(flags(&[], &[]).policy, WebGpuPolicy::PromptPerOrigin, "default uses per-origin policy with defaults on");
         assert_eq!(flags(&[("MAKEPAD_BROWSER_ENABLE_3D", "1")], &[]).policy, WebGpuPolicy::AllowAll);
         assert_eq!(flags(&[("MAKEPAD_BROWSER_ENABLE_3D", "0")], &[]).policy, WebGpuPolicy::PromptPerOrigin);
         assert_eq!(flags(&[], &["--enable-web-3d"]).policy, WebGpuPolicy::AllowAll);
@@ -253,8 +262,28 @@ mod tests {
 
         let defaults = Web3dSettings::new(flags(&[], &[]));
         assert!(defaults.is_allowed("https://a.test"));
+        assert!(defaults.store.is_allowed(defaults.policy, "https://a.test", true, Web3dApi::WebGpu));
+        assert!(!defaults.store.is_allowed(defaults.policy, "https://a.test", false, Web3dApi::WebGpu), "WebGPU requires secure context");
+        assert!(!defaults.store.is_allowed(defaults.policy, "null", true, Web3dApi::WebGl2), "opaque origin denied");
+        assert!(!defaults.store.is_allowed(defaults.policy, "null", true, Web3dApi::WebGpu), "opaque origin denied");
+        assert!(defaults.status_page_html("#000", "#fff").contains("WebGL and WebGPU on by default"));
+
+        // Toggling WebGL and WebGPU defaults independently updates policy checks live.
+        defaults.store.set_webgl_default_allow(false);
+        assert!(!defaults.store.is_allowed(defaults.policy, "https://a.test", true, Web3dApi::WebGl2));
+        assert!(defaults.store.is_allowed(defaults.policy, "https://a.test", true, Web3dApi::WebGpu));
+        assert!(defaults.status_page_html("#000", "#fff").contains("WebGPU on by default"));
+        defaults.store.set_webgpu_default_allow(false);
+        assert!(!defaults.store.is_allowed(defaults.policy, "https://a.test", true, Web3dApi::WebGpu));
+        assert!(defaults.status_page_html("#000", "#fff").contains("Off until allowed for each site"));
+        defaults.store.set_webgl_default_allow(true);
+        assert!(defaults.store.is_allowed(defaults.policy, "https://a.test", true, Web3dApi::WebGl2));
         assert!(!defaults.store.is_allowed(defaults.policy, "https://a.test", true, Web3dApi::WebGpu));
         assert!(defaults.status_page_html("#000", "#fff").contains("WebGL on by default"));
+
+        let disabled = Web3dSettings::new(flags(&[], &["--disable-web-3d"]));
+        assert!(!disabled.store.webgl_default_allow() && !disabled.store.webgpu_default_allow());
+        assert!(!disabled.is_allowed("https://a.test"));
         let settings = Web3dSettings { policy: WebGpuPolicy::PromptPerOrigin, store: Arc::new(Web3dPermissionStore::new()), backend: None };
         assert!(!settings.is_allowed("https://a.test"), "off until allowed");
         assert!(settings.toggle("https://a.test") && settings.is_allowed("https://a.test"), "toggle allows");

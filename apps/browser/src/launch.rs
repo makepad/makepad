@@ -62,6 +62,17 @@ pub fn diag_enabled() -> bool {
     diag_enabled_from(&std::env::args().skip(1).collect::<Vec<_>>(), std::env::var("MAKEPAD_BROWSER_DIAG").ok().as_deref())
 }
 
+pub(crate) fn fps_hud_enabled_from(args: &[String], env_val: Option<&str>) -> bool {
+    args.iter().any(|arg| arg == "--fps") || env_val.is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+pub fn fps_hud_enabled() -> bool {
+    fps_hud_enabled_from(
+        &std::env::args().skip(1).collect::<Vec<_>>(),
+        std::env::var("MAKEPAD_BROWSER_FPS").ok().as_deref(),
+    )
+}
+
 /// URLs given on the command line (everything that is not a flag).
 pub fn initial_urls() -> Vec<String> {
     initial_urls_from(std::env::args().skip(1))
@@ -112,6 +123,19 @@ pub fn adopt_renamed_profile() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fps_flag_and_environment_enable_the_hud() {
+        let args = ["--fps".to_string()];
+        assert!(fps_hud_enabled_from(&args, Some("0")));
+        assert!(initial_urls_from(args.into_iter()).is_empty());
+        for v in [None, Some(""), Some("0")] {
+            assert!(!fps_hud_enabled_from(&["--fps-extra".into()], v));
+        }
+        for v in ["1", "on"] {
+            assert!(fps_hud_enabled_from(&[], Some(v)));
+        }
+    }
+
     #[test]
     fn launch_diag_flag_and_env_parsing() {
         let args = ["--diag".to_string(), "https://example.test/".to_string()];

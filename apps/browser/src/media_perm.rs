@@ -158,15 +158,17 @@ impl MediaPermStore {
 }
 
 /// WebAudio from the flags: `MAKEPAD_BROWSER_ENABLE_AUDIO=1` or `--enable-web-audio` allow every
-/// site, `MAKEPAD_BROWSER_DISABLE_AUDIO=1` or `--disable-web-audio` turn it off (and win), and
-/// `MAKEPAD_BROWSER_AUDIO_ORIGINS=a,b` grants the listed sites. Without flags a site needs a grant
-/// (the ⋮ menu's WebAudio entry).
+/// site (opaque origins too), `MAKEPAD_BROWSER_DISABLE_AUDIO=1` or `--disable-web-audio` turn it
+/// off (and win), and `MAKEPAD_BROWSER_AUDIO_ORIGINS=a,b` grants the listed sites. Without flags
+/// every site with a real origin has WebAudio (the store's default, the Settings page's switch);
+/// the site card or the ⋮ menu turns it off for one site.
 pub fn web_audio_from_process() -> (WebAudioPolicy, std::sync::Arc<WebAudioPermissionStore>) {
     let on = |name: &str| std::env::var(name).is_ok_and(|v| !v.is_empty() && v != "0");
     let has = |flag: &str| std::env::args().skip(1).any(|a| a == flag);
     let policy = if on("MAKEPAD_BROWSER_DISABLE_AUDIO") || has("--disable-web-audio") { WebAudioPolicy::Disabled }
         else if on("MAKEPAD_BROWSER_ENABLE_AUDIO") || has("--enable-web-audio") { WebAudioPolicy::AllowAll } else { WebAudioPolicy::PromptPerOrigin };
     let store = std::sync::Arc::new(WebAudioPermissionStore::new());
+    store.set_default_allow(policy != WebAudioPolicy::Disabled);
     let listed = std::env::var("MAKEPAD_BROWSER_AUDIO_ORIGINS").unwrap_or_default();
     for origin in listed.split(',').filter_map(canonical_origin) { store.allow_origin(origin); }
     (policy, store)
@@ -295,7 +297,7 @@ impl TabAudio {
     /// With what the page does with sound now.
     pub fn with_activity(mut self, activity: AudioActivity) -> Self {
         self.blocked = activity.blocked && self.toggleable && !self.web_audio;
-        self.audible = activity.playing || (activity.web_audio && self.web_audio);
+        self.audible = activity.playing || activity.web_audio;
         self
     }
 
@@ -393,6 +395,8 @@ mod tests {
         assert_eq!((on.chip(), on.speaker()), (Some("Audio on"), false), "a granted but silent site shows no speaker");
         let sounding = on.clone().with_activity(AudioActivity { web_audio: true, ..Default::default() });
         assert_eq!(sounding.speaker(), true, "a running AudioContext lights the speaker");
+        let sounding_after_off = off.clone().with_activity(AudioActivity { web_audio: true, ..Default::default() });
+        assert!(sounding_after_off.speaker(), "an already-running AudioContext keeps its speaker if global WebAudio turns off");
         let playing = off.clone().with_activity(AudioActivity { playing: true, ..Default::default() });
         assert_eq!((playing.speaker(), playing.chip()), (true, None), "a playing <video> lights it without WebAudio");
         let blocked = off.clone().with_activity(AudioActivity { blocked: true, ..Default::default() });

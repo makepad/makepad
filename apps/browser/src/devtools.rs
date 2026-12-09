@@ -23,28 +23,63 @@ script_mod! {
     use mod.prelude.widgets_internal.*
     use mod.widgets.*
 
+    // A header tab: a soft rounded pill on hover, a faint tint plus a 2px
+    // rounded accent bar on the header's bottom edge while active. Every
+    // colour is premultiplied before it reaches the framebuffer.
     let ToolTab = DtButton{
-        height: 28 draw_text +: {color: mod.browser_theme.tab_text_inactive}
+        height: Fill padding: Inset{left: 9 right: 9}
+        draw_text +: {
+            color: mod.browser_theme.tab_text_inactive color_hover: mod.browser_theme.tab_text
+            color_down: mod.browser_theme.tab_text color_focus: mod.browser_theme.tab_text_inactive
+        }
         draw_bg +: {
             active: instance(0.0)
-            accent: uniform(mod.browser_theme.omnibox_ring)
+            accent: uniform(mod.browser_theme.dt_accent)
+            tint: uniform(mod.browser_theme.dt_tab_active)
             pixel: fn() {
-                if self.active > 0.5 && self.pos.y * self.rect_size.y >= self.rect_size.y - 2.0 {return self.accent}
-                return mix(self.color, self.color_hover, self.hover)
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                let w = self.rect_size.x
+                let h = self.rect_size.y
+                let lit = Pal.premul(mix(self.color_hover, self.color_down, self.down)) * self.hover
+                let face = lit + Pal.premul(self.tint) * self.active * (1.0 - lit.w)
+                sdf.box(1.0, 5.0, w - 2.0, h - 10.0, 2.5)
+                sdf.fill_premul(face)
+                sdf.box(7.0, h - 2.0, max(w - 14.0, 0.0), 2.0, 0.5)
+                sdf.fill(vec4(self.accent.rgb, self.accent.a * self.active))
+                return sdf.result
+            }
+        }
+    }
+    // The element picker: a glowing accent pill with a crisp ring while armed.
+    let PickTab = ToolTab{
+        width: 30 padding: 0
+        draw_text +: {text_style: theme.font_regular{font_size: 12}}
+        draw_bg +: {
+            glow: uniform(mod.browser_theme.dt_pill_active)
+            pixel: fn() {
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                let w = self.rect_size.x
+                let h = self.rect_size.y
+                let lit = Pal.premul(mix(self.color_hover, self.color_down, self.down)) * self.hover
+                let face = lit + Pal.premul(self.glow) * self.active * (1.0 - lit.w)
+                sdf.box(2.0, 6.0, w - 4.0, h - 12.0, 3.0)
+                sdf.fill_keep_premul(face)
+                sdf.stroke(vec4(self.accent.rgb, self.accent.a * self.active * 0.8), 0.5)
+                return sdf.result
             }
         }
     }
     let AdaptiveTabs = set_type_default() do #(DevToolsTabs::register_widget(vm)){
-        width: Fill height: 28 flow: Right align: Align{y: 0.5}
+        width: Fill height: Fill flow: Right align: Align{y: 0.5} spacing: 1
     }
     mod.widgets.MpDevToolsPanel = SolidView{
         visible: false width: Fill height: Fill flow: Down
         draw_bg.color: mod.browser_theme.console_bg
-        SolidView{
-            width: Fill height: 32 flow: Right align: Align{y: 0.5}
-            spacing: 2 padding: Inset{left: 4 right: 4}
-            draw_bg.color: mod.browser_theme.console_header
-            picker := ToolTab{text: "⌖" width: 26 a11y_name: "Select an element"}
+        DtBar{
+            height: 36 spacing: 1 padding: Inset{left: 4 right: 6 bottom: 1}
+            draw_bg +: {color: mod.browser_theme.dt_toolbar_bg}
+            picker := PickTab{text: "⌖" a11y_name: "Select an element"}
+            DtVDivider{margin: Inset{left: 3 right: 4}}
             AdaptiveTabs{
                 tab_elements := ToolTab{text: "Elements" a11y_name: "Elements"}
                 tab_console := ToolTab{text: "Console" a11y_name: "Console"}
@@ -52,12 +87,15 @@ script_mod! {
                 tab_perf := ToolTab{text: "Performance" a11y_name: "Performance"}
                 tab_sources := ToolTab{text: "Sources" a11y_name: "Sources"}
                 tab_application := ToolTab{text: "Application" a11y_name: "Application"}
-                tools_summary := Label{width: Fit margin: Inset{left: 8}
-                    draw_text +: {color: mod.browser_theme.tab_text_inactive text_style: theme.font_regular{font_size: 9}}}
+                View{width: Fill height: 1}
+                tools_summary := Label{width: Fit margin: Inset{left: 8 right: 6}
+                    draw_text +: {color: mod.browser_theme.tab_text_inactive text_style: theme.font_code{font_size: 8.5}}}
             }
-            tools_clear := DtButton{text: "Clear"}
-            tools_dock := DtButton{text: "Dock →"}
-            tools_close := DtButton{text: "×" width: 24 a11y_name: "Close DevTools"}
+            DtVDivider{margin: Inset{left: 2 right: 4}}
+            tools_clear := DtButton{text: "Clear" draw_text +: {color: mod.browser_theme.tab_text_inactive}}
+            tools_dock := DtButton{text: "Dock →" draw_text +: {color: mod.browser_theme.tab_text_inactive}}
+            tools_close := DtButton{text: "×" width: 24 a11y_name: "Close DevTools"
+                draw_text +: {color: mod.browser_theme.tab_text_inactive text_style: theme.font_regular{font_size: 12}}}
         }
         console_pane := MpConsolePane{}
         elements_pane := ElementsPane{visible: false}
@@ -114,10 +152,30 @@ fn count_label(count: usize, noun: &str) -> String {
 }
 
 pub(crate) fn mark_button(cx: &mut Cx, mut button: ButtonRef, selected: bool) {
+    // Focus colours follow the state too: a just-clicked pill keeps key focus,
+    // and its focus face must not hide the active pill.
     if selected {
-        script_apply_eval!(cx, button, {draw_bg +: {color: mod.browser_theme.btn_hover}});
+        script_apply_eval!(cx, button, {
+            draw_bg +: {
+                color: mod.browser_theme.dt_pill_active color_focus: mod.browser_theme.dt_pill_active
+                color_hover: mod.browser_theme.dt_pill_active_hover color_down: mod.browser_theme.dt_pill_active_hover
+            }
+            draw_text +: {
+                color: mod.browser_theme.dt_accent_text color_hover: mod.browser_theme.dt_accent_text
+                color_down: mod.browser_theme.dt_accent_text color_focus: mod.browser_theme.dt_accent_text
+            }
+        });
     } else {
-        script_apply_eval!(cx, button, {draw_bg +: {color: #0000}});
+        script_apply_eval!(cx, button, {
+            draw_bg +: {
+                color: #0000 color_focus: #0000
+                color_hover: mod.browser_theme.btn_hover color_down: mod.browser_theme.btn_down
+            }
+            draw_text +: {
+                color: mod.browser_theme.tab_text_inactive color_hover: mod.browser_theme.tab_text
+                color_down: mod.browser_theme.tab_text color_focus: mod.browser_theme.tab_text_inactive
+            }
+        });
     }
 }
 
@@ -173,9 +231,11 @@ impl crate::App {
                 self.ui.widget(cx, pane).set_visible(cx, active);
                 let mut button = self.ui.button(cx, button);
                 if active {
-                    script_apply_eval!(cx, button, {draw_bg +: {active: 1.0} draw_text +: {color: mod.browser_theme.tab_text}});
+                    script_apply_eval!(cx, button, {draw_bg +: {active: 1.0}
+                        draw_text +: {color: mod.browser_theme.tab_text color_focus: mod.browser_theme.tab_text}});
                 } else {
-                    script_apply_eval!(cx, button, {draw_bg +: {active: 0.0} draw_text +: {color: mod.browser_theme.tab_text_inactive}});
+                    script_apply_eval!(cx, button, {draw_bg +: {active: 0.0}
+                        draw_text +: {color: mod.browser_theme.tab_text_inactive color_focus: mod.browser_theme.tab_text_inactive}});
                 }
             }
             self.ui
@@ -227,8 +287,15 @@ impl crate::App {
             w.highlight(cx, None);
         });
         let mut button = self.ui.button(cx, ids!(picker));
-        let on = if active { 1.0 } else { 0.0 };
-        script_apply_eval!(cx, button, {draw_bg +: {active: #(on)}});
+        if active {
+            script_apply_eval!(cx, button, {draw_bg +: {active: 1.0}
+                draw_text +: {color: mod.browser_theme.dt_accent_text color_hover: mod.browser_theme.dt_accent_text
+                    color_focus: mod.browser_theme.dt_accent_text}});
+        } else {
+            script_apply_eval!(cx, button, {draw_bg +: {active: 0.0}
+                draw_text +: {color: mod.browser_theme.tab_text_inactive color_hover: mod.browser_theme.tab_text
+                    color_focus: mod.browser_theme.tab_text_inactive}});
+        }
     }
     pub(crate) fn reveal_element(&mut self, cx: &mut Cx, node: u32) {
         self.set_picker(cx, false);
@@ -258,7 +325,7 @@ impl crate::App {
         let summary = self.ui.label(cx, ids!(tools_summary));
         match self.devtools_tab {
             DevToolsTab::Console => {
-                let node = self.with_webview(cx, |_, w| w.active_session()?.devtools_inspected_node()).flatten();
+                let node = self.with_webview(cx, |_, w| w.devtools_inspected_node()).flatten();
                 let pill = self.ui.button(cx, ids!(inspected));
                 pill.set_visible(cx, node.is_some());
                 if let Some(n) = node {

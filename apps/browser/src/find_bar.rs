@@ -2,19 +2,20 @@
 //! the query, a `3 / 12` counter, previous / next and close. Enter and Shift+Enter step through
 //! the matches (wrapping at the ends), Esc closes the bar.
 //!
-//! The search runs over the active tab's layout (`PageSession::paint_tree`): every text fragment
-//! of the document, not only what is on screen, ignoring case. A match's box is measured with
-//! the surface's own text measurer; the boxes are kept in document px and drawn as a highlight
-//! over the page (the active one stronger), and the active one is scrolled into view.
-//! Cost: one pass over the document's text per query change or step (O(text), on the UI
-//! thread), nothing per frame but the visible boxes' quads.
+//! The search runs on the active tab's site thread (`SiteQuery::FindInPage`) over its layout:
+//! every text fragment of the document, not only what is on screen, ignoring case, each match's
+//! box measured with the site's own text measurer. The boxes are kept in document px and drawn
+//! as a highlight over the page (the active one stronger) at the scroll of the tab's last
+//! committed frame, and the active one is scrolled into view.
+//! Cost: one bounded query per query change or step (O(text), on the site's thread; the UI waits
+//! at most `PAGE_TIMEOUT`), nothing per frame but the visible boxes' quads.
 #![forbid(unsafe_code)]
 
-use crate::native_backend::NativeBackend;
+use crate::native_backend::PAGE_TIMEOUT;
 use crate::tabs::TabId;
 use crate::webview::WebView;
-use makepad_web_renderer::wt::TextMeasurer;
-use makepad_web_renderer::{wt, WebSurface};
+use makepad_web_renderer::wt;
+use makepad_web_runtime::{SiteQuery, SiteReply};
 use makepad_widgets::*;
 
 script_mod! {
@@ -102,31 +103,6 @@ script_mod! {
     }
 }
 
-fn fold(c: char) -> char {
-    c.to_lowercase().next().unwrap_or(c)
-}
-
-/// Where `query` occurs in `text`, ignoring case: `(first char, char count)` of each, left to
-/// right, not overlapping.
-pub fn match_spans(text: &str, query: &str) -> Vec<(usize, usize)> {
-    let q: Vec<char> = query.chars().map(fold).collect();
-    let t: Vec<char> = text.chars().map(fold).collect();
-    let mut out = Vec::new();
-    if q.is_empty() {
-        return out;
-    }
-    let mut i = 0;
-    while i + q.len() <= t.len() {
-        if t[i..i + q.len()] == q[..] {
-            out.push((i, q.len()));
-            i += q.len();
-        } else {
-            i += 1;
-        }
-    }
-    out
-}
-
 /// The search of one tab: its query, the matches' boxes (document px) and the active one.
 #[derive(Clone, Debug, Default)]
 pub struct FindState {
@@ -164,41 +140,17 @@ impl FindState {
     }
 }
 
-impl NativeBackend {
-    /// The boxes (document px) of every match of `query` in the tab's text, in document order.
-    pub fn find_rects(&self, cx: &mut Cx, surface: &mut WebSurface, id: TabId, query: &str) -> Vec<wt::Rect> {
-        let Some(session) = self.session(id) else { return Vec::new() };
-        let mut measurer = surface.text_measurer(cx);
-        let mut out = Vec::new();
-        let paint_tree = session.paint_tree();
-        for item in paint_tree.nodes.iter().flat_map(|n| &n.lines).flat_map(|l| &l.items) {
-            let makepad_web_layout::LineItem::Text(frag) = item else { continue };
-            let spans = match_spans(&frag.text, query);
-            if spans.is_empty() {
-                continue;
-            }
-            // The fragment's own width is the truth; the measurer only splits it.
-            let font = paint_tree.fragment_font(frag);
-            let full = measurer.measure_width(font, &frag.text);
-            let k = if full > 0.0 && frag.rect.width > 0.0 { frag.rect.width / full } else { 1.0 };
-            let byte = |c: usize| frag.text.char_indices().nth(c).map_or(frag.text.len(), |(b, _)| b);
-            for (start, len) in spans {
-                let (b0, b1) = (byte(start), byte(start + len));
-                let x = measurer.measure_width(font, &frag.text[..b0]) * k;
-                let w = measurer.measure_width(font, &frag.text[b0..b1]) * k;
-                out.push(wt::Rect::new(frag.rect.x + x, frag.rect.y, w, frag.rect.height));
-            }
-        }
-        out
-    }
-}
-
 impl WebView {
     /// Searches the active tab for `query` (native engine); the counter's text.
     pub fn find(&mut self, cx: &mut Cx, query: &str) -> String {
         let id = self.tabs.active_id();
         let matches = match (&self.native, id) {
-            (Some(native), Some(id)) if !query.is_empty() => native.find_rects(cx, &mut self.native_surface, id, query),
+            (Some(native), Some(id)) if !query.is_empty() => {
+                match native.query_tab(id, SiteQuery::FindInPage { query: query.to_string() }, PAGE_TIMEOUT) {
+                    Ok(SiteReply::FindInPage(rects)) => rects,
+                    _ => Vec::new(),
+                }
+            }
             _ => Vec::new(),
         };
         self.find.set_matches(id, query, matches);
@@ -225,12 +177,14 @@ impl WebView {
         self.redraw(cx);
         let (Some(rect), Some(id)) = (self.find.active_rect(), self.find.tab) else { return };
         let Some(native) = &mut self.native else { return };
-        let Some(tree) = native.session(id).map(|s| s.paint_tree()) else { return };
-        let (scroll, view) = (tree.viewport_scroll, tree.viewport);
+        let Some(frame) = native.latest_frame(id) else { return };
+        let (scroll, view) = (frame.scroll_offset, frame.viewport);
         let visible = rect.y >= scroll.y && rect.y + rect.height <= scroll.y + view.height
             && rect.x >= scroll.x && rect.x + rect.width <= scroll.x + view.width;
         if !visible {
+            self.cancel_wheel(cx);
             let x = if rect.x + rect.width <= view.width { 0.0 } else { (rect.x - view.width / 3.0).max(0.0) };
+            let Some(native) = &mut self.native else { return };
             native.scroll_page_to(cx, &mut self.native_surface, x, (rect.y - view.height / 3.0).max(0.0));
             self.after_native(cx);
         }
@@ -240,7 +194,7 @@ impl WebView {
     pub(crate) fn draw_find(&mut self, cx: &mut Cx2d, area: Rect) {
         let (Some(native), Some(id)) = (&self.native, self.find.tab) else { return };
         if self.find.matches.is_empty() || self.tabs.active_id() != Some(id) { return; }
-        let Some(scroll) = native.session(id).map(|s| s.paint_tree().viewport_scroll) else { return };
+        let Some(scroll) = native.latest_frame(id).map(|f| f.scroll_offset) else { return };
         let z = native.zoom(id).unwrap_or(1.0) as f64;
         for (i, r) in self.find.matches.iter().enumerate() {
             let pos = area.pos + dvec2((r.x - scroll.x) as f64 * z, (r.y - scroll.y) as f64 * z);
@@ -333,10 +287,6 @@ mod tests {
 
     #[test]
     fn find_counts_matches_and_wraps_around() {
-        assert_eq!(match_spans("Banana bandana", "ana"), vec![(1, 3), (11, 3)], "case-insensitive, not overlapping");
-        assert_eq!(match_spans("ÄPFEL äpfel", "äpfel"), vec![(0, 5), (6, 5)], "beyond ASCII");
-        assert!(match_spans("abc", "").is_empty() && match_spans("ab", "abc").is_empty());
-
         let rect = |i: usize| wt::Rect::new(0.0, i as f32 * 20.0, 10.0, 16.0);
         let mut state = FindState::default();
         assert_eq!(state.label(), "", "no query, no counter");

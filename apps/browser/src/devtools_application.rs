@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::{native_chrome_ux::http_host, tabs::TabId, WebView};
-use makepad_web_runtime::{DevToolsStorageKind as Storage, PageSession, SharedCookieJar};
+use makepad_web_runtime::{DevToolsStorageKind as Storage, SharedCookieJar, SiteQuery, SiteReply};
 use makepad_widgets::makepad_platform::thread::Class;
 use makepad_widgets::*;
 use std::sync::Arc;
@@ -9,36 +9,69 @@ use std::sync::Arc;
 script_mod! {
     use mod.prelude.widgets_internal.*
     use mod.widgets.*
-    let Badge = DtCode{width: Fit padding: Inset{left: 3 right: 3} draw_text +: {color: mod.browser_theme.dt_attr}}
+    // A rounded attribute badge; the wrapper carries the pill, the label its text.
+    let Badge = RoundedView{width: Fit height: 16 padding: Inset{left: 6 right: 6} margin: Inset{right: 4}
+        align: Align{y: 0.5} draw_bg +: {color: mod.browser_theme.dt_info_bg border_radius: 4.0}}
+    let BadgeText = DtCode{width: Fit draw_text +: {color: mod.browser_theme.dt_accent_text text_style: theme.font_code{font_size: 8}}}
+    let RowLine = SolidView{
+        draw_bg +: {
+            line: uniform(mod.browser_theme.dt_row_line)
+            pixel: fn() {
+                if self.pos.y * self.rect_size.y >= self.rect_size.y - 1.0 {return Pal.premul(self.line)}
+                return Pal.premul(self.color)
+            }
+        }
+    }
     mod.widgets.DtApplication = set_type_default() do #(ApplicationPane::register_widget(vm)){
         width: Fill height: Fill flow: Down
-        View{width: Fill height: 26 flow: Right align: Align{y: 0.5}
-            cookie_tab := DtButton{text: "Cookies" draw_bg +: {color: mod.browser_theme.btn_hover}}
-            local_tab := DtButton{text: "localStorage"} session_tab := DtButton{text: "sessionStorage"}
+        DtBar{
+            DtSegment{
+                cookie_tab := DtPillOn{text: "Cookies"}
+                local_tab := DtPill{text: "localStorage"} session_tab := DtPill{text: "sessionStorage"}
+            }
             View{width: Fill height: 1}
-            clear_all := DtButton{text: "Clear all"}
+            clear_all := DtDangerButton{text: "Clear all"}
         }
-        kv_editor := View{visible: false width: Fill height: 26 flow: Right
+        kv_editor := DtBar{visible: false
+            draw_bg +: {color: mod.browser_theme.console_bg}
             storage_key := DtField{empty_text: "Key"} storage_value := DtField{empty_text: "Value"}
-            save := DtButton{text: "Set"}
+            save := DtPillOn{text: "Set" height: 22 margin: Inset{left: 2}}
         }
-        storage_info := DtCode{max_lines: 1 text_overflow: TextOverflow.Ellipsis padding: Inset{left: 5}}
+        storage_info := DtMuted{max_lines: 1 text_overflow: TextOverflow.Ellipsis padding: Inset{left: 10 top: 6 bottom: 4}}
         entries := PortalList{width: Fill height: Fill flow: Down
-            Cookie := View{width: Fill height: 64 flow: Down padding: Inset{left: 5 right: 5}
-                View{width: Fill height: 23 flow: Right align: Align{y: 0.5}
-                    name := DtCode{max_lines: 1 text_overflow: TextOverflow.Ellipsis}
-                    value := DtCode{max_lines: 1 text_overflow: TextOverflow.Ellipsis}
-                    delete := DtButton{text: "Delete"}
-                }
-                scope := DtCode{height: 18 max_lines: 1}
-                View{width: Fill height: 20 flow: Right align: Align{y: 0.5}
-                    same_site := Badge{} http_only := Badge{text: "HttpOnly"} secure := Badge{text: "Secure"} expiry := Badge{}
+            // Cookies as calm cards: name and value, scope, then attribute badges.
+            Cookie := View{width: Fill height: 78 flow: Down padding: Inset{left: 8 right: 8 top: 3 bottom: 3}
+                RoundedView{width: Fill height: Fill flow: Down padding: Inset{left: 10 right: 6 top: 4 bottom: 6}
+                    draw_bg +: {
+                        color: mod.browser_theme.dt_card_bg border_size: 1.0
+                        border_color: mod.browser_theme.dt_hairline border_radius: 3.0
+                    }
+                    View{width: Fill height: 23 flow: Right align: Align{y: 0.5} spacing: 8
+                        name := DtCode{max_lines: 1 text_overflow: TextOverflow.Ellipsis
+                            draw_text +: {color: mod.browser_theme.dt_prop text_style: theme.font_code{font_size: 9.5}}}
+                        value := DtCode{max_lines: 1 text_overflow: TextOverflow.Ellipsis}
+                        delete := DtDangerButton{text: "Delete"}
+                    }
+                    scope := DtMuted{height: 18 max_lines: 1}
+                    View{width: Fill height: 20 flow: Right align: Align{y: 0.5}
+                        Badge{same_site := BadgeText{}}
+                        http_only_pill := Badge{http_only := BadgeText{text: "HttpOnly"}}
+                        secure_pill := Badge{secure := BadgeText{text: "Secure"}}
+                        Badge{draw_bg +: {color: mod.browser_theme.dt_badge_bg}
+                            expiry := BadgeText{draw_text +: {color: mod.browser_theme.tab_text_inactive}}}
+                    }
                 }
             }
-            Pair := View{width: Fill height: 24 flow: Right align: Align{y: 0.5}
-                key := DtButton{width: Fill align: Align{y: 0.5}}
+            Pair := RowLine{width: Fill height: 26 flow: Right align: Align{y: 0.5} padding: Inset{left: 4 right: 6} spacing: 8
+                key := DtButton{width: Fill align: Align{x: 0.0 y: 0.5}
+                    draw_text +: {
+                        color: mod.browser_theme.dt_prop color_hover: mod.browser_theme.dt_prop
+                        color_down: mod.browser_theme.dt_prop color_focus: mod.browser_theme.dt_prop
+                        text_style: theme.font_code{font_size: 9}
+                    }
+                }
                 value := DtCode{max_lines: 1 text_overflow: TextOverflow.Ellipsis}
-                delete := DtButton{text: "Delete"}
+                delete := DtDangerButton{text: "Delete"}
             }
         }
     }
@@ -106,17 +139,16 @@ impl StorageEdit {
         let remove = previous.filter(|p| *p != key).map(|p| Self::Remove(p.into()));
         std::iter::once(Self::Set(key, value)).chain(remove)
     }
-    fn apply(self, page: &mut PageSession, kind: Storage) -> Result<(), String> {
-        match self {
-            Self::Set(k, v) => page.devtools_set_storage_entry(kind, k, v),
-            Self::Remove(k) => {
-                page.devtools_remove_storage_entry(kind, &k);
-                Ok(())
-            }
-            Self::Clear => {
-                page.devtools_clear_storage(kind);
-                Ok(())
-            }
+    fn apply(self, w: &mut WebView, cx: &mut Cx, kind: Storage) -> Result<(), String> {
+        let query = match self {
+            Self::Set(key, value) => SiteQuery::SetStorageEntry { kind, key, value },
+            Self::Remove(key) => SiteQuery::RemoveStorageEntry { kind, key },
+            Self::Clear => SiteQuery::ClearStorage { kind },
+        };
+        match w.devtools_edit(cx, query) {
+            Some(SiteReply::SetStorageEntry(result)) => result,
+            Some(_) => Ok(()),
+            None => Err("The page did not answer in time".into()),
         }
     }
 }
@@ -130,7 +162,7 @@ enum CookieOp {
 #[derive(Debug)]
 struct CookieUpdate {
     request: u64,
-    context: (TabId, u64),
+    context: (TabId, u64, u64),
     rows: Arc<Vec<Cookie>>,
     error: Option<String>,
 }
@@ -142,7 +174,7 @@ pub struct ApplicationPane {
     #[deref]
     view: View,
     #[rust]
-    context: Option<(TabId, u64)>,
+    context: Option<(TabId, u64, u64)>,
     #[rust]
     origin: String,
     #[rust]
@@ -208,8 +240,7 @@ impl ApplicationPane {
     }
     pub fn refresh(&mut self, cx: &mut Cx, w: &WebView, force: bool) -> Option<()> {
         let id = w.active_id()?;
-        let p = w.active_session()?;
-        let key = (id, p.devtools_dom_snapshot(0).doc_id);
+        let key = (id, w.active_placement_id()?, w.devtools_dom_snapshot(0)?.doc_id);
         let switched = self.context != Some(key);
         if !switched && !force {
             return None;
@@ -224,7 +255,7 @@ impl ApplicationPane {
         }
         self.origin = w.native.as_ref()?.tab_origin(id).unwrap_or_default();
         let count = if let Some(kind) = self.kind {
-            let entries = p.devtools_storage_entries(kind);
+            let entries = w.devtools_storage_entries(kind).unwrap_or_else(|| self.pairs.clone());
             if self.pairs != entries {
                 self.pairs = entries;
                 self.redraw(cx);
@@ -243,8 +274,9 @@ impl ApplicationPane {
         self.view.label(cx, ids!(storage_info)).set_text(cx, &info);
     }
     pub fn actions(&mut self, cx: &mut Cx, a: &Actions, w: &mut WebView) {
-        let Some(p) = w.active_session() else { return };
-        if self.context != w.active_id().map(|id| (id, p.devtools_dom_snapshot(0).doc_id)) {
+        let Some(wire) = w.active_placement_id() else { return };
+        let Some(doc) = w.devtools_dom_snapshot(0).map(|s| s.doc_id) else { return };
+        if self.context != w.active_id().map(|id| (id, wire, doc)) {
             self.refresh(cx, w, true);
             return;
         }
@@ -313,9 +345,8 @@ impl ApplicationPane {
             } else {
                 return;
             };
-            let Some(page) = w.inspected_session_mut() else { return };
             for edit in edits {
-                if let Err(err) = edit.apply(page, kind) {
+                if let Err(err) = edit.apply(w, cx, kind) {
                     self.view.label(cx, ids!(storage_info)).set_text(cx, &err);
                     return;
                 }
@@ -362,8 +393,8 @@ impl Widget for ApplicationPane {
                             &format!("{}  {}{}", c.domain, c.path, if c.host_only { " · host-only" } else { "" }),
                         );
                         item.label(cx, ids!(same_site)).set_text(cx, &c.same_site);
-                        item.label(cx, ids!(http_only)).set_visible(cx, c.http_only);
-                        item.label(cx, ids!(secure)).set_visible(cx, c.secure);
+                        item.widget(cx, ids!(http_only_pill)).set_visible(cx, c.http_only);
+                        item.widget(cx, ids!(secure_pill)).set_visible(cx, c.secure);
                         item.label(cx, ids!(expiry)).set_text(cx, &expiry(c.expires));
                         item.draw_all(cx, s);
                     }

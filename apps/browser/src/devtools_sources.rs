@@ -8,22 +8,67 @@ use std::ops::Range;
 script_mod! {
     use mod.prelude.widgets_internal.*
     use mod.widgets.*
+    let Entry = DtButton{width: Fill height: 22 align: Align{x: 0.0 y: 0.5} margin: Inset{left: 4 right: 5}
+        padding: Inset{left: 14 right: 6} draw_text +: {text_style: theme.font_code{font_size: 9}}}
     mod.widgets.DtSources = set_type_default() do #(SourcesPane::register_widget(vm)){
         width: Fill height: Fill flow: Down
-        View{width: Fill height: 26 flow: Right
+        DtBar{
             find_source := DtField{empty_text: "Find in source"}
-            next_hit := DtButton{text: "Next"} search_count := DtCode{width: 55}
+            next_hit := DtButton{text: "Next"} search_count := DtMuted{width: 55 margin: Inset{left: 4}}
         }
         View{width: Fill height: Fill flow: Right
-            resources := PortalList{width: 136 height: Fill flow: Down
-                Entry := DtButton{width: Fill height: 21 align: Align{y: 0.5}}
+            // The resource sidebar: a calm surface with a 1px right divider.
+            SolidView{width: 150 height: Fill flow: Down padding: Inset{top: 4 right: 1}
+                draw_bg +: {
+                    color: mod.browser_theme.dt_surface_subtle
+                    line: uniform(mod.browser_theme.dt_hairline)
+                    pixel: fn() {
+                        if self.pos.x * self.rect_size.x >= self.rect_size.x - 1.0 {return Pal.premul(self.line)}
+                        return Pal.premul(self.color)
+                    }
+                }
+                resources := PortalList{width: Fill height: Fill flow: Down
+                    Entry := Entry{}
+                    Active := Entry{
+                        draw_text +: {
+                            color: mod.browser_theme.dt_accent_text color_hover: mod.browser_theme.dt_accent_text
+                            color_down: mod.browser_theme.dt_accent_text color_focus: mod.browser_theme.dt_accent_text
+                        }
+                        draw_bg +: {
+                            color: mod.browser_theme.dt_row_selected color_focus: mod.browser_theme.dt_row_selected
+                            color_hover: mod.browser_theme.dt_pill_active_hover color_down: mod.browser_theme.dt_pill_active_hover
+                        }
+                    }
+                    Group := Entry{padding: Inset{left: 4 right: 6}
+                        draw_text +: {
+                            color: mod.browser_theme.tab_text_inactive color_focus: mod.browser_theme.tab_text_inactive
+                            text_style: theme.font_bold{font_size: 8.5}
+                        }
+                    }
+                }
             }
             View{width: Fill height: Fill flow: Down
-                no_source := DtCode{text: "No source selected" padding: Inset{left: 5 top: 4}}
+                no_source := DtMuted{text: "No source selected" padding: Inset{left: 12 top: 10}}
                 lines := PortalList{width: Fill height: Fill flow: Down
+                    // Gutter surface and divider; the current search hit tints the row.
                     Line := View{width: Fill height: 18 flow: Right align: Align{y: 0.5}
-                        number := DtCode{width: 40 align: Align{x: 1.0 y: 0.5} draw_text +: {color: mod.browser_theme.tab_text_inactive}}
-                        code := DtCode{margin: Inset{left: 5} max_lines: 1}
+                        show_bg: true
+                        draw_bg +: {
+                            hit: instance(0.0)
+                            gutter: uniform(mod.browser_theme.dt_surface_subtle)
+                            line: uniform(mod.browser_theme.dt_hairline)
+                            hit_color: uniform(mod.browser_theme.dt_warn_bg)
+                            pixel: fn() {
+                                let x = self.pos.x * self.rect_size.x
+                                var c = vec4(0.0, 0.0, 0.0, 0.0)
+                                if x < 46.0 {c = Pal.premul(self.gutter)}
+                                if x >= 46.0 && x < 47.0 {c = Pal.premul(self.line)}
+                                let h = Pal.premul(self.hit_color) * self.hit
+                                return h + c * (1.0 - h.w)
+                            }
+                        }
+                        number := DtMuted{width: 40 align: Align{x: 1.0 y: 0.5}}
+                        code := DtCode{margin: Inset{left: 12} max_lines: 1}
                     }
                 }
             }
@@ -126,7 +171,7 @@ impl SourcesPane {
         }
     }
     fn load(&mut self, cx: &mut Cx, w: &WebView) {
-        let text = self.selected.and_then(|id| w.active_session()?.devtools_source_content(id)).unwrap_or_default();
+        let text = self.selected.and_then(|id| w.devtools_source_content(id)).unwrap_or_default();
         if self.document.columns == 0 {
             self.document.columns = 100;
         }
@@ -138,15 +183,15 @@ impl SourcesPane {
         self.redraw(cx);
     }
     pub fn refresh(&mut self, cx: &mut Cx, w: &WebView) -> Option<()> {
-        let p = w.active_session()?;
-        let version = p.devtools_dom_snapshot(0);
-        let rev = (w.active_id()?, version.doc_id, version.dom_generation, p.devtools_network_revision());
+        let version = w.devtools_dom_snapshot(0)?;
+        // The tab's news revision moves with every script the page loads.
+        let rev = (w.active_id()?, version.doc_id, version.dom_generation, w.active_news_revision()?);
         if self.revision == Some(rev) {
             return None;
         }
         let doc_changed = self.revision.is_none_or(|old| (old.0, old.1) != (rev.0, rev.1));
         self.revision = Some(rev);
-        let entries = p.devtools_sources();
+        let entries = w.devtools_sources()?;
         if doc_changed || self.entries != entries {
             self.entries = entries;
             if doc_changed || !self.entries.iter().any(|e| Some(e.id) == self.selected) {
@@ -209,7 +254,7 @@ impl Widget for SourcesPane {
         self.view.handle_event(cx, e, s);
     }
     fn draw_walk(&mut self, cx: &mut Cx2d, s: &mut Scope, w: Walk) -> DrawStep {
-        let columns = ((cx.peek_walk_turtle(w).size.x - 188.) / 7.5).floor().max(1.) as usize;
+        let columns = ((cx.peek_walk_turtle(w).size.x - 210.) / 7.5).floor().max(1.) as usize;
         if self.document.columns != columns {
             self.document.reflow(columns);
         }
@@ -220,15 +265,14 @@ impl Widget for SourcesPane {
                     list.set_item_range(cx, 0, self.tree.len());
                     while let Some(i) = list.next_visible_item(cx) {
                         let Some(row) = self.tree.get(i) else { continue };
-                        let item = list.item(cx, i, id!(Entry));
-                        let title = match *row {
-                            Ok(j) => format!(
-                                "  {}{}",
-                                if Some(self.entries[j].id) == self.selected { "▸ " } else { "" },
-                                self.entries[j].name
-                            ),
-                            Err(g) => format!("{} {}", if self.closed[g] { "▸" } else { "▾" }, GROUPS[g]),
+                        let (kind, title) = match *row {
+                            Ok(j) if Some(self.entries[j].id) == self.selected => {
+                                (id!(Active), self.entries[j].name.clone())
+                            }
+                            Ok(j) => (id!(Entry), self.entries[j].name.clone()),
+                            Err(g) => (id!(Group), format!("{} {}", if self.closed[g] { "▸" } else { "▾" }, GROUPS[g])),
                         };
+                        let item = list.item(cx, i, kind);
                         item.set_text(cx, &title);
                         item.draw_all(cx, s);
                     }
@@ -244,17 +288,11 @@ impl Widget for SourcesPane {
                             "↪".into()
                         };
                         item.label(cx, ids!(number)).set_text(cx, &n);
+                        if let Some(mut view) = item.as_view().borrow_mut() {
+                            let on = if hit == Some(i) { 1.0 } else { 0.0 };
+                            view.draw_bg.draw_vars.set_dyn_instance(cx, id!(hit), &[on]);
+                        }
                         let code = item.label(cx, ids!(code));
-                        let dark = crate::palette_appearance().0;
-                        code.set_text_color(
-                            cx,
-                            Vec4f::from_u32(match (hit == Some(i), dark) {
-                                (true, true) => 0xffdd85ff,
-                                (true, false) => 0xa04800ff,
-                                (false, true) => 0xe8eaedff,
-                                (false, false) => 0x202124ff,
-                            }),
-                        );
                         code.set_text(cx, &self.document.text[range.clone()]);
                         item.draw_all(cx, s);
                     }

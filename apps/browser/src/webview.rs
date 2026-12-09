@@ -15,9 +15,8 @@ use crate::scroll_coalesce::WheelCoalescer;
 use crate::tabs::{TabId, TabModel, TabSummary};
 use makepad_browser_view::{BrowserViews, ViewOp};
 use makepad_web_renderer::{wt, WebSurface, WebSurfaceAction};
-use makepad_web_runtime::{
-    DevToolsBoxModel, DevToolsDomSnapshot, DevToolsStyleEntry, NavigationInitiator, PageStats,
-};
+use crate::scroll_coalesce::CoalescedFlush;
+use makepad_web_runtime::{NavigationInitiator, PageStats};
 use makepad_widgets::image::DrawImage;
 use makepad_widgets::*;
 
@@ -62,6 +61,8 @@ pub enum WebViewAction {
     None,
     /// Titles / URLs / loading state / favicons / the tab list changed.
     TabsChanged,
+    /// The active page's counters changed.
+    StatusChanged,
     /// Only the address under the pointer changed: the hover pill shows it.
     HoverUrlChanged,
     DevToolsChanged,
@@ -107,6 +108,8 @@ pub struct ActiveInfo {
     pub media: Option<crate::media_perm::TabMedia>,
     /// The page zoom (native engine).
     pub zoom: Option<f32>,
+    /// The site's trouble (unresponsive, crashed), shown in the status bar instead of loading.
+    pub site_status: Option<String>,
 }
 
 /// The profile the pages keep cookies and logins in: the one this app's
@@ -134,6 +137,7 @@ pub struct WebView {
     pub tooltip_text: DrawText,
     #[live]
     draw_status: DrawText,
+    #[redraw]
     #[live]
     pub native_surface: WebSurface,
     #[live]
@@ -152,11 +156,16 @@ pub struct WebView {
     pub native: Option<NativeBackend>,
     #[rust]
     native_frame: NextFrame,
+    #[rust]
+    fps_hud_monitoring: bool,
+    /// A DevTools pane refresh held back by its throttle.
+    #[rust]
+    inspector_timer: Timer,
     /// Wheel scrolls held for the next frame.
     #[rust]
     wheel_coalescer: WheelCoalescer,
     #[rust]
-    native_timer: Timer,
+    pending_mouse_move: Option<wt::WebInputEvent>,
     #[rust]
     consumed_link_press: Option<MouseButton>,
     #[rust]
@@ -242,7 +251,8 @@ impl WebView {
             views.shutdown(cx);
         }
         let mut native = NativeBackend::new(self.uid, crate::palette().is_dark());
-        native.sync_font_generation(cx);
+        native.perf_hud_active = self.fps_hud_monitoring;
+        native.init_fonts(cx);
         // Wheel scrolls come as actions, gathered into one scroll a frame.
         self.native_surface.set_emit_wheel_actions(true);
         for tab in &mut self.tabs.tabs {
@@ -253,8 +263,23 @@ impl WebView {
         self.native = Some(native);
         log!("browser: pages are shown by the native engine");
         self.apply_active_visibility(cx);
-        self.schedule_native_wakeup(cx);
         self.notify(cx);
+    }
+
+    pub fn set_smooth_scroll(&mut self, enabled: bool) {
+        self.wheel_coalescer.set_smooth_scroll(enabled);
+    }
+
+    pub fn smooth_scroll(&self) -> bool {
+        self.wheel_coalescer.smooth_scroll()
+    }
+
+    pub fn set_fps_hud_monitoring(&mut self, enabled: bool) {
+        self.fps_hud_monitoring = enabled;
+        if let Some(native) = &mut self.native {
+            native.perf_hud_active = enabled;
+            native.sync_perf_monitoring();
+        }
     }
 
     pub fn new_tab(&mut self, cx: &mut Cx, url: &str, activate: bool) -> TabId {
@@ -262,7 +287,10 @@ impl WebView {
     }
 
     fn new_tab_from(&mut self, cx: &mut Cx, url: &str, activate: bool, opener: Option<TabId>, initiator: Option<NavigationInitiator>) -> TabId {
-        self.flush_wheel(cx, true);
+        if activate {
+            self.flush_pending_mouse_move(cx);
+            self.cancel_wheel(cx);
+        }
         let id = self.tabs.insert(url, activate, opener);
         if let Some(native) = &mut self.native {
             native.open(cx, &mut self.native_surface, id, url, initiator);
@@ -271,13 +299,15 @@ impl WebView {
         if activate {
             self.focus(cx);
         }
-        self.schedule_native_wakeup(cx);
         self.notify(cx);
         id
     }
 
     pub fn close_tab(&mut self, cx: &mut Cx, id: TabId) {
-        self.flush_wheel(cx, true);
+        if self.tabs.active_id() == Some(id) {
+            self.flush_pending_mouse_move(cx);
+            self.cancel_wheel(cx);
+        }
         if let Some((tab, _was_active)) = self.tabs.remove(id) {
             if let Some(native) = &mut self.native {
                 native.close(cx, &mut self.native_surface, id);
@@ -288,12 +318,12 @@ impl WebView {
             }
         }
         self.apply_active_visibility(cx);
-        self.schedule_native_wakeup(cx);
         self.notify(cx);
     }
 
     pub fn activate(&mut self, cx: &mut Cx, id: TabId) {
-        self.flush_wheel(cx, true);
+        self.flush_pending_mouse_move(cx);
+        self.cancel_wheel(cx);
         if self.tabs.activate(id) {
             self.apply_active_visibility(cx);
             self.focus(cx);
@@ -302,7 +332,8 @@ impl WebView {
     }
 
     pub fn activate_offset(&mut self, cx: &mut Cx, delta: isize) {
-        self.flush_wheel(cx, true);
+        self.flush_pending_mouse_move(cx);
+        self.cancel_wheel(cx);
         self.tabs.activate_offset(delta);
         self.apply_active_visibility(cx);
         self.focus(cx);
@@ -310,7 +341,8 @@ impl WebView {
     }
 
     pub fn activate_index(&mut self, cx: &mut Cx, index: usize) {
-        self.flush_wheel(cx, true);
+        self.flush_pending_mouse_move(cx);
+        self.cancel_wheel(cx);
         self.tabs.activate_index(index);
         self.apply_active_visibility(cx);
         self.focus(cx);
@@ -319,18 +351,6 @@ impl WebView {
 
     pub fn active_id(&self) -> Option<TabId> {
         self.tabs.active_id()
-    }
-
-    pub fn active_session(&self) -> Option<&makepad_web_runtime::PageSession> {
-        self.native.as_ref()?.session(self.active_id()?)
-    }
-
-    pub fn devtools_dom_snapshot(&self, max_nodes: usize) -> Option<DevToolsDomSnapshot> {
-        Some(self.active_session()?.devtools_dom_snapshot(max_nodes))
-    }
-
-    pub fn devtools_node_styles(&self, node: u32) -> (Vec<DevToolsStyleEntry>, Option<DevToolsBoxModel>) {
-        self.active_session().map(|page| page.devtools_node_styles(node)).unwrap_or_default()
     }
 
     pub fn active_hovered_url(&self) -> Option<&str> {
@@ -350,7 +370,9 @@ impl WebView {
             .is_some_and(|frame| frame.info.width > 0 && frame.info.height > 0)
     }
 
-    pub fn active_info(&self) -> ActiveInfo {
+    /// The fields used by the status bar, without copying the page URL or reading permissions.
+    pub(crate) fn active_status_info(&self) -> ActiveInfo {
+        let site_status = self.tabs.active().and_then(|tab| self.native.as_ref()?.site_status(tab.id));
         let engine_label = if self.native.is_some() { "Native" } else { "CEF" };
         let Some(tab) = self.tabs.active() else {
             return ActiveInfo { engine_label, ..ActiveInfo::default() };
@@ -362,108 +384,45 @@ impl WebView {
             engine_label,
             stats,
             id: Some(tab.id),
+            loading: tab.loading,
+            site_status,
+            ..ActiveInfo::default()
+        }
+    }
+
+    pub fn active_info(&self) -> ActiveInfo {
+        let status = self.active_status_info();
+        let Some(tab) = self.tabs.active() else { return status };
+        ActiveInfo {
             url: tab.profile_address.unwrap_or(&tab.url).into(),
             title: tab.display_title(),
-            loading: tab.loading,
             nav_generation: tab.nav_generation,
             can_go_back: tab.can_go_back,
             can_go_forward: tab.can_go_forward,
             web3d: self.native.as_ref().and_then(|native| native.web3d_status(tab.id)),
             media: self.native.as_ref().and_then(|native| native.media_status(tab.id)),
             zoom: self.native.as_ref().and_then(|native| native.zoom(tab.id)),
+            ..status
         }
-    }
-
-    /// Zooms the active tab in, out or back to 100% (native engine).
-    pub fn zoom_step(&mut self, cx: &mut Cx, step: crate::zoom::ZoomStep) {
-        let (Some(native), Some(id)) = (&mut self.native, self.tabs.active_id()) else { return };
-        let zoom = crate::zoom::step(native.zoom(id).unwrap_or(1.0), step);
-        native.set_zoom(cx, &mut self.native_surface, id, zoom);
-        self.after_native(cx);
-        self.redraw(cx);
-    }
-
-    /// The active tab's site permissions (native engine, a page with a real origin).
-    pub fn site_perms(&self) -> Option<crate::site_perms_ui::SitePerms> {
-        self.native.as_ref()?.site_perms(self.tabs.active_id()?)
-    }
-
-    pub fn site_perm_command(&mut self, cx: &mut Cx, command: crate::site_perms_ui::SitePermsCommand) {
-        let (Some(native), Some(id)) = (&mut self.native, self.tabs.active_id()) else { return };
-        native.site_perm_command(cx, &mut self.native_surface, id, command);
-        self.after_native(cx);
-        self.notify(cx);
     }
 
     /// App exit: the browser host's pages close, and the native engine's sessions end with their
     /// captures, peer connections and workers; the camera and microphone close. Idempotent.
     pub fn shutdown_all(&mut self, cx: &mut Cx) {
+        self.pending_mouse_move = None;
         if let Some(mut views) = self.views.take() {
             views.shutdown(cx);
         }
-        cx.stop_timer(self.native_timer);
         if let Some(mut native) = self.native.take() {
+            self.native_surface.clear_with_cx(cx);
             native.shutdown(cx);
         }
         self.tabs.tabs.clear();
     }
 
-    /// A press on the prompt card, the red pill, the audio chip or their ⋮ entries, for the
-    /// active tab (native engine).
-    pub fn media_command(&mut self, cx: &mut Cx, command: crate::media_ui::MediaUiCommand) {
-        use crate::media_ui::MediaUiCommand as C;
-        let (Some(native), Some(id)) = (&mut self.native, self.tabs.active_id()) else { return };
-        let surface = &mut self.native_surface;
-        match command {
-            C::Prompt(choice) => native.respond_media_permission(cx, surface, id, choice),
-            C::StopCapture => native.revoke_media_capture(cx, surface, id),
-            C::ToggleWebAudio => native.toggle_web_audio(cx, surface, id),
-            C::ToggleMute => native.toggle_tab_mute(cx, surface, id),
-            C::ResetSite => native.reset_site_media(id),
-        }
-        self.after_native(cx);
-        self.notify(cx);
-    }
-
-    /// Mutes or unmutes any tab (its speaker in the strip).
-    pub fn toggle_tab_mute(&mut self, cx: &mut Cx, id: TabId) {
-        let Some(native) = &mut self.native else { return };
-        native.toggle_tab_mute(cx, &mut self.native_surface, id);
-        self.after_native(cx);
-        self.notify(cx);
-    }
-
-    /// Turns 3D graphics on or off for the active tab's site and reloads it (native engine).
-    pub fn toggle_web_3d(&mut self, cx: &mut Cx) {
-        if let (Some(native), Some(id)) = (&mut self.native, self.tabs.active_id()) {
-            native.toggle_web_3d(cx, &mut self.native_surface, id);
-        }
-    }
-
-    /// The native engine's `chrome://gpu` page; `None` under Chromium, which has its own.
-    pub fn gpu_status_url(&self, background: &str, foreground: &str) -> Option<String> {
-        self.native.as_ref().map(|native| native.gpu_status_url(background, foreground))
-    }
-
-    pub fn eval_js(&mut self,cx: &mut Cx,source: String) {
-        if let (Some(native),Some(id)) = (&mut self.native,self.tabs.active_id()) {
-            native.eval_js(cx,&mut self.native_surface,id,source);
-            self.after_native(cx);
-        }
-    }
-    pub fn console(&self) -> Option<(TabId,u64,&std::collections::VecDeque<crate::native_backend::ConsoleEntry>)> {
-        let id=self.tabs.active_id()?;
-        let (revision,rows)=self.native.as_ref()?.console(id)?;
-        Some((id,revision,rows))
-    }
-    pub fn clear_console(&mut self,cx: &mut Cx) {
-        if let (Some(native),Some(id))=(&mut self.native,self.tabs.active_id()) {
-            native.clear_console(id);self.after_native(cx);
-        }
-    }
-
     pub fn navigate(&mut self, cx: &mut Cx, url: &str) {
-        self.flush_wheel(cx, true);
+        self.flush_pending_mouse_move(cx);
+        self.cancel_wheel(cx);
         cx.a11y.retire_parts(self.uid.0);
         if let Some(tab) = self.tabs.tabs.get_mut(self.tabs.active) {
             tab.set_url(url, &self.tabs.profile_pages);
@@ -489,7 +448,12 @@ impl WebView {
         let Some(index) = self.tabs.index_of(source) else { return };
         if new_tab {
             self.new_tab_from(cx, url, self.tabs.active == index, Some(source), Some(initiator));
-        } else if let Some(native) = &mut self.native {
+        } else {
+            if self.tabs.active_id() == Some(source) {
+                self.flush_pending_mouse_move(cx);
+                self.cancel_wheel(cx);
+            }
+            let Some(native) = &mut self.native else { return };
             native.open(cx, &mut self.native_surface, source, url, Some(initiator));
             self.after_native(cx);
         }
@@ -504,7 +468,8 @@ impl WebView {
 
     /// A history or loading command, to whichever engine runs the active tab.
     fn page_command(&mut self, cx: &mut Cx, command: wt::PageCommand, op: ViewOp) {
-        self.flush_wheel(cx, true);
+        self.flush_pending_mouse_move(cx);
+        self.cancel_wheel(cx);
         let mut cef_changed = false;
         match &mut self.native {
             Some(native) => {
@@ -586,43 +551,61 @@ impl WebView {
         cx.widget_action(self.uid, WebViewAction::TabsChanged);
     }
 
-    /// Tells the chrome when the native engine has news for it.
+    /// A display frame when the shown page wants one or input waits for it. The
+    /// sites keep their own timers and wake the UI with their news.
     fn schedule_native_wakeup(&mut self, cx: &mut Cx) {
         let Some(native) = &self.native else { return };
-        cx.stop_timer(self.native_timer);
-        self.native_timer = Timer::default();
-        if native.has_pending_raf() || self.wheel_coalescer.has_pending() {
-            if !cx.next_frame_is_pending(self.native_frame) { self.native_frame = cx.new_next_frame(); }
-        } else if let Some(delay) = native.next_wakeup() {
-            self.native_timer = cx.start_timeout(delay.as_secs_f64().clamp(0.001,3600.0));
+        if (native.has_pending_raf() || self.wheel_coalescer.has_pending() || self.pending_mouse_move.is_some())
+            && !cx.next_frame_is_pending(self.native_frame) {
+            self.native_frame = cx.new_next_frame();
         }
     }
 
     pub(crate) fn after_native(&mut self, cx: &mut Cx) {
         self.schedule_native_wakeup(cx);
-        if let Some(native)=self.native.as_mut().filter(|n| n.inspector.is_some()) {
-            if let Some(id)=self.tabs.active_id(){native.notify_inspector(cx,id);}
+        if self.picker.highlighted.is_some() { self.refresh_highlight(cx); }
+        if let (Some(native), Some(id)) = (self.native.as_mut().filter(|n| n.inspector.is_some()), self.tabs.active_id()) {
+            if let Some(wait) = native.notify_inspector(cx, id).filter(|_| self.inspector_timer.is_empty()) {
+                self.inspector_timer = cx.start_timeout(wait.as_secs_f64());
+            }
         }
         if self.native.as_ref().is_some_and(NativeBackend::has_changes) {
             self.notify(cx);
-        } else if self.native.as_mut().is_some_and(NativeBackend::take_hover_change) {
-            cx.widget_action(self.uid, WebViewAction::HoverUrlChanged);
+        } else if let Some(native) = &mut self.native {
+            let hover = native.take_hover_change();
+            if native.take_status_changed() {
+                // Refreshing the status bar also updates the hover pill.
+                cx.widget_action(self.uid, WebViewAction::StatusChanged);
+            } else if hover {
+                cx.widget_action(self.uid, WebViewAction::HoverUrlChanged);
+            }
         }
     }
 
-    /// Hands the page the wheel scrolls gathered since the last frame, between
-    /// the trackpad gesture's start and end. `cancel` ends the gesture too, ahead
-    /// of input that must land after the scroll and outside it. Returns whether
-    /// the page was told anything.
-    fn flush_wheel(&mut self, cx: &mut Cx, cancel: bool) -> bool {
+    pub(crate) fn cancel_wheel(&mut self, cx: &mut Cx) -> bool {
+        let flush = self.wheel_coalescer.cancel_all();
         let Some(native) = &mut self.native else { return false };
-        flush_wheel_into(&mut self.wheel_coalescer, native, cx, &mut self.native_surface, cancel)
+        flush_wheel_into(flush, native, cx, &mut self.native_surface)
+    }
+
+    fn flush_wheel_at(&mut self, cx: &mut Cx, now_secs: f64) -> bool {
+        let Some(native) = &mut self.native else { return false };
+        flush_wheel_into(self.wheel_coalescer.take_flush_at(now_secs), native, cx, &mut self.native_surface)
+    }
+
+    fn flush_pending_mouse_move(&mut self, cx: &mut Cx) -> bool {
+        let Some(mm) = self.pending_mouse_move.take() else { return false };
+        let Some(native) = &mut self.native else { return false };
+        flush_wheel_into(self.wheel_coalescer.cancel_gesture(), native, cx, &mut self.native_surface);
+        native.input(cx, &mut self.native_surface, mm);
+        true
     }
 
     /// Background tabs stop painting; the active one is shown.
     fn apply_active_visibility(&mut self, cx: &mut Cx) {
         if let Some(native) = &mut self.native {
             native.show(cx, &mut self.native_surface, self.tabs.active_id());
+            self.schedule_native_wakeup(cx);
             return;
         }
         let active = self.tabs.active;
@@ -635,6 +618,17 @@ impl WebView {
     }
 
     fn handle_native_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        // A press anywhere stops the coast, including a press taken by chrome or the picker.
+        if matches!(event, Event::MouseDown(_)) {
+            let moved = self.flush_pending_mouse_move(cx);
+            if self.cancel_wheel(cx) || moved {
+                self.after_native(cx);
+            }
+        }
+        if self.inspector_timer.is_event(event).is_some() {
+            self.inspector_timer = Timer::empty();
+            self.after_native(cx);
+        }
         if self.picker_event(cx, event) { return }
         let area = self.native_surface.area();
         if let Event::MouseDown(mouse) = event {
@@ -644,8 +638,6 @@ impl WebView {
             {
                 cx.set_key_focus(self.native_surface.area());
                 let primary_mod = mouse.button.is_primary() && crate::shortcuts::command_key(&mouse.modifiers);
-                // The scroll so far lands first: the link under the pointer is the one after it.
-                if self.flush_wheel(cx, true) { self.after_native(cx); }
                 if let Some((url, activate)) = crate::native_chrome_ux::modifier_link_open(
                     self.active_hovered_url(), mouse.button.is_middle(), primary_mod, mouse.modifiers.shift,
                 ) {
@@ -662,22 +654,31 @@ impl WebView {
             }
         }
         // A frame's gathered wheel scrolls reach the page ahead of the frame's turn.
-        let frame = self.native_frame.is_event(event).is_some();
-        let flushed = frame && self.flush_wheel(cx, false);
+        let frame_event = self.native_frame.is_event(event);
+        let frame_time = frame_event.map(|e| e.time);
+        let frame = frame_time.is_some();
+        if let Some(time) = frame_time {
+            self.flush_wheel_at(cx, time);
+            self.flush_pending_mouse_move(cx);
+        }
         let Some(native) = &mut self.native else { return };
-        // A page's clipboard read is answered on the session's next turn, taken right away.
+        // A page's clipboard read goes to its site, which answers it on its next turn.
         if let Event::Clipboard(answer) = event {
             if native.deliver_clipboard_read(answer) {
-                native.tick(cx, &mut self.native_surface, false);
                 self.after_native(cx);
                 return;
             }
         }
         // Camera and microphone lists, OS permission answers and the capture handles' ops.
         native.media_event(cx, &mut self.native_surface, event);
-        let mut touched = flushed || frame || matches!(event, Event::Signal) || self.native_timer.is_event(event).is_some();
+        let is_signal = matches!(event, Event::Signal);
+        let mut touched = frame || is_signal;
         if touched {
-            native.tick(cx, &mut self.native_surface,frame);
+            // The sites' news, bounded per site; then the shown page's turn for this frame.
+            native.drain_events(cx, &mut self.native_surface);
+            if let Some(time) = frame_time {
+                native.render_frame(cx, &mut self.native_surface, (time * 1e9) as u64);
+            }
         }
         // The input is taken here, in the same event, so hover, clicks,
         // scrolling and typing show in the next frame.
@@ -688,31 +689,52 @@ impl WebView {
         let surface = &mut self.native_surface;
         let actions = cx.capture_actions(|cx| surface.handle_event(cx, event, scope));
         for action in actions.filter_widget_actions(self.native_surface.widget_uid()) {
-            match action.cast() {
-                // The size is told ahead of the draw, by `draw_walk`.
-                WebSurfaceAction::Input(wt::WebInputEvent::Resize { .. }) => continue,
-                // Held for the next frame, which is all it asks for.
-                WebSurfaceAction::Wheel { x, y, dx, dy, phase, is_mouse } => {
-                    if self.wheel_coalescer.push(x, y, dx, dy, phase, is_mouse) && !cx.next_frame_is_pending(self.native_frame) {
-                        self.native_frame = cx.new_next_frame();
-                    }
-                    continue;
-                }
-                WebSurfaceAction::Input(input) => {
-                    // Earlier scrolls land first; a press or a move ends the gesture.
-                    let cancel = matches!(input, wt::WebInputEvent::MouseDown { .. } | wt::WebInputEvent::MouseMove { .. });
-                    flush_wheel_into(&mut self.wheel_coalescer, native, cx, &mut self.native_surface, cancel);
-                    native.input(cx, &mut self.native_surface, input)
-                }
-                WebSurfaceAction::ScrollTo { x, y } => {
-                    flush_wheel_into(&mut self.wheel_coalescer, native, cx, &mut self.native_surface, false);
-                    native.scroll_to(cx, &mut self.native_surface, x, y)
-                }
-                _ => continue,
-            }
-            touched = true;
+            touched |= self.handle_native_action(cx, action.cast());
         }
         if touched { self.after_native(cx); }
+    }
+
+    /// Returns whether input reached the page and its chrome needs synchronizing.
+    fn handle_native_action(&mut self, cx: &mut Cx, action: WebSurfaceAction) -> bool {
+        match action {
+            WebSurfaceAction::Input(mm @ wt::WebInputEvent::MouseMove { x, y }) => {
+                self.wheel_coalescer.update_smooth_pointer(x, y);
+                self.pending_mouse_move = Some(mm);
+                if !cx.next_frame_is_pending(self.native_frame) {
+                    self.native_frame = cx.new_next_frame();
+                }
+                false
+            }
+            WebSurfaceAction::Wheel { x, y, dx, dy, phase, is_mouse } => {
+                let moved = self.flush_pending_mouse_move(cx);
+                if self.wheel_coalescer.push(x, y, dx, dy, phase, is_mouse) && !cx.next_frame_is_pending(self.native_frame) {
+                    self.native_frame = cx.new_next_frame();
+                }
+                moved
+            }
+            // The size is told ahead of the draw, by `draw_walk`.
+            WebSurfaceAction::Input(wt::WebInputEvent::Resize { .. }) => false,
+            WebSurfaceAction::Input(input) => {
+                self.flush_pending_mouse_move(cx);
+                let Some(native) = &mut self.native else { return false };
+                let flush = match input {
+                    wt::WebInputEvent::MouseDown { .. } => self.wheel_coalescer.cancel_all(),
+                    _ if self.wheel_coalescer.has_pending_os_event() => self.wheel_coalescer.take_pending(),
+                    _ => None,
+                };
+                flush_wheel_into(flush, native, cx, &mut self.native_surface);
+                native.input(cx, &mut self.native_surface, input);
+                true
+            }
+            WebSurfaceAction::ScrollTo { x, y } => {
+                self.flush_pending_mouse_move(cx);
+                self.cancel_wheel(cx);
+                let Some(native) = &mut self.native else { return false };
+                native.scroll_to(cx, &mut self.native_surface, x, y);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// The active tab's page exists and is `size` points big.
@@ -824,6 +846,7 @@ impl Widget for WebView {
         self.sync_tabs(cx, event);
 
         let Some(view) = self.tabs.active().and_then(|tab| tab.view) else { return };
+        if matches!(event, Event::MouseDown(m) if !m.handled.get().is_empty()) { return; }
         let area = self.draw_bg.area();
         let hit = event.hits_with_capture_overload(cx, area, true);
         match &hit {
@@ -853,13 +876,14 @@ impl Widget for WebView {
                 native.prepare_parts(cx, &mut self.native_surface);
             }
             let step = self.native_surface.draw_walk(cx, scope, walk);
-            if native.inspector.is_some() {
+            if native.inspector.is_some() || native.perf_hud_active {
                 if let Some(id) = self.tabs.active_id() { native.record_draw(id, &self.native_surface); }
             }
             self.remote.draw(cx, native, &mut self.native_surface, &mut self.capture_painter, rect, self.tabs.active_id(), &mut self.mark_ink);
             // Fonts that arrived with this draw, and news for the chrome, are
             // taken up outside it.
-            if (native.check_fonts(cx) || native.has_changes() || native.has_hover_change()) && !cx.next_frame_is_pending(self.native_frame) {
+            if (native.check_fonts(cx) || native.has_changes() || native.has_hover_change() || native.has_status_change())
+                && !cx.next_frame_is_pending(self.native_frame) {
                 self.native_frame = cx.new_next_frame();
             }
             cx.add_nav_stop(self.native_surface.area(), NavRole::TextInput, Inset::default());
@@ -894,21 +918,23 @@ impl Widget for WebView {
     }
 }
 
-/// [`WebView::flush_wheel`] on borrowed parts, for callers that hold the engine.
-fn flush_wheel_into(coalescer: &mut WheelCoalescer, native: &mut NativeBackend, cx: &mut Cx, surface: &mut WebSurface, cancel: bool) -> bool {
-    let flush = if cancel { coalescer.cancel_gesture() } else { coalescer.take_flush() };
+/// The gesture starts before its first wheel and ends after its last one.
+fn flush_wheel_into(flush: Option<CoalescedFlush>, native: &mut NativeBackend, cx: &mut Cx, surface: &mut WebSurface) -> bool {
     let Some(flush) = flush else { return false };
     if flush.gesture_transition == Some(true) {
         native.set_scroll_gesture_active(cx, surface, true);
     }
     if let Some(w) = flush.wheel {
-        native.input(cx, surface, wt::WebInputEvent::Wheel { x: w.x, y: w.y, dx: w.dx, dy: w.dy });
+        native.wheel_scroll(cx, surface, w.x, w.y, w.dx, w.dy);
     }
     if flush.gesture_transition == Some(false) {
         native.set_scroll_gesture_active(cx, surface, false);
     }
     true
 }
+
+#[path = "webview_native.rs"]
+mod webview_native;
 
 #[cfg(test)]
 #[path = "webview_tests.rs"]

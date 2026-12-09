@@ -9,7 +9,10 @@ use makepad_widgets::*;
 pub struct Picker {
     pub active: bool,
     pressed: Option<MouseButton>,
-    highlighted: Option<(crate::TabId, u64, u32)>,
+    /// The highlighted node: its tab, document (`nav_epoch`) and id.
+    pub(crate) highlighted: Option<(crate::TabId, u64, u32)>,
+    /// Its boxes as of the tab's frame revision, read outside the draw that shows them.
+    geometry: Option<(u64, Option<DevToolsHighlightGeometry>)>,
 }
 
 impl Picker {
@@ -71,13 +74,29 @@ fn tooltip_rect(surface: Rect, margin: Rect, width: f64) -> Rect {
 }
 
 impl WebView {
+    /// The shown tab and the document its last frame shows.
+    fn shown_document(&self) -> Option<(crate::TabId, u64)> {
+        let id = self.active_id()?;
+        Some((id, self.native.as_ref()?.latest_frame(id).map_or(0, |f| f.nav_epoch)))
+    }
+
     pub(crate) fn highlight(&mut self, cx: &mut Cx, node: Option<u32>) {
-        let key =
-            node.and_then(|n| Some((self.active_id()?, self.active_session()?.devtools_dom_snapshot(0).doc_id, n)));
+        let key = node.and_then(|n| self.shown_document().map(|(id, doc)| (id, doc, n)));
         if self.picker.highlighted != key {
             self.picker.highlighted = key;
+            self.picker.geometry = None;
+            self.refresh_highlight(cx);
             self.native_surface.redraw(cx);
         }
+    }
+
+    /// Reads the highlighted node's boxes again once the page drew a new frame (never in a draw).
+    pub(crate) fn refresh_highlight(&mut self, cx: &mut Cx) {
+        let Some((id, _, node)) = self.picker.highlighted else { return };
+        let Some(revision) = self.native.as_ref().and_then(|n| n.frame_revision(id)) else { return };
+        if self.picker.geometry.as_ref().is_some_and(|g| g.0 == revision) { return; }
+        self.picker.geometry = Some((revision, self.devtools_highlight_geometry(node)));
+        self.native_surface.redraw(cx);
     }
 
     pub(crate) fn picker_event(&mut self, cx: &mut Cx, event: &Event) -> bool {
@@ -102,12 +121,18 @@ impl WebView {
         }
         let zoom = self.active_id().and_then(|id| self.native.as_ref()?.zoom(id)).unwrap_or(1.);
         let p = (abs - area.rect(cx).pos) / f64::from(zoom);
-        let hit = self
-            .inspected_session_mut()
-            .and_then(|page| page.devtools_hit_test(wt::Point::new(p.x as f32, p.y as f32)))
-            .map(|g| g.node_id);
+        let hit = self.devtools_hit_test(wt::Point::new(p.x as f32, p.y as f32));
         handled.set(area);
-        self.highlight(cx, hit);
+        let node = hit.as_ref().map(|g| g.node_id);
+        let key = node.and_then(|n| self.shown_document().map(|(id, doc)| (id, doc, n)));
+        if self.picker.highlighted != key {
+            // The hit test brought the boxes along.
+            let revision = self.active_id().and_then(|id| self.native.as_ref()?.frame_revision(id));
+            self.picker.highlighted = key;
+            self.picker.geometry = revision.map(|r| (r, hit));
+            self.native_surface.redraw(cx);
+        }
+        let hit = node;
         cx.set_cursor(MouseCursor::Crosshair);
         if let Some(button) = button {
             if let Some(action) = self.picker.press(button, hit) {
@@ -119,12 +144,11 @@ impl WebView {
     }
 
     pub(crate) fn draw_devtools_overlay(&mut self, cx: &mut Cx2d, surface: Rect) {
-        let Some((id, doc, node)) = self.picker.highlighted else { return };
-        let Some(page) = self.active_session() else { return };
-        if self.active_id() != Some(id) || page.devtools_dom_snapshot(0).doc_id != doc {
+        let Some((id, doc, _)) = self.picker.highlighted else { return };
+        if self.shown_document() != Some((id, doc)) {
             return;
         }
-        let Some(g) = page.devtools_highlight_geometry(node) else { return };
+        let Some((_, Some(g))) = self.picker.geometry.clone() else { return };
         let zoom = f64::from(self.native.as_ref().and_then(|n| n.zoom(id)).unwrap_or(1.));
         let to_rect = |r: wt::Rect| Rect {
             pos: surface.pos + dvec2(r.x.into(), r.y.into()) * zoom,

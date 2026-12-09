@@ -8,6 +8,8 @@ use makepad_ai_services::{
 };
 use makepad_strict_json::{parse, Value};
 use makepad_web_renderer::wt::{self, AiPermissionKind, AiPermissionPrompt, WebA11yFilter};
+use makepad_web_runtime::{SiteQuery, SiteReply};
+use std::time::Duration;
 use makepad_widgets::*;
 
 fn call(tool: &str, args: &str) -> ServiceCall {
@@ -182,15 +184,16 @@ fn security_refusals_urls_captcha_and_permissions() {
     b.load("<div class='g-recaptcha'><button id='verify'>Verify</button></div><div data-permission-prompt='camera'><button id='allow'>Allow</button></div>");
     b.with(|cx, v| {
         let tab = v.active_id().unwrap();
-        v.native.as_mut().unwrap().with_session(cx, &mut v.native_surface, tab, |p, _| {
-            p.a11y_register_permission_prompt(AiPermissionPrompt {
-                prompt_id: 1,
-                origin: "https://example.test".into(),
-                kind: AiPermissionKind::Camera,
-                message: "Allow?".into(),
-            });
-            ((), vec![])
-        });
+        let prompt = AiPermissionPrompt {
+            prompt_id: 1,
+            origin: "https://example.test".into(),
+            kind: AiPermissionKind::Camera,
+            message: "Allow?".into(),
+        };
+        let native = v.native.as_mut().unwrap();
+        let reply = native.query_tab_now(cx, &mut v.native_surface, tab, SiteQuery::A11yRegisterPermissionPrompt { prompt },
+            Duration::from_secs(5));
+        assert!(matches!(reply, Ok(SiteReply::Done)), "{reply:?}");
     });
     for tool in ["navigate", "new_tab"] {
         for url in ["file:///etc/passwd", "javascript:alert(1)", "data:text/html,test", "chrome://gpu"] {
@@ -219,15 +222,13 @@ fn som_badge_placement_non_overlapping_and_png_valid() {
     let mut b = Browser::new();
     let html = format!("<style>button {{width:50px;height:24px}}</style>{}", "<button>Test</button>".repeat(24));
     b.load(&html);
-    let snap = b.with(|cx, v| {
+    let snap = b.with(|_, v| {
         let tab = v.active_id().unwrap();
-        v.native
-            .as_mut()
-            .unwrap()
-            .with_session(cx, &mut v.native_surface, tab, |p, m| {
-                (p.a11y_snapshot(&WebA11yFilter::default(), m), vec![])
-            })
-            .unwrap()
+        let query = SiteQuery::A11ySnapshot { filter: WebA11yFilter::default() };
+        match v.native.as_ref().unwrap().query_tab(tab, query, Duration::from_secs(5)) {
+            Ok(SiteReply::A11ySnapshot(snap)) => snap,
+            other => panic!("the page answers its snapshot: {other:?}"),
+        }
     });
     let (w, h) = (snap.viewport.width as u32, snap.viewport.height as u32);
     let badges = som_overlay::place_badges(&snap, w, h, true);
@@ -362,7 +363,7 @@ fn os_a11y_single_source_of_truth_and_action_dispatch() {
     assert!(diff.data.contains("occ") && diff.data.contains("Covered"), "{}", diff.data);
     b.with(|cx, view| {
         let native = view.native.as_mut().unwrap();
-        native.prepare_parts(cx, &mut view.native_surface);
+        native.prepare_parts_now(cx, &mut view.native_surface);
         let heading = native
             .os_snapshot()
             .unwrap()
@@ -382,7 +383,7 @@ fn os_a11y_single_source_of_truth_and_action_dispatch() {
         let req = ActionRequest { req: 3, node: button_id, action: A::SCROLL_INTO_VIEW, arg: ActionArg::None };
         assert_eq!(view.handle_web_action(cx, key, &req), ActionResult::Handled);
         let native = view.native.as_mut().unwrap();
-        native.prepare_parts(cx, &mut view.native_surface);
+        native.prepare_parts_now(cx, &mut view.native_surface);
         let heading = native.os_snapshot().unwrap().nodes.iter().find(|row| row.stable_key == key).unwrap();
         assert!(heading.states.contains(wt::WebA11yStates::IN_VIEWPORT));
     });

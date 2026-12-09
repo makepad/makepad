@@ -12,14 +12,26 @@ script_mod! {
         width: Fill height: 22
         draw_text +: {text_style: theme.font_code{font_size: 9.5} color: mod.browser_theme.tab_text}
         tag_color: mod.browser_theme.dt_tag attr_color: mod.browser_theme.dt_attr
-        value_color: mod.browser_theme.dt_value selected_color: mod.browser_theme.menu_hover
+        value_color: mod.browser_theme.dt_value selected_color: mod.browser_theme.dt_row_selected
+        hover_color: mod.browser_theme.dt_row_hover accent_color: mod.browser_theme.dt_accent
+        punct_color: mod.browser_theme.dt_punct guide_color: mod.browser_theme.dt_indent_guide
+        badge_color: mod.browser_theme.dt_badge_bg
+        badge +: {
+            pixel: fn() {
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, self.rect_size.y * 0.25)
+                return sdf.fill(self.color)
+            }
+        }
     }
     mod.widgets.ElementsPane = set_type_default() do #(ElementsPane::register_widget(vm)){
         width: Fill height: Fill flow: Right
         View{width: Fill height: Fill flow: Down
-            elements_find := DtField{empty_text: "Find tag, #id, .class or text"}
+            DtBar{elements_find := DtField{empty_text: "Find tag, #id, .class or text"}}
             tree := PortalList{width: Fill height: Fill flow: Down Row := Row{}}
         }
+        // Between the tree and the styles: vertical beside, horizontal stacked.
+        pane_split := SolidView{width: 1 height: Fill draw_bg +: {color: mod.browser_theme.dt_hairline}}
         style_details := DtStyles{}
     }
 }
@@ -56,6 +68,20 @@ struct DomTreeRow {
     value_color: Vec4f,
     #[live]
     selected_color: Vec4f,
+    #[live]
+    hover_color: Vec4f,
+    #[live]
+    accent_color: Vec4f,
+    #[live]
+    punct_color: Vec4f,
+    #[live]
+    guide_color: Vec4f,
+    #[live]
+    badge_color: Vec4f,
+    #[live]
+    badge: DrawColor,
+    #[rust]
+    hovered: bool,
     #[rust]
     node: Option<DevToolsDomNode>,
     #[rust]
@@ -91,16 +117,25 @@ impl Widget for DomTreeRow {
     }
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, _: &mut Scope) {
         let Some(n) = &self.node else { return };
+        let (id, parent, toggle_x) = (n.node_id, n.child_count > 0, indent(n) + 18.);
         let action = match event.hits(cx, self.area) {
             Hit::FingerUp(e) if e.is_over && e.device.is_primary_hit() => {
-                if n.child_count > 0 && e.abs.x - e.rect.pos.x < indent(n) + 18. {
-                    TreeAction::Toggle(n.node_id)
+                if parent && e.abs.x - e.rect.pos.x < toggle_x {
+                    TreeAction::Toggle(id)
                 } else {
-                    TreeAction::Select(n.node_id)
+                    TreeAction::Select(id)
                 }
             }
-            Hit::FingerHoverIn(_) => TreeAction::Hover(Some(n.node_id)),
-            Hit::FingerHoverOut(_) => TreeAction::Hover(None),
+            Hit::FingerHoverIn(_) => {
+                self.hovered = true;
+                self.redraw(cx);
+                TreeAction::Hover(Some(id))
+            }
+            Hit::FingerHoverOut(_) => {
+                self.hovered = false;
+                self.redraw(cx);
+                TreeAction::Hover(None)
+            }
             _ => return,
         };
         cx.widget_action(self.uid, action);
@@ -109,9 +144,19 @@ impl Widget for DomTreeRow {
     fn draw_walk(&mut self, cx: &mut Cx2d, _: &mut Scope, walk: Walk) -> DrawStep {
         let Some(n) = &self.node else { return DrawStep::done() };
         let r = cx.walk_turtle_with_area(&mut self.area, walk);
-        if self.selected {
-            self.ink.color = self.selected_color;
+        // Quads first, so the text calls stay above them.
+        if self.selected || self.hovered {
+            self.ink.color = if self.selected { self.selected_color } else { self.hover_color };
             self.ink.draw_abs(cx, r);
+        }
+        self.ink.color = self.guide_color;
+        for depth in 0..n.depth {
+            let x = r.pos.x + 7. + f64::from(depth) * 12.;
+            self.ink.draw_abs(cx, Rect { pos: dvec2(x, r.pos.y), size: dvec2(1., r.size.y) });
+        }
+        if self.selected {
+            self.ink.color = self.accent_color;
+            self.ink.draw_abs(cx, Rect { pos: r.pos, size: dvec2(2., r.size.y) });
         }
         let plain = self.draw_text.color;
         cx.begin_turtle(
@@ -130,7 +175,7 @@ impl Widget for DomTreeRow {
             self.draw_text.draw_walk_with_wrap(cx, Walk::fit(), Align::default(), false, text);
         };
         span(
-            plain,
+            self.punct_color,
             if n.child_count == 0 {
                 "  "
             } else if self.collapsed {
@@ -139,15 +184,25 @@ impl Widget for DomTreeRow {
                 "▾ "
             },
         );
-        span(self.tag_color, &format!("<{}", n.tag));
+        span(self.punct_color, "<");
+        span(self.tag_color, &n.tag);
         for (k, v) in &n.attrs {
-            span(self.attr_color, &format!(" {k}="));
+            span(self.attr_color, &format!(" {k}"));
+            span(self.punct_color, "=");
             span(self.value_color, &format!("\"{v}\""));
         }
-        span(self.tag_color, ">");
+        span(self.punct_color, ">");
         span(plain, &n.text_preview);
         if self.selected {
-            span(self.attr_color, "  == $0");
+            span(self.punct_color, "  == ");
+            // The `$0` handle as a rounded pill, drawn before its label.
+            let size = self.draw_text.layout(cx, 0., 0., None, false, Align::default(), "$0").size_in_lpxs;
+            let height = f64::from(size.height) + 2.;
+            let rect = cx.walk_turtle(Walk::fixed(f64::from(size.width) + 10., height));
+            self.badge.color = self.badge_color;
+            self.badge.draw_abs(cx, rect);
+            self.draw_text.color = self.attr_color;
+            self.draw_text.draw_abs(cx, rect.pos + dvec2(5., 1.), "$0");
         }
         self.draw_text.color = plain;
         cx.end_turtle();
@@ -256,7 +311,7 @@ impl ElementsPane {
     }
     pub fn refresh(&mut self, cx: &mut Cx, id: TabId, page: &mut WebView, frame: u64) -> Option<usize> {
         let version = page.devtools_dom_snapshot(0)?;
-        let loading = page.active_session()?.is_loading();
+        let loading = page.tabs.active()?.loading;
         let new_doc = self.tab != Some(id) || version.doc_id != self.tree.snapshot.doc_id;
         if new_doc || self.loading != loading || version.dom_generation != self.tree.snapshot.dom_generation {
             self.tab = Some(id);
@@ -273,7 +328,7 @@ impl ElementsPane {
         let revision = self.tree.selected.map(|n| (n, frame));
         if self.detail_revision != revision || new_doc {
             self.detail_revision = revision;
-            page.inspected_session_mut()?.devtools_set_inspected_node(self.tree.selected);
+            page.devtools_set_inspected_node(self.tree.selected);
             if let Some(mut style) = self.view.widget(cx, ids!(style_details)).borrow_mut::<StylesPane>() {
                 style.refresh(cx, page, self.tree.selected.map(|n| (id, version.doc_id, n)));
             }
@@ -332,7 +387,12 @@ impl Widget for ElementsPane {
         self.view.handle_event(cx, event, scope);
     }
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        self.view.layout.flow = if cx.peek_walk_turtle(walk).size.x < 680. { Flow::Down } else { Flow::right() };
+        let stacked = cx.peek_walk_turtle(walk).size.x < 680.;
+        self.view.layout.flow = if stacked { Flow::Down } else { Flow::right() };
+        if let Some(mut split) = self.view.view(cx, ids!(pane_split)).borrow_mut() {
+            (split.walk.width, split.walk.height) =
+                if stacked { (Size::fill(), Size::Fixed(1.)) } else { (Size::Fixed(1.), Size::fill()) };
+        }
         while let Some(step) = self.view.draw_walk(cx, scope, walk).step() {
             if let Some(mut list) = step.as_portal_list().borrow_mut() {
                 list.set_item_range(cx, 0, self.tree.rows.len());
@@ -342,6 +402,7 @@ impl Widget for ElementsPane {
                     if let Some(mut row) = item.borrow_mut::<DomTreeRow>() {
                         if row.node.as_ref() != Some(n) {
                             row.node = Some(n.clone());
+                            row.hovered = false;
                         }
                         row.selected = self.tree.selected == Some(n.node_id);
                         row.collapsed = self.tree.collapsed.contains(&n.node_id);

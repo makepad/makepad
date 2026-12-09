@@ -231,9 +231,13 @@ pub fn screenshot_reply(
 pub struct CaptureRequest {
     pub id: String,
     pub tab: TabId,
+    /// `(wire_id, nav_epoch)` of the document whose `snapshot` was captured.
+    pub placement: Option<(u64, u64)>,
     pub scale: f64,
     pub som: bool,
     pub interactive: bool,
+    /// The page's accessibility snapshot, taken when the request came: a draw never asks a site.
+    pub snapshot: Option<WebA11ySnapshot>,
 }
 struct Reading {
     request: CaptureRequest,
@@ -279,14 +283,14 @@ impl Captures {
     pub fn draw(
         &mut self,
         cx: &mut Cx2d,
-        backend: &mut crate::native_backend::NativeBackend,
         surface: &mut WebSurface,
         painter: &mut DisplayListPainter,
         active: Option<TabId>,
+        active_placement: Option<(u64, u64)>,
         ink: &mut DrawColor,
     ) {
-        while let Some(r) = self.queue.pop_front() {
-            if active != Some(r.tab) {
+        while let Some(mut r) = self.queue.pop_front() {
+            if active != Some(r.tab) || (r.placement.is_some() && active_placement != r.placement) {
                 self.ready.push(ToolResult::unavailable(r.id, "tab changed before capture"));
                 continue;
             }
@@ -294,21 +298,13 @@ impl Captures {
                 self.ready.push(ToolResult::unavailable(r.id, "no page frame"));
                 continue;
             };
-            let Some(snap) = backend.with_session(cx, surface, r.tab, |session, m| {
-                (
-                    session.a11y_snapshot(
-                        &WebA11yFilter { viewport_only: true, interactive_only: r.interactive, ..Default::default() },
-                        m,
-                    ),
-                    vec![],
-                )
-            }) else {
-                self.ready.push(ToolResult::unavailable(r.id, "tab closed"));
+            let snap = r.snapshot.take();
+            if snap.is_none() && r.som {
+                self.ready.push(ToolResult::unavailable(r.id, "the page did not answer in time"));
                 continue;
-            };
-            backend.remember_snapshot(r.tab, snap.snapshot_id);
+            }
             let logical = dvec2(list.viewport.width as f64, list.viewport.height as f64);
-            if !self.record(cx, r, Some(snap), logical, |cx| {
+            if !self.record(cx, r, snap, logical, |cx| {
                 ink.color = vec4(1., 1., 1., 1.);
                 ink.draw_abs(cx, makepad_widgets::Rect { pos: dvec2(0., 0.), size: logical });
                 painter.paint(cx, dvec2(0., 0.), &list, surface.resources());
@@ -337,7 +333,7 @@ impl Captures {
     fn record(
         &mut self,
         cx: &mut Cx2d,
-        r: CaptureRequest,
+        mut r: CaptureRequest,
         snapshot: Option<WebA11ySnapshot>,
         logical: Vec2d,
         paint: impl FnOnce(&mut Cx2d),
@@ -357,6 +353,7 @@ impl Captures {
                 _pass: pass,
             }),
             Err(ReadbackError::Backpressure) => {
+                r.snapshot = snapshot;
                 self.queue.push_front(r);
                 return false;
             }

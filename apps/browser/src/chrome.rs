@@ -201,6 +201,8 @@ script_mod! {
         menu_console := MpMenuItem{text: "DevTools"}
         menu_gpu := MpMenuItem{text: "chrome://gpu"}
         MpMenuDivider{}
+        // Smooth scrolling, the FPS graph, WebGL, WebGPU and WebAudio (crate::settings_page).
+        menu_settings := MpMenuItem{text: "Settings"}
         menu_about := MpMenuItem{text: "About browser"}
     }
 
@@ -425,9 +427,17 @@ impl crate::App {
 
     /// The status line: the address under the pointer or what is loading, and
     /// the engine with the page's numbers.
+    pub(crate) fn refresh_status_only(&mut self, cx: &mut Cx) {
+        let info = self.with_webview(cx, |_, view| view.active_status_info()).unwrap_or_default();
+        self.refresh_status(cx, &info);
+        if self.devtools_open { self.refresh_devtools(cx); }
+    }
+
     pub(crate) fn refresh_status(&mut self, cx: &mut Cx, info: &crate::webview::ActiveInfo) {
         self.show_hover_label(cx, info.hovered_url.as_deref());
-        let left = if info.loading {
+        let left = if let Some(status) = &info.site_status {
+            status.clone()
+        } else if info.loading {
             format!("Loading {}", self.shown_url.chars().take(300).collect::<String>()).trim_end().to_owned()
         } else { String::new() };
         let right = match info.stats {

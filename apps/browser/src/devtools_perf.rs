@@ -9,32 +9,68 @@ use std::sync::Arc;
 script_mod! {
     use mod.prelude.widgets_internal.*
     use mod.widgets.*
+    // The frame graph sits in a rounded well; 60 Hz and 30 Hz budgets are
+    // dashed guides in the ok/warn inks, the inspected frame a soft column.
     let FrameGraph = set_type_default() do #(FrameGraphWidget::register_widget(vm)){
-        width: Fill height: 75 draw_text +: {text_style: theme.font_code{font_size: 8} color: mod.browser_theme.tab_text}
-        ground: mod.browser_theme.console_input_bg
+        width: Fill height: 92 margin: Inset{left: 8 right: 8 top: 8 bottom: 2}
+        draw_text +: {text_style: theme.font_code{font_size: 8} color: mod.browser_theme.tab_text_inactive}
+        ground: mod.browser_theme.dt_surface_subtle
+        select_color: mod.browser_theme.dt_row_selected accent_color: mod.browser_theme.dt_accent
+        fast_color: mod.browser_theme.dt_ok slow_color: mod.browser_theme.dt_warn
+        over_color: mod.browser_theme.dt_error
+        well +: {
+            line: uniform(mod.browser_theme.dt_hairline)
+            pixel: fn() {
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 2.5)
+                sdf.fill_keep(self.color)
+                sdf.stroke(self.line, 0.5)
+                return sdf.result
+            }
+        }
+        guide +: {
+            pixel: fn() {
+                if fract(self.pos.x * self.rect_size.x / 6.0) > 0.55 {return vec4(0.0, 0.0, 0.0, 0.0)}
+                return Pal.premul(self.color)
+            }
+        }
     }
+    let Legend = View{width: Fit height: Fill flow: Right align: Align{y: 0.5} spacing: 5 padding: Inset{right: 8}}
+    let Dot = RoundedView{width: 8 height: 8 draw_bg +: {border_radius: 2.0}}
+    let Key = DtMuted{width: Fit draw_text +: {text_style: theme.font_code{font_size: 8.5}}}
     mod.widgets.DtPerformance = set_type_default() do #(PerformancePane::register_widget(vm)){
         width: Fill height: Fill flow: Down
-        View{width: Fill height: 25 flow: Right align: Align{y: 0.5}
-            record := DtButton{text: "● Record"} stop := DtButton{text: "Stop" visible: false}
+        DtBar{
+            record := DtDangerButton{text: "● Record"}
+            stop := DtDangerButton{text: "■ Stop" visible: false
+                draw_bg +: {color: mod.browser_theme.dt_danger_hover color_focus: mod.browser_theme.dt_danger_hover}}
             export := DtButton{text: "Export JSON"}
             older := DtButton{text: "‹" a11y_name: "Earlier frames" visible: false}
             newer := DtButton{text: "›" a11y_name: "Later frames" visible: false}
-            status := DtCode{max_lines: 1 text_overflow: TextOverflow.Ellipsis}
+            status := DtMuted{max_lines: 1 text_overflow: TextOverflow.Ellipsis margin: Inset{left: 6}}
         }
         graph := FrameGraph{}
-        ScrollXView{width: Fill height: 18 flow: Right align: Align{y: 0.5} spacing: 6 padding: Inset{left: 5}
-            DtCode{width: Fit text: "HTML" draw_text +: {color: #xb57d4f}}
-            DtCode{width: Fit text: "Style" draw_text +: {color: #xb785e9}}
-            DtCode{width: Fit text: "Layout" draw_text +: {color: #x6795ef}}
-            DtCode{width: Fit text: "Paint" draw_text +: {color: #x7bb65f}}
-            DtCode{width: Fit text: "Raster/GPU" draw_text +: {color: #x44b7b2}}
-            DtCode{width: Fit text: "JS/GC" draw_text +: {color: #xe9ae4f}}
-            DtCode{width: Fit text: "Net" draw_text +: {color: #x8c939b}}
+        ScrollXView{width: Fill height: 24 flow: Right align: Align{y: 0.5} padding: Inset{left: 10 right: 8}
+            Legend{Dot{draw_bg +: {color: #xb57d4f}} Key{text: "HTML"}}
+            Legend{Dot{draw_bg +: {color: #xb785e9}} Key{text: "Style"}}
+            Legend{Dot{draw_bg +: {color: #x6795ef}} Key{text: "Layout"}}
+            Legend{Dot{draw_bg +: {color: #x7bb65f}} Key{text: "Paint"}}
+            Legend{Dot{draw_bg +: {color: #x44b7b2}} Key{text: "Raster/GPU"}}
+            Legend{Dot{draw_bg +: {color: #xe9ae4f}} Key{text: "JS/GC"}}
+            Legend{Dot{draw_bg +: {color: #x8c939b}} Key{text: "Net"}}
         }
+        DtHairline{}
         diagnostics := PortalList{width: Fill height: Fill flow: Down
-            Line := DtCode{height: Fit margin: Inset{left: 6 top: 2 bottom: 2}}
-            Slow := DtButton{width: Fill align: Align{y: 0.5}}
+            Head := DtCode{height: Fit margin: Inset{left: 10 top: 10 bottom: 3}
+                draw_text +: {text_style: theme.font_bold{font_size: 9}}}
+            Line := DtCode{height: Fit margin: Inset{left: 10 top: 3 bottom: 3}}
+            Slow := DtButton{width: Fill align: Align{x: 0.0 y: 0.5} padding: Inset{left: 10 right: 8}
+                draw_text +: {
+                    color: mod.browser_theme.dt_accent_text color_hover: mod.browser_theme.dt_accent_text
+                    color_down: mod.browser_theme.dt_accent_text color_focus: mod.browser_theme.dt_accent_text
+                    text_style: theme.font_code{font_size: 9}
+                }
+            }
         }
     }
 }
@@ -44,6 +80,9 @@ const COLORS: [u32; 8] =
 const BUDGETS: [f64; 2] = [16_600., 33_300.];
 const PHASES: [&str; 8] = ["HTML / DOM", "Style", "Layout", "Paint", "Raster / GPU", "JS / GC", "Network", "Other"];
 const WINDOW: usize = 120;
+/// The graph's inset inside its well, and the room its budget labels take.
+const PAD: f64 = 6.;
+const LABELS: f64 = 56.;
 
 /// Paint wall time once. Detailed subdivisions of layout and JS are shown in
 /// the table. Overlapping phase measurements share the available bar height.
@@ -106,6 +145,20 @@ struct FrameGraphWidget {
     draw_text: DrawText,
     #[live]
     ground: Vec4f,
+    #[live]
+    well: DrawColor,
+    #[live]
+    guide: DrawColor,
+    #[live]
+    select_color: Vec4f,
+    #[live]
+    accent_color: Vec4f,
+    #[live]
+    fast_color: Vec4f,
+    #[live]
+    slow_color: Vec4f,
+    #[live]
+    over_color: Vec4f,
     #[rust]
     frames: Vec<PerfFrameSample>,
     #[rust]
@@ -117,7 +170,7 @@ impl Widget for FrameGraphWidget {
         if let Hit::FingerUp(e) = event.hits(cx, self.area) {
             let r = e.rect;
             if e.is_over {
-                if let Some(i) = bar_at(e.abs.x - r.pos.x, r.size.x - 56., self.frames.len()) {
+                if let Some(i) = bar_at(e.abs.x - r.pos.x - PAD, r.size.x - LABELS - PAD, self.frames.len()) {
                     cx.widget_action(self.uid, FrameAction::Inspect(self.frames[i].frame_seq));
                 }
             }
@@ -125,16 +178,26 @@ impl Widget for FrameGraphWidget {
     }
     fn draw_walk(&mut self, cx: &mut Cx2d, _: &mut Scope, walk: Walk) -> DrawStep {
         let r = cx.walk_turtle_with_area(&mut self.area, walk);
-        self.ink.color = self.ground;
-        self.ink.draw_abs(cx, r);
-        let width = (r.size.x - 56.).max(0.);
-        let dx = width / (self.frames.len().max(1) as f64);
+        self.well.color = self.ground;
+        self.well.draw_abs(cx, r);
+        let plot = Rect {
+            pos: r.pos + dvec2(PAD, PAD),
+            size: dvec2((r.size.x - LABELS - PAD).max(0.), (r.size.y - 2. * PAD).max(0.)),
+        };
+        let dx = plot.size.x / (self.frames.len().max(1) as f64);
         let scale = graph_range(&self.frames);
+        let bottom = plot.pos.y + plot.size.y;
         for (i, f) in self.frames.iter().enumerate() {
-            let x = r.pos.x + dx * i as f64;
-            let mut y = r.pos.y + r.size.y;
+            let x = plot.pos.x + dx * i as f64;
+            if self.selected == Some(f.frame_seq) {
+                self.ink.color = self.select_color;
+                self.ink.draw_abs(cx, Rect { pos: dvec2(x - 1., plot.pos.y), size: dvec2(dx + 1., plot.size.y) });
+                self.ink.color = self.accent_color;
+                self.ink.draw_abs(cx, Rect { pos: dvec2(x - 1., plot.pos.y - 3.), size: dvec2(dx + 1., 2.) });
+            }
+            let mut y = bottom;
             for (us, color) in stack(&f.phases, f.frame_total_us).into_iter().zip(COLORS) {
-                let h = r.size.y * us / scale.max(f64::from(f.frame_total_us));
+                let h = plot.size.y * us / scale.max(f64::from(f.frame_total_us));
                 y -= h;
                 if h > 0. {
                     self.ink.color = Vec4f::from_u32(color);
@@ -142,30 +205,30 @@ impl Widget for FrameGraphWidget {
                 }
             }
             if f64::from(f.frame_total_us) > scale {
-                self.ink.color = Vec4f::from_u32(0xe66554ff);
-                self.ink.draw_abs(cx, Rect { pos: dvec2(x, r.pos.y), size: dvec2(dx, 2.) });
-            }
-            if self.selected == Some(f.frame_seq) {
-                self.ink.color = vec4(0.7, 0.83, 1., 0.3);
-                self.ink.draw_abs(cx, Rect { pos: dvec2(x, r.pos.y), size: dvec2(dx, r.size.y) });
+                self.ink.color = self.over_color;
+                self.ink.draw_abs(cx, Rect { pos: dvec2(x, plot.pos.y), size: dvec2(dx, 2.) });
             }
         }
-        for (us, color) in BUDGETS.into_iter().zip([0x629a60ff, 0xc1894bff]) {
-            let y = r.pos.y + r.size.y * (1. - us / scale);
-            self.ink.color = Vec4f::from_u32(color);
-            self.ink.draw_abs(cx, Rect { pos: dvec2(r.pos.x, y), size: dvec2(width, 1.) });
+        let ink = self.draw_text.color;
+        for (us, color) in BUDGETS.into_iter().zip([self.fast_color, self.slow_color]) {
+            let y = (plot.pos.y + plot.size.y * (1. - us / scale)).round();
+            self.guide.color = vec4(color.x, color.y, color.z, color.w * 0.85);
+            self.guide.draw_abs(cx, Rect { pos: dvec2(plot.pos.x, y), size: dvec2(plot.size.x, 1.) });
+            self.draw_text.color = color;
             self.draw_text.draw_abs(
                 cx,
-                dvec2(r.pos.x + width + 4., (y - 6.).max(r.pos.y)),
+                dvec2(plot.pos.x + plot.size.x + 6., (y - 6.).max(r.pos.y + 2.)),
                 &format!("{:.1} ms", us / 1000.),
             );
         }
+        self.draw_text.color = ink;
         DrawStep::done()
     }
 }
 
 #[derive(Clone)]
 enum Diagnostic {
+    Head(String),
     Text(String),
     Slow(u32, String),
 }
@@ -205,9 +268,10 @@ pub struct PerformancePane {
 
 impl PerformancePane {
     pub fn refresh(&mut self, cx: &mut Cx, w: &WebView) -> Option<()> {
-        let p = w.active_session()?;
-        let key = (w.active_id()?, p.devtools_dom_snapshot(0).doc_id, p.devtools_perf_revision());
-        let recording = p.devtools_is_perf_recording();
+        let doc = w.devtools_dom_snapshot(0)?.doc_id;
+        let rolling = w.devtools_perf_rolling()?;
+        let key = (w.active_id()?, doc, rolling.revision);
+        let recording = rolling.recording;
         let same_recording =
             self.trace.is_some() && !recording && self.revision.is_some_and(|r| (r.0, r.1) == (key.0, key.1));
         if self.revision == Some(key) || same_recording {
@@ -221,11 +285,11 @@ impl PerformancePane {
         self.view.button(cx, ids!(record)).set_visible(cx, !recording);
         self.view.button(cx, ids!(stop)).set_visible(cx, recording);
         if !recording && self.trace.is_none() {
-            self.trace = p.devtools_perf_last_trace().cloned().map(Arc::new);
+            self.trace = w.devtools_perf_last_trace();
         }
         let trace = if recording { None } else { self.trace.as_deref() };
         let (frames, stats) =
-            trace.map(|t| (t.frames.as_slice(), t.stats)).unwrap_or_else(|| p.devtools_perf_rolling());
+            trace.map(|t| (t.frames.as_slice(), t.stats)).unwrap_or((rolling.frames.as_slice(), rolling.stats));
         let offset = self.frames_from_end.min(frames.len().saturating_sub(WINDOW));
         let end = frames.len() - offset;
         self.view.button(cx, ids!(older)).set_visible(cx, trace.is_some() && end > WINDOW);
@@ -254,7 +318,7 @@ impl PerformancePane {
             self.rows.push(Diagnostic::Text("Waiting for a frame".into()));
         }
         if let Some(t) = trace {
-            self.rows.push(Diagnostic::Text(format!("Slowest Elements ({})", t.slowest_elements.len())));
+            self.rows.push(Diagnostic::Head(format!("Slowest Elements ({})", t.slowest_elements.len())));
             self.rows.extend(t.slowest_elements.iter().map(|e| {
                 let label = format!(
                     "{} · {}   {:.2} ms total / {:.2} ms self",
@@ -269,14 +333,14 @@ impl PerformancePane {
                     Diagnostic::Text(label)
                 }
             }));
-            self.rows.push(Diagnostic::Text(format!("Hot Selectors ({})", t.hot_selectors.len())));
+            self.rows.push(Diagnostic::Head(format!("Hot Selectors ({})", t.hot_selectors.len())));
             self.rows.extend(t.hot_selectors.iter().map(|s| {
                 Diagnostic::Text(format!(
                     "{}   {} checks · {} matches · {} bloom rejects   {}",
                     s.selector, s.full_checks, s.matches, s.bloom_rejected, s.source
                 ))
             }));
-            self.rows.push(Diagnostic::Text(format!("Layout Thrash ({})", t.layout_thrash.len())));
+            self.rows.push(Diagnostic::Head(format!("Layout Thrash ({})", t.layout_thrash.len())));
             self.rows.extend(t.layout_thrash.iter().map(|e| {
                 Diagnostic::Text(format!(
                     "Frame {}   {} forced layouts   {:.2} ms wasted",
@@ -298,19 +362,19 @@ impl PerformancePane {
     pub fn actions(&mut self, cx: &mut Cx, a: &Actions, w: &mut WebView, clear: bool) -> Option<()> {
         if self.view.button(cx, ids!(record)).clicked(a) {
             let id = w.active_id()?;
-            self.recording_documents.insert(id, w.active_session()?.devtools_dom_snapshot(0).doc_id);
+            self.recording_documents.insert(id, w.devtools_dom_snapshot(0)?.doc_id);
             self.frames_from_end = 0;
-            w.inspected_session_mut()?.devtools_start_perf_recording();
+            w.devtools_start_perf_recording(cx)?;
             self.trace = None;
             self.selected = None;
             self.revision = None;
         }
         if self.view.button(cx, ids!(stop)).clicked(a) {
-            self.trace = Some(Arc::new(w.inspected_session_mut()?.devtools_stop_perf_recording()));
+            self.trace = Some(w.devtools_stop_perf_recording(cx)?);
             self.revision = None;
         }
         if clear {
-            w.inspected_session_mut()?.devtools_perf_clear();
+            w.devtools_edit(cx, makepad_web_runtime::SiteQuery::PerfClear)?;
             self.trace = None;
             self.selected = None;
             self.revision = None;
@@ -412,6 +476,7 @@ impl Widget for PerformancePane {
                     let Some(row) = self.rows.get(i) else { continue };
                     let (kind, text) = match row {
                         Diagnostic::Slow(_, t) => (id!(Slow), t),
+                        Diagnostic::Head(t) => (id!(Head), t),
                         Diagnostic::Text(t) => (id!(Line), t),
                     };
                     let item = list.item(cx, i, kind);

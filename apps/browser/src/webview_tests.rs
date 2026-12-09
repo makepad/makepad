@@ -1,7 +1,9 @@
-//! The page area's tests: window.open routing, the omnibox submit and link click chrome, the
-//! narrow window's reload / stop, page zoom, Stop & Revoke, and the runtime's audio signals.
+//! The page area's tests: window.open routing, the omnibox submit and link click chrome, a new
+//! tab's omnibox focus, the narrow window's reload / stop, page zoom, Stop & Revoke, and the
+//! runtime's audio signals.
 
 use super::*;
+use makepad_widgets::event::{DigitId, TouchPoint, TouchState, TouchUpdateEvent};
 
 #[test]
 fn window_open_routes_actions_to_the_originating_tab() {
@@ -31,6 +33,26 @@ fn window_open_routes_actions_to_the_originating_tab() {
         let source = &view.tabs.tabs[view.tabs.index_of(opener).unwrap()];
         assert_eq!(source.url, "data:text/html,replaced");
         assert!(view.tabs.tabs.iter().any(|tab| tab.url == "data:text/html,popup" && tab.id != opener));
+    }).unwrap();
+
+    let actions = cx.capture_actions(|cx| {
+        app.with_webview(cx, |cx, view| {
+            view.native.as_mut().unwrap().command(cx, &mut view.native_surface, active, wt::PageCommand::LoadHtml {
+                base_url: "https://example.org/active".into(),
+                html: "<body style='margin:0'><p>Active page</p>
+                    <script>document.addEventListener('mousemove', () => console.log('before self navigation'))</script>".into(),
+            });
+            view.eval_js(cx, "window.open('data:text/html,active-replaced', '_self')".into());
+            pointer_sample(view, cx, 13., 13.);
+        });
+    });
+    app.handle_actions(&mut cx, &actions);
+    app.with_webview(&mut cx, |_, view| {
+        assert_eq!(view.active_id(), Some(active));
+        assert_eq!(view.active_info().url, "data:text/html,active-replaced");
+        assert!(view.pending_mouse_move.is_none());
+        assert!(view.console().unwrap().2.iter().any(|e| e.from_page && e.text.as_ref() == "before self navigation"),
+            "open_from_page delivered the move to the outgoing active document");
     }).unwrap();
 }
 
@@ -176,6 +198,58 @@ fn link_click_clears_hover_and_starts_loading_chrome_immediately() {
 }
 
 #[test]
+fn new_tab_without_url_focuses_omnibox() {
+    use crate::chrome::TabStripAction;
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    cx.init_cx_os();
+    // No engine: the tabs need no pages for the chrome's focus.
+    let mut app = cx.with_vm(|vm| crate::App::from_script_mod(vm, <crate::App as AppMain>::script_mod));
+    let toolbar = app.ui.widget(&cx, ids!(toolbar));
+    let _drawn = crate::settings_page::tests::draw_once(&mut cx, &[toolbar], dvec2(1000.0, 44.0));
+    let omnibox = app.ui.text_input(&cx, ids!(omnibox)).area();
+    assert!(omnibox.is_valid(&cx), "the toolbar is drawn");
+    let mouse = live_id!(mouse).into();
+    let cmd_t = KeyEvent { key_code: KeyCode::KeyT, modifiers: KeyModifiers { logo: true, ..Default::default() }, ..Default::default() };
+    let (strip, menu_new_tab) = (app.ui.widget(&cx, ids!(tab_strip)).widget_uid(), app.ui.widget(&cx, ids!(menu_new_tab)).widget_uid());
+    // Cmd+T has no press; the + button opens the tab on its press, the ⋮ menu's New tab on its
+    // release, both while the mouse is still down.
+    for (how, held) in [("Cmd+T", false), ("the + button", true), ("the menu's New tab", true)] {
+        cx.set_key_focus(Area::Empty);
+        cx.fingers.first_mouse_button = held.then_some((MouseButton::PRIMARY, WindowId(0, 0)));
+        let actions = match how {
+            "the + button" => cx.capture_actions(|cx| cx.widget_action(strip, TabStripAction::New)),
+            "the menu's New tab" => cx.capture_actions(|cx| cx.widget_action(menu_new_tab, ButtonAction::Clicked(Default::default()))),
+            _ => { assert!(app.handle_shortcut(&mut cx, &cmd_t)); Default::default() }
+        };
+        app.handle_actions(&mut cx, &actions);
+        assert!(app.focus_omnibox_pending, "{how}: the omnibox asks again on the next frame");
+        assert_eq!(cx.next_key_focus(), omnibox, "{how}: the omnibox takes the keys, not the new page");
+        assert_eq!(cx.fingers.is_press_keeping_key_focus(mouse), held, "{how}: the release outside the omnibox keeps its focus");
+        let frame = NextFrameEvent { time: 1.0, set: [app.focus_frame].into_iter().collect(), ..Default::default() };
+        app.handle_event(&mut cx, &Event::NextFrame(frame));
+        assert!(!app.focus_omnibox_pending && cx.next_key_focus() == omnibox, "{how}: still the omnibox after its frame");
+    }
+    cx.fingers.first_mouse_button = None;
+
+    // A touch press on + marks its touch digit to keep focus; early typing before focus_frame is not wiped.
+    let touch_digit: DigitId = live_id_num!(touch, 42).into();
+    let touch_start = TouchPoint {
+        uid: 42, abs: dvec2(10.0, 10.0), state: TouchState::Start, time: 0.0,
+        rotation_angle: 0.0, force: 1.0, radius: Default::default(), handled: Default::default(), sweep_lock: Default::default(),
+    };
+    app.handle_event(&mut cx, &Event::TouchUpdate(TouchUpdateEvent { time: 0.0, window_id: WindowId(0, 0), modifiers: Default::default(), touches: vec![touch_start] }));
+    let actions = cx.capture_actions(|cx| cx.widget_action(strip, TabStripAction::New));
+    app.handle_actions(&mut cx, &actions);
+    assert!(cx.fingers.is_press_keeping_key_focus(touch_digit), "touch + keeps omnibox focus on release");
+    app.omnibox_focused = true;
+    app.ui.text_input(&cx, ids!(omnibox)).set_text(&mut cx, "g");
+    let frame = NextFrameEvent { time: 2.0, set: [app.focus_frame].into_iter().collect(), ..Default::default() };
+    app.handle_event(&mut cx, &Event::NextFrame(frame));
+    assert_eq!(app.ui.text_input(&cx, ids!(omnibox)).borrow().unwrap().selected_text(), "", "early typing before focus_frame is not selected over");
+    assert_eq!(app.with_webview(&mut cx, |_, view| view.tab_count()), Some(4), "each opened a blank tab");
+}
+
+#[test]
 fn narrow_window_preserves_reload_stop_exclusivity() {
     let mut cx = Cx::new(Box::new(|_, _| {}));
     cx.init_cx_os();
@@ -207,11 +281,18 @@ fn narrow_window_preserves_reload_stop_exclusivity() {
 
 /// An app whose one tab shows `html` at `base_url` in the native engine.
 fn app_with_page(base_url: &str, html: &str) -> (Cx, crate::App) {
+    app_with_page_after(base_url, html, |_| {})
+}
+
+/// [`app_with_page`], with `setup` run on the engine before the page loads.
+fn app_with_page_after(base_url: &str, html: &str, setup: impl FnOnce(&mut NativeBackend)) -> (Cx, crate::App) {
     let mut cx = Cx::new(Box::new(|_, _| {}));
     cx.init_cx_os();
     let mut app = cx.with_vm(|vm| crate::App::from_script_mod(vm, <crate::App as AppMain>::script_mod));
     app.with_webview(&mut cx, |cx, view| {
-        view.native = Some(NativeBackend::new_with_profile_dir(view.uid, false, None));
+        let mut native = NativeBackend::new_with_profile_dir(view.uid, false, None);
+        setup(&mut native);
+        view.native = Some(native);
         let id = view.new_tab(cx, "about:blank", true);
         let command = wt::PageCommand::LoadHtml { base_url: base_url.into(), html: html.into() };
         view.native.as_mut().unwrap().command(cx, &mut view.native_surface, id, command);
@@ -222,13 +303,182 @@ fn app_with_page(base_url: &str, html: &str) -> (Cx, crate::App) {
     (cx, app)
 }
 
+fn pointer_sample(view: &mut WebView, cx: &mut Cx, x: f32, y: f32) {
+    let action = WebSurfaceAction::Input(wt::WebInputEvent::MouseMove { x, y });
+    assert!(!view.handle_native_action(cx, action), "raw samples wait for dispatch");
+}
+
+fn native_frame(view: &mut WebView, cx: &mut Cx) {
+    let event = Event::NextFrame(NextFrameEvent {
+        set: [view.native_frame].into_iter().collect(), time: 1.0, frame: 1,
+    });
+    view.handle_native_event(cx, &event, &mut Scope::empty());
+}
+
+#[test]
+fn pointer_samples_coalesce_on_frames_and_flush_in_input_order() {
+    use makepad_web_renderer::SurfaceScrollPhase as Phase;
+    let (mut cx, app) = app_with_page("https://pointer.test/",
+        "<style>body{margin:0;height:2000px}a{display:block;height:40px}</style>
+         <a href='/first'>First</a><a href='/last'>Last</a><input id='editor'>");
+    app.with_webview(&mut cx, |cx, view| {
+        view.eval_js(cx, "document.addEventListener('mousemove', () => console.log('pointer sample'))".into());
+        let deliveries = |view: &WebView| view.console().unwrap().2.iter()
+            .filter(|entry| entry.from_page && entry.text.as_ref() == "pointer sample").count();
+        pointer_sample(view, cx, 10., 10.);
+        let frame = view.native_frame;
+        pointer_sample(view, cx, 20., 60.);
+        assert!(cx.next_frame_is_pending(frame) && frame == view.native_frame);
+        view.handle_native_event(cx, &Event::Signal, &mut Scope::empty());
+        assert!(view.pending_mouse_move.is_some());
+        assert_eq!(view.active_hovered_url(), None);
+        assert_eq!(deliveries(view), 0);
+        native_frame(view, cx);
+        assert!(view.pending_mouse_move.is_none());
+        assert_eq!(view.active_hovered_url(), Some("https://pointer.test/last"));
+        assert_eq!(deliveries(view), 1, "one mousemove reaches the DOM at vsync");
+
+        // Even a press outside the undrawn surface must update hover before chrome handles it.
+        pointer_sample(view, cx, 10., 10.);
+        let press = Event::MouseDown(MouseDownEvent {
+            window_id: WindowId(0, 0), abs: dvec2(10., 10.), button: MouseButton::MIDDLE,
+            modifiers: KeyModifiers::default(), time: 1.0, handled: Default::default(),
+        });
+        view.handle_native_event(cx, &press, &mut Scope::empty());
+        assert!(view.pending_mouse_move.is_none());
+        assert_eq!(crate::native_chrome_ux::modifier_link_open(view.active_hovered_url(), true, false, false),
+            Some(("https://pointer.test/first".into(), false)));
+
+        pointer_sample(view, cx, 20., 60.);
+        let wheel = |is_mouse, phase| WebSurfaceAction::Wheel {
+            x: 10., y: 10., dx: 0., dy: 2., phase, is_mouse,
+        };
+        assert!(view.handle_native_action(cx, wheel(false, Phase::Began)));
+        assert_eq!(view.active_hovered_url(), Some("https://pointer.test/last"));
+        assert!(view.wheel_coalescer.has_pending_os_event(), "the move preceded the wheel");
+        native_frame(view, cx);
+        pointer_sample(view, cx, 20., 60.);
+        assert!(view.handle_native_action(cx, WebSurfaceAction::Input(wt::WebInputEvent::MouseLeave)));
+        assert_eq!(deliveries(view), 4);
+        assert_eq!(view.active_hovered_url(), None, "leave follows the move");
+        assert!(view.wheel_coalescer.cancel_gesture().is_none(), "the move ended the trackpad gesture");
+
+        view.handle_native_action(cx, wheel(true, Phase::None));
+        native_frame(view, cx);
+        pointer_sample(view, cx, 10., 10.);
+        native_frame(view, cx);
+        assert!(view.wheel_coalescer.has_pending(), "moving the pointer preserves the smooth coast");
+        view.eval_js(cx, "document.addEventListener('mousemove', e => console.log(e.target.tagName))".into());
+        pointer_sample(view, cx, 20., 60.);
+        assert!(view.handle_native_action(cx, WebSurfaceAction::ScrollTo { x: 0., y: 500. }));
+        assert!(view.pending_mouse_move.is_none() && !view.wheel_coalescer.has_pending());
+        assert_eq!(deliveries(view), 6, "the scroll bar flushes the move on this turn");
+        assert!(view.console().unwrap().2.iter().any(|e| e.from_page && e.text.as_ref() == "A"),
+            "the move hits the link before the scroll bar moves it out of view");
+
+        view.eval_js(cx, "document.addEventListener('mousedown', () => console.log('press'))".into());
+        pointer_sample(view, cx, 10., 100.);
+        view.handle_native_action(cx, WebSurfaceAction::Input(wt::WebInputEvent::MouseDown {
+            x: 10., y: 100., button: 0, clicks: 1,
+        }));
+        let last_inputs: Vec<_> = view.console().unwrap().2.iter().rev()
+            .filter(|e| e.from_page && matches!(e.text.as_ref(), "press" | "pointer sample"))
+            .take(2).map(|e| e.text.as_ref()).collect();
+        assert_eq!(last_inputs, ["press", "pointer sample"], "the DOM sees the move before the press");
+
+        view.eval_js(cx, "const editor = document.getElementById('editor'); editor.focus();
+            editor.addEventListener('keydown', () => console.log('editor keydown'));
+            editor.addEventListener('input', () => console.log('editor input'));".into());
+        for (input, marker) in [
+            (wt::WebInputEvent::KeyDown {
+                key: "a".into(), code: "KeyA".into(), ctrl: false, alt: false, shift: false, meta: false,
+            }, "editor keydown"),
+            (wt::WebInputEvent::TextInput { text: "a".into() }, "editor input"),
+        ] {
+            pointer_sample(view, cx, 20., 60.);
+            view.handle_native_action(cx, WebSurfaceAction::Input(input));
+            let events: Vec<_> = view.console().unwrap().2.iter().rev()
+                .filter(|e| e.from_page && (e.text.as_ref() == marker || e.text.as_ref() == "pointer sample"))
+                .take(2).map(|e| e.text.as_ref()).collect();
+            assert_eq!(events, [marker, "pointer sample"], "the DOM sees the move before {marker}");
+            assert!(view.pending_mouse_move.is_none());
+        }
+    }).unwrap();
+}
+
+#[test]
+fn tab_and_navigation_commands_flush_moves_to_the_originating_page() {
+    let (mut cx, app) = app_with_page("https://pointer.test/", "<p>Original page</p>");
+    app.with_webview(&mut cx, |cx, view| {
+        let first = view.active_id().unwrap();
+        view.eval_js(cx, "document.addEventListener('mousemove', () => console.log('old page move'))".into());
+        pointer_sample(view, cx, 10., 10.);
+        let other = view.new_tab(cx, "about:blank", false);
+        assert!(view.pending_mouse_move.is_some(), "opening a background tab preserves the queued move");
+        view.native.as_mut().unwrap().command(cx, &mut view.native_surface, other, wt::PageCommand::LoadHtml {
+            base_url: "https://animation.test/".into(),
+            html: "<script>requestAnimationFrame(() => console.log('shown frame'))</script>".into(),
+        });
+        // The outstanding pointer frame must not mask a missing wakeup for the new active tab.
+        view.native_frame = NextFrame::default();
+        view.activate(cx, other);
+        assert!(view.pending_mouse_move.is_none());
+        assert!(view.native.as_ref().unwrap().console(first).unwrap().1.iter()
+            .any(|entry| entry.from_page && entry.text.as_ref() == "old page move"));
+        assert!(cx.next_frame_is_pending(view.native_frame), "activate schedules the new tab's rAF");
+        native_frame(view, cx);
+        assert!(view.console().unwrap().2.iter()
+            .any(|entry| entry.from_page && entry.text.as_ref() == "shown frame"));
+
+        pointer_sample(view, cx, 10., 10.);
+        view.activate_offset(cx, -1);
+        assert!(view.pending_mouse_move.is_none());
+        pointer_sample(view, cx, 11., 11.);
+        view.activate_index(cx, 1);
+        assert!(view.pending_mouse_move.is_none());
+        pointer_sample(view, cx, 12., 12.);
+        let departing = view.new_tab(cx, "about:blank", true);
+        assert!(view.pending_mouse_move.is_none());
+        let navigate = |view: &mut WebView, cx: &mut Cx| view.navigate(cx, "data:text/html,new");
+        for (marker, command) in [("before navigate", navigate as fn(&mut WebView, &mut Cx)),
+            ("before reload", WebView::reload)] {
+            view.native.as_mut().unwrap().command(cx, &mut view.native_surface, departing, wt::PageCommand::LoadHtml {
+                base_url: "about:blank".into(),
+                html: format!("<body style='margin:0'><p>Ready</p>
+                    <script>document.addEventListener('mousemove', () => console.log('{marker}'))</script>"),
+            });
+            pointer_sample(view, cx, 13., 13.);
+            command(view, cx);
+            assert!(view.pending_mouse_move.is_none());
+            assert!(view.console().unwrap().2.iter().any(|e| e.from_page && e.text.as_ref() == marker),
+                "the previous document received the move {marker}");
+        }
+        for command in [WebView::go_back, WebView::go_forward, WebView::stop] {
+            pointer_sample(view, cx, 14., 14.);
+            command(view, cx);
+            assert!(view.pending_mouse_move.is_none());
+        }
+        view.activate(cx, first);
+        view.eval_js(cx, "document.addEventListener('mousemove', () => { document.cookie = 'moved=1; Path=/' })".into());
+        assert_eq!(view.native.as_ref().unwrap().cookie_count_for_host("pointer.test"), 0);
+        pointer_sample(view, cx, 15., 15.);
+        view.close_tab(cx, first);
+        assert!(view.pending_mouse_move.is_none());
+        assert_eq!(view.native.as_ref().unwrap().cookie_count_for_host("pointer.test"), 1,
+            "the closing page received the move before its session ended");
+        pointer_sample(view, cx, 16., 16.);
+        view.shutdown_all(cx);
+        assert!(view.pending_mouse_move.is_none());
+    }).unwrap();
+}
+
 #[test]
 fn page_zoom_shortcuts_relayout_clamp_and_reset() {
     let (mut cx, mut app) = app_with_page("https://zoom.test/", "<p>zoom me</p>");
     let ctrl = |key_code| KeyEvent { key_code, modifiers: KeyModifiers { control: true, ..KeyModifiers::default() }, ..KeyEvent::default() };
     let state = |cx: &mut Cx, app: &mut crate::App| app.with_webview(cx, |_, view| {
         let id = view.active_id().unwrap();
-        (view.active_info().zoom.unwrap(), view.native.as_ref().unwrap().session(id).unwrap().paint_tree().viewport.width)
+        (view.active_info().zoom.unwrap(), view.native.as_ref().unwrap().latest_frame(id).unwrap().viewport.width)
     }).unwrap();
     assert_eq!(state(&mut cx, &mut app), (1.0, 800.0));
     assert!(!app.ui.widget(&cx, ids!(zoom_chip)).visible(), "no badge at 100%");
@@ -284,10 +534,12 @@ fn stop_and_revoke_and_the_site_card_reset_to_ask() {
 #[test]
 fn a_refused_audio_context_shows_the_blocked_chip_until_allowed() {
     let page = "<script>try { new AudioContext(); } catch (e) { document.title = e.name; }</script>";
-    let (mut cx, mut app) = app_with_page("https://sound.test/", page);
+    // WebAudio is on for every site by default: the Settings switch turns that off first.
+    let (mut cx, mut app) = app_with_page_after("https://sound.test/", page, |native| native.web_audio.1.set_default_allow(false));
     let turn = |cx: &mut Cx, app: &mut crate::App| {
         app.with_webview(cx, |cx, view| {
-            view.native.as_mut().unwrap().tick(cx, &mut view.native_surface, false);
+            let id = view.active_id().unwrap();
+            view.native.as_mut().unwrap().settle_idle(cx, &mut view.native_surface, id, std::time::Duration::from_secs(2));
             view.after_native(cx);
         });
         app.refresh_chrome(cx);
@@ -316,7 +568,7 @@ fn download_action_wires_runtime_event_to_download_manager() {
             let surface = &mut view.native_surface;
             native.input(cx, surface, wt::WebInputEvent::MouseDown { x: 10., y: 10., button: 0, clicks: 1 });
             native.input(cx, surface, wt::WebInputEvent::MouseUp { x: 10., y: 10., button: 0 });
-            native.with_session(cx, surface, id, |s, m| ((), s.poll_until_idle(m, std::time::Duration::from_secs(2))));
+            native.settle_idle(cx, surface, id, std::time::Duration::from_secs(2));
             view.after_native(cx);
         });
     });

@@ -8,22 +8,41 @@ script_mod! {
     use mod.prelude.widgets_internal.*
     use mod.widgets.*
 
+    // Log rows: errors and warnings get a soft tinted row and a crisp 2px
+    // left stripe; every row ends on a faint separator hairline.
     let ConsoleLogView = set_type_default() do #(ConsoleLogView::register_widget(vm)){
         width: Fill height: Fit flow: Down
-        padding: Inset{left: 10 right: 10 top: 4 bottom: 4}
+        padding: Inset{bottom: 6}
         draw_text +: {text_style: theme.font_code{font_size: 9.5} color: mod.browser_theme.tab_text}
         draw_debug +: {text_style: theme.font_code{font_size: 9.5} color: mod.browser_theme.tab_text_inactive}
-        draw_warn +: {text_style: theme.font_code{font_size: 9.5} color: #xf29900ff}
-        draw_error +: {text_style: theme.font_code{font_size: 9.5} color: #xf28b82ff}
-        draw_echo +: {text_style: theme.font_code{font_size: 9.5} color: mod.browser_theme.omnibox_ring}
+        draw_warn +: {text_style: theme.font_code{font_size: 9.5} color: mod.browser_theme.dt_warn}
+        draw_error +: {text_style: theme.font_code{font_size: 9.5} color: mod.browser_theme.dt_error}
+        draw_echo +: {text_style: theme.font_code{font_size: 9.5} color: mod.browser_theme.dt_accent_text}
+        warn_bg: mod.browser_theme.dt_warn_bg
+        error_bg: mod.browser_theme.dt_error_bg
+        row_bg +: {
+            line: uniform(mod.browser_theme.dt_row_line)
+            pixel: fn() {
+                if self.pos.y * self.rect_size.y >= self.rect_size.y - 1.0 {return Pal.premul(self.line)}
+                return Pal.premul(self.color)
+            }
+        }
+        repeat_bg +: {
+            pixel: fn() {
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, self.rect_size.y * 0.25)
+                return sdf.fill(self.color)
+            }
+        }
     }
 
     mod.widgets.MpConsolePane = set_type_default() do #(ConsolePane::register_widget(vm)){
         width: Fill height: Fill flow: Down
-        View{width: Fill height: 26 flow: Right
-            severity_all := DtButton{text: "All" draw_bg +: {color: mod.browser_theme.btn_hover}}
-            severity_errors := DtButton{text: "Errors"} severity_warnings := DtButton{text: "Warnings"}
-            severity_info := DtButton{text: "Info"}
+        DtBar{
+            severity_all := DtPillOn{text: "All"}
+            severity_errors := DtPill{text: "Errors"} severity_warnings := DtPill{text: "Warnings"}
+            severity_info := DtPill{text: "Info"}
+            DtVDivider{}
             console_filter := DtField{empty_text: "Filter output"}
         }
         ScrollYView{
@@ -33,41 +52,30 @@ script_mod! {
             scroll_bars +: {auto_tail: true}
             console_log := ConsoleLogView{}
         }
-        View{
-            width: Fill
-            height: 36
-            padding: Inset{left: 8 right: 8 top: 4 bottom: 4}
-            align: Align{x: 0.0 y: 0.0}
-            inspected := DtButton{text: "$0" visible: false}
-            console_input := TextInputFlat{
-                width: Fill
-                height: 28
-                margin: Inset{}
-                padding: Inset{left: 10 right: 10 top: 4.5 bottom: 6.5}
+        // The REPL prompt: a hairline above, an accent `>` and a borderless
+        // field, as calm as the log it writes into.
+        SolidView{
+            width: Fill height: 36 flow: Right align: Align{y: 0.5} spacing: 6
+            padding: Inset{left: 10 right: 8 top: 1}
+            draw_bg +: {
+                color: mod.browser_theme.console_bg
+                line: uniform(mod.browser_theme.dt_hairline)
+                pixel: fn() {
+                    if self.pos.y * self.rect_size.y < 1.0 {return Pal.premul(self.line)}
+                    return Pal.premul(self.color)
+                }
+            }
+            Label{text: ">" draw_text +: {color: mod.browser_theme.dt_accent text_style: theme.font_code{font_size: 10}}}
+            inspected := DtPillOn{text: "$0" visible: false draw_text +: {text_style: theme.font_code{font_size: 9}}}
+            console_input := DtField{
+                height: 28 padding: Inset{left: 2 right: 8 top: 4.5 bottom: 6.5}
                 empty_text: "Evaluate JavaScript"
                 draw_bg +: {
-                    border_radius: 4.0
-                    border_size: 1.0
-                    color: mod.browser_theme.console_input_bg
-                    color_hover: mod.browser_theme.console_input_bg
-                    color_focus: mod.browser_theme.console_input_bg
-                    color_empty: mod.browser_theme.console_input_bg
-                    border_color: mod.browser_theme.console_input_border
-                    border_color_hover: mod.browser_theme.console_input_border
-                    border_color_focus: mod.browser_theme.omnibox_ring
-                    border_color_empty: mod.browser_theme.console_input_border
+                    color: #0000 color_hover: #0000 color_focus: #0000 color_down: #0000 color_empty: #0000
+                    border_color: #0000 border_color_empty: #0000 border_color_hover: #0000
+                    border_color_focus: #0000 border_color_down: #0000
                 }
-                draw_cursor +: {
-                    color: mod.browser_theme.omnibox_cursor
-                }
-                draw_text +: {
-                    color: mod.browser_theme.omnibox_text
-                    color_hover: mod.browser_theme.omnibox_text
-                    color_focus: mod.browser_theme.omnibox_text
-                    color_empty: mod.browser_theme.omnibox_placeholder
-                    color_empty_hover: mod.browser_theme.omnibox_placeholder
-                    text_style: theme.font_code{font_size: 9.5}
-                }
+                draw_text +: {text_style: theme.font_code{font_size: 9.5}}
             }
         }
     }
@@ -276,6 +284,14 @@ pub struct ConsoleLogView {
     query: String,
     #[live]
     repeat_bg: DrawColor,
+    #[live]
+    row_bg: DrawColor,
+    #[live]
+    stripe: DrawColor,
+    #[live]
+    warn_bg: Vec4f,
+    #[live]
+    error_bg: Vec4f,
 }
 
 impl ConsoleLogView {
@@ -312,18 +328,21 @@ impl Widget for ConsoleLogView {
 
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
         cx.begin_turtle(walk, self.layout);
+        let clear = vec4(0., 0., 0., 0.);
         for row in &self.shown {
-            cx.begin_turtle(Walk::fill_fit(), Layout { flow: Flow::right(), ..Default::default() });
-            if row.repeats > 1 {
-                let badge = format!("×{}", row.repeats);
-                let width = self.draw_echo.layout(cx, 0., 0., None, false, Align::default(), &badge).size_in_lpxs.width
-                    as f64
-                    + 8.;
-                let rect = cx.walk_turtle(Walk::fixed(width + 4., 17.));
-                self.repeat_bg.color = vec4(0.35, 0.55, 0.85, 0.22);
-                self.repeat_bg.draw_abs(cx, Rect { size: dvec2(width, 17.), ..rect });
-                self.draw_echo.draw_abs(cx, rect.pos + dvec2(4., 1.), &badge);
-            }
+            let (bg, accent) = match row.level {
+                2 => (self.warn_bg, self.draw_warn.color),
+                3 => (self.error_bg, self.draw_error.color),
+                _ => (clear, clear),
+            };
+            self.row_bg.color = bg;
+            let layout = Layout {
+                flow: Flow::right(),
+                spacing: 6.,
+                padding: Inset { left: 12., right: 10., top: 3., bottom: 4. },
+                ..Default::default()
+            };
+            self.row_bg.begin(cx, Walk::fill_fit(), layout);
             let draw = match row.level {
                 0 => &mut self.draw_debug,
                 2 => &mut self.draw_warn,
@@ -331,8 +350,23 @@ impl Widget for ConsoleLogView {
                 4 | 5 => &mut self.draw_echo,
                 _ => &mut self.draw_text,
             };
+            if row.repeats > 1 {
+                // A rounded count pill in the row's own ink, Chrome-style.
+                let badge = format!("×{}", row.repeats);
+                let size = draw.layout(cx, 0., 0., None, false, Align::default(), &badge).size_in_lpxs;
+                let rect = cx.walk_turtle(Walk::fixed(size.width as f64 + 12., 15.));
+                let ink = draw.color;
+                self.repeat_bg.color = vec4(ink.x, ink.y, ink.z, 0.2);
+                self.repeat_bg.draw_abs(cx, rect);
+                draw.draw_abs(cx, rect.pos + dvec2(6., (15. - size.height as f64) * 0.5), &badge);
+            }
             draw.draw_walk(cx, Walk::fill_fit(), Align::default(), &row.text);
-            cx.end_turtle();
+            self.row_bg.end(cx);
+            if accent.w > 0. {
+                let r = self.row_bg.draw_vars.area.rect(cx);
+                self.stripe.color = accent;
+                self.stripe.draw_abs(cx, Rect { pos: r.pos, size: dvec2(2., (r.size.y - 1.).max(0.)) });
+            }
         }
         cx.end_turtle_with_area(&mut self.area);
         DrawStep::done()

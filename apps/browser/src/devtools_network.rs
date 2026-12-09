@@ -1,49 +1,133 @@
 #![forbid(unsafe_code)]
 
 use crate::{tabs::TabId, WebView};
-use makepad_web_runtime::{DevToolsNetEntry, DevToolsNetState, DevToolsResourceCategory as Category};
+use makepad_web_runtime::{DevToolsNetEntry, DevToolsNetState, DevToolsResourceCategory as Category, SiteQuery};
 use makepad_widgets::*;
 use std::collections::HashSet;
 
 script_mod! {
     use mod.prelude.widgets_internal.*
     use mod.widgets.*
+    // A faint full-width track with rounded, gap-separated phase segments.
     let Waterfall = set_type_default() do #(WaterfallBar::register_widget(vm)){
-        width: Fill height: 18 draw_text +: {text_style: theme.font_code{font_size: 8} color: mod.browser_theme.tab_text}
+        width: Fill height: 18
+        draw_text +: {text_style: theme.font_code{font_size: 8} color: mod.browser_theme.tab_text_inactive}
+        track_color: mod.browser_theme.dt_badge_bg
+        ink +: {
+            pixel: fn() {
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                let r = min(1.5, min(self.rect_size.x, self.rect_size.y) * 0.25)
+                sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, r)
+                return sdf.fill(self.color)
+            }
+        }
+    }
+    let Pill = RoundedView{
+        width: Fit height: 15 padding: Inset{left: 6 right: 6} align: Align{y: 0.5}
+        draw_bg +: {color: mod.browser_theme.dt_badge_bg border_radius: 3.75}
+    }
+    let HeadBar = SolidView{
+        width: Fill height: 22 flow: Right align: Align{y: 0.5} padding: Inset{left: 8 right: 10 bottom: 1}
+        draw_bg +: {
+            color: mod.browser_theme.console_bg
+            line: uniform(mod.browser_theme.dt_hairline)
+            pixel: fn() {
+                if self.pos.y * self.rect_size.y >= self.rect_size.y - 1.0 {return Pal.premul(self.line)}
+                return Pal.premul(self.color)
+            }
+        }
     }
     mod.widgets.NetworkPane = set_type_default() do #(NetworkPane::register_widget(vm)){
         width: Fill height: Fill flow: Down
-        View{width: Fill height: 26 flow: Right
+        DtBar{
             filter := DtField{empty_text: "Filter URL, method or status"}
-            preserve := CheckBox{text: "Preserve log" height: 24 margin: 0}
+            preserve := CheckBox{text: "Preserve log" height: 22 margin: Inset{left: 6}
+                draw_text +: {
+                    color: mod.browser_theme.tab_text color_hover: mod.browser_theme.tab_text
+                    color_down: mod.browser_theme.tab_text color_focus: mod.browser_theme.tab_text
+                    color_active: mod.browser_theme.tab_text text_style: theme.font_regular{font_size: 9}
+                }
+            }
         }
-        ScrollXView{width: Fill height: 26 flow: Right
-            all := DtButton{text: "All" draw_bg +: {color: mod.browser_theme.btn_hover}} doc := DtButton{text: "Doc"}
-            css := DtButton{text: "CSS"} js := DtButton{text: "JS"}
-            xhr := DtButton{text: "Fetch/XHR"} img := DtButton{text: "Img"} font := DtButton{text: "Font"}
+        DtBar{
+            padding: Inset{left: 4 right: 4 bottom: 1}
+            ScrollXView{width: Fill height: Fill flow: Right align: Align{y: 0.5} spacing: 2
+                all := DtPillOn{text: "All"} doc := DtPill{text: "Doc"}
+                css := DtPill{text: "CSS"} js := DtPill{text: "JS"}
+                xhr := DtPill{text: "Fetch/XHR"} img := DtPill{text: "Img"} font := DtPill{text: "Font"}
+            }
         }
-        net_empty := DtCode{visible: false padding: Inset{left: 6 top: 5} text: "No requests recorded"}
+        net_empty := DtMuted{visible: false padding: Inset{left: 12 top: 10} text: "No requests recorded"}
         net_body := View{width: Fill height: Fill flow: Right
-            requests := PortalList{width: Fill height: Fill flow: Down
-                Row := View{width: Fill height: 42 flow: Down cursor: MouseCursor.Hand padding: Inset{left: 4 right: 4}
-                    request := DtButton{width: Fill height: 21 align: Align{y: 0.5}}
-                    View{width: Fill height: 20 flow: Right align: Align{y: 0.5}
-                        code := DtCode{width: 34 max_lines: 1}
-                        RoundedView{width: 47 height: 16 align: Align{x: 0.5 y: 0.5}
-                            draw_bg +: {color: mod.browser_theme.btn_hover border_radius: 3}
-                            protocol := DtCode{width: Fit max_lines: 1}
+            View{width: Fill height: Fill flow: Down
+                HeadBar{
+                    DtMuted{width: 48 text: "Status"}
+                    DtMuted{width: Fill text: "Method / URL"}
+                    DtMuted{width: Fit text: "Proto · Size · Waterfall"}
+                }
+                requests := PortalList{width: Fill height: Fill flow: Down
+                    // Rows tint softly under the pointer; the selected row gets
+                    // an accent fill and a 2px accent edge.
+                    Row := View{width: Fill height: 44 flow: Down cursor: MouseCursor.Hand
+                        padding: Inset{left: 8 right: 8 top: 2 bottom: 3}
+                        show_bg: true
+                        draw_bg +: {
+                            hover: instance(0.0)
+                            down: instance(0.0)
+                            sel: instance(0.0)
+                            hover_color: uniform(mod.browser_theme.dt_row_hover)
+                            sel_color: uniform(mod.browser_theme.dt_row_selected)
+                            accent: uniform(mod.browser_theme.dt_accent)
+                            line: uniform(mod.browser_theme.dt_row_line)
+                            pixel: fn() {
+                                let p = self.pos * self.rect_size
+                                if p.y >= self.rect_size.y - 1.0 {return Pal.premul(self.line)}
+                                if self.sel > 0.5 && p.x < 2.0 {return Pal.premul(self.accent)}
+                                let lit = Pal.premul(self.hover_color) * min(self.hover + self.down, 1.5)
+                                return lit + Pal.premul(self.sel_color) * self.sel * (1.0 - min(lit.w, 1.0))
+                            }
                         }
-                        bytes := DtCode{width: 59 max_lines: 1}
-                        phases := Waterfall{}
+                        animator: Animator{
+                            hover: {
+                                default: @off
+                                off: AnimatorState{from: {all: Forward{duration: 0.12}} apply: {draw_bg: {hover: 0.0}}}
+                                on: AnimatorState{from: {all: Forward{duration: 0.05}} apply: {draw_bg: {hover: 1.0}}}
+                            }
+                            down: {
+                                default: @off
+                                off: AnimatorState{from: {all: Forward{duration: 0.1}} apply: {draw_bg: {down: 0.0}}}
+                                on: AnimatorState{from: {all: Forward{duration: 0.0}} apply: {draw_bg: {down: 0.5}}}
+                            }
+                        }
+                        View{width: Fill height: 21 flow: Right align: Align{y: 0.5}
+                            status_pill := RoundedView{width: 40 height: 16 margin: Inset{right: 8} align: Align{x: 0.5 y: 0.5}
+                                draw_bg +: {color: mod.browser_theme.dt_badge_bg border_radius: 4.0}
+                                code := DtCode{width: Fit max_lines: 1 draw_text +: {text_style: theme.font_code{font_size: 8.5}}}
+                            }
+                            request := DtButton{width: Fill height: 21 align: Align{x: 0.0 y: 0.5} padding: Inset{left: 0 right: 4}
+                                draw_text +: {text_style: theme.font_code{font_size: 9}}
+                                draw_bg +: {color_hover: #0000 color_down: #0000}
+                            }
+                        }
+                        View{width: Fill height: 18 flow: Right align: Align{y: 0.5} padding: Inset{left: 48}
+                            Pill{protocol := DtMuted{width: Fit max_lines: 1 draw_text +: {text_style: theme.font_code{font_size: 8}}}}
+                            bytes := DtMuted{width: 66 margin: Inset{left: 8} max_lines: 1}
+                            phases := Waterfall{}
+                        }
                     }
                 }
             }
-            detail := View{visible: false width: Fill height: Fill flow: Down
-                View{width: Fill height: 26 flow: Right align: Align{y: 0.5}
-                    headers := DtButton{text: "Headers"} timing := DtButton{text: "Timing"}
-                    response := DtButton{text: "Response"} dismiss := DtButton{text: "×"}
+            detail := View{visible: false width: Fill height: Fill flow: Right
+                detail_split := SolidView{width: 1 height: Fill draw_bg +: {color: mod.browser_theme.dt_hairline}}
+                View{width: Fill height: Fill flow: Down
+                    DtBar{
+                        headers := DtPillOn{text: "Headers"} timing := DtPill{text: "Timing"}
+                        response := DtPill{text: "Response"} View{width: Fill height: 1}
+                        dismiss := DtButton{text: "×" width: 24 a11y_name: "Close request details"
+                            draw_text +: {color: mod.browser_theme.tab_text_inactive text_style: theme.font_regular{font_size: 12}}}
+                    }
+                    ScrollYView{width: Fill height: Fill flow: Down padding: Inset{left: 10 right: 8 top: 6 bottom: 6} info := DtCode{}}
                 }
-                ScrollYView{width: Fill height: Fill flow: Down padding: 5 info := DtCode{}}
             }
         }
     }
@@ -146,6 +230,8 @@ struct WaterfallBar {
     ink: DrawColor,
     #[live]
     draw_text: DrawText,
+    #[live]
+    track_color: Vec4f,
     #[rust]
     timing: Waterfall,
     #[rust]
@@ -157,11 +243,16 @@ impl Widget for WaterfallBar {
     fn draw_walk(&mut self, cx: &mut Cx2d, _: &mut Scope, walk: Walk) -> DrawStep {
         let r = cx.walk_turtle(walk);
         let width = (r.size.x - 56.).max(0.);
-        let colors = [0x009688ff, 0xff9800ff, 0xab47bcff, 0x4caf50ff, 0x42a5f5ff];
+        let y = (r.size.y - 6.) * 0.5;
+        self.ink.color = self.track_color;
+        self.ink.draw_abs(cx, Rect { pos: r.pos + dvec2(0., y), size: dvec2(width, 6.) });
+        // DNS, TCP, TLS, TTFB, download: mid-tones that read on dark and light.
+        let colors = [0x26a69aff, 0xffa726ff, 0xab47bcff, 0x66bb6aff, 0x42a5f5ff];
         for ((x, w), color) in self.timing.segments(self.scale, width).into_iter().zip(colors) {
             if w > 0. {
                 self.ink.color = Vec4f::from_u32(color);
-                self.ink.draw_abs(cx, Rect { pos: r.pos + dvec2(x, 5.), size: dvec2(w, 8.) });
+                let w = if w > 3. { w - 1. } else { w };
+                self.ink.draw_abs(cx, Rect { pos: r.pos + dvec2(x, y), size: dvec2(w, 6.) });
             }
         }
         let label = format!("{:.1} ms", self.timing.duration);
@@ -269,8 +360,8 @@ pub struct NetworkPane {
 impl NetworkPane {
     pub fn refresh(&mut self, cx: &mut Cx, page: &WebView) -> Option<usize> {
         let id = page.active_id()?;
-        let p = page.active_session()?;
-        let revision = (id, p.devtools_network_revision());
+        let (net_revision, entries) = page.devtools_network()?;
+        let revision = (id, net_revision);
         if self.revision == Some(revision) {
             return None;
         }
@@ -280,7 +371,7 @@ impl NetworkPane {
         self.revision = Some(revision);
         self.view.check_box(cx, ids!(preserve)).set_active(cx, self.preserved.contains(&id), Animate::No);
         self.rows.clear();
-        for e in p.devtools_network_entries() {
+        for e in &entries {
             if matches(e.category, self.category, &e.url, &e.method, e.status, &self.query) {
                 self.rows.push(Row {
                     key: (e.nav_id, e.id),
@@ -298,7 +389,7 @@ impl NetworkPane {
         if self.rows.is_empty() {
             empty.set_text(
                 cx,
-                if p.devtools_network_entries().is_empty() { "No requests recorded" } else { "No matching requests" },
+                if entries.is_empty() { "No requests recorded" } else { "No matching requests" },
             );
         }
         self.scale = self.rows.iter().map(|r| r.timing.start + r.timing.duration).fold(1., f64::max);
@@ -309,10 +400,10 @@ impl NetworkPane {
     fn details(&mut self, cx: &mut Cx, page: &WebView) {
         let entry = self
             .selected
-            .and_then(|(nav, id)| page.active_session()?.devtools_network_entry(id).filter(|e| e.nav_id == nav));
+            .and_then(|(nav, id)| page.devtools_network_entry(id).filter(|e| e.nav_id == nav));
         self.view.widget(cx, ids!(detail)).set_visible(cx, entry.is_some());
         if let Some(e) = entry {
-            self.view.label(cx, ids!(info)).set_text(cx, &self.detail.describe(e));
+            self.view.label(cx, ids!(info)).set_text(cx, &self.detail.describe(&e));
         } else {
             self.selected = None;
         }
@@ -325,14 +416,10 @@ impl NetworkPane {
             } else {
                 self.preserved.remove(&id);
             }
-            if let Some(s) = page.inspected_session_mut() {
-                s.devtools_set_preserve_network_log(p);
-            }
+            page.devtools_edit(cx, SiteQuery::SetPreserveNetworkLog { preserve: p });
         }
         if clear {
-            if let Some(s) = page.inspected_session_mut() {
-                s.devtools_clear_network_log();
-            }
+            page.devtools_edit(cx, SiteQuery::ClearNetworkLog);
             self.selected = None;
             self.revision = None;
         }
@@ -370,6 +457,11 @@ impl NetworkPane {
             if self.view.button(cx, path).clicked(a) {
                 self.detail = kind;
                 changed = true;
+                for (p, k) in
+                    [(ids!(headers), Detail::Headers), (ids!(timing), Detail::Timing), (ids!(response), Detail::Response)]
+                {
+                    crate::devtools::mark_button(cx, self.view.button(cx, p), k == kind);
+                }
             }
         }
         if self.view.button(cx, ids!(dismiss)).clicked(a) {
@@ -378,6 +470,7 @@ impl NetworkPane {
         }
         if changed {
             self.details(cx, page);
+            self.redraw(cx);
         }
     }
 }
@@ -387,9 +480,18 @@ impl Widget for NetworkPane {
         self.view.handle_event(cx, e, s);
     }
     fn draw_walk(&mut self, cx: &mut Cx2d, s: &mut Scope, walk: Walk) -> DrawStep {
+        let stacked = cx.peek_walk_turtle(walk).size.x < 680.;
         if let Some(mut body) = self.view.view(cx, ids!(net_body)).borrow_mut() {
-            body.layout.flow = if cx.peek_walk_turtle(walk).size.x < 680. { Flow::Down } else { Flow::right() };
+            body.layout.flow = if stacked { Flow::Down } else { Flow::right() };
         }
+        if let Some(mut detail) = self.view.view(cx, ids!(detail)).borrow_mut() {
+            detail.layout.flow = if stacked { Flow::Down } else { Flow::right() };
+        }
+        if let Some(mut split) = self.view.view(cx, ids!(detail_split)).borrow_mut() {
+            (split.walk.width, split.walk.height) =
+                if stacked { (Size::fill(), Size::Fixed(1.)) } else { (Size::Fixed(1.), Size::fill()) };
+        }
+        let dark = crate::palette_appearance().0;
         while let Some(step) = self.view.draw_walk(cx, s, walk).step() {
             if let Some(mut list) = step.as_portal_list().borrow_mut() {
                 list.set_item_range(cx, 0, self.rows.len());
@@ -397,9 +499,17 @@ impl Widget for NetworkPane {
                     let Some(r) = self.rows.get(i) else { continue };
                     let item = list.item(cx, i, id!(Row));
                     item.button(cx, ids!(request)).set_text(cx, &r.title);
+                    let tint = status_color(r.code, r.failed, dark);
                     let status = item.label(cx, ids!(code));
                     status.set_text(cx, &status_label(r.code, r.failed));
-                    status.set_text_color(cx, status_color(r.code, r.failed, crate::palette_appearance().0));
+                    status.set_text_color(cx, tint);
+                    if let Some(mut pill) = item.view(cx, ids!(status_pill)).borrow_mut() {
+                        pill.draw_bg.draw_vars.set_dyn_instance(cx, id!(color), &[tint.x, tint.y, tint.z, 0.16]);
+                    }
+                    if let Some(mut row) = item.as_view().borrow_mut() {
+                        let sel = if self.selected == Some(r.key) { 1.0 } else { 0.0 };
+                        row.draw_bg.draw_vars.set_dyn_instance(cx, id!(sel), &[sel]);
+                    }
                     item.label(cx, ids!(protocol)).set_text(cx, r.protocol);
                     item.label(cx, ids!(bytes)).set_text(cx, &size_label(r.bytes));
                     if let Some(mut bar) = item.widget(cx, ids!(phases)).borrow_mut::<WaterfallBar>() {

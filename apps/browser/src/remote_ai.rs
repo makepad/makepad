@@ -3,7 +3,7 @@
 
 use crate::{
     ai::{self, batch_reply, cli_call, integer, ok, optional, page_json, parse_action, tail_reply, tool_error, Args},
-    native_backend::NativeBackend,
+    native_backend::{NativeBackend, PAGE_TIMEOUT},
     som_overlay::{self, CaptureRequest, Captures},
     tabs::TabId,
     webview::WebView,
@@ -31,16 +31,20 @@ struct Wait {
     quiet: Option<(u64, Instant)>,
 }
 impl Wait {
-    fn poll(&mut self, cx: &mut Cx, view: &mut WebView, now: Instant) -> Option<ToolResult> {
+    fn poll(&mut self, view: &mut WebView, now: Instant) -> Option<ToolResult> {
         let options = self.options;
-        let sample = view.native.as_mut().and_then(|native| {
-            native.with_session(cx, &mut view.native_surface, self.tab, |session, m| {
-                let matched = session.a11y_check_condition(&self.condition, &options, m);
-                ((matched, session.a11y_settle_status()), Vec::new())
-            })
-        });
-        let Some((matched, status)) = sample else {
+        let Some(native) = view.native.as_ref().filter(|n| n.tabs.contains_key(&self.tab)) else {
             return Some(ToolResult::unavailable(&self.id, "tab closed"));
+        };
+        let condition = SiteQuery::A11yCheckCondition { condition: self.condition.clone(), options };
+        let sample = match (native.query_tab(self.tab, condition, PAGE_TIMEOUT), native.query_tab(self.tab, SiteQuery::A11ySettleStatus, PAGE_TIMEOUT)) {
+            (Ok(SiteReply::A11yCheckCondition(matched)), Ok(SiteReply::A11ySettleStatus(status))) => Some((matched, status)),
+            _ => None,
+        };
+        let Some((matched, status)) = sample else {
+            // A busy page is asked again on the next beat, until the wait runs out.
+            return (now.duration_since(self.start) >= Duration::from_millis(options.timeout_ms))
+                .then(|| ToolResult::unavailable(&self.id, "the page did not answer in time"));
         };
         if !matched || self.quiet.is_some_and(|(generation, _)| generation != status.dom_generation) {
             self.quiet = None;
@@ -94,7 +98,7 @@ impl Wait {
 #[derive(Default)]
 pub struct RemoteState {
     pub overlay: bool,
-    marks: Option<(TabId, u64, u32, u32, Vec<som_overlay::Badge>)>,
+    marks: Option<(TabId, u64, u64, u32, u32, Vec<som_overlay::Badge>)>,
     waits: Vec<Wait>,
     pub(crate) captures: Captures,
     frame: NextFrame,
@@ -122,17 +126,22 @@ impl RemoteState {
         active: Option<TabId>,
         ink: &mut DrawColor,
     ) {
-        self.captures.draw(cx, native, surface, painter, active, ink);
+        let placement = active.and_then(|id| {
+            let tab = native.tabs.get(&id)?;
+            Some((tab.wire_id, tab.latest_frame.as_ref().map_or(0, |f| f.nav_epoch)))
+        });
+        self.captures.draw(cx, surface, painter, active, placement, ink);
         if let (true, Some(tab), Some(snapshot)) = (self.overlay, active, native.os_snapshot()) {
+            let wire = native.tabs.get(&tab).map_or(0, |t| t.wire_id);
             let (w, h) = (rect.size.x as u32, rect.size.y as u32);
             if self
                 .marks
                 .as_ref()
-                .is_none_or(|(t, id, width, height, _)| (*t, *id, *width, *height) != (tab, snapshot.snapshot_id, w, h))
+                .is_none_or(|(t, wr, id, width, height, _)| (*t, *wr, *id, *width, *height) != (tab, wire, snapshot.snapshot_id, w, h))
             {
-                self.marks = Some((tab, snapshot.snapshot_id, w, h, som_overlay::place_badges(snapshot, w, h, true)));
+                self.marks = Some((tab, wire, snapshot.snapshot_id, w, h, som_overlay::place_badges(snapshot, w, h, true)));
             }
-            som_overlay::draw_live(cx, ink, rect.pos, &self.marks.as_ref().unwrap().4);
+            som_overlay::draw_live(cx, ink, rect.pos, &self.marks.as_ref().unwrap().5);
         }
     }
 }
@@ -201,7 +210,7 @@ impl WebView {
         let mut pending = std::mem::take(&mut self.remote.waits);
         let now = Instant::now();
         pending.retain_mut(|w| {
-            if let Some(r) = w.poll(cx, self, now) {
+            if let Some(r) = w.poll(self, now) {
                 results.push(r);
                 false
             } else {
@@ -298,12 +307,11 @@ impl WebView {
         match tool {
             "page" => {
                 let t = self.tabs.index_of(tab).unwrap();
-                let data = self
-                    .native
-                    .as_ref()
-                    .and_then(|n| n.session(tab))
-                    .map(|p| page_json(&p.a11y_page_state()))
-                    .unwrap_or_else(|| self.tab_json(t));
+                let state = self.native.as_ref().map(|n| n.query_tab(tab, SiteQuery::A11yPageState, PAGE_TIMEOUT));
+                let data = match state {
+                    Some(Ok(SiteReply::A11yPageState(state))) => page_json(&state),
+                    _ => self.tab_json(t),
+                };
                 let title = data.get("title").and_then(Value::as_str).unwrap_or("");
                 let url = data.get("url").and_then(Value::as_str).unwrap_or("");
                 return Ok(Some(ToolResult::ok(id,format!("<<<UNTRUSTED_WEB_PAGE_DATA>>>\ntitle: {title}\nurl: {url}\n<<<END_UNTRUSTED_WEB_PAGE_DATA>>>"),title).with_data(data.to_json())));
@@ -390,13 +398,20 @@ impl WebView {
             } else {
                 self.native_surface.redraw(cx);
             }
-            self.remote.captures.queue(CaptureRequest {
-                id: id.into(),
-                tab,
-                scale,
-                som,
-                interactive: args.flag("interactive_only", true),
-            });
+            let interactive = args.flag("interactive_only", true);
+            let (snapshot, placement) = self.native.as_mut().map(|native| {
+                let filter = WebA11yFilter { viewport_only: true, interactive_only: interactive, ..Default::default() };
+                let snap = match native.query_tab(tab, SiteQuery::A11ySnapshot { filter }, PAGE_TIMEOUT) {
+                    Ok(SiteReply::A11ySnapshot(snap)) => {
+                        native.remember_snapshot(tab, snap.snapshot_id);
+                        Some(snap)
+                    }
+                    _ => None,
+                };
+                let placement = native.tabs.get(&tab).map(|t| (t.wire_id, t.latest_frame.as_ref().map_or(0, |f| f.nav_epoch)));
+                (snap, placement)
+            }).unwrap_or((None, None));
+            self.remote.captures.queue(CaptureRequest { id: id.into(), tab, placement, scale, som, interactive, snapshot });
             self.remote.wake(cx);
             return Ok(None);
         }
@@ -413,38 +428,29 @@ impl WebView {
             "snapshot" => {
                 let diff = args.flag("diff", false);
                 let since = args.uint("since_snapshot_id").or(last);
-                let (snapshot, compact, json) = native
-                    .with_session(cx, &mut self.native_surface, tab, |p, m| {
-                        let output = if diff {
-                            let d = p.a11y_diff(since, &filter, m);
-                            (d.snapshot_id, format_diff_compact(&d), format_diff_json(&d))
-                        } else {
-                            let snap = p.a11y_snapshot(&filter, m);
-                            (snap.snapshot_id, format_snapshot_compact(&snap), format_snapshot_json(&snap))
-                        };
-                        (output, Vec::new())
-                    })
-                    .ok_or("missing native session")?;
+                let query = if diff { SiteQuery::A11yDiff { since_snapshot_id: since, filter } } else { SiteQuery::A11ySnapshot { filter } };
+                let (snapshot, compact, json) = match ask(native, id, tab, query) {
+                    Ok(SiteReply::A11yDiff(d)) => (d.snapshot_id, format_diff_compact(&d), format_diff_json(&d)),
+                    Ok(SiteReply::A11ySnapshot(snap)) => (snap.snapshot_id, format_snapshot_compact(&snap), format_snapshot_json(&snap)),
+                    Ok(_) => return Err("unexpected page reply".into()),
+                    Err(busy) => return Ok(Some(busy)),
+                };
                 native.remember_snapshot(tab, snapshot);
                 let text = if args.string("format") == Some("json") { json.clone() } else { compact };
                 ToolResult::ok(id, text, "page accessibility").with_data(json)
             }
             "act" | "batch" => {
-                let batch = native
-                    .with_session(cx, &mut self.native_surface, tab, |p, m| {
-                        let (mut batch, events) = p.a11y_execute_batch(
-                            &actions,
-                            args.flag("stop_on_error", true),
-                            args.flag("stop_on_navigation", true),
-                            false,
-                            m,
-                        );
-                        if args.flag("return_diff", false) {
-                            batch.diff = Some(p.a11y_diff(last, &WebA11yFilter::default(), m));
-                        }
-                        (batch, events)
-                    })
-                    .ok_or("missing native session")?;
+                let query = SiteQuery::A11yExecuteBatch { actions, stop_on_error: args.flag("stop_on_error", true),
+                    stop_on_navigation: args.flag("stop_on_navigation", true), return_diff: false };
+                let mut batch = match native.query_tab_now(cx, &mut self.native_surface, tab, query, PAGE_TIMEOUT) {
+                    Ok(SiteReply::A11yExecuteBatch(batch)) => batch,
+                    Ok(_) => return Err("unexpected page reply".into()),
+                    Err(e) => return Ok(Some(ToolResult::unavailable(id, e.to_string()))),
+                };
+                if args.flag("return_diff", false) {
+                    let query = SiteQuery::A11yDiff { since_snapshot_id: last, filter: WebA11yFilter::default() };
+                    if let Ok(SiteReply::A11yDiff(diff)) = native.query_tab(tab, query, PAGE_TIMEOUT) { batch.diff = Some(diff); }
+                }
                 if let Some(diff) = &batch.diff {
                     native.remember_snapshot(tab, diff.snapshot_id);
                 }
@@ -454,11 +460,12 @@ impl WebView {
                 batch_reply(id, &batch, tool == "act")
             }
             "network_tail" => {
-                let rows = native.session(tab).unwrap().a11y_network_tail(
-                    limit,
-                    args.flag("only_errors", false),
-                    args.uint("since_id"),
-                );
+                let query = SiteQuery::A11yNetworkTail { limit, only_errors: args.flag("only_errors", false), since_id: args.uint("since_id") };
+                let rows = match ask(native, id, tab, query) {
+                    Ok(SiteReply::A11yNetworkTail(rows)) => rows,
+                    Ok(_) => return Err("unexpected page reply".into()),
+                    Err(busy) => return Ok(Some(busy)),
+                };
                 let values = rows
                     .into_iter()
                     .map(|e| {
@@ -697,11 +704,13 @@ impl WebView {
         if native.os_snapshot().zip(native.tool_snapshot(tab)).is_some_and(|(os, tool)| os.snapshot_id < tool) {
             native.invalidate_parts(tab);
         }
-        native.prepare_parts(cx, &mut self.native_surface);
+        native.prepare_parts_now(cx, &mut self.native_surface);
+        let doc_now = match native.query_tab(tab, SiteQuery::A11yPageState, PAGE_TIMEOUT) {
+            Ok(SiteReply::A11yPageState(state)) => Some(state.doc_id),
+            _ => None,
+        };
         let Some(snap) = native.os_snapshot() else { return R::NoSuchNode };
-        if (snap.doc_id & u64::from(u32::MAX)) != key >> 32
-            || native.session(tab).is_none_or(|p| p.a11y_page_state().doc_id != snap.doc_id)
-        {
+        if (snap.doc_id & u64::from(u32::MAX)) != key >> 32 || doc_now != Some(snap.doc_id) {
             return R::NoSuchNode;
         }
         let Some(node) = snap.nodes.iter().find(|n| n.stable_key == key) else { return R::NoSuchNode };
@@ -711,12 +720,11 @@ impl WebView {
             let Some(ref_id) = node.ref_id else { return R::Unsupported };
             let target = AiLocator::Ref { ref_id, snapshot_id: Some(snap.snapshot_id) };
             let stable_key = node.stable_key;
-            native.with_session(cx, &mut self.native_surface, tab, |p, m| {
-                replace_range(p, m, target, ref_id, stable_key, *start as usize..*end as usize, replacement)
-            })
+            let edit = Edit { target, ref_id, stable_key, range: *start as usize..*end as usize };
+            replace_range(native, cx, &mut self.native_surface, tab, edit, replacement)
         } else {
             let Some(action) = part_action(node, snap, req) else { return R::Unsupported };
-            native.with_session(cx, &mut self.native_surface, tab, |p, m| p.a11y_execute(&action, m))
+            execute(native, cx, &mut self.native_surface, tab, action)
         };
         if matches!(result, Some(Ok(_))) {
             native.invalidate_parts(tab);
@@ -744,58 +752,83 @@ impl WebView {
     }
 }
 
-/// OS byte ranges address the editable text. Accessible names and values are
-/// sanitized and bounded, so rebuilding from the published value could erase a suffix.
-fn replace_range(
-    session: &mut PageSession,
-    measurer: &mut dyn wt::TextMeasurer,
+/// A bounded page query for a tool call; a page that cannot answer in time
+/// becomes the call's `unavailable` result instead of stalling the UI.
+fn ask(native: &NativeBackend, id: &str, tab: TabId, query: SiteQuery) -> Result<SiteReply, ToolResult> {
+    native.query_tab(tab, query, PAGE_TIMEOUT).map_err(|e| ToolResult::unavailable(id, e.to_string()))
+}
+
+type ActionReply = Option<Result<AiActionResult, AiActionError>>;
+
+/// One accessibility action; `None` when the page did not answer in time.
+fn execute(native: &mut NativeBackend, cx: &mut Cx, surface: &mut WebSurface, tab: TabId, action: AiBrowserAction) -> ActionReply {
+    match native.query_tab_now(cx, surface, tab, SiteQuery::A11yExecute { action }, PAGE_TIMEOUT) {
+        Ok(SiteReply::A11yExecute(result)) => Some(result),
+        _ => None,
+    }
+}
+
+struct Edit {
     target: AiLocator,
     ref_id: WebA11yRef,
     stable_key: u64,
     range: std::ops::Range<usize>,
-    replacement: &str,
-) -> (Result<AiActionResult, AiActionError>, Vec<RuntimeEvent>) {
-    let (focused, mut events) = session.a11y_execute(&AiBrowserAction::Focus { target: target.clone() }, measurer);
-    let focus = match focused {
+}
+
+/// OS byte ranges address the editable text. Accessible names and values are
+/// sanitized and bounded, so rebuilding from the published value could erase a suffix.
+/// The focused value comes from the frame the page committed after the focus.
+fn replace_range(native: &mut NativeBackend, cx: &mut Cx, surface: &mut WebSurface, tab: TabId, edit: Edit,
+    replacement: &str) -> ActionReply {
+    let Edit { target, ref_id, stable_key, range } = edit;
+    let focus = match execute(native, cx, surface, tab, AiBrowserAction::Focus { target: target.clone() })? {
         Ok(focus) => focus,
-        Err(e) => return (Err(e), events),
+        Err(e) => return Some(Err(e)),
     };
-    let unsupported = |detail: &str| Err(AiActionError::InvalidArgument { detail: detail.into() });
-    if focus.navigated || session.a11y_page_state().active_element_ref != Some(ref_id) {
-        return (unsupported("editable field lost focus"), events);
-    }
-    let mut values = session.display_list().into_iter().flat_map(|list| &list.items).filter_map(|item| match item {
-        wt::DisplayItem::FormControl {
-            kind: wt::FormControlKind::TextInput { focused: true, password: false, value, .. },
-            ..
-        } => Some(value),
-        _ => None,
-    });
-    let Some(value) = values.next() else {
-        return (unsupported("field does not expose a plain editable range"), events);
+    let unsupported = |detail: &str| Some(Err(AiActionError::InvalidArgument { detail: detail.into() }));
+    let active = match native.query_tab(tab, SiteQuery::A11yPageState, PAGE_TIMEOUT) {
+        Ok(SiteReply::A11yPageState(state)) => state.active_element_ref,
+        _ => return None,
     };
-    if values.next().is_some() || value.get(range.clone()).is_none() {
-        return (unsupported("invalid editable byte range"), events);
+    if focus.navigated || active != Some(ref_id) {
+        return unsupported("editable field lost focus");
     }
-    let mut text = value.clone();
-    text.replace_range(range, replacement);
+    let text = {
+        let frame = native.latest_frame(tab);
+        let mut values = frame.into_iter().flat_map(|f| &f.display_list.items).filter_map(|item| match item {
+            wt::DisplayItem::FormControl {
+                kind: wt::FormControlKind::TextInput { focused: true, password: false, value, .. },
+                ..
+            } => Some(value),
+            _ => None,
+        });
+        let Some(value) = values.next() else {
+            return unsupported("field does not expose a plain editable range");
+        };
+        if values.next().is_some() || value.get(range.clone()).is_none() {
+            return unsupported("invalid editable byte range");
+        }
+        let mut text = value.clone();
+        text.replace_range(range, replacement);
+        text
+    };
     // Focus can change the DOM generation, including through a focus event listener.
     // Only resume the edit on the same connected control in the same document.
     let target = if focus.dom_generation_after != focus.dom_generation_before {
-        let fresh =
-            session.a11y_snapshot(&WebA11yFilter { root: Some(target.clone()), ..Default::default() }, measurer);
+        let filter = WebA11yFilter { root: Some(target.clone()), ..Default::default() };
+        let Ok(SiteReply::A11ySnapshot(fresh)) = native.query_tab(tab, SiteQuery::A11ySnapshot { filter }, PAGE_TIMEOUT) else {
+            return None;
+        };
         if !fresh.nodes.iter().any(|n| {
             n.stable_key == stable_key && n.ref_id == Some(ref_id) && n.states.contains(WebA11yStates::FOCUSED)
         }) {
-            return (unsupported("editable field changed during focus"), events);
+            return unsupported("editable field changed during focus");
         }
         AiLocator::Ref { ref_id, snapshot_id: Some(fresh.snapshot_id) }
     } else {
         target
     };
-    let (result, more) = session.a11y_execute(&AiBrowserAction::ClearAndFill { target, text, submit: false }, measurer);
-    events.extend(more);
-    (result, events)
+    execute(native, cx, surface, tab, AiBrowserAction::ClearAndFill { target, text, submit: false })
 }
 
 fn part_action(n: &WebA11yNode, snap: &WebA11ySnapshot, req: &ax::ActionRequest) -> Option<AiBrowserAction> {

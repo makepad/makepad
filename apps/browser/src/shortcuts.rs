@@ -1,6 +1,6 @@
 //! The browser's keyboard shortcuts. The command key is Cmd or Ctrl on every platform:
 //! new tab (T, N), close tab (W), location bar (L), reload (R), back and forward ([ ]),
-//! tab N (1-8, 9 the last), zoom (+ / - / 0), find (F), bookmark (D), and the console
+//! tab N (1-8, 9 the last), zoom (+ / - / 0), find (F), bookmark (D), Settings (,), and the console
 //! (F12, or with Alt+J), inspect elements (Cmd/Ctrl+Alt+I). Ctrl+Tab and Ctrl+Shift+Tab, Cmd/Ctrl+Shift+[ ] cycle tabs.
 //! None of them reaches the page.
 #![forbid(unsafe_code)]
@@ -23,6 +23,11 @@ pub fn zoom_key(key: KeyCode) -> Option<ZoomStep> {
     }
 }
 
+/// Cmd/Ctrl+, opens or closes Settings (with Shift or Alt it stays the page's).
+fn settings_shortcut(ke: &KeyEvent) -> bool {
+    ke.key_code == KeyCode::Comma && command_key(&ke.modifiers) && !ke.modifiers.alt && !ke.modifiers.shift
+}
+
 fn profile_shortcut(ke: &KeyEvent) -> Option<&'static str> {
     if !command_key(&ke.modifiers) || ke.modifiers.alt { return None }
     match (ke.key_code, ke.modifiers.shift) {
@@ -39,7 +44,8 @@ pub fn devtools_shortcut(ke: &KeyEvent) -> bool {
 
 /// The shortcuts the browser chrome owns (never forwarded to the page).
 pub fn is_app_shortcut(key_event: &KeyEvent) -> bool {
-    if profile_shortcut(key_event).is_some() || devtools_shortcut(key_event) || (key_event.modifiers.control && key_event.key_code == KeyCode::Tab) {
+    if profile_shortcut(key_event).is_some() || devtools_shortcut(key_event) || settings_shortcut(key_event)
+        || (key_event.modifiers.control && key_event.key_code == KeyCode::Tab) {
         return true;
     }
     command_key(&key_event.modifiers)
@@ -60,6 +66,11 @@ impl crate::App {
                 .is_some_and(|mut pane| pane.history_key(cx,ke)) { return true }
         if let Some(url) = profile_shortcut(ke) {
             self.new_tab(cx, Some(url.into()));
+            return true;
+        }
+        if settings_shortcut(ke) {
+            let open = !self.settings_open(cx);
+            self.set_settings_open(cx, open);
             return true;
         }
         if devtools_shortcut(ke) {

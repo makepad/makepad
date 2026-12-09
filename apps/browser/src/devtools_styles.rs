@@ -9,29 +9,65 @@ use std::collections::HashMap;
 script_mod! {
     use mod.prelude.widgets_internal.*
     use mod.widgets.*
+    // Nested rounded layers (margin, border, padding, content), each with a
+    // crisp 1px edge, and labels that stay legible in both themes.
     let BoxModel = set_type_default() do #(BoxModelWidget::register_widget(vm)){
-        width: Fill height: 150 draw_text +: {text_style: theme.font_code{font_size: 8} color: #202124}
+        width: Fill height: 156
+        draw_text +: {text_style: theme.font_code{font_size: 8} color: mod.browser_theme.dt_box_text}
+        margin_color: mod.browser_theme.dt_box_margin border_color: mod.browser_theme.dt_box_border
+        padding_color: mod.browser_theme.dt_box_padding content_color: mod.browser_theme.dt_box_content
+        ink +: {
+            line: uniform(mod.browser_theme.dt_box_line)
+            pixel: fn() {
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 1.5)
+                sdf.fill_keep(self.color)
+                sdf.stroke(self.line, 0.5)
+                return sdf.result
+            }
+        }
     }
     let Rule = set_type_default() do #(RuleLine::register_widget(vm)){
-        width: Fill height: 20 draw_text +: {text_style: theme.font_code{font_size: 9} color: mod.browser_theme.tab_text}
+        width: Fill height: 20
+        draw_text +: {text_style: theme.font_code{font_size: 9} color: mod.browser_theme.tab_text}
+        prop_color: mod.browser_theme.dt_prop punct_color: mod.browser_theme.dt_punct
+        muted_color: mod.browser_theme.tab_text_inactive line_color: mod.browser_theme.dt_hairline
+        badge_color: mod.browser_theme.dt_badge_bg
+        badge +: {
+            pixel: fn() {
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, self.rect_size.y * 0.25)
+                return sdf.fill(self.color)
+            }
+        }
     }
     mod.widgets.DtStyles = set_type_default() do #(StylesPane::register_widget(vm)){
         width: Fill height: Fill flow: Down
-        View{width: Fill height: 26 flow: Right
-            styles_tab := DtButton{text: "Styles"}
-            computed_tab := DtButton{text: "Computed"}
-            computed_filter := DtField{visible: false empty_text: "Filter properties"}
+        DtBar{
+            DtSegment{
+                styles_tab := DtPillOn{text: "Styles"}
+                computed_tab := DtPill{text: "Computed"}
+            }
+            computed_filter := DtField{visible: false margin: Inset{left: 4} empty_text: "Filter properties"}
         }
-        style_editor := View{width: Fill height: 26 flow: Right
+        style_editor := DtBar{
+            draw_bg +: {color: mod.browser_theme.console_bg}
             property := DtField{empty_text: "Property"}
+            DtMuted{width: Fit text: ":"}
             value := DtField{empty_text: "Value"}
-            apply := DtButton{text: "Set"}
+            apply := DtPillOn{text: "Set" height: 22 margin: Inset{left: 2}}
         }
         declarations := PortalList{width: Fill height: Fill flow: Down
-            Inline := View{width: Fill height: 22 flow: Right align: Align{y: 0.5}
-                enabled := DtButton{width: 25}
-                edit := DtButton{width: Fill align: Align{y: 0.5}}
+            Inline := View{width: Fill height: 22 flow: Right align: Align{y: 0.5} padding: Inset{left: 8 right: 4}
+                enabled := DtButton{width: 22 padding: 0
+                    draw_text +: {
+                        color: mod.browser_theme.dt_accent_text color_hover: mod.browser_theme.dt_accent_text
+                        color_down: mod.browser_theme.dt_accent_text color_focus: mod.browser_theme.dt_accent_text
+                    }
+                }
+                edit := DtButton{width: Fill align: Align{x: 0.0 y: 0.5} draw_text +: {text_style: theme.font_code{font_size: 9}}}
             }
+            Head := Rule{height: 26}
             Line := Rule{}
             Box := BoxModel{}
         }
@@ -80,7 +116,10 @@ struct Editor {
 #[derive(Clone)]
 enum StyleRow {
     Inline(usize),
-    Line(String, bool),
+    /// A rule header: its selector and the origin badge.
+    Head(String, String),
+    /// A declaration: name, value, whether it ends in `;`, and overridden.
+    Line(String, String, bool, bool),
     Box,
 }
 
@@ -124,7 +163,7 @@ impl StylesPane {
         self.key = key;
         if let Some((_, _, n)) = key {
             (self.computed, self.model) = w.devtools_node_styles(n);
-            self.matched = w.active_session().map(|p| p.devtools_matched_rules(n)).unwrap_or_default();
+            self.matched = w.devtools_matched_rules(n);
             if !self.editors.get(&n).is_some_and(|e| e.attr == self.matched.inline_attr) {
                 let items = self
                     .matched
@@ -154,18 +193,16 @@ impl StylesPane {
                 self.computed
                     .iter()
                     .filter(|d| d.name.contains(&self.filter) || d.value.to_lowercase().contains(&self.filter))
-                    .map(|d| StyleRow::Line(format!("{}: {}", d.name, d.value), false)),
+                    .map(|d| StyleRow::Line(d.name.to_string(), d.value.to_string(), false, false)),
             );
         } else if let Some((_, _, n)) = self.key {
-            self.rows.push(StyleRow::Line("element.style".into(), false));
+            self.rows.push(StyleRow::Head("element.style".into(), String::new()));
             self.rows.extend((0..self.editors[&n].items.len()).map(StyleRow::Inline));
             for rule in &self.matched.rules {
-                self.rows.push(StyleRow::Line(format!("{}   {:?}", rule.selector, rule.origin), false));
+                self.rows.push(StyleRow::Head(rule.selector.clone(), format!("{:?}", rule.origin)));
                 self.rows.extend(rule.declarations.iter().map(|d| {
-                    StyleRow::Line(
-                        format!("    {}: {}{};", d.name, d.value, if d.important { " !important" } else { "" }),
-                        d.overridden,
-                    )
+                    let value = format!("{}{}", d.value, if d.important { " !important" } else { "" });
+                    StyleRow::Line(d.name.to_string(), value, true, d.overridden)
                 }));
             }
             self.rows.push(StyleRow::Box);
@@ -176,6 +213,8 @@ impl StylesPane {
         let computed = self.view.button(cx, ids!(computed_tab)).clicked(a);
         if computed || self.view.button(cx, ids!(styles_tab)).clicked(a) {
             self.show_computed = computed;
+            crate::devtools::mark_button(cx, self.view.button(cx, ids!(styles_tab)), !computed);
+            crate::devtools::mark_button(cx, self.view.button(cx, ids!(computed_tab)), computed);
             self.view.widget(cx, ids!(style_editor)).set_visible(cx, !computed);
             self.view.widget(cx, ids!(computed_filter)).set_visible(cx, computed);
             self.view.portal_list(cx, ids!(declarations)).set_first_id_and_scroll(0, 0.);
@@ -239,11 +278,17 @@ impl Widget for StylesPane {
                             item.button(cx, ids!(edit)).set_text(cx, &d.css());
                             item
                         }
-                        StyleRow::Line(text, strike) => {
+                        StyleRow::Head(selector, origin) => {
+                            let item = list.item(cx, i, id!(Head));
+                            if let Some(mut line) = item.borrow_mut::<RuleLine>() {
+                                line.set(true, selector, origin, false, false);
+                            }
+                            item
+                        }
+                        StyleRow::Line(name, value, semi, strike) => {
                             let item = list.item(cx, i, id!(Line));
                             if let Some(mut line) = item.borrow_mut::<RuleLine>() {
-                                line.text.clone_from(text);
-                                line.strike = *strike;
+                                line.set(false, name, value, *semi, *strike);
                             }
                             item
                         }
@@ -276,10 +321,46 @@ struct RuleLine {
     draw_text: DrawText,
     #[live]
     ink: DrawColor,
+    #[live]
+    badge: DrawColor,
+    #[live]
+    prop_color: Vec4f,
+    #[live]
+    punct_color: Vec4f,
+    #[live]
+    muted_color: Vec4f,
+    #[live]
+    line_color: Vec4f,
+    #[live]
+    badge_color: Vec4f,
     #[rust]
-    text: String,
+    head: bool,
+    #[rust]
+    name: String,
+    #[rust]
+    value: String,
+    #[rust]
+    semi: bool,
     #[rust]
     strike: bool,
+}
+
+impl RuleLine {
+    fn set(&mut self, head: bool, name: &str, value: &str, semi: bool, strike: bool) {
+        self.name.clear();
+        self.name.push_str(name);
+        self.value.clear();
+        self.value.push_str(value);
+        (self.head, self.semi, self.strike) = (head, semi, strike);
+    }
+}
+
+/// Draws `text` at `x`, centred on `cy`, and returns the x after it.
+fn span_at(cx: &mut Cx2d, ink: &mut DrawText, color: Vec4f, x: f64, cy: f64, text: &str) -> f64 {
+    ink.color = color;
+    let size = ink.layout(cx, 0., 0., None, false, Align::default(), text).size_in_lpxs;
+    ink.draw_abs(cx, dvec2(x, cy - f64::from(size.height) / 2.), text);
+    x + f64::from(size.width)
 }
 
 impl Widget for RuleLine {
@@ -287,13 +368,40 @@ impl Widget for RuleLine {
     fn draw_walk(&mut self, cx: &mut Cx2d, _: &mut Scope, walk: Walk) -> DrawStep {
         let r = cx.walk_turtle(walk);
         cx.begin_turtle(Walk::abs_rect(r), Layout { clip_x: true, clip_y: true, ..Default::default() });
-        let t = self.draw_text.layout(cx, 0., 0., None, false, Align::default(), &self.text);
-        let x = r.pos.x + 5.;
-        self.draw_text.draw_abs(cx, dvec2(x, r.center().y - t.size_in_lpxs.height as f64 / 2.), &self.text);
-        if self.strike {
-            self.ink.color = self.draw_text.color;
-            self.ink.draw_abs(cx, Rect { pos: dvec2(x, r.center().y), size: dvec2(t.size_in_lpxs.width.into(), 1.) });
+        let plain = self.draw_text.color;
+        let dt = &mut self.draw_text;
+        if self.head {
+            // A section hairline above each rule, a muted origin pill at the right.
+            self.ink.color = self.line_color;
+            self.ink.draw_abs(cx, Rect { pos: r.pos, size: dvec2(r.size.x, 1.) });
+            let cy = r.center().y + 2.;
+            if !self.value.is_empty() {
+                let size = dt.layout(cx, 0., 0., None, false, Align::default(), &self.value).size_in_lpxs;
+                let w = f64::from(size.width) + 12.;
+                let h = f64::from(size.height) + 3.;
+                let pos = dvec2(r.pos.x + r.size.x - w - 8., cy - h / 2.);
+                self.badge.color = self.badge_color;
+                self.badge.draw_abs(cx, Rect { pos, size: dvec2(w, h) });
+                span_at(cx, dt, self.muted_color, pos.x + 6., cy, &self.value);
+            }
+            span_at(cx, dt, plain, r.pos.x + 8., cy, &self.name);
+        } else {
+            let cy = r.center().y;
+            let start = r.pos.x + 26.;
+            let (name, value) =
+                if self.strike { (self.muted_color, self.muted_color) } else { (self.prop_color, plain) };
+            let mut x = span_at(cx, dt, name, start, cy, &self.name);
+            x = span_at(cx, dt, self.punct_color, x, cy, ": ");
+            x = span_at(cx, dt, value, x, cy, &self.value);
+            if self.semi {
+                x = span_at(cx, dt, self.punct_color, x, cy, ";");
+            }
+            if self.strike {
+                self.ink.color = self.muted_color;
+                self.ink.draw_abs(cx, Rect { pos: dvec2(start, cy.round()), size: dvec2(x - start, 1.) });
+            }
         }
+        dt.color = plain;
         cx.end_turtle();
         DrawStep::done()
     }
@@ -335,6 +443,14 @@ struct BoxModelWidget {
     ink: DrawColor,
     #[live]
     draw_text: DrawText,
+    #[live]
+    margin_color: Vec4f,
+    #[live]
+    border_color: Vec4f,
+    #[live]
+    padding_color: Vec4f,
+    #[live]
+    content_color: Vec4f,
     #[rust]
     model: Option<DevToolsBoxModel>,
 }
@@ -350,8 +466,10 @@ impl Widget for BoxModelWidget {
     fn draw_walk(&mut self, cx: &mut Cx2d, _: &mut Scope, walk: Walk) -> DrawStep {
         let r = cx.walk_turtle(walk);
         let Some(m) = &self.model else { return DrawStep::done() };
-        let mut size = dvec2(r.size.x.min(230.), 140.);
-        let mut label = |cx: &mut Cx2d, pos: Vec2d, text: &str| {
+        let mut size = dvec2((r.size.x - 16.).clamp(1., 240.), 140.);
+        let ink = self.draw_text.color;
+        let mut label = |cx: &mut Cx2d, pos: Vec2d, text: &str, alpha: f32| {
+            self.draw_text.color = vec4(ink.x, ink.y, ink.z, ink.w * alpha);
             let t = self.draw_text.layout(cx, 0., 0., None, false, Align::default(), text);
             self.draw_text.draw_abs(
                 cx,
@@ -360,34 +478,30 @@ impl Widget for BoxModelWidget {
             );
         };
         for (name, e, color) in [
-            ("margin", m.margin, vec4(246., 178., 107., 255.)),
-            ("border", m.border, vec4(255., 229., 153., 255.)),
-            ("padding", m.padding, vec4(147., 196., 125., 255.)),
-            ("", EdgeSizes::default(), vec4(111., 168., 220., 255.)),
+            ("margin", m.margin, self.margin_color),
+            ("border", m.border, self.border_color),
+            ("padding", m.padding, self.padding_color),
+            ("", EdgeSizes::default(), self.content_color),
         ] {
             let pos = r.center() - size * 0.5;
-            self.ink.color = vec4(0.3, 0.3, 0.3, 1.);
+            self.ink.color = color;
             self.ink.draw_abs(cx, Rect { pos, size });
-            self.ink.color = color / 255.;
-            self.ink.draw_abs(
-                cx,
-                Rect { pos: pos + dvec2(1., 1.), size: dvec2((size.x - 2.).max(0.), (size.y - 2.).max(0.)) },
-            );
             if name.is_empty() {
-                label(cx, r.center(), &dimensions(m));
+                label(cx, r.center(), &dimensions(m), 1.);
                 break;
             }
-            label(cx, pos + dvec2(22., 8.), name);
+            label(cx, pos + dvec2(22., 8.), name, 0.7);
             for (p, n) in [
                 (dvec2(r.center().x, pos.y + 8.), e.top),
                 (dvec2(pos.x + size.x - 10., r.center().y), e.right),
                 (dvec2(r.center().x, pos.y + size.y - 8.), e.bottom),
                 (dvec2(pos.x + 10., r.center().y), e.left),
             ] {
-                label(cx, p, &edge(n));
+                label(cx, p, &edge(n), 1.);
             }
             size = dvec2((size.x - 40.).max(1.), size.y - 32.);
         }
+        self.draw_text.color = ink;
         DrawStep::done()
     }
 }

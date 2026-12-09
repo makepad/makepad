@@ -9,6 +9,7 @@
 pub use makepad_widgets;
 use makepad_ai_services::port::AiServicePort;
 use makepad_browser_view::BrowserViews;
+use makepad_widgets::event::DigitId;
 use makepad_widgets::*;
 
 mod ai;
@@ -26,7 +27,9 @@ mod devtools_perf;
 mod devtools_sources;
 mod devtools_styles;
 pub mod downloads;
+mod favicon;
 mod find_bar;
+mod fps_hud;
 mod gpu_permissions;
 mod gpu_ui;
 mod history_store;
@@ -41,6 +44,7 @@ mod native_chrome_ux;
 mod omnibox_popup;
 mod remote_ai;
 mod scroll_coalesce;
+mod settings_page;
 mod shortcuts;
 mod site_perms_ui;
 mod som_overlay;
@@ -140,9 +144,14 @@ script_mod! {
                                 color: mod.browser_theme.status_border color_hover: mod.browser_theme.omnibox_ring
                                 color_drag: mod.browser_theme.omnibox_ring}
                             a: View{width: Fill height: Fill flow: Overlay
-                                webview := WebView{}
+                                // Retain the page when only the HUD's sibling draw list changes.
+                                page_layer := View{width: Fill height: Fill new_batch: true webview := WebView{}}
                                 loading_bar := LoadingBar{}
                                 MpHoverLayer{}
+                                fps_layer := View{width: Fill height: Fill flow: Right
+                                    align: Align{x: 1.0 y: 0.0} padding: Inset{top: 8 right: 8}
+                                    fps_hud := FpsHud{}
+                                }
                             }
                             b: View{width: Fill height: Fill console_panel := MpDevToolsPanel{}}
                         }
@@ -156,6 +165,8 @@ script_mod! {
                     site_perms_layer := SitePermsLayer{}
                     // Find in page (crate::find_bar).
                     find_bar_layer := FindBarLayer{}
+                    // Smooth scrolling, the FPS graph, WebGL, WebGPU, WebAudio (crate::settings_page).
+                    settings_layer := SettingsLayer{}
                     // The Chrome ⋮ popover menu card, anchored below the toolbar menu button.
                     menu_layer := View{
                         width: Fill
@@ -207,6 +218,10 @@ pub struct App {
     shown_tab: Option<TabId>,
     #[rust]
     menu_open: bool,
+    #[rust(true)]
+    smooth_scroll_enabled: bool,
+    #[rust]
+    fps_hud_enabled: bool,
     #[rust]
     devtools_open: bool,
     #[rust]
@@ -225,6 +240,10 @@ pub struct App {
     focus_frame: NextFrame,
     #[rust]
     focus_retries: u32,
+    #[rust]
+    settings_prev_focus: Option<Area>,
+    #[rust]
+    active_touch_digits: Vec<DigitId>,
     #[rust]
     ai_port: Option<AiServicePort>,
     #[rust]
@@ -271,9 +290,10 @@ impl App {
     }
 
     fn new_tab(&mut self, cx: &mut Cx, url: Option<String>) {
-        let url = url.unwrap_or_else(|| palette().new_tab_url());
-        let url = self.resolve_profile_page(cx, url);
-        let is_ntp = theme::is_new_tab_url(&url);
+        self.set_settings_open(cx, false);
+        // A blank tab's address bar takes the keys; decided before a profile page swaps the address.
+        let is_ntp = url.as_deref().is_none_or(theme::is_new_tab_url);
+        let url = self.resolve_profile_page(cx, url.unwrap_or_else(|| palette().new_tab_url()));
         self.with_webview(cx, |cx, wv| {
             wv.new_tab(cx, &url, true);
         });
@@ -301,13 +321,15 @@ impl App {
 
     fn focus_omnibox(&mut self, cx: &mut Cx) {
         self.focus_console_after_draw = false;
+        self.focus_retries = 0;
         let omnibox = self.ui.text_input(cx, ids!(omnibox));
         omnibox.set_key_focus(cx);
         omnibox.borrow_mut().map(|mut inner| inner.select_all(cx));
-        // A focus set while a mouse click is still being dispatched (the +
-        // button, a tab close) does not survive the rest of that click; the
-        // key-path (Cmd+L) proves the focus itself works. Re-assert it on the
-        // next frame.
+        // A press still held (the + button and a tab close act on the down, a menu item on the
+        // up) would blur the omnibox when it ends outside it: that press keeps the focus here.
+        if cx.fingers.first_mouse_button.is_some() { cx.fingers.mark_press_as_keeping_key_focus(live_id!(mouse).into()); }
+        for &digit in &self.active_touch_digits { cx.fingers.mark_press_as_keeping_key_focus(digit); }
+        // Re-asserted next frame too: at startup the chrome has no area to focus yet.
         self.focus_omnibox_pending = true;
         self.focus_frame = cx.new_next_frame();
     }
@@ -493,6 +515,8 @@ impl App {
 impl MatchEvent for App {
     fn handle_startup(&mut self, cx: &mut Cx) {
         self.ui.splitter(cx, ids!(devtools_split)).set_solo(cx, Some(SplitterSide::A));
+        self.set_smooth_scroll(cx, self.smooth_scroll_enabled);
+        self.set_fps_hud(cx, launch::fps_hud_enabled());
         // A warm-pool standby is not a running Browser: its service opens on
         // `WmEvent::Adopted`, never while dormant — the assistant must not
         // steer a page nobody can see.
@@ -512,6 +536,7 @@ impl MatchEvent for App {
             mode = EngineMode::Native;
         }
         self.with_webview(cx, |cx, wv| wv.set_engine_mode(cx, mode));
+        self.sync_settings(cx);
         let urls = launch::initial_urls();
         if urls.is_empty() {
             // Never boot empty: the first tab opens the web, or the native
@@ -574,6 +599,7 @@ impl MatchEvent for App {
                 }
                 WebViewAction::DevToolsElementPicked(node) => self.reveal_element(cx, node),
                 WebViewAction::DevToolsChanged => self.refresh_devtools(cx),
+                WebViewAction::StatusChanged => self.refresh_status_only(cx),
                 WebViewAction::Visited { url, title } => {
                     self.history.record(&url, &title, history_store::now_ms());
                     self.history_writer.changed(cx, &self.history);
@@ -671,6 +697,7 @@ impl MatchEvent for App {
             self.set_menu_open(cx, false);
             self.new_tab(cx, Some(theme::native_welcome_url(&palette())));
         }
+        self.settings_actions(cx, actions);
         if self.ui.button(cx, ids!(menu_gpu)).clicked(actions) {
             self.set_menu_open(cx, false);
             let pal = palette();
@@ -748,6 +775,7 @@ impl AppMain for App {
         PALETTE.with(|p|*p.borrow_mut()=Some(palette.clone()));
         palette.apply(vm);
         loading::script_mod(vm);
+        fps_hud::script_mod(vm);
         theme::script_mod(vm);
         console::script_mod(vm);
         devtools_styles::script_mod(vm);
@@ -765,6 +793,7 @@ impl AppMain for App {
         chrome::script_mod(vm);
         find_bar::script_mod(vm);
         site_perms_ui::script_mod(vm);
+        settings_page::script_mod(vm);
         webview::script_mod(vm);
         self::script_mod(vm)
     }
@@ -815,11 +844,19 @@ impl AppMain for App {
             }
         }
         self.drain_ai_port(cx, event);
+        if let Event::MacosMenuCommand(item) = event {
+            if *item == live_id!(settings) {
+                let open = !self.settings_open(cx);
+                self.set_settings_open(cx, open);
+                return;
+            }
+        }
         if let Event::KeyDown(ke) = event {
             if ke.key_code == KeyCode::Escape && self.devtools_open && self.with_webview(cx, |_, w| w.picker.active) == Some(true) {
                 self.set_picker(cx, false);
                 return;
             }
+            if ke.key_code == KeyCode::Escape && self.settings_open(cx) { return self.set_settings_open(cx, false); }
             if ke.key_code == KeyCode::Escape && self.omnibox_focused {
                 self.escape_omnibox(cx);
                 return;
@@ -845,7 +882,9 @@ impl AppMain for App {
                 self.focus_omnibox_pending = false;
                 self.focus_retries = 0;
                 omnibox.set_key_focus(cx);
-                omnibox.borrow_mut().map(|mut inner| inner.select_all(cx));
+                if omnibox.text().is_empty() || !self.omnibox_focused {
+                    omnibox.borrow_mut().map(|mut inner| inner.select_all(cx));
+                }
             } else {
                 // At startup the first tab arrives before the chrome has been
                 // drawn: no area to focus yet, so try again next frame.
@@ -861,7 +900,9 @@ impl AppMain for App {
                 self.sync_omnibox_chrome(cx);
             }
         }
+        if let Event::TouchUpdate(tu) = event { self.settings_touch(cx, tu); }
         if let Event::MouseDown(md) = event {
+            self.settings_press(cx, md.abs);
             let badge = self.ui.view(cx, ids!(omnibox_badge)).area();
             let available = badge.is_valid(cx) && badge.rect(cx).contains(md.abs)
                 && self.with_webview(cx, |_, wv| wv.native.as_ref()?.tab_origin(wv.active_id()?)).flatten().is_some();
@@ -882,6 +923,14 @@ impl AppMain for App {
         }
         self.match_event(cx, event);
         self.ui.handle_event(cx, event, &mut Scope::empty());
+        if self.fps_hud_enabled {
+            if let Event::NextFrame(frame) = event {
+                let widget = self.ui.widget(cx, ids!(fps_hud));
+                if let Some(mut hud) = widget.borrow_mut::<fps_hud::FpsHud>() {
+                    self.with_webview(cx, |cx, w| hud.tick(cx, frame, w));
+                };
+            }
+        }
         if let Event::MouseDown(mouse) = event {
             let on_page = self.with_webview(cx, |_, w| !mouse.handled.get().is_empty() && mouse.handled.get() == w.native_surface.area());
             if on_page == Some(true) { self.focus_omnibox_pending = false; self.focus_console_after_draw = false; }

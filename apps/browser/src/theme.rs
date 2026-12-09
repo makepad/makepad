@@ -75,6 +75,17 @@ impl Palette {
                 status_bg: #x292a2dff\n\
                 status_border: #x3c4043ff\n\
                 dt_tag: #xff9da4ff dt_attr: #x93c5fdff dt_value: #xa8db9cff\n\
+                dt_toolbar_bg: #x292a2dff dt_surface_subtle: #x242528ff dt_card_bg: #x292a2dff\n\
+                dt_hairline: #x3c4043ff dt_row_line: #xffffff12 dt_indent_guide: #xffffff17\n\
+                dt_input_bg: #x1b1c1eff dt_input_border: #x46494eff dt_input_border_hover: #x5f6368ff\n\
+                dt_pill_active: #x8ab4f830 dt_pill_active_hover: #x8ab4f845 dt_badge_bg: #xffffff17\n\
+                dt_row_hover: #xffffff0d dt_row_selected: #x8ab4f826 dt_tab_active: #xffffff0c\n\
+                dt_accent: #x8ab4f8ff dt_accent_text: #xa8c7faff dt_punct: #x9aa0a6ff dt_prop: #x78d9ecff\n\
+                dt_danger: #xf28b82ff dt_danger_hover: #xf28b8229\n\
+                dt_warn: #xfdd663ff dt_warn_bg: #xfdd6631a dt_error: #xf28b82ff dt_error_bg: #xf28b821e\n\
+                dt_ok: #x81c995ff dt_ok_bg: #x81c99526 dt_info: #x8ab4f8ff dt_info_bg: #x8ab4f826\n\
+                dt_box_margin: #x5e4329ff dt_box_border: #x5f5226ff dt_box_padding: #x3b5232ff\n\
+                dt_box_content: #x2c4a66ff dt_box_line: #xffffff38 dt_box_text: #xe8eaedff\n\
                 console_bg: #x202124ff\n\
                 console_header: #x292a2dff\n\
                 console_input_bg: #x292a2dff\n\
@@ -119,6 +130,17 @@ impl Palette {
                 status_bg: #xf8f9faff\n\
                 status_border: #xdadce0ff\n\
                 dt_tag: #x8c1648ff dt_attr: #x114792ff dt_value: #x237238ff\n\
+                dt_toolbar_bg: #xf1f3f4ff dt_surface_subtle: #xf8f9faff dt_card_bg: #xffffffff\n\
+                dt_hairline: #xdadce0ff dt_row_line: #x00000012 dt_indent_guide: #x00000017\n\
+                dt_input_bg: #xffffffff dt_input_border: #xc4c7cbff dt_input_border_hover: #x9aa0a6ff\n\
+                dt_pill_active: #x1a73e81f dt_pill_active_hover: #x1a73e830 dt_badge_bg: #x0000000f\n\
+                dt_row_hover: #x0000000a dt_row_selected: #x1a73e81c dt_tab_active: #x00000009\n\
+                dt_accent: #x1a73e8ff dt_accent_text: #x0b57d0ff dt_punct: #x5f6368ff dt_prop: #xb3261eff\n\
+                dt_danger: #xc5221fff dt_danger_hover: #xd930251a\n\
+                dt_warn: #x8a5000ff dt_warn_bg: #xfef7e0ff dt_error: #xc5221fff dt_error_bg: #xfce8e6ff\n\
+                dt_ok: #x137333ff dt_ok_bg: #xe6f4eaff dt_info: #x1a73e8ff dt_info_bg: #xe8f0feff\n\
+                dt_box_margin: #xf9cc9dff dt_box_border: #xfde9a8ff dt_box_padding: #xc3d9a5ff\n\
+                dt_box_content: #xa9cbe8ff dt_box_line: #x00000033 dt_box_text: #x202124ff\n\
                 console_bg: #xffffffff\n\
                 console_header: #xf1f3f4ff\n\
                 console_input_bg: #xf1f3f4ff\n\
@@ -439,7 +461,7 @@ mod tests {
                 let errs = vm.take_errors();
                 assert!(errs.is_empty(), "{label} browser_theme splash errors: {errs:?}");
                 // Every chrome module, in the app's order (each builds on the ones before it).
-                let modules: [(&str, fn(&mut ScriptVm) -> ScriptValue); 16] = [
+                let modules: [(&str, fn(&mut ScriptVm) -> ScriptValue); 17] = [
                     ("loading", crate::loading::script_mod),
                     ("theme controls", crate::theme::script_mod),
                     ("console", crate::console::script_mod),
@@ -456,6 +478,7 @@ mod tests {
                     ("chrome", crate::chrome::script_mod),
                     ("find_bar", crate::find_bar::script_mod),
                     ("site_perms_ui", crate::site_perms_ui::script_mod),
+                    ("settings_page", crate::settings_page::script_mod),
                 ];
                 for (name, module) in modules {
                     module(vm);
@@ -487,18 +510,94 @@ mod tests {
 script_mod! {
     use mod.prelude.widgets_internal.*
     use mod.widgets.*
+    // DevTools controls own every state colour, so the system theme's focus
+    // and hover faces never leak in. Corner radii are Sdf2d radii (drawn 2x).
     mod.widgets.DtButton = ButtonFlatter{
-        height: 24 margin: 0 padding: Inset{left: 5 right: 5}
+        height: 22 margin: 0 padding: Inset{left: 7 right: 7}
         align: Align{x: 0.5 y: 0.5}
-        draw_text +: {color: mod.browser_theme.tab_text text_style: theme.font_regular{font_size: 9.5}}
-        draw_bg +: {color: #0000 color_hover: mod.browser_theme.btn_hover border_size: 0}
+        draw_text +: {
+            color: mod.browser_theme.tab_text color_hover: mod.browser_theme.tab_text
+            color_down: mod.browser_theme.tab_text color_focus: mod.browser_theme.tab_text
+            text_style: theme.font_regular{font_size: 9.5}
+        }
+        draw_bg +: {
+            color: #0000 color_hover: mod.browser_theme.btn_hover color_down: mod.browser_theme.btn_down
+            color_focus: #0000 border_size: 0.0 border_radius: 2.5
+        }
+    }
+    // Filter and sub-tab pills: muted at rest, an accent-tinted pill when on.
+    // `devtools::mark_button` switches between the two looks.
+    mod.widgets.DtPill = mod.widgets.DtButton{
+        height: 20 padding: Inset{left: 9 right: 9}
+        draw_text +: {color: mod.browser_theme.tab_text_inactive color_focus: mod.browser_theme.tab_text_inactive}
+        draw_bg +: {border_radius: 5.0}
+    }
+    mod.widgets.DtPillOn = mod.widgets.DtPill{
+        draw_text +: {
+            color: mod.browser_theme.dt_accent_text color_hover: mod.browser_theme.dt_accent_text
+            color_down: mod.browser_theme.dt_accent_text color_focus: mod.browser_theme.dt_accent_text
+        }
+        draw_bg +: {
+            color: mod.browser_theme.dt_pill_active color_hover: mod.browser_theme.dt_pill_active_hover
+            color_down: mod.browser_theme.dt_pill_active_hover color_focus: mod.browser_theme.dt_pill_active
+        }
+    }
+    mod.widgets.DtDangerButton = mod.widgets.DtButton{
+        draw_text +: {
+            color: mod.browser_theme.dt_danger color_hover: mod.browser_theme.dt_danger
+            color_down: mod.browser_theme.dt_danger color_focus: mod.browser_theme.dt_danger
+        }
+        draw_bg +: {color_hover: mod.browser_theme.dt_danger_hover color_down: mod.browser_theme.dt_danger_hover}
     }
     mod.widgets.DtCode = Label{
         width: Fill draw_text +: {color: mod.browser_theme.tab_text text_style: theme.font_code{font_size: 9}}
     }
+    mod.widgets.DtMuted = mod.widgets.DtCode{draw_text +: {color: mod.browser_theme.tab_text_inactive}}
     mod.widgets.DtField = TextInputFlat{
-        width: Fill height: 24 margin: 0 padding: Inset{left: 6 right: 6 top: 3 bottom: 3}
-        draw_text +: {color: mod.browser_theme.omnibox_text text_style: theme.font_code{font_size: 9}}
-        draw_bg +: {color: mod.browser_theme.console_input_bg border_color: mod.browser_theme.console_input_border}
+        width: Fill height: 22 margin: 0 padding: Inset{left: 8 right: 8 top: 3 bottom: 3}
+        draw_text +: {
+            color: mod.browser_theme.omnibox_text color_hover: mod.browser_theme.omnibox_text
+            color_focus: mod.browser_theme.omnibox_text color_down: mod.browser_theme.omnibox_text
+            color_empty: mod.browser_theme.omnibox_placeholder color_empty_hover: mod.browser_theme.omnibox_placeholder
+            color_empty_focus: mod.browser_theme.omnibox_placeholder
+            text_style: theme.font_code{font_size: 9}
+        }
+        draw_bg +: {
+            border_radius: 2.5 border_size: 1.0
+            color: mod.browser_theme.dt_input_bg color_hover: mod.browser_theme.dt_input_bg
+            color_focus: mod.browser_theme.dt_input_bg color_down: mod.browser_theme.dt_input_bg
+            color_empty: mod.browser_theme.dt_input_bg
+            border_color: mod.browser_theme.dt_input_border border_color_empty: mod.browser_theme.dt_input_border
+            border_color_hover: mod.browser_theme.dt_input_border_hover
+            border_color_focus: mod.browser_theme.omnibox_ring border_color_down: mod.browser_theme.omnibox_ring
+        }
+        draw_cursor +: {color: mod.browser_theme.omnibox_cursor}
+        draw_selection +: {
+            color: mod.browser_theme.omnibox_selection color_hover: mod.browser_theme.omnibox_selection
+            color_focus: mod.browser_theme.omnibox_selection color_down: mod.browser_theme.omnibox_selection
+            color_empty: mod.browser_theme.omnibox_selection
+        }
+    }
+    // A pane toolbar: a calm surface with a 1px hairline along its bottom.
+    mod.widgets.DtBar = SolidView{
+        width: Fill height: 30 flow: Right align: Align{y: 0.5} spacing: 3
+        padding: Inset{left: 6 right: 6 bottom: 1}
+        draw_bg +: {
+            color: mod.browser_theme.dt_surface_subtle
+            line: uniform(mod.browser_theme.dt_hairline)
+            pixel: fn() {
+                if self.pos.y * self.rect_size.y >= self.rect_size.y - 1.0 {return Pal.premul(self.line)}
+                return Pal.premul(self.color)
+            }
+        }
+    }
+    mod.widgets.DtVDivider = SolidView{
+        width: 1 height: 16 margin: Inset{left: 4 right: 4} draw_bg +: {color: mod.browser_theme.dt_hairline}
+    }
+    mod.widgets.DtHairline = SolidView{width: Fill height: 1 draw_bg +: {color: mod.browser_theme.dt_hairline}}
+    // A segmented control well; DtPill children sit inside it.
+    mod.widgets.DtSegment = RoundedView{
+        width: Fit height: 24 flow: Right align: Align{y: 0.5} spacing: 2 padding: 2
+        draw_bg +: {color: mod.browser_theme.dt_input_bg border_size: 1.0 border_color: mod.browser_theme.dt_hairline border_radius: 6.0}
     }
 }
