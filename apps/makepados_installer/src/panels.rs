@@ -10,12 +10,13 @@
 //! wells #0a0f16 in the theme's code face.
 
 use crate::apfs_bar::ApfsBarView;
-use crate::app_view::{short_hash, AppView, CopyButton, Screen, CONSOLE_SHOWN, MACOS_HEADROOM_GIB};
+use crate::app_view::{group_id, short_hash, AppView, CopyButton, Removal, Screen, CONSOLE_SHOWN, MACOS_HEADROOM_GIB};
 use crate::qr_view::QrCodeView;
+use crate::target::InstallerTarget;
 use crate::worker::dedicated_store_gib;
 use makepad_os_apple_installer::{
-    check_volume_name, ApfsContainer, BootOutcome, ExistingEmptyStub, Stage1PingInfo, StubMode, VerifiedPayload,
-    DEFAULT_STUB_CONTAINER_GIB, STORE_NAME,
+    check_volume_name, classify_container, ApfsContainer, BootOutcome, ContainerKind, ExistingEmptyStub, Stage1PingInfo,
+    StubMode, VerifiedPayload, DEFAULT_STUB_CONTAINER_GIB, STORE_NAME,
 };
 use makepad_widgets::*;
 
@@ -269,11 +270,14 @@ script_mod! {
             }
             dry_pill := Badge{visible: false text.text: "Dry Run — no disk changes"}
         }
+        target_bar := TargetSwitcher{}
         setup := SetupView{}
         installing := InstallingView{visible: false}
         done := DoneView{visible: false}
         console_view := ConsoleView{visible: false}
         uninstall_view := UninstallView{visible: false}
+        rigol_view := RigolPanel{visible: false}
+        x86_view := X86Panel{visible: false}
         footer := Row{
             console_link := Link{text: "USB-C Console"}
             uninstall_link := Link{text: "Uninstall"}
@@ -388,6 +392,13 @@ impl AppView {
     }
 
     pub(crate) fn render_header(&mut self, cx: &mut Cx, ui: &WidgetRef) {
+        if self.rigol.target != InstallerTarget::AppleSilicon {
+            ui.label(cx, ids!(host_line)).set_text(cx, self.rigol.target.subtitle());
+            let dry = self.rigol.target == InstallerTarget::RigolDho && self.rigol.dry_run;
+            ui.widget(cx, ids!(dry_pill)).set_visible(cx, dry);
+            ui.label(cx, ids!(dry_pill.text)).set_text(cx, "Dry Run — nothing written or sent");
+            return;
+        }
         let line = match &self.host {
             None => "Looking at this Mac…".to_string(),
             Some(h) => format!(
@@ -675,6 +686,49 @@ impl AppView {
         ui.label(cx, ids!(rb_status)).set_text(cx, &self.rollback_text);
     }
 
+    /// What Uninstall can remove: dedicated stub containers first, then
+    /// legacy MakepadOS volume groups.
+    pub(crate) fn removals(&self) -> Vec<Removal> {
+        let Some(h) = &self.host else { return vec![] };
+        let stubs = h
+            .containers
+            .iter()
+            .filter(|c| classify_container(c, &h.boot_volume, "Apple_APFS") == ContainerKind::MakepadStub)
+            .filter_map(|c| {
+                let sys = c.volumes.iter().find(|v| v.roles == ["System"])?;
+                Some(Removal {
+                    name: sys.name.clone(),
+                    device: c.reference.clone(),
+                    id: sys.group.clone(),
+                    stub_container: Some(c.reference.clone()),
+                    volume: None,
+                })
+            });
+        let volumes = h.candidates.iter().map(|t| Removal {
+            name: t.volume_name.clone(),
+            device: t.system_device.clone(),
+            id: group_id(t).into(),
+            stub_container: None,
+            volume: Some(t.clone()),
+        });
+        stubs.chain(volumes).collect()
+    }
+
+    pub(crate) fn rollback_target(&self) -> Option<Removal> {
+        self.removals().into_iter().nth(self.rollback_index)
+    }
+
+    /// The Terminal command for a legacy volume group; a stub container and
+    /// its Store are removed here, where the resize back is reviewed.
+    pub(crate) fn rollback_command(&self) -> Option<String> {
+        let t = self.rollback_target()?.volume?;
+        Some(if t.group_uuid.is_empty() {
+            format!("diskutil apfs deleteVolume {}", t.system_uuid)
+        } else {
+            format!("diskutil apfs deleteVolumeGroup {}", t.group_uuid)
+        })
+    }
+
     fn copy_label(&self, which: CopyButton) -> &'static str {
         if self.copied.is_some_and(|(_, b)| b == which) {
             "Copied!"
@@ -691,10 +745,16 @@ impl AppView {
             (ids!(console_view), Screen::Console),
             (ids!(uninstall_view), Screen::Uninstall),
         ];
+        // Another target's panel replaces this Mac's screens; their state stays.
+        let apple = self.rigol.target == InstallerTarget::AppleSilicon;
         for (path, which) in screens {
-            ui.widget(cx, path).set_visible(cx, self.screen == which);
+            ui.widget(cx, path).set_visible(cx, apple && self.screen == which);
         }
-        ui.widget(cx, ids!(footer)).set_visible(cx, self.screen == Screen::Setup);
+        ui.widget(cx, ids!(footer)).set_visible(cx, apple && self.screen == Screen::Setup);
+        self.rigol.render(cx, ui);
+        if !apple {
+            return;
+        }
         match self.screen {
             Screen::Setup => self.render_setup(cx, ui),
             Screen::Installing => self.render_installing(cx, ui),

@@ -1,6 +1,8 @@
 //! The installer's state and behaviour behind the `InstallerShell` layout
 //! (`panels.rs`): Dry Run or live, the one-screen flow (Setup → Installing
 //! → Done), the USB-C Console and Uninstall sub-views, and the two workers.
+//! The other targets (Rigol DHO800/DHO900, x86-64 / NVIDIA) are `rigol`
+//! (`rigol_view.rs`), called from start, drain, actions and render.
 //!
 //! Per frame nothing runs. Per event the two workers' channels are drained
 //! with `try_recv` (at most `EVENT_BUDGET` each) and the widgets are written
@@ -17,8 +19,8 @@ use crate::worker::{
     Secret,
 };
 use makepad_os_apple_installer::{
-    build_install_plan_with_ipsw_confirmation, check_volume_name, classify_container, format_1tr_qr_payload,
-    ActivationSummary, ApfsContainer, BootOutcome, ContainerKind, DiscoveredPayloads, ExistingEmptyStub, ExistingBlessedStub, DedicatedStage1UpdateRequest, HostInfo,
+    build_install_plan_with_ipsw_confirmation, check_volume_name, format_1tr_qr_payload,
+    ActivationSummary, ApfsContainer, BootOutcome, DiscoveredPayloads, ExistingEmptyStub, ExistingBlessedStub, DedicatedStage1UpdateRequest, HostInfo,
     InstallRequest, InstallerError, LocalPolicyReadiness, ResizeLimits, ResolvedTarget, Stage1PingInfo, StubMode,
     UninstallRequest, UsbPortInfo, VerifiedPayload, DEFAULT_STUB_CONTAINER_GIB, GO_SCRIPT, SHORT_1TR,
 };
@@ -145,6 +147,7 @@ pub struct AppView {
     pub(crate) copied: Option<(Timer, CopyButton)>,
     pub(crate) disk_poll: Timer,
     pub(crate) disk_refreshing: bool,
+    pub(crate) rigol: crate::rigol_view::RigolView,
 }
 
 impl AppView {
@@ -168,6 +171,7 @@ impl AppView {
             Ok(w) => self.usb = Some(w),
             Err(e) => self.status = format!("Could not start the USB-C worker: {e}"),
         }
+        self.rigol.start(self.sim_locked);
         self.scan();
         self.disk_poll = cx.start_interval(2.0);
         self.render(cx, ui);
@@ -176,12 +180,14 @@ impl AppView {
     /// An install, uninstall or kernel hotload is in flight: closing now
     /// could leave a half-written target.
     pub fn is_busy(&self) -> bool {
-        self.install_busy || self.uninstall_busy || self.hotload_busy
+        self.install_busy || self.uninstall_busy || self.hotload_busy || self.rigol.is_busy()
     }
 
     pub fn close_blocked(&mut self, cx: &mut Cx, ui: &WidgetRef) {
         let why = "A job is still running: cancel it or wait for it to finish before closing.";
-        if self.screen == Screen::Console {
+        if self.rigol.target != crate::target::InstallerTarget::AppleSilicon {
+            self.rigol.status = why.into();
+        } else if self.screen == Screen::Console {
             self.console_text(&format!("[companion] {why}\n"));
         } else if self.screen == Screen::Uninstall {
             self.rollback_text = why.into();
@@ -398,6 +404,7 @@ impl AppView {
             any = true;
             self.usb_event(e);
         }
+        any |= self.rigol.drain();
         if any {
             self.render(cx, ui);
         }
@@ -624,6 +631,7 @@ impl AppView {
         self.done_actions(cx, ui, actions);
         self.usb_actions(cx, ui, actions);
         self.rollback_actions(cx, ui, actions);
+        self.rigol.handle_actions(cx, ui, actions);
         self.render(cx, ui);
     }
 
@@ -893,49 +901,6 @@ impl AppView {
             self.rollback_text = format!("Removing {}…", req.volume_name);
             self.send(InstallerCmd::RunUninstall(req));
         }
-    }
-
-    /// What Uninstall can remove: dedicated stub containers first, then
-    /// legacy MakepadOS volume groups.
-    pub(crate) fn removals(&self) -> Vec<Removal> {
-        let Some(h) = &self.host else { return vec![] };
-        let stubs = h
-            .containers
-            .iter()
-            .filter(|c| classify_container(c, &h.boot_volume, "Apple_APFS") == ContainerKind::MakepadStub)
-            .filter_map(|c| {
-                let sys = c.volumes.iter().find(|v| v.roles == ["System"])?;
-                Some(Removal {
-                    name: sys.name.clone(),
-                    device: c.reference.clone(),
-                    id: sys.group.clone(),
-                    stub_container: Some(c.reference.clone()),
-                    volume: None,
-                })
-            });
-        let volumes = h.candidates.iter().map(|t| Removal {
-            name: t.volume_name.clone(),
-            device: t.system_device.clone(),
-            id: group_id(t).into(),
-            stub_container: None,
-            volume: Some(t.clone()),
-        });
-        stubs.chain(volumes).collect()
-    }
-
-    pub(crate) fn rollback_target(&self) -> Option<Removal> {
-        self.removals().into_iter().nth(self.rollback_index)
-    }
-
-    /// The Terminal command for a legacy volume group; a stub container and
-    /// its Store are removed here, where the resize back is reviewed.
-    pub(crate) fn rollback_command(&self) -> Option<String> {
-        let t = self.rollback_target()?.volume?;
-        Some(if t.group_uuid.is_empty() {
-            format!("diskutil apfs deleteVolume {}", t.system_uuid)
-        } else {
-            format!("diskutil apfs deleteVolumeGroup {}", t.group_uuid)
-        })
     }
 
     // ---- render -------------------------------------------------------

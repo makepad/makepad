@@ -6,5 +6,8 @@ license = "MIT OR Apache-2.0"
 description = "UF850 workspace teaching and articulated motion preview"
 
 [dependencies]
-makepad-widgets = { path = "../../widgets", default-features = false }
+makepad-widgets = { path = "../../widgets", default-features = false, features = ["media"] }
 makepad-gltf = { path = "../../libs/gltf" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }

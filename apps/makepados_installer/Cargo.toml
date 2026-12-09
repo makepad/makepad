@@ -1,6 +1,8 @@
-# MakepadOS Installer: the native desktop installer and USB-C companion for
-# MakepadOS on Apple Silicon Macs. All disk, staging and USB logic lives in
-# os/makepad_os/apple_installer; this crate is the UI and its two workers.
+# MakepadOS Installer: the native desktop installer for every MakepadOS target.
+# Apple Silicon Macs: all disk, staging and USB logic lives in
+# os/makepad_os/apple_installer. Rigol DHO800/DHO900: signed .mkp-dho900
+# packages are verified in-process (os/makepad_os/tools/dho900_img/pkg) and
+# installed through the dho900-img tool. This crate is the UI and its workers.
 
 [package]
 name = "makepad-app-makepados-installer"
@@ -9,7 +11,7 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 publish = false
 default-run = "makepad-app-makepados-installer"
-description = "Native MakepadOS installer and USB-C companion for Apple Silicon Macs"
+description = "Native MakepadOS installer: Apple Silicon Macs, Rigol DHO800/DHO900 oscilloscopes, x86-64 / NVIDIA PCs"
 
 [package.metadata.makepad]
 platforms = ["desktop"]
@@ -39,6 +41,7 @@ makepad-widgets-tweaker = { path = "../../widgets/families/tweaker", optional = 
 makepad-os-core = { path = "../../os/makepad_os/core" }
 makepad-os-apple-installer = { path = "../../os/makepad_os/apple_installer" }
 makepad-qr = { path = "../../libs/qr" }
+makepad-os-dho900-pkg = { path = "../../os/makepad_os/tools/dho900_img/pkg" }
 
 [lints.rust]
 # app_main! selects its MakepadOS entry with cfg(makepad_os).

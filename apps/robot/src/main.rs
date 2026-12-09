@@ -2,6 +2,7 @@ pub use makepad_widgets;
 use makepad_widgets::*;
 use std::{net::IpAddr, path::PathBuf, time::Instant};
 
+mod camera_view;
 mod controller;
 mod drawing;
 mod kinematics;
@@ -1815,6 +1816,7 @@ impl AppMain for App {
         makepad_widgets::script_mod(vm);
         scene::script_mod(vm);
         session_track::script_mod(vm);
+        camera_view::script_mod(vm);
         ui::script_mod(vm)
     }
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
